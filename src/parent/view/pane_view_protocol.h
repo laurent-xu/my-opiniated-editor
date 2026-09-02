@@ -16,18 +16,25 @@ struct PaneViewOutput {
   std::string bytes;
 };
 
+struct PaneViewInput {
+  std::string tray_key;
+  PaneId pane_id;
+  std::string bytes;
+};
+
 struct PaneViewResize {
   std::string tray_key;
   PaneId pane_id;
   base::TerminalSize size;
 };
 
-using PaneViewMessage = std::variant<PaneViewOutput, PaneViewResize>;
+using PaneViewMessage = std::variant<PaneViewOutput, PaneViewInput, PaneViewResize>;
 
 [[nodiscard]] std::string encode_pane_view_frame(PaneViewMessage const& message);
 [[nodiscard]] std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer);
 
 [[nodiscard]] std::string encode_pane_output_payload(PaneViewOutput const& output);
+[[nodiscard]] std::optional<PaneViewInput> decode_pane_input_payload(std::string_view payload);
 [[nodiscard]] std::optional<PaneViewResize> decode_pane_resize_payload(std::string_view payload);
 
 }  // namespace moe::parent

@@ -103,6 +103,8 @@ std::string browser_client_js() {
          protocol::browser_to_bridge_discriminator::SWITCH_ANONYMOUS_TRAY + R"JS(",
     TOGGLE_WORKTREE_OVERLAY: ")JS" +
          protocol::browser_to_bridge_discriminator::TOGGLE_WORKTREE_OVERLAY + R"JS(",
+    PANE_INPUT: ")JS" +
+         protocol::browser_to_bridge_discriminator::PANE_INPUT + R"JS(",
     TOGGLE_COMMAND_MODE: ")JS" +
          protocol::browser_to_bridge_discriminator::TOGGLE_COMMAND_MODE + R"JS(",
     WORKTREE_PICKER_ACTION: ")JS" +
@@ -201,7 +203,9 @@ std::string browser_client_js() {
       return true;
     });
     paneTerminal.onData((data) => {
-      sendCommand(BrowserToBridgeDiscriminator.TERMINAL_INPUT, data);
+      if (paneTerminalOwnsInput()) {
+        sendPaneInput(record, data);
+      }
     });
     record.terminal = paneTerminal;
     record.fitAddon = paneFitAddon;
@@ -234,6 +238,23 @@ std::string browser_client_js() {
     }
     view.setUint32(sizeOffset, record.terminal.rows);
     view.setUint32(sizeOffset + 4, record.terminal.cols);
+    socket.send(body);
+  }
+
+  function sendPaneInput(record, data) {
+    if (socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const trayBytes = encoder.encode(record.trayKey);
+    const inputBytes = encoder.encode(data);
+    const body = new Uint8Array(1 + 2 + trayBytes.length + 8 + inputBytes.length);
+    body[0] = BrowserToBridgeDiscriminator.PANE_INPUT.charCodeAt(0);
+    const view = new DataView(body.buffer);
+    const inputOffset = appendPaneIdentity(view, 1, record.trayKey, record.paneId);
+    if (inputOffset === null) {
+      return;
+    }
+    body.set(inputBytes, inputOffset);
     socket.send(body);
   }
 
@@ -633,6 +654,14 @@ std::string browser_client_js() {
       surfaceElement.contains(activeElement);
   }
 
+  function paneTerminalOwnsInput() {
+    return !commandMode && activeOverlay === "none";
+  }
+
+  function primaryTerminalOwnsInput() {
+    return !commandMode && (activeOverlay !== "none" || activePaneView === null);
+  }
+
   function isTabKey(event) {
     return event.key === "Tab" || event.code === "Tab" || event.keyCode === 9;
   }
@@ -854,7 +883,9 @@ std::string browser_client_js() {
   });
 
   terminal.onData((data) => {
-    sendCommand(BrowserToBridgeDiscriminator.TERMINAL_INPUT, data);
+    if (primaryTerminalOwnsInput()) {
+      sendCommand(BrowserToBridgeDiscriminator.TERMINAL_INPUT, data);
+    }
   });
 
   socket.addEventListener("open", () => {

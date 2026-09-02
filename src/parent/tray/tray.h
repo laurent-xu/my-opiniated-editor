@@ -41,6 +41,7 @@ class Tray {
   ~Tray();
 
   void write_input(std::string_view bytes) const;
+  [[nodiscard]] bool write_input(PaneId pane_id, std::string_view bytes) const;
   [[nodiscard]] std::optional<std::string> read_output();
   [[nodiscard]] std::optional<std::string> read_output(PaneId pane_id);
   [[nodiscard]] bool can_passthrough_output(PaneId pane_id) const;

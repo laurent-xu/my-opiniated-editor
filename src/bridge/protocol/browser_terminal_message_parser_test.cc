@@ -26,8 +26,38 @@ moe::parent::PaneId pane_id(std::uint64_t const value) {
 }
 
 TEST(BrowserApplicationMessageParserTest, IgnoresEmptyReservedAndUnknownMessages) {
-  for (std::string_view const message : {"", "4reserved", "xunknown"}) {
+  for (std::string_view const message : {"", "areserved", "xunknown"}) {
     EXPECT_FALSE(moe::bridge::protocol::parse_browser_application_message(message).has_value());
+  }
+}
+
+TEST(BrowserApplicationMessageParserTest, ParsesPaneInputWithItsSourceIdentity) {
+  moe::parent::PaneViewOutput const identity{
+      .tray_key = "worktree:/tmp/repo",
+      .pane_id = pane_id(42),
+      .bytes = std::string("reply\0bytes", 11),
+  };
+  std::string message(1, '4');
+  message.append(moe::parent::encode_pane_output_payload(identity));
+
+  std::optional<BrowserApplicationMessage> const parsed =
+      moe::bridge::protocol::parse_browser_application_message(message);
+
+  if (!parsed.has_value()) {
+    FAIL() << "pane input was not parsed";
+    return;
+  }
+  moe::parent::PaneViewInput const* const input =
+      std::get_if<moe::parent::PaneViewInput>(&parsed.value());
+  ASSERT_NE(input, nullptr);
+  EXPECT_EQ(input->tray_key, identity.tray_key);
+  EXPECT_EQ(input->pane_id, identity.pane_id);
+  EXPECT_EQ(input->bytes, identity.bytes);
+}
+
+TEST(BrowserApplicationMessageParserTest, RejectsPaneInputWithoutACompleteIdentity) {
+  for (std::string_view const message : {"4", "4short"}) {
+    expect_parse_error({.message = message, .expected_error = "pane input payload is invalid"});
   }
 }
 

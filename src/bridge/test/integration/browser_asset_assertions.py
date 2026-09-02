@@ -41,6 +41,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     RESIZE: "1",
     SWITCH_ANONYMOUS_TRAY: "2",
     TOGGLE_WORKTREE_OVERLAY: "3",
+    PANE_INPUT: "4",
     TOGGLE_COMMAND_MODE: "5",
     WORKTREE_PICKER_ACTION: "6",
     OVERLAY_NAVIGATION: "7",
@@ -141,6 +142,13 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     )
     test_case.assertIn("const pendingPayload = decoder.decode()", client_js)
     test_case.assertIn("terminal.attachCustomKeyEventHandler", client_js)
+    test_case.assertIn("PANE_INPUT:", client_js)
+    test_case.assertIn("sendPaneInput(record, data)", client_js)
+    test_case.assertIn('return !commandMode && activeOverlay === "none"', client_js)
+    test_case.assertIn(
+        'return !commandMode && (activeOverlay !== "none" || activePaneView === null)',
+        client_js,
+    )
     test_case.assertIn('document.addEventListener("keydown"', client_js)
     test_case.assertIn('let activeTrayLabel = "tray 1"', client_js)
     test_case.assertIn("let commandMode = false", client_js)

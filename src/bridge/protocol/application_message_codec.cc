@@ -44,6 +44,9 @@ std::optional<BrowserToBridgeMessage> decode_browser_to_bridge_message(
     case browser_to_bridge_discriminator::TOGGLE_WORKTREE_OVERLAY:
       type = BrowserToBridgeMessage::Type::TOGGLE_WORKTREE_OVERLAY;
       break;
+    case browser_to_bridge_discriminator::PANE_INPUT:
+      type = BrowserToBridgeMessage::Type::PANE_INPUT;
+      break;
     case browser_to_bridge_discriminator::TOGGLE_COMMAND_MODE:
       type = BrowserToBridgeMessage::Type::TOGGLE_COMMAND_MODE;
       break;

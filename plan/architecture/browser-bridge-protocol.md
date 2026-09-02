@@ -29,7 +29,11 @@ Current owned bridge endpoints:
   JSON `{columns, rows}`. Anonymous tray switching uses command byte `2` plus
   JSON `{tray}`. Toggling the active tray's parent-owned worktree manager uses
   command byte `3` with an empty payload. The manager contains worktree
-  switching, worktree creation, and repository registration. Toggling
+  switching, worktree creation, and repository registration. Pane input uses
+  command byte `4` followed by the source tray key, pane ID, and raw bytes in a
+  compact binary payload. This keeps xterm-generated terminal replies attached
+  to the child PTY that emitted the query instead of treating every pane as the
+  currently focused surface. Toggling
   parent-owned command mode uses command byte `5` with an empty payload.
   Worktree confirmation actions use command byte `6`, overlay navigation uses
   command byte `7`, and typed pane actions use command byte `8`. Pane actions
@@ -56,6 +60,11 @@ Current owned bridge endpoints:
 - Parent status includes the active normalized N-ary `paneView`, focused pane,
   maximize state, selection, and move highlighting. The browser treats this as
   a view description and retains one xterm.js instance for each pane ID.
+- A pane xterm sends input only while the pane surface owns browser input. The
+  mirrored outer xterm sends input only for the parent overlay or the direct
+  terminal fallback, preventing hidden terminal-query replies from being sent
+  a second time. Worktree pickers also discard late focus-in and focus-out
+  reports during the pane-to-overlay handoff.
 - While the worktree picker highlights a live tray, parent status also includes
   a read-only `panePreview` with terminal-grid geometry and that tray's pane
   view. The browser mounts the same pane DOM primitives and xterm.js instances

@@ -82,6 +82,17 @@ class WebSocketClient:
         )
         self.send_binary(payload)
 
+    def send_pane_input(self, tray_key: str, pane_id: int, data: bytes):
+        tray_bytes = tray_key.encode()
+        payload = (
+            b"4"
+            + struct.pack("!H", len(tray_bytes))
+            + tray_bytes
+            + struct.pack("!Q", pane_id)
+            + data
+        )
+        self.send_binary(payload)
+
     def send_shell_marker(self, marker: str):
         self.send_terminal_input(shell_marker_command(marker))
 

@@ -97,6 +97,38 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
+    def test_pane_input_returns_to_its_source_instead_of_the_focused_pane(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+            client.toggle_command_mode()
+            client.read_parent_status_until({"commandMode": True})
+            client.send_pane_action("splitLeftToRight")
+            split = client.read_parent_status_until({"paneMode": "none"})
+            first_pane = int(split["paneView"]["layout"]["children"][0]["pane"])
+            second_pane = int(split["paneView"]["focusedPane"])
+            self.assertNotEqual(first_pane, second_pane)
+
+            client.toggle_command_mode()
+            client.read_parent_status_until({"commandMode": False})
+            client.send_pane_input(
+                "anonymous:1",
+                first_pane,
+                b"printf '__moe_source_pane__\\n'\n",
+            )
+            tray_key, pane_id, _ = client.read_pane_output_until("__moe_source_pane__")
+            self.assertEqual(tray_key, "anonymous:1")
+            self.assertEqual(pane_id, first_pane)
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
     def test_command_mode_routes_pane_actions_to_the_parent_layout(self):
         port = free_loopback_port()
         process = start_bridge(port)

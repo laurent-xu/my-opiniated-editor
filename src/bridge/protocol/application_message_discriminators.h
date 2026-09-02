@@ -6,6 +6,7 @@ inline constexpr char TERMINAL_INPUT = '0';
 inline constexpr char RESIZE = '1';
 inline constexpr char SWITCH_ANONYMOUS_TRAY = '2';
 inline constexpr char TOGGLE_WORKTREE_OVERLAY = '3';
+inline constexpr char PANE_INPUT = '4';
 inline constexpr char TOGGLE_COMMAND_MODE = '5';
 inline constexpr char WORKTREE_PICKER_ACTION = '6';
 inline constexpr char OVERLAY_NAVIGATION = '7';

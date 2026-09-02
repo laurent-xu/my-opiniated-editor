@@ -34,6 +34,8 @@ namespace {
 
 constexpr unsigned char ESCAPE = 0x1B;
 constexpr unsigned char BACKSPACE = 0x7F;
+constexpr std::string_view TERMINAL_FOCUS_IN = "\x1b[I";
+constexpr std::string_view TERMINAL_FOCUS_OUT = "\x1b[O";
 constexpr int DIALOG_HEIGHT = 7;
 constexpr std::array<std::string_view, 3> MODE_LABELS{
     "Worktrees",
@@ -441,6 +443,9 @@ void WorktreeManagementOverlay::write_mode_switch_input(unsigned char const byte
   }
   if (mode_switch_sequence.size() == 2U || (byte >= 0x40U && byte <= 0x7EU)) {
     std::string sequence = std::exchange(mode_switch_sequence, {});
+    if (sequence == TERMINAL_FOCUS_IN || sequence == TERMINAL_FOCUS_OUT) {
+      return;
+    }
     write_mode_input(sequence);
   }
 }

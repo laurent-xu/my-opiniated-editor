@@ -1,6 +1,8 @@
 #include <poll.h>
 
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -106,6 +108,62 @@ TEST(WorktreeManagementOverlayTest, WorktreePickerIncludesAndPreviewsUsedAnonymo
   ASSERT_EQ(::poll(&readable, 1, 1000), 1);
   EXPECT_TRUE(overlay->read_process_output());
   EXPECT_NE(overlay->redraw_output().find("/anonymous/1"), std::string::npos);
+}
+
+TEST(WorktreeManagementOverlayTest, WorktreePickerIgnoresTerminalFocusReports) {
+  std::filesystem::path const root =
+      required_environment_path("TEST_TMPDIR") / "picker-focus-reports";
+  std::filesystem::path const registry_path = root / "state" / "worktrees.pb";
+  std::filesystem::path const input_log = root / "fzf-input.log";
+  save_empty_worktree_registry(registry_path);
+  std::filesystem::remove(input_log);
+  ASSERT_EQ(::setenv("MOE_FAKE_FZF_INPUT_LOG", input_log.c_str(), 1), 0);
+
+  std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
+      moe::parent::WorktreeManagementOverlay::start(
+          "/unused/workspace_parent", registry_path, root, "/unused/git",
+          runfile_path("test/fixtures/fake_fzf").string(), used_anonymous_tray(root),
+          {.rows = 24, .cols = 100});
+
+  bool picker_rendered = false;
+  for (int attempt = 0; attempt < 100 && !picker_rendered; ++attempt) {
+    std::optional<moe::base::FileDescriptor> const descriptor = overlay->process_file_descriptor();
+    if (!descriptor.has_value()) {
+      ADD_FAILURE() << "worktree picker did not expose its PTY descriptor";
+      return;
+    }
+    pollfd readable{.fd = descriptor.value().value(), .events = POLLIN, .revents = 0};
+    if (::poll(&readable, 1, 50) == 1 && (readable.revents & POLLIN) != 0) {
+      static_cast<void>(overlay->read_process_output());
+      picker_rendered = overlay->redraw_output().find("Worktree> ") != std::string::npos;
+    }
+  }
+  ASSERT_TRUE(picker_rendered);
+
+  overlay->write_input("\x1b");
+  overlay->write_input("[O");
+  overlay->write_input("\x1b[I");
+  overlay->write_input("\x1b[Btyped\r");
+
+  bool input_logged = false;
+  for (int attempt = 0; attempt < 100 && !input_logged; ++attempt) {
+    std::optional<moe::base::FileDescriptor> const descriptor = overlay->process_file_descriptor();
+    if (descriptor.has_value()) {
+      pollfd readable{.fd = descriptor->value(), .events = POLLIN, .revents = 0};
+      if (::poll(&readable, 1, 50) == 1 && (readable.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        static_cast<void>(overlay->read_process_output());
+      }
+    }
+    static_cast<void>(overlay->refresh_process_state());
+    input_logged = std::filesystem::exists(input_log);
+  }
+
+  ASSERT_TRUE(input_logged);
+  std::ifstream input(input_log);
+  std::string received_hex;
+  ASSERT_TRUE(std::getline(input, received_hex));
+  EXPECT_EQ(received_hex, R"("1b5b4274797065640d")");
+  EXPECT_EQ(::unsetenv("MOE_FAKE_FZF_INPUT_LOG"), 0);
 }
 
 }  // namespace

@@ -178,6 +178,14 @@ std::optional<BrowserApplicationMessage> parse_browser_application_message(
     case Type::TOGGLE_WORKTREE_OVERLAY:
       return BrowserApplicationMessage{
           parent::ParentInputCommand{parent::ToggleWorktreeOverlayCommand{}}};
+    case Type::PANE_INPUT: {
+      std::optional<parent::PaneViewInput> const input =
+          parent::decode_pane_input_payload(decoded->payload);
+      if (!input.has_value()) {
+        throw std::runtime_error("pane input payload is invalid");
+      }
+      return BrowserApplicationMessage{*input};
+    }
     case Type::TOGGLE_COMMAND_MODE:
       return BrowserApplicationMessage{
           parent::ParentInputCommand{parent::ToggleCommandModeCommand{}}};

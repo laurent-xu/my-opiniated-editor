@@ -214,6 +214,15 @@ void Tray::write_input(std::string_view const bytes) const {
   pane(focused_pane).write_input(bytes);
 }
 
+bool Tray::write_input(PaneId const pane_id, std::string_view const bytes) const {
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return false;
+  }
+  found->second->write_input(bytes);
+  return true;
+}
+
 std::optional<std::string> Tray::read_output() { return mutable_pane(focused_pane).read_output(); }
 
 std::optional<std::string> Tray::read_output(PaneId const pane_id) {

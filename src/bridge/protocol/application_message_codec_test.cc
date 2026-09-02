@@ -23,6 +23,7 @@ TEST(ApplicationMessageCodecTest, PreservesNamedWireDiscriminatorMapping) {
   EXPECT_EQ(browser_discriminator::RESIZE, '1');
   EXPECT_EQ(browser_discriminator::SWITCH_ANONYMOUS_TRAY, '2');
   EXPECT_EQ(browser_discriminator::TOGGLE_WORKTREE_OVERLAY, '3');
+  EXPECT_EQ(browser_discriminator::PANE_INPUT, '4');
   EXPECT_EQ(browser_discriminator::TOGGLE_COMMAND_MODE, '5');
   EXPECT_EQ(browser_discriminator::WORKTREE_PICKER_ACTION, '6');
   EXPECT_EQ(browser_discriminator::OVERLAY_NAVIGATION, '7');
@@ -68,18 +69,19 @@ TEST(ApplicationMessageCodecTest, PreservesEmptyAndNulContainingTerminalInputPay
 }
 
 TEST(ApplicationMessageCodecTest, RejectsReservedAndUnknownBrowserDiscriminators) {
-  for (std::string_view const message : {"4reserved", "xunknown"}) {
+  for (std::string_view const message : {"areserved", "xunknown"}) {
     EXPECT_FALSE(moe::bridge::protocol::decode_browser_to_bridge_message(message).has_value());
   }
 }
 
 TEST(ApplicationMessageCodecTest, DecodesEveryExistingBrowserMessageType) {
   using Type = BrowserToBridgeMessage::Type;
-  constexpr std::array<std::pair<char, Type>, 9> CASES{{
+  constexpr std::array<std::pair<char, Type>, 10> CASES{{
       {browser_discriminator::TERMINAL_INPUT, Type::TERMINAL_INPUT},
       {browser_discriminator::RESIZE, Type::RESIZE},
       {browser_discriminator::SWITCH_ANONYMOUS_TRAY, Type::SWITCH_ANONYMOUS_TRAY},
       {browser_discriminator::TOGGLE_WORKTREE_OVERLAY, Type::TOGGLE_WORKTREE_OVERLAY},
+      {browser_discriminator::PANE_INPUT, Type::PANE_INPUT},
       {browser_discriminator::TOGGLE_COMMAND_MODE, Type::TOGGLE_COMMAND_MODE},
       {browser_discriminator::WORKTREE_PICKER_ACTION, Type::WORKTREE_PICKER_ACTION},
       {browser_discriminator::OVERLAY_NAVIGATION, Type::OVERLAY_NAVIGATION},

@@ -340,6 +340,8 @@ void read_pane_view_input(TrayManager& trays, base::FileDescriptor const view_de
     if (auto const* const resize = std::get_if<PaneViewResize>(&*message); resize != nullptr) {
       static_cast<void>(
           trays.resize_pane_viewport(resize->tray_key, resize->pane_id, resize->size));
+    } else if (auto const* const input = std::get_if<PaneViewInput>(&*message); input != nullptr) {
+      static_cast<void>(trays.write_pane_input(input->tray_key, input->pane_id, input->bytes));
     }
   }
 }

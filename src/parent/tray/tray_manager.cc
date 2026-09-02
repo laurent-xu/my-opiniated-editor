@@ -72,6 +72,12 @@ TrayManager::~TrayManager() = default;
 
 void TrayManager::write_input(std::string_view const bytes) { active_tray().write_input(bytes); }
 
+bool TrayManager::write_pane_input(std::string_view const tray_key, PaneId const pane_id,
+                                   std::string_view const bytes) {
+  Tray* const target = find_tray(tray_key);
+  return target != nullptr && target->write_input(pane_id, bytes);
+}
+
 std::optional<std::string> TrayManager::read_active_output() {
   return mutable_active_tray().read_output();
 }

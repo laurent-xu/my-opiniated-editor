@@ -39,6 +39,28 @@ TEST(PaneViewProtocolTest, RoundTripsRawPaneOutputAcrossPartialReads) {
   EXPECT_TRUE(buffer.empty());
 }
 
+TEST(PaneViewProtocolTest, RoundTripsRawPaneInputAcrossPartialReads) {
+  std::string const bytes("one\0two\xff", 8);
+  std::string frame = moe::parent::encode_pane_view_frame(
+      moe::parent::PaneViewInput{.tray_key = "anonymous:1", .pane_id = pane_id(7), .bytes = bytes});
+  std::string buffer = frame.substr(0, 5);
+  EXPECT_FALSE(moe::parent::decode_pane_view_frame(buffer).has_value());
+
+  buffer.append(frame.substr(5));
+  std::optional<moe::parent::PaneViewMessage> const decoded =
+      moe::parent::decode_pane_view_frame(buffer);
+
+  if (!decoded.has_value()) {
+    FAIL() << "pane input was not decoded";
+    return;
+  }
+  auto const& input = std::get<moe::parent::PaneViewInput>(decoded.value());
+  EXPECT_EQ(input.tray_key, "anonymous:1");
+  EXPECT_EQ(input.pane_id, pane_id(7));
+  EXPECT_EQ(input.bytes, bytes);
+  EXPECT_TRUE(buffer.empty());
+}
+
 TEST(PaneViewProtocolTest, BrowserResizePayloadUsesTheSamePaneIdentity) {
   moe::parent::PaneViewOutput const output{
       .tray_key = "worktree:/tmp/repo",

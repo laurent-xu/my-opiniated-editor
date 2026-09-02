@@ -63,6 +63,20 @@ TEST(TrayManagerTest, RoutesInputAndOutputThroughActiveTray) {
   EXPECT_NE(manager->active_redraw_output().find("__moe_tray_one_output__"), std::string::npos);
 }
 
+TEST(TrayManagerTest, RoutesBrowserPaneInputToItsSourcePane) {
+  std::unique_ptr<moe::parent::TrayManager> manager = start_manager();
+  moe::parent::PaneId const first_pane = manager->active_focused_pane_id();
+  moe::parent::PaneId const second_pane = manager->split_active_focused_pane(
+      moe::parent::PaneSplitAxis::LEFT_TO_RIGHT, moe::parent::PaneInsertion::AFTER);
+  ASSERT_EQ(manager->active_focused_pane_id(), second_pane);
+
+  EXPECT_TRUE(manager->write_pane_input(manager->active_id().key(), first_pane,
+                                        shell_marker_command("__moe_source_pane__")));
+  ASSERT_TRUE(manager->focus_active_pane(first_pane));
+  EXPECT_NE(read_until(*manager, "__moe_source_pane__").find("__moe_source_pane__"),
+            std::string::npos);
+}
+
 TEST(TrayManagerTest, ListsOutputSourcesForCreatedTrays) {
   std::unique_ptr<moe::parent::TrayManager> manager = start_manager();
   static_cast<void>(manager->switch_to(required_tray_number(2)));

@@ -12,6 +12,7 @@ namespace {
 
 constexpr std::uint8_t OUTPUT_MESSAGE = 0;
 constexpr std::uint8_t RESIZE_MESSAGE = 1;
+constexpr std::uint8_t INPUT_MESSAGE = 2;
 constexpr std::size_t FRAME_HEADER_SIZE = 4;
 constexpr std::size_t IDENTITY_SIZE_WITHOUT_TRAY = 2 + 8;
 constexpr std::size_t RESIZE_PAYLOAD_SIZE = 8;
@@ -99,6 +100,10 @@ std::string frame_body(PaneViewMessage const& message) {
         if constexpr (std::is_same_v<Message, PaneViewOutput>) {
           body.push_back(static_cast<char>(OUTPUT_MESSAGE));
           body.append(encode_pane_output_payload(value));
+        } else if constexpr (std::is_same_v<Message, PaneViewInput>) {
+          body.push_back(static_cast<char>(INPUT_MESSAGE));
+          append_identity(body, value.tray_key, value.pane_id);
+          body.append(value.bytes);
         } else {
           if (value.size.rows <= 0 || value.size.cols <= 0) {
             throw std::invalid_argument("pane view resize must be positive");
@@ -160,6 +165,13 @@ std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer) {
     }
     return *resize;
   }
+  if (static_cast<unsigned char>(body.front()) == INPUT_MESSAGE) {
+    std::optional<PaneViewInput> const input = decode_pane_input_payload(payload);
+    if (!input.has_value()) {
+      throw std::runtime_error("invalid pane input payload");
+    }
+    return *input;
+  }
   throw std::runtime_error("invalid pane view message type");
 }
 
@@ -168,6 +180,18 @@ std::string encode_pane_output_payload(PaneViewOutput const& output) {
   append_identity(payload, output.tray_key, output.pane_id);
   payload.append(output.bytes);
   return payload;
+}
+
+std::optional<PaneViewInput> decode_pane_input_payload(std::string_view const payload) {
+  std::optional<DecodedIdentity> const identity = decode_identity(payload);
+  if (!identity.has_value()) {
+    return std::nullopt;
+  }
+  return PaneViewInput{
+      .tray_key = identity->tray_key,
+      .pane_id = identity->pane_id,
+      .bytes = std::string(payload.substr(identity->next_offset)),
+  };
 }
 
 std::optional<PaneViewResize> decode_pane_resize_payload(std::string_view const payload) {

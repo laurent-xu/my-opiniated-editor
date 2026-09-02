@@ -45,6 +45,8 @@ class TrayManager {
   ~TrayManager();
 
   void write_input(std::string_view bytes);
+  [[nodiscard]] bool write_pane_input(std::string_view tray_key, PaneId pane_id,
+                                      std::string_view bytes);
   [[nodiscard]] std::optional<std::string> read_active_output();
   [[nodiscard]] std::optional<std::string> read_output(TrayId const& id);
   [[nodiscard]] std::optional<std::string> read_output(TrayId const& id, PaneId pane_id);
