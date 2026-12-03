@@ -67,6 +67,7 @@ cc_library(
     hdrs = ["pane_navigation.h"],
     visibility = [
         "//src/parent/pane/test:__pkg__",
+        "//src/parent/runtime:__pkg__",
         "//src/parent/tray:__pkg__",
     ],
     deps = [":pane_geometry"],

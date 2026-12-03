@@ -52,9 +52,10 @@ tray is previewed above fzf with the same one-pixel DOM separators and live PTY
 rendering as the normal tray; the preview itself is read-only. A registered
 worktree without an in-session tray has a dark preview. Opening the overlay
 leaves command mode so typing, arrows, and Enter are routed to fzf. `Esc`
-continues to toggle command mode without
-closing the overlay. Arrows, `Tab`, `Shift+Tab`, and `Enter` continue navigating
-or selecting from the overlay while command mode is active. From command mode,
+continues to toggle command mode with the overlay open. Plain arrows, `Tab`,
+`Shift+Tab`, and `Enter` navigate or select from the overlay while command mode
+is active. `Shift+Arrow` moves the active tray's pane focus in either keyboard
+mode and exits command mode with the overlay still open. From command mode,
 `Shift+W` closes the overlay and leaves command mode active.
 
 Outside fzf, the active tray remains live behind repository/worktree forms and

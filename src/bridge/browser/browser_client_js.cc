@@ -707,6 +707,16 @@ std::string browser_client_js() {
     return null;
   }
 
+  function arrowDirectionFromKey(event) {
+    const directions = {
+      ArrowUp: "up",
+      ArrowDown: "down",
+      ArrowLeft: "left",
+      ArrowRight: "right",
+    };
+    return directions[event.key] || directions[event.code] || null;
+  }
+
   function worktreeOverlayNavigationFromKey(event) {
     if (event.altKey || event.ctrlKey || event.metaKey) {
       return null;
@@ -717,13 +727,7 @@ std::string browser_client_js() {
     if (isTabKey(event)) {
       return event.shiftKey ? "backtab" : "tab";
     }
-    const navigationByKey = {
-      ArrowUp: "up",
-      ArrowDown: "down",
-      ArrowLeft: "left",
-      ArrowRight: "right",
-    };
-    return navigationByKey[event.key] || navigationByKey[event.code] || null;
+    return arrowDirectionFromKey(event);
   }
 
   const globalShiftedCommandBindings = [
@@ -746,10 +750,6 @@ std::string browser_client_js() {
     },
   ];
   const paneShiftedCommandBindings = [
-    { code: "ArrowUp", action: { type: KeyActionType.PANE_ACTION, action: "up" } },
-    { code: "ArrowDown", action: { type: KeyActionType.PANE_ACTION, action: "down" } },
-    { code: "ArrowLeft", action: { type: KeyActionType.PANE_ACTION, action: "left" } },
-    { code: "ArrowRight", action: { type: KeyActionType.PANE_ACTION, action: "right" } },
     { code: "KeyV", action: { type: KeyActionType.PANE_ACTION, action: "splitLeftToRight" } },
     { code: "KeyH", action: { type: KeyActionType.PANE_ACTION, action: "splitAboveBelow" } },
     { code: "KeyS", action: { type: KeyActionType.PANE_ACTION, action: "toggleSelectionOrSwap" } },
@@ -825,6 +825,12 @@ std::string browser_client_js() {
     }
     if (isEscapeKey(event)) {
       return { type: KeyActionType.TOGGLE_COMMAND_MODE };
+    }
+    if (event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      const direction = arrowDirectionFromKey(event);
+      if (direction !== null) {
+        return { type: KeyActionType.PANE_ACTION, action: direction };
+      }
     }
     if (state === KeyboardState.COMMAND) {
       return classifyCommandModeAction(event);

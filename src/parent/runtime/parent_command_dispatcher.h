@@ -2,6 +2,7 @@
 
 #include "src/base/terminal_size.h"
 #include "src/parent/input/command/parent_input_command.h"
+#include "src/parent/pane/pane_navigation.h"
 #include "src/parent/runtime/parent_command_dispatch_effects.h"
 #include "src/parent/runtime/parent_command_dispatcher_config.h"
 
@@ -22,7 +23,8 @@ class ParentCommandDispatcher {
 
  private:
   [[nodiscard]] bool dispatch_pane_command(PaneCommandAction action);
-  [[nodiscard]] bool dispatch_pane_direction(PaneCommandAction action);
+  [[nodiscard]] ParentCommandDispatchEffects dispatch_pane_direction(PaneFocusDirection direction);
+  [[nodiscard]] bool dispatch_pane_edit_direction(PaneFocusDirection direction);
   [[nodiscard]] bool toggle_worktree_management_overlay(base::TerminalSize size);
   [[nodiscard]] bool resolve_tray_action_confirmation(bool confirmed);
 

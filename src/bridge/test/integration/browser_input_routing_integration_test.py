@@ -211,6 +211,38 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
+    def test_pane_focus_moves_in_both_modes_with_worktree_overlay_open(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"commandMode": False})
+            client.toggle_command_mode()
+            client.read_parent_status_until({"commandMode": True})
+            client.send_pane_action("splitLeftToRight")
+            split = client.read_parent_status_until({"paneMode": "none"})
+            left, right = split["paneView"]["layout"]["children"]
+
+            client.open_worktree_manager()
+            overlay_status = {"commandMode": False, "overlay": "worktreeManagement"}
+            client.read_parent_status_until(overlay_status)
+            client.toggle_command_mode()
+            client.read_parent_status_until({"commandMode": True})
+            client.send_pane_action("left")
+            focused_left = client.read_parent_status_until(overlay_status)
+            self.assertEqual(focused_left["paneView"]["focusedPane"], left["pane"])
+
+            client.send_pane_action("right")
+            focused_right = client.read_parent_status_until(overlay_status)
+            self.assertEqual(focused_right["paneView"]["focusedPane"], right["pane"])
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
     def test_command_mode_forwards_navigation_to_worktree_overlay(self):
         port = free_loopback_port()
         process = start_bridge(port)

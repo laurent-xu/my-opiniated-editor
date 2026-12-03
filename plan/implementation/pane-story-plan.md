@@ -98,8 +98,10 @@ disjoint source ranges are not supported.
 
 ### Command-Mode Keymap
 
-All pane bindings require parent command mode. Shifted bindings are used so
-unshifted keys remain available for future editor and clipboard commands.
+Shift+Arrow moves pane focus in either keyboard mode and exits command mode
+even at a pane boundary. In command mode, an active pane selection or move
+uses Shift+Arrow for the editing actions below. The other pane bindings require
+command mode.
 
 | Binding | Normal or selection context | Move context |
 | --- | --- | --- |

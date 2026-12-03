@@ -207,7 +207,19 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('code: "KeyW"', client_js)
     test_case.assertIn('code: "KeyC"', client_js)
     test_case.assertIn('code: "KeyR"', client_js)
-    test_case.assertIn('code: "ArrowUp"', client_js)
+    test_case.assertIn(
+        """\
+    if (event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      const direction = arrowDirectionFromKey(event);
+      if (direction !== null) {
+        return { type: KeyActionType.PANE_ACTION, action: direction };
+      }
+    }
+    if (state === KeyboardState.COMMAND) {
+      return classifyCommandModeAction(event);
+    }""",
+        client_js,
+    )
     test_case.assertIn('action: "splitLeftToRight"', client_js)
     test_case.assertIn('action: "splitAboveBelow"', client_js)
     test_case.assertIn('action: "toggleSelectionOrSwap"', client_js)

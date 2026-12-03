@@ -38,6 +38,21 @@ std::string_view overlay_navigation_sequence(OverlayNavigation const navigation)
   return {};
 }
 
+std::optional<PaneFocusDirection> pane_focus_direction(PaneCommandAction const action) {
+  switch (action) {
+    case PaneCommandAction::UP:
+      return PaneFocusDirection::UP;
+    case PaneCommandAction::DOWN:
+      return PaneFocusDirection::DOWN;
+    case PaneCommandAction::LEFT:
+      return PaneFocusDirection::LEFT;
+    case PaneCommandAction::RIGHT:
+      return PaneFocusDirection::RIGHT;
+    default:
+      return std::nullopt;
+  }
+}
+
 }  // namespace
 
 ParentCommandDispatcher::ParentCommandDispatcher(TrayManager& manager,
@@ -119,6 +134,11 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
   }
   if (PaneCommand const* const pane_command = std::get_if<PaneCommand>(&command);
       pane_command != nullptr) {
+    if (std::optional<PaneFocusDirection> const direction =
+            pane_focus_direction(pane_command->action);
+        direction.has_value()) {
+      return dispatch_pane_direction(*direction);
+    }
     if (!command_mode_enabled || trays.active_worktree_management_overlay() != nullptr) {
       return {};
     }
@@ -137,7 +157,7 @@ bool ParentCommandDispatcher::dispatch_pane_command(PaneCommandAction const acti
     case PaneCommandAction::DOWN:
     case PaneCommandAction::LEFT:
     case PaneCommandAction::RIGHT:
-      return dispatch_pane_direction(action);
+      return false;
     case PaneCommandAction::SPLIT_LEFT_TO_RIGHT:
       static_cast<void>(
           trays.split_active_focused_pane(PaneSplitAxis::LEFT_TO_RIGHT, PaneInsertion::AFTER));
@@ -181,24 +201,25 @@ bool ParentCommandDispatcher::dispatch_pane_command(PaneCommandAction const acti
   return false;
 }
 
-bool ParentCommandDispatcher::dispatch_pane_direction(PaneCommandAction const action) {
-  PaneFocusDirection direction;
-  switch (action) {
-    case PaneCommandAction::UP:
-      direction = PaneFocusDirection::UP;
-      break;
-    case PaneCommandAction::DOWN:
-      direction = PaneFocusDirection::DOWN;
-      break;
-    case PaneCommandAction::LEFT:
-      direction = PaneFocusDirection::LEFT;
-      break;
-    case PaneCommandAction::RIGHT:
-      direction = PaneFocusDirection::RIGHT;
-      break;
-    default:
-      return false;
+ParentCommandDispatchEffects ParentCommandDispatcher::dispatch_pane_direction(
+    PaneFocusDirection const direction) {
+  WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+  if (command_mode_enabled && overlay == nullptr &&
+      (trays.active_pane_move_session().has_value() || trays.active_pane_selection().has_value())) {
+    bool const changed = dispatch_pane_edit_direction(direction);
+    return {.publish_status = changed, .redraw = changed};
   }
+
+  bool const exited_command_mode = std::exchange(command_mode_enabled, false);
+  bool const canceled_action = overlay != nullptr && overlay->has_tray_action_confirmation();
+  if (canceled_action) {
+    overlay->cancel_tray_action_confirmation();
+  }
+  bool const changed = trays.focus_active_pane_direction(direction);
+  return {.publish_status = changed || exited_command_mode, .redraw = changed || canceled_action};
+}
+
+bool ParentCommandDispatcher::dispatch_pane_edit_direction(PaneFocusDirection const direction) {
   std::optional<PaneMoveSession> const& move = trays.active_pane_move_session();
   if (move.has_value()) {
     if (move->stage() == PaneMoveStage::TARGET) {
@@ -215,10 +236,7 @@ bool ParentCommandDispatcher::dispatch_pane_direction(PaneCommandAction const ac
         return trays.set_active_pane_move_drop_direction(PaneDropDirection::RIGHT);
     }
   }
-  if (trays.active_pane_selection().has_value()) {
-    return trays.step_active_pane_selection(direction);
-  }
-  return trays.focus_active_pane_direction(direction);
+  return trays.step_active_pane_selection(direction);
 }
 
 bool ParentCommandDispatcher::toggle_worktree_management_overlay(base::TerminalSize const size) {
