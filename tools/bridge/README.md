@@ -99,9 +99,11 @@ ln -sf "$PWD/tools/bridge/my-opiniated-editor-bridge@.service" \
 ln -sf "$PWD/tools/bridge/my-opiniated-editor-bridge-https@.service" \
   ~/.config/systemd/user/my-opiniated-editor-bridge-https@.service
 systemctl --user daemon-reload
-systemctl --user enable --now \
+systemctl --user enable \
   my-opiniated-editor-bridge-https@7682.service \
   my-opiniated-editor-bridge-https@7683.service
+tools/bridge/restart_bridge.sh 7682
+tools/bridge/restart_bridge.sh 7683
 ```
 
 The HTTPS services require and start their matching HTTP bridge services.
@@ -181,15 +183,13 @@ tools/bridge/restart_bridge.sh 7683
 tools/bridge/restart_bridge.sh 7683 /path/to/worktree
 ```
 
-The optional worktree path selects the checkout whose Python HTTPS proxy,
-prebuilt bridge, and parent binaries run for that public port.
-`restart_bridge.sh` builds that checkout and keeps the selection on both
-service instances across reboot and until the next restart helper invocation.
-It stores the choice in each instance's persistent systemd user-service
-drop-in under `~/.config/systemd/user`. Its HTTPS service override directly
-selects the worktree launcher, so deployment also works while the installed
-service template still predates that launcher. Without the argument, each
-script uses the checkout that contains the invoked script.
+The optional worktree path selects the checkout for the bridge build, launchers,
+and Python HTTPS proxy. `restart_bridge.sh` installs the bridge and parent
+binaries and the parent's shared libraries under the public port's state
+directory before restarting either service. The bridge can then start even
+after Bazel's output tree has been removed. Persistent systemd drop-ins under
+`~/.config/systemd/user` select the checkout and installed runtime across
+reboots. With no worktree argument, the restart helper uses its own checkout.
 
 Restarting the C++ bridge also restarts that instance's parent PTY. Browser
 reload and WebSocket reconnect do not.

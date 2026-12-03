@@ -74,9 +74,8 @@ class ServiceScriptsTest(unittest.TestCase):
         runner.chmod(0o755)
         return runner
 
-    def prepare_bridge_worktree(self, worktree: Path) -> None:
-        bridge = worktree / "bazel-bin" / "src" / "bridge" / "parent_ws_bridge"
-        bridge.parent.mkdir(parents=True)
+    def prepare_bridge_runtime(self, bridge: Path, parent: Path) -> None:
+        bridge.parent.mkdir(parents=True, exist_ok=True)
         bridge.write_text(
             "#!/usr/bin/env bash\n"
             'printf "cwd=%s\\n" "$PWD" > "$MOE_TEST_LOG"\n'
@@ -84,9 +83,9 @@ class ServiceScriptsTest(unittest.TestCase):
             encoding="utf-8",
         )
         bridge.chmod(0o755)
-        parent = worktree / "bazel-bin" / "src" / "parent" / "workspace_parent"
-        parent.parent.mkdir(parents=True)
+        parent.parent.mkdir(parents=True, exist_ok=True)
         parent.touch()
+        parent.chmod(0o755)
 
     def prepare_https_runner(self, repo_root: Path) -> Path:
         runner = repo_root / "tools" / "bridge" / "run_https_proxy.sh"
@@ -117,7 +116,13 @@ class ServiceScriptsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             repo_root = Path(temp_dir) / "repo"
             runner = self.prepare_runner(repo_root)
-            self.prepare_bridge_worktree(repo_root)
+            state_directory = (
+                repo_root / "state/my-opiniated-editor/instances/port-8765"
+            )
+            runtime = state_directory / "runtime"
+            self.prepare_bridge_runtime(
+                runtime / "parent_ws_bridge", runtime / "workspace_parent"
+            )
 
             log_path = repo_root / "runner.log"
             subprocess.run(
@@ -135,7 +140,7 @@ class ServiceScriptsTest(unittest.TestCase):
                     "arg=--port",
                     "arg=18765",
                     "arg=--parent",
-                    "arg=bazel-bin/src/parent/workspace_parent",
+                    f"arg={runtime / 'workspace_parent'}",
                     "arg=--cwd",
                     f"arg={repo_root}",
                     "arg=--state-directory",
@@ -151,10 +156,15 @@ class ServiceScriptsTest(unittest.TestCase):
                     repo_root = root / "main"
                     selected_worktree = root / "feature worktree"
                     runner = self.prepare_runner(repo_root)
-                    self.prepare_bridge_worktree(selected_worktree)
+                    selected_worktree.mkdir()
+                    runtime = root / "installed"
+                    self.prepare_bridge_runtime(
+                        runtime / "parent_ws_bridge", runtime / "workspace_parent"
+                    )
                     log_path = root / "runner.log"
                     command = [self.bash, runner, "18765", "8765"]
                     env = self.runner_environment(root / "state", log_path)
+                    env["MOE_BRIDGE_RUNTIME"] = str(runtime)
                     if selection_source == "argument":
                         command.append(selected_worktree)
                     else:
@@ -240,6 +250,18 @@ class ServiceScriptsTest(unittest.TestCase):
             bin_dir.mkdir()
             selected_worktree = root / "feature worktree"
             selected_worktree.mkdir()
+            bazel_output = root / "bazel-output"
+            parent = bazel_output / "src/parent/workspace_parent"
+            self.prepare_bridge_runtime(
+                bazel_output / "src/bridge/parent_ws_bridge", parent
+            )
+            (selected_worktree / "bazel-bin").symlink_to(bazel_output)
+            solib = parent.parent / "workspace_parent.runfiles/_main/_solib_test"
+            solib.mkdir(parents=True)
+            library = bazel_output / "libvterm.so.0"
+            library.write_bytes(b"test library")
+            (solib / library.name).symlink_to(library)
+            state_root = root / "state"
             log_path = bin_dir / "commands.log"
             for name in ["bazel", "systemctl"]:
                 script = bin_dir / name
@@ -267,9 +289,30 @@ class ServiceScriptsTest(unittest.TestCase):
                 ],
                 env={
                     **os.environ,
+                    "XDG_STATE_HOME": str(state_root),
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                 },
                 check=True,
+            )
+
+            runtime = (
+                state_root / "my-opiniated-editor/instances/port-8765/runtime"
+            ).resolve()
+            shutil.rmtree(bazel_output)
+            installed_library = (
+                runtime / "workspace_parent.runfiles/_main/_solib_test" / library.name
+            )
+            self.assertFalse(installed_library.is_symlink())
+            self.assertEqual(installed_library.read_bytes(), b"test library")
+            runner = self.prepare_runner(selected_worktree)
+            subprocess.run(
+                [self.bash, runner, "18765", "8765"],
+                env=self.runner_environment(state_root, root / "runner.log"),
+                check=True,
+            )
+            self.assertIn(
+                f"arg={runtime / 'workspace_parent'}",
+                (root / "runner.log").read_text(encoding="utf-8").splitlines(),
             )
 
             self.assertEqual(
@@ -279,6 +322,9 @@ class ServiceScriptsTest(unittest.TestCase):
                     f"systemctl cwd={selected_worktree} args=--user edit --stdin --drop-in=50-worktree.conf my-opiniated-editor-bridge@8765.service",
                     "systemctl stdin=[Service]",
                     f'systemctl stdin=Environment="MOE_BRIDGE_WORKTREE={selected_worktree}"',
+                    f'systemctl stdin=Environment="MOE_BRIDGE_RUNTIME={runtime}"',
+                    "systemctl stdin=ExecStart=",
+                    f'systemctl stdin=ExecStart="{selected_worktree}/tools/bridge/run_bridge.sh" ${{MOE_BRIDGE_HTTP_PORT}} %i',
                     f"systemctl cwd={selected_worktree} args=--user edit --stdin --drop-in=50-worktree.conf my-opiniated-editor-bridge-https@8765.service",
                     "systemctl stdin=[Service]",
                     f'systemctl stdin=Environment="MOE_BRIDGE_WORKTREE={selected_worktree}"',

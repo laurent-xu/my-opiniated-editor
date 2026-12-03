@@ -37,12 +37,18 @@ else
   state_root="${HOME}/.local/state"
 fi
 state_directory="${state_root}/my-opiniated-editor/instances/port-${https_port}"
+runtime="${MOE_BRIDGE_RUNTIME:-${state_directory}/runtime}"
+if [[ ! -x "${runtime}/parent_ws_bridge" || ! -x "${runtime}/workspace_parent" ]]; then
+  echo "Bridge runtime missing for HTTPS port ${https_port}; deploy it with restart_bridge.sh" >&2
+  exit 1
+fi
+runtime="$(cd -- "${runtime}" && pwd -P)"
 
 cd "${worktree}"
 
-exec bazel-bin/src/bridge/parent_ws_bridge \
+exec "${runtime}/parent_ws_bridge" \
   --interface 127.0.0.1 \
   --port "${http_port}" \
-  --parent bazel-bin/src/parent/workspace_parent \
+  --parent "${runtime}/workspace_parent" \
   --cwd "${worktree}" \
   --state-directory "${state_directory}"

@@ -34,7 +34,8 @@ the background when it grows beyond 10 GiB.
 
 ## Browser Bridge
 
-Run once from a shell:
+After deploying a runtime for the public port, run the bridge from a shell
+with that port's service stopped:
 
 ```bash
 tools/bridge/run_bridge.sh 17682 7682
