@@ -8,6 +8,7 @@ namespace moe::parent {
 class PanePercentage {
  public:
   static constexpr int MIN_VALUE = 0;
+  static constexpr int MIN_CHILD_PERCENTAGE = 5;
   static constexpr int MAX_VALUE = 100;
 
   [[nodiscard]] static constexpr std::optional<PanePercentage> from_int(int const value) {
@@ -33,5 +34,7 @@ class PanePercentage {
 [[nodiscard]] std::vector<PanePercentage> equal_pane_percentages(int count);
 [[nodiscard]] std::vector<int> distribute_pane_percentage_total(std::vector<int> const& weights,
                                                                 int total);
+[[nodiscard]] std::vector<PanePercentage> enforce_minimum_pane_percentages(
+    std::vector<int> const& percentages, int minimum = PanePercentage::MIN_CHILD_PERCENTAGE);
 
 }  // namespace moe::parent

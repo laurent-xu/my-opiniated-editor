@@ -318,6 +318,15 @@ class PaneLayoutMover {
         insertion == PaneInsertion::BEFORE ? target_index : target_index + 1;
     split.children.insert(split.children.begin() + static_cast<std::ptrdiff_t>(insertion_index),
                           inserted_children.begin(), inserted_children.end());
+    std::vector<int> raw_percentages;
+    raw_percentages.reserve(split.children.size());
+    for (PaneSplitChild const& child : split.children) {
+      raw_percentages.push_back(child.percentage.value());
+    }
+    std::vector<PanePercentage> const enforced = enforce_minimum_pane_percentages(raw_percentages);
+    for (std::size_t index = 0; index < split.children.size(); ++index) {
+      split.children[index].percentage = enforced[index];
+    }
     for (PaneSplitChild const& child : inserted_children) {
       layout.nodes.at(child.node_id).set_parent(parent_id);
     }

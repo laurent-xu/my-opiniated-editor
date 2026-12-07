@@ -67,16 +67,29 @@ TEST(PaneResizeTest, ShrinkingGroupRedistributesSpaceToOtherSiblings) {
   EXPECT_EQ(percentages(panes.layout), (std::vector<int>{70, 15, 15}));
 }
 
-TEST(PaneResizeTest, ResizeClampsAtZeroAndOneHundred) {
+TEST(PaneResizeTest, ResizeClampsAtMinimumPositivePercentage) {
   ThreePaneLayout panes = make_three_pane_layout();
   moe::parent::PaneSelection const first =
       moe::parent::PaneSelection::single(panes.layout, panes.first);
 
   EXPECT_TRUE(moe::parent::resize_pane_selection(panes.layout, first, 500));
-  EXPECT_EQ(percentages(panes.layout), (std::vector<int>{100, 0, 0}));
+  EXPECT_EQ(percentages(panes.layout), (std::vector<int>{90, 5, 5}));
   EXPECT_FALSE(moe::parent::resize_pane_selection(panes.layout, first, 5));
   EXPECT_TRUE(moe::parent::resize_pane_selection(panes.layout, first, -500));
-  EXPECT_EQ(percentages(panes.layout), (std::vector<int>{0, 50, 50}));
+  EXPECT_EQ(percentages(panes.layout), (std::vector<int>{5, 48, 47}));
+}
+
+TEST(PaneResizeTest, SplittingMinimumSizePaneRedistributesWithoutZeroPercentChildren) {
+  ThreePaneLayout panes = make_three_pane_layout();
+  moe::parent::PaneSelection const first =
+      moe::parent::PaneSelection::single(panes.layout, panes.first);
+  ASSERT_TRUE(moe::parent::resize_pane_selection(panes.layout, first, 500));
+  ASSERT_EQ(percentages(panes.layout), (std::vector<int>{90, 5, 5}));
+
+  static_cast<void>(panes.layout.split_leaf(panes.third, moe::parent::PaneSplitAxis::LEFT_TO_RIGHT,
+                                            pane_id(4), moe::parent::PaneInsertion::AFTER));
+
+  EXPECT_EQ(percentages(panes.layout), (std::vector<int>{85, 5, 5, 5}));
 }
 
 TEST(PaneResizeTest, GrowingCollapsedPaneUsesItsRequestedShare) {

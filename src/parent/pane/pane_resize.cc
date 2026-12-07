@@ -57,6 +57,22 @@ void assign_at(std::vector<int>& destination, std::vector<std::size_t> const& in
   }
 }
 
+struct FloorDistribution {
+  int total;
+  int minimum_per_child;
+};
+
+std::vector<int> distribute_with_floor(std::vector<int> const& weights,
+                                       FloorDistribution const distribution) {
+  int const base_total = distribution.minimum_per_child * static_cast<int>(weights.size());
+  std::vector<int> distributed =
+      distribute_pane_percentage_total(weights, distribution.total - base_total);
+  for (int& value : distributed) {
+    value += distribution.minimum_per_child;
+  }
+  return distributed;
+}
+
 bool equalize_split(PaneLayout& layout, PaneNodeId const node_id) {
   PaneSplit const& split = layout.node(node_id).split();
   std::vector<PanePercentage> const equal =
@@ -91,18 +107,25 @@ bool resize_pane_selection(PaneLayout& layout, PaneSelection const& selection,
   std::vector<int> const selected_weights = weights_at(split, partition.selected_indices);
   std::vector<int> const unselected_weights = weights_at(split, partition.unselected_indices);
   int const selected_total = std::accumulate(selected_weights.begin(), selected_weights.end(), 0);
-  int const resized_total = std::clamp(selected_total + delta_percentage, PanePercentage::MIN_VALUE,
-                                       PanePercentage::MAX_VALUE);
+  int const child_floor =
+      std::min(PanePercentage::MIN_CHILD_PERCENTAGE,
+               PanePercentage::MAX_VALUE / static_cast<int>(split.children.size()));
+  int const min_selected = static_cast<int>(partition.selected_indices.size()) * child_floor;
+  int const min_unselected = static_cast<int>(partition.unselected_indices.size()) * child_floor;
+  int const resized_total = std::clamp(selected_total + delta_percentage, min_selected,
+                                       PanePercentage::MAX_VALUE - min_unselected);
   if (resized_total == selected_total) {
     return false;
   }
 
   std::vector<int> percentages(split.children.size(), 0);
   assign_at(percentages, partition.selected_indices,
-            distribute_pane_percentage_total(selected_weights, resized_total));
-  assign_at(percentages, partition.unselected_indices,
-            distribute_pane_percentage_total(unselected_weights,
-                                             PanePercentage::MAX_VALUE - resized_total));
+            distribute_with_floor(selected_weights,
+                                  {.total = resized_total, .minimum_per_child = child_floor}));
+  assign_at(
+      percentages, partition.unselected_indices,
+      distribute_with_floor(unselected_weights, {.total = PanePercentage::MAX_VALUE - resized_total,
+                                                 .minimum_per_child = child_floor}));
   layout.set_split_percentages(parent, percentages);
   return true;
 }
