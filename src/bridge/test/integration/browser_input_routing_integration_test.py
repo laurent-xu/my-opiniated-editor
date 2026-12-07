@@ -90,6 +90,13 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             )
             _, resized_pane, _ = client.read_pane_output_until("__moe_size_7_19__")
             self.assertEqual(resized_pane, 2)
+
+            client.send_pane_resize("anonymous:1", 2, 7, 19)
+            _, snapshot_pane, snapshot = client.read_pane_output_until(
+                "__moe_size_7_19__"
+            )
+            self.assertEqual(snapshot_pane, 2)
+            self.assertIn(b"\x1b[H\x1b[2J", snapshot)
         finally:
             if client is not None:
                 client.close()
@@ -193,12 +200,13 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
 
             client.send_terminal_input(b"\t\t")
             repository_mode = client.read_terminal_output_until("Repository root:")
+            self.assertIn("\x1b[H\x1b[2J\x1b[3J", repository_mode)
+            after_clear = repository_mode.rsplit("\x1b[H\x1b[2J\x1b[3J", 1)[1]
             self.assertIn(
                 "\x1b[48;5;244mAdd repository\x1b[48;5;236m",
-                repository_mode,
+                after_clear,
             )
-            self.assertIn("\x1b[H\x1b[2J\x1b[3J", repository_mode)
-            self.assertNotIn("\x1b[0;48;5;240m", repository_mode)
+            self.assertNotIn("\x1b[0;48;5;240m", after_clear)
             client.send_terminal_input(b"draft-repo")
             client.read_terminal_output_until("> draft-repo")
             client.send_worktree_overlay_navigation("tab")
@@ -328,6 +336,35 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             self.assertNotIn("panePreview", add_worktree_status)
             client.send_worktree_overlay_navigation("backtab")
             client.read_terminal_output_until("Worktree> ")
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_literal_ctrl_x_terminal_input_does_not_trigger_parent_commands(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until(
+                {"trayKey": "anonymous:1", "overlay": "none"}
+            )
+            client.send_terminal_input(
+                b"saved_tty=$(stty -g); stty -icanon -echo min 1 time 0; "
+                b"printf '__moe_%s__\\n' ctrl_x_ready; "
+                b"bytes=$(dd bs=1 count=2 2>/dev/null | od -An -tu1 | tr -s ' '); "
+                b'stty "$saved_tty"; printf \'__moe_ctrl_x_%s__\\n\' "$bytes"\n'
+            )
+            client.read_pane_output_until("__moe_ctrl_x_ready__")
+            client.send_terminal_input(b"\x18w")
+            client.read_pane_output_until("__moe_ctrl_x_ 24 119__")
+            client.send_tray_switch(2)
+            client.read_parent_status_until(
+                {"trayKey": "anonymous:2", "overlay": "none"}
+            )
         finally:
             if client is not None:
                 client.close()

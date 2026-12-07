@@ -58,13 +58,30 @@ TEST(TrayManagerTest, DestroyingInactiveWorktreeTrayClosesItsShell) {
 TEST(TrayManagerTest, DestroyingAnonymousTrayOneRecreatesIt) {
   std::unique_ptr<moe::parent::TrayManager> manager = start_manager();
   moe::parent::TraySnapshot const first = manager->active_snapshot();
+  moe::parent::PaneId const first_pane = manager->active_focused_pane_id();
 
   EXPECT_TRUE(manager->destroy_tray(first.id));
 
   moe::parent::TraySnapshot const replacement = manager->active_snapshot();
   EXPECT_EQ(replacement.id, first.id);
   EXPECT_NE(replacement.child_pid.value(), first.child_pid.value());
+  EXPECT_NE(manager->active_focused_pane_id(), first_pane);
   EXPECT_FALSE(process_exists(first.child_pid));
+}
+
+TEST(TrayManagerTest, PaneIdsAreGloballyUniqueAcrossTraysAndRecreations) {
+  std::unique_ptr<moe::parent::TrayManager> manager = start_manager();
+  moe::parent::PaneId const tray_one_pane = manager->active_focused_pane_id();
+  static_cast<void>(manager->switch_to(required_tray_number(2)));
+  moe::parent::PaneId const tray_two_pane = manager->active_focused_pane_id();
+  EXPECT_NE(tray_two_pane, tray_one_pane);
+
+  moe::parent::TrayId const tray_two_id = manager->active_id();
+  ASSERT_TRUE(manager->destroy_tray(tray_two_id));
+  static_cast<void>(manager->switch_to(required_tray_number(2)));
+  moe::parent::PaneId const recreated_tray_two_pane = manager->active_focused_pane_id();
+  EXPECT_NE(recreated_tray_two_pane, tray_one_pane);
+  EXPECT_NE(recreated_tray_two_pane, tray_two_pane);
 }
 
 TEST(TrayManagerTest, DestroyingInactiveAnonymousTrayOneDoesNotRecreateIt) {

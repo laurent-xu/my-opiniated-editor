@@ -71,7 +71,7 @@ TEST_F(WorktreeProvisionerTest, ChecksOutExistingLocalBranchWhenRemoteFetchFails
   std::string const log = read_file(git_log);
   EXPECT_NE(log.find("\"fetch\", \"origin\", \"+refs/heads/master:refs/remotes/origin/master\""),
             std::string::npos);
-  EXPECT_NE(log.find("\"worktree\", \"add\", \"" + worktree.string() + "\", \"master\""),
+  EXPECT_NE(log.find("\"worktree\", \"add\", \"--\", \"" + worktree.string() + "\", \"master\""),
             std::string::npos);
   EXPECT_EQ(log.find("\"worktree\", \"add\", \"-b\", \"master\""), std::string::npos);
 }
@@ -94,6 +94,20 @@ TEST_F(WorktreeProvisionerTest, CreatesTrackingBranchWhenBranchExistsOnlyOnOrigi
   std::string const log = read_file(git_log);
   EXPECT_NE(log.find("\"worktree\", \"add\", \"--track\", \"-b\", \"release\""), std::string::npos);
   EXPECT_NE(log.find("\"origin/release\""), std::string::npos);
+}
+
+TEST_F(WorktreeProvisionerTest, RejectsBranchStartingWithDashBeforeInvokingGit) {
+  std::ostringstream progress;
+  EXPECT_THROW(static_cast<void>(provisioner.provision(
+                   WorktreeProvisionRequest{
+                       .repository_root = repository,
+                       .branch = "--upload-pack=evil",
+                       .worktree_path = repository / "topic",
+                       .registry_path = registry_path,
+                   },
+                   progress)),
+               std::invalid_argument);
+  EXPECT_FALSE(std::filesystem::exists(git_log));
 }
 
 }  // namespace

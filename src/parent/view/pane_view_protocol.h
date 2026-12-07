@@ -6,6 +6,7 @@
 #include <variant>
 
 #include "src/base/terminal_size.h"
+#include "src/parent/input/command/parent_input_command.h"
 #include "src/parent/pane/pane_id.h"
 
 namespace moe::parent {
@@ -28,7 +29,17 @@ struct PaneViewResize {
   base::TerminalSize size;
 };
 
-using PaneViewMessage = std::variant<PaneViewOutput, PaneViewInput, PaneViewResize>;
+struct PaneViewSyncRequest {
+  std::optional<std::string> tray_key;
+  std::optional<PaneId> pane_id;
+};
+
+struct PaneViewCommand {
+  ParentInputCommand command;
+};
+
+using PaneViewMessage = std::variant<PaneViewOutput, PaneViewInput, PaneViewResize,
+                                     PaneViewSyncRequest, PaneViewCommand>;
 
 [[nodiscard]] std::string encode_pane_view_frame(PaneViewMessage const& message);
 [[nodiscard]] std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer);

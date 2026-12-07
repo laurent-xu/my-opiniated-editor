@@ -7,12 +7,16 @@
 #include <type_traits>
 #include <utility>
 
+#include "src/parent/input/parent_input_protocol.h"
+
 namespace moe::parent {
 namespace {
 
 constexpr std::uint8_t OUTPUT_MESSAGE = 0;
 constexpr std::uint8_t RESIZE_MESSAGE = 1;
 constexpr std::uint8_t INPUT_MESSAGE = 2;
+constexpr std::uint8_t SYNC_REQUEST_MESSAGE = 3;
+constexpr std::uint8_t COMMAND_MESSAGE = 4;
 constexpr std::size_t FRAME_HEADER_SIZE = 4;
 constexpr std::size_t IDENTITY_SIZE_WITHOUT_TRAY = 2 + 8;
 constexpr std::size_t RESIZE_PAYLOAD_SIZE = 8;
@@ -104,7 +108,7 @@ std::string frame_body(PaneViewMessage const& message) {
           body.push_back(static_cast<char>(INPUT_MESSAGE));
           append_identity(body, value.tray_key, value.pane_id);
           body.append(value.bytes);
-        } else {
+        } else if constexpr (std::is_same_v<Message, PaneViewResize>) {
           if (value.size.rows <= 0 || value.size.cols <= 0) {
             throw std::invalid_argument("pane view resize must be positive");
           }
@@ -112,6 +116,17 @@ std::string frame_body(PaneViewMessage const& message) {
           append_identity(body, value.tray_key, value.pane_id);
           append_u32(body, static_cast<std::uint32_t>(value.size.rows));
           append_u32(body, static_cast<std::uint32_t>(value.size.cols));
+        } else if constexpr (std::is_same_v<Message, PaneViewSyncRequest>) {
+          if (value.tray_key.has_value() != value.pane_id.has_value()) {
+            throw std::invalid_argument("pane view sync request must specify both tray and pane");
+          }
+          body.push_back(static_cast<char>(SYNC_REQUEST_MESSAGE));
+          if (value.tray_key.has_value()) {
+            append_identity(body, *value.tray_key, *value.pane_id);
+          }
+        } else {
+          body.push_back(static_cast<char>(COMMAND_MESSAGE));
+          body.push_back(encode_parent_input_command(value.command)[1]);
         }
       },
       message);
@@ -171,6 +186,27 @@ std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer) {
       throw std::runtime_error("invalid pane input payload");
     }
     return *input;
+  }
+  if (static_cast<unsigned char>(body.front()) == SYNC_REQUEST_MESSAGE) {
+    if (payload.empty()) {
+      return PaneViewSyncRequest{};
+    }
+    std::optional<DecodedIdentity> const identity = decode_identity(payload);
+    if (!identity.has_value() || identity->next_offset != payload.size()) {
+      throw std::runtime_error("invalid pane sync request payload");
+    }
+    return PaneViewSyncRequest{.tray_key = identity->tray_key, .pane_id = identity->pane_id};
+  }
+  if (static_cast<unsigned char>(body.front()) == COMMAND_MESSAGE) {
+    if (payload.size() != 1U) {
+      throw std::runtime_error("invalid pane view command payload");
+    }
+    std::optional<ParentInputCommand> const command =
+        decode_parent_input_command(static_cast<std::uint8_t>(payload[0]));
+    if (!command.has_value()) {
+      throw std::runtime_error("invalid pane view command byte");
+    }
+    return PaneViewCommand{.command = *command};
   }
   throw std::runtime_error("invalid pane view message type");
 }

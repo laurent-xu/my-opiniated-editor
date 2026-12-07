@@ -67,6 +67,43 @@ class BrowserReconnectIntegrationTest(unittest.TestCase):
                 third_client.close()
             stop_bridge(process)
 
+    def test_heavy_output_in_one_tray_does_not_evict_another_tray_on_reconnect(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        first_client = None
+        reconnected_client = None
+        try:
+            wait_for_health(port, process)
+            first_client = WebSocketClient(port)
+            first_client.read_parent_status_until({"trayKey": "anonymous:1"})
+            first_client.send_shell_marker("__moe_quiet_tray_one__")
+            first_client.read_pane_output_until("__moe_quiet_tray_one__")
+
+            first_client.send_tray_switch(2)
+            first_client.read_parent_status_until({"trayKey": "anonymous:2"})
+            first_client.send_terminal_input(
+                b"head -c 300000 /dev/zero | tr '\\0' 'x'; printf '\\n__moe_flood_done__\\n'\n"
+            )
+            first_client.read_pane_output_until(
+                "__moe_flood_done__", timeout_seconds=10.0
+            )
+            first_client.close()
+            first_client = None
+
+            reconnected_client = WebSocketClient(port)
+            tray_key, _, replayed = reconnected_client.read_pane_output_until(
+                "__moe_quiet_tray_one__"
+            )
+            self.assertEqual(tray_key, "anonymous:1")
+            self.assertIn(b"__moe_quiet_tray_one__", replayed)
+        finally:
+            if first_client is not None:
+                first_client.close()
+            if reconnected_client is not None:
+                reconnected_client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()

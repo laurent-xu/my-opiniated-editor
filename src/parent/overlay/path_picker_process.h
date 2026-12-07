@@ -25,6 +25,7 @@ class PathPickerProcess {
 
   void write(std::string_view bytes) const;
   void write_candidate_input(std::string_view bytes) const;
+  [[nodiscard]] std::size_t write_candidate_input_nonblocking(std::string_view bytes) const;
   void close_candidate_input();
   [[nodiscard]] std::optional<std::string> read_available() const;
   [[nodiscard]] bool refresh_process_state();
@@ -32,6 +33,7 @@ class PathPickerProcess {
   void resize(base::TerminalSize size) const;
 
   [[nodiscard]] std::optional<base::FileDescriptor> file_descriptor() const;
+  [[nodiscard]] std::optional<base::FileDescriptor> candidate_input_file_descriptor() const;
   [[nodiscard]] bool finished() const noexcept;
   [[nodiscard]] bool result_succeeded() const noexcept;
 

@@ -39,6 +39,8 @@ PtyWebsocketHub::~PtyWebsocketHub() {
   }
 }
 
+bool PtyWebsocketHub::reader_finished() const noexcept { return pty_reader_finished.load(); }
+
 void PtyWebsocketHub::serve_client(base::OwnedFileDescriptor client_descriptor) {
   auto client = std::make_shared<WebsocketClientConnection>(std::move(client_descriptor));
   add_client(client);
@@ -63,6 +65,12 @@ void PtyWebsocketHub::serve_client(base::OwnedFileDescriptor client_descriptor) 
     if (!frame.has_value() || frame->opcode == WebsocketFrame::Opcode::CLOSE) {
       break;
     }
+    if (frame->opcode == WebsocketFrame::Opcode::PING) {
+      if (!client->send_pong(frame->payload)) {
+        break;
+      }
+      continue;
+    }
     if (frame->opcode == WebsocketFrame::Opcode::BINARY ||
         frame->opcode == WebsocketFrame::Opcode::TEXT) {
       std::scoped_lock const lock(parent_input_mutex);
@@ -74,43 +82,38 @@ void PtyWebsocketHub::serve_client(base::OwnedFileDescriptor client_descriptor) 
 }
 
 void PtyWebsocketHub::add_client(std::shared_ptr<WebsocketClientConnection> const& client) {
-  std::scoped_lock const lock(state_mutex);
-  clients.push_back(client);
-  if (!terminal_backlog.empty()) {
-    std::string const payload = protocol::encode_bridge_to_browser_message(
-        {.type = protocol::BridgeToBrowserMessage::Type::TERMINAL_OUTPUT,
-         .payload = terminal_backlog});
-    static_cast<void>(client->send_binary(payload));
+  std::string initial_status;
+  {
+    std::scoped_lock const lock(state_mutex);
+    clients.push_back(client);
+    if (!latest_parent_status.empty()) {
+      initial_status = protocol::encode_bridge_to_browser_message(
+          {.type = protocol::BridgeToBrowserMessage::Type::PARENT_STATUS,
+           .payload = latest_parent_status});
+    }
   }
-  if (!latest_parent_status.empty()) {
-    std::string const payload = protocol::encode_bridge_to_browser_message(
-        {.type = protocol::BridgeToBrowserMessage::Type::PARENT_STATUS,
-         .payload = latest_parent_status});
-    static_cast<void>(client->send_binary(payload));
+  if (!initial_status.empty() && !client->send_binary(initial_status)) {
+    remove_client(client);
+    return;
   }
-  for (std::string const& pane_output : pane_output_backlog) {
-    static_cast<void>(client->send_binary(pane_output));
+  request_parent_sync();
+}
+
+void PtyWebsocketHub::request_parent_sync() {
+  std::scoped_lock const lock(parent_input_mutex);
+  try {
+    session.write_view(parent::encode_pane_view_frame(parent::PaneViewSyncRequest{}));
+  } catch (std::exception const&) {
+    return;
   }
 }
 
 void PtyWebsocketHub::remove_client(std::shared_ptr<WebsocketClientConnection> const& client) {
   std::scoped_lock const lock(state_mutex);
-  for (auto iterator = clients.begin(); iterator != clients.end();) {
-    if (*iterator == client) {
-      iterator = clients.erase(iterator);
-    } else {
-      ++iterator;
-    }
-  }
+  std::erase(clients, client);
 }
 
 void PtyWebsocketHub::broadcast_terminal_output(std::string const& terminal_output) {
-  std::scoped_lock const lock(state_mutex);
-  terminal_backlog.append(terminal_output);
-  if (terminal_backlog.size() > MAX_TERMINAL_BACKLOG) {
-    terminal_backlog.erase(0, terminal_backlog.size() - MAX_TERMINAL_BACKLOG);
-  }
-
   std::string const payload = protocol::encode_bridge_to_browser_message(
       {.type = protocol::BridgeToBrowserMessage::Type::TERMINAL_OUTPUT,
        .payload = terminal_output});
@@ -118,53 +121,60 @@ void PtyWebsocketHub::broadcast_terminal_output(std::string const& terminal_outp
 }
 
 void PtyWebsocketHub::broadcast_parent_status(std::string status) {
-  std::scoped_lock const lock(state_mutex);
-  latest_parent_status = std::move(status);
-
-  std::string const payload = protocol::encode_bridge_to_browser_message(
-      {.type = protocol::BridgeToBrowserMessage::Type::PARENT_STATUS,
-       .payload = latest_parent_status});
+  std::string payload;
+  {
+    std::scoped_lock const lock(state_mutex);
+    latest_parent_status = std::move(status);
+    payload = protocol::encode_bridge_to_browser_message(
+        {.type = protocol::BridgeToBrowserMessage::Type::PARENT_STATUS,
+         .payload = latest_parent_status});
+  }
   send_to_clients(payload);
 }
 
 void PtyWebsocketHub::broadcast_pane_output(std::string const& pane_output) {
-  std::scoped_lock const lock(state_mutex);
-  std::string payload = protocol::encode_bridge_to_browser_message(
+  std::string const payload = protocol::encode_bridge_to_browser_message(
       {.type = protocol::BridgeToBrowserMessage::Type::PANE_OUTPUT, .payload = pane_output});
-  pane_output_backlog_size += payload.size();
-  pane_output_backlog.push_back(payload);
-  while (pane_output_backlog_size > MAX_PANE_OUTPUT_BACKLOG && pane_output_backlog.size() > 1U) {
-    pane_output_backlog_size -= pane_output_backlog.front().size();
-    pane_output_backlog.pop_front();
-  }
   send_to_clients(payload);
 }
 
 void PtyWebsocketHub::send_to_clients(std::string_view const payload) {
-  for (auto iterator = clients.begin(); iterator != clients.end();) {
-    if ((*iterator)->send_binary(payload)) {
-      ++iterator;
-    } else {
-      iterator = clients.erase(iterator);
+  std::vector<std::shared_ptr<WebsocketClientConnection>> snapshot;
+  {
+    std::scoped_lock const lock(state_mutex);
+    snapshot = clients;
+  }
+  std::vector<std::shared_ptr<WebsocketClientConnection>> failed;
+  for (std::shared_ptr<WebsocketClientConnection> const& client : snapshot) {
+    if (!client->send_binary(payload)) {
+      failed.push_back(client);
+    }
+  }
+  if (!failed.empty()) {
+    std::scoped_lock const lock(state_mutex);
+    for (std::shared_ptr<WebsocketClientConnection> const& dead : failed) {
+      std::erase(clients, dead);
     }
   }
 }
 
-void PtyWebsocketHub::read_terminal_output() {
+bool PtyWebsocketHub::read_terminal_output() {
   std::array<char, 4096> buffer{};
   ssize_t const read_count =
       ::read(session.file_descriptor().value(), buffer.data(), buffer.size());
   if (read_count > 0) {
     broadcast_terminal_output(std::string(buffer.data(), static_cast<std::size_t>(read_count)));
+    return true;
   }
+  return read_count < 0 && errno == EINTR;
 }
 
-void PtyWebsocketHub::read_parent_status() {
+bool PtyWebsocketHub::read_parent_status() {
   std::array<char, 4096> buffer{};
   ssize_t const read_count =
       ::read(session.status_file_descriptor().value(), buffer.data(), buffer.size());
   if (read_count <= 0) {
-    return;
+    return read_count < 0 && errno == EINTR;
   }
 
   parent_status_buffer.append(buffer.data(), static_cast<std::size_t>(read_count));
@@ -180,35 +190,51 @@ void PtyWebsocketHub::read_parent_status() {
     std::cerr << "parent status message exceeded buffer limit\n";
     parent_status_buffer.clear();
   }
+  return true;
 }
 
-void PtyWebsocketHub::read_pane_view() {
+bool PtyWebsocketHub::read_pane_view() {
   std::array<char, 4096> buffer{};
   ssize_t const read_count =
       ::read(session.view_file_descriptor().value(), buffer.data(), buffer.size());
   if (read_count <= 0) {
-    return;
+    return read_count < 0 && errno == EINTR;
   }
   pane_view_buffer.append(buffer.data(), static_cast<std::size_t>(read_count));
-  while (true) {
-    std::optional<parent::PaneViewMessage> const message =
-        parent::decode_pane_view_frame(pane_view_buffer);
-    if (!message.has_value()) {
-      return;
+  try {
+    while (true) {
+      std::optional<parent::PaneViewMessage> const message =
+          parent::decode_pane_view_frame(pane_view_buffer);
+      if (!message.has_value()) {
+        return true;
+      }
+      if (auto const* const output = std::get_if<parent::PaneViewOutput>(&*message);
+          output != nullptr) {
+        broadcast_pane_output(parent::encode_pane_output_payload(*output));
+      }
     }
-    if (auto const* const output = std::get_if<parent::PaneViewOutput>(&*message);
-        output != nullptr) {
-      broadcast_pane_output(parent::encode_pane_output_payload(*output));
-    }
+  } catch (std::exception const& error) {
+    std::cerr << "pane view decode error: " << error.what() << '\n';
+    pane_view_buffer.clear();
+    return true;
   }
 }
 
 void PtyWebsocketHub::read_pty_loop() {
-  while (continue_predicate() && !stopping) {
+  bool terminal_open = true;
+  bool status_open = true;
+  bool view_open = true;
+  while (continue_predicate() && !stopping && (terminal_open || status_open || view_open)) {
     std::array<pollfd, 3> descriptors{
-        pollfd{.fd = session.file_descriptor().value(), .events = POLLIN, .revents = 0},
-        pollfd{.fd = session.status_file_descriptor().value(), .events = POLLIN, .revents = 0},
-        pollfd{.fd = session.view_file_descriptor().value(), .events = POLLIN, .revents = 0},
+        pollfd{.fd = terminal_open ? session.file_descriptor().value() : -1,
+               .events = POLLIN,
+               .revents = 0},
+        pollfd{.fd = status_open ? session.status_file_descriptor().value() : -1,
+               .events = POLLIN,
+               .revents = 0},
+        pollfd{.fd = view_open ? session.view_file_descriptor().value() : -1,
+               .events = POLLIN,
+               .revents = 0},
     };
     int const result = poll(descriptors.data(), static_cast<nfds_t>(descriptors.size()),
                             static_cast<int>(poll_timeout.count()));
@@ -217,21 +243,28 @@ void PtyWebsocketHub::read_pty_loop() {
         continue;
       }
       std::cerr << "pty reader error: " << std::strerror(errno) << '\n';
-      return;
+      break;
     }
     if (result == 0) {
       continue;
     }
     if ((descriptors[0].revents & POLLIN) != 0) {
-      read_terminal_output();
+      terminal_open = read_terminal_output();
+    } else if ((descriptors[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+      terminal_open = false;
     }
     if ((descriptors[1].revents & POLLIN) != 0) {
-      read_parent_status();
+      status_open = read_parent_status();
+    } else if ((descriptors[1].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+      status_open = false;
     }
     if ((descriptors[2].revents & POLLIN) != 0) {
-      read_pane_view();
+      view_open = read_pane_view();
+    } else if ((descriptors[2].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+      view_open = false;
     }
   }
+  pty_reader_finished = true;
 }
 
 }  // namespace moe::bridge::server

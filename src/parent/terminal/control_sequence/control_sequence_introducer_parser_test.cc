@@ -75,6 +75,15 @@ TEST(ControlSequenceIntroducerParserTest, LeavesModeUnsetForUnsupportedParameter
   EXPECT_EQ(result.sequence.mode, -1);
 }
 
+TEST(ControlSequenceIntroducerParserTest, LeavesModeUnsetOnParameterIntegerOverflow) {
+  ControlSequenceIntroducerParseResult const result =
+      parse_control_sequence_introducer_sequence("\x1b[99999999999999999999K", 0);
+
+  ASSERT_EQ(result.status, ControlSequenceIntroducerParseStatus::COMPLETE);
+  EXPECT_EQ(result.sequence.command, 'K');
+  EXPECT_EQ(result.sequence.mode, -1);
+}
+
 TEST(ControlSequenceIntroducerParserTest, AcceptsFullFinalByteRange) {
   EXPECT_EQ(parse_control_sequence_introducer_sequence("\x1b[0@", 0).sequence.command, '@');
   EXPECT_EQ(parse_control_sequence_introducer_sequence("\x1b[0~", 0).sequence.command, '~');

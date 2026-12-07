@@ -55,6 +55,10 @@ class TrayManager {
   void resize_active(base::TerminalSize size);
   [[nodiscard]] bool resize_pane_viewport(std::string_view tray_key, PaneId pane_id,
                                           base::TerminalSize size);
+  [[nodiscard]] std::optional<base::TerminalSize> pane_size(std::string_view tray_key,
+                                                            PaneId pane_id) const;
+  [[nodiscard]] std::optional<std::string> pane_snapshot(std::string_view tray_key,
+                                                         PaneId pane_id) const;
   [[nodiscard]] PaneId split_active_focused_pane(PaneSplitAxis axis, PaneInsertion insertion);
   [[nodiscard]] bool focus_active_pane(PaneId pane_id);
   [[nodiscard]] bool focus_active_pane_direction(PaneFocusDirection direction);
@@ -109,6 +113,7 @@ class TrayManager {
   [[nodiscard]] Tray& mutable_active_tray();
   [[nodiscard]] Tray const& tray(TrayId const& id) const;
   [[nodiscard]] Tray const* find_tray(TrayId const& id) const;
+  [[nodiscard]] Tray const* find_tray(std::string_view tray_key) const;
   [[nodiscard]] Tray* find_tray(std::string_view tray_key);
   [[nodiscard]] Tray& mutable_tray(TrayId const& id);
   [[nodiscard]] Tray& ensure_tray(TrayNumber number);
@@ -118,12 +123,14 @@ class TrayManager {
   void refresh_active_overlay_session_trays();
   void activate_anonymous_tray_one();
   void activate_tray(Tray& tray);
+  [[nodiscard]] PaneId allocate_pane_id();
   [[nodiscard]] static std::size_t tray_index(TrayNumber number);
 
   TrayConfig config;
   base::TerminalSize current_size;
   TrayId active_tray_id;
   std::optional<TrayId> previous_tray_id;
+  PaneId::Value next_pane_value{1};
   std::array<std::unique_ptr<Tray>, TrayNumber::MAX_VALUE> anonymous_trays;
   std::map<std::filesystem::path, std::unique_ptr<Tray>> worktree_trays;
 };

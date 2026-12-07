@@ -22,6 +22,7 @@ cc_library(
         "//src/parent/input:__pkg__",
         "//src/parent/input/event:__pkg__",
         "//src/parent/runtime:__pkg__",
+        "//src/parent/view:__pkg__",
     ],
     deps = ["//src/parent/tray:tray_identity"],
 )

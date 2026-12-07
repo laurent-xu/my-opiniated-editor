@@ -18,6 +18,16 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "content_pty_session_test",
+    srcs = ["content_pty_session_test.cc"],
+    deps = [
+        ":content_pty_session",
+        "@googletest//:gtest_main",
+    ],
+    tags = ["unit"],
+)
+
 alias(
     name = "terminal_line_fill_tracker",
     actual = "//src/parent/terminal/screen:terminal_line_fill_tracker",

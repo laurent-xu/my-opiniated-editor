@@ -1,5 +1,7 @@
 #include "src/parent/overlay/path_picker_process.h"
 
+#include <fcntl.h>
+#include <poll.h>
 #include <pty.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -7,10 +9,12 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -61,6 +65,40 @@ void write_all(base::FileDescriptor const descriptor, std::string_view bytes,
   }
 }
 
+base::ProcessId wait_for_child(base::ProcessId const child_pid, int const options,
+                               int& status) noexcept {
+  base::ProcessId result;
+  do {
+    result = base::ProcessId(::waitpid(child_pid.value(), &status, options));
+  } while (result.is_error() && errno == EINTR);
+  return result;
+}
+
+void send_signal(base::ProcessId const child_pid, int const signal_number) noexcept {
+  if (::kill(-child_pid.value(), signal_number) != 0) {
+    static_cast<void>(::kill(child_pid.value(), signal_number));
+  }
+}
+
+void terminate_child_process(base::ProcessId const child_pid) noexcept {
+  int status = 0;
+  base::ProcessId result = wait_for_child(child_pid, WNOHANG, status);
+  if (!result.is_child_process()) {
+    return;
+  }
+  send_signal(child_pid, SIGHUP);
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  while (std::chrono::steady_clock::now() < deadline) {
+    result = wait_for_child(child_pid, WNOHANG, status);
+    if (!result.is_child_process()) {
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  send_signal(child_pid, SIGKILL);
+  static_cast<void>(wait_for_child(child_pid, 0, status));
+}
+
 }  // namespace
 
 std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_executable,
@@ -71,14 +109,14 @@ std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_exec
   }
 
   std::array<int, 2> raw_candidates{-1, -1};
-  if (::pipe(raw_candidates.data()) != 0) {
+  if (::pipe2(raw_candidates.data(), O_CLOEXEC) != 0) {
     throw errno_error("create path picker candidate pipe");
   }
   base::OwnedFileDescriptor candidate_read{base::FileDescriptor(raw_candidates[0])};
   base::OwnedFileDescriptor candidate_write{base::FileDescriptor(raw_candidates[1])};
 
   std::array<int, 2> raw_result{-1, -1};
-  if (::pipe(raw_result.data()) != 0) {
+  if (::pipe2(raw_result.data(), O_CLOEXEC) != 0) {
     throw errno_error("create path picker result pipe");
   }
   base::OwnedFileDescriptor result_read{base::FileDescriptor(raw_result[0])};
@@ -119,9 +157,19 @@ std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_exec
 
   candidate_read.reset();
   result_write.reset();
-  return std::unique_ptr<PathPickerProcess>(
+  int const candidate_flags = ::fcntl(candidate_write.get().value(), F_GETFL);
+  if (candidate_flags < 0 ||
+      ::fcntl(candidate_write.get().value(), F_SETFL, candidate_flags | O_NONBLOCK) != 0) {
+    throw errno_error("set O_NONBLOCK on path picker candidate pipe");
+  }
+  std::unique_ptr<PathPickerProcess> process(
       new PathPickerProcess(base::OwnedFileDescriptor(base::FileDescriptor(raw_master)),
                             std::move(candidate_write), std::move(result_read), child_pid));
+  int const flags = ::fcntl(raw_master, F_GETFD);
+  if (flags < 0 || ::fcntl(raw_master, F_SETFD, flags | FD_CLOEXEC) != 0) {
+    throw errno_error("set FD_CLOEXEC on path picker terminal master");
+  }
+  return process;
 }
 
 PathPickerProcess::PathPickerProcess(base::OwnedFileDescriptor terminal_master_value,
@@ -139,8 +187,39 @@ void PathPickerProcess::write(std::string_view const bytes) const {
   write_all(terminal_master.get(), bytes, "write path picker input");
 }
 
-void PathPickerProcess::write_candidate_input(std::string_view const bytes) const {
-  write_all(candidate_input.get(), bytes, "write path picker input");
+void PathPickerProcess::write_candidate_input(std::string_view bytes) const {
+  while (!bytes.empty()) {
+    std::size_t const written = write_candidate_input_nonblocking(bytes);
+    if (written > 0) {
+      bytes.remove_prefix(written);
+      continue;
+    }
+    pollfd writable{.fd = candidate_input.get().value(), .events = POLLOUT, .revents = 0};
+    int const ready = ::poll(&writable, 1, -1);
+    if (ready < 0 && errno != EINTR) {
+      throw errno_error("poll path picker candidate input");
+    }
+  }
+}
+
+std::size_t PathPickerProcess::write_candidate_input_nonblocking(
+    std::string_view const bytes) const {
+  if (bytes.empty() || !candidate_input.get().is_valid()) {
+    return 0;
+  }
+  while (true) {
+    ssize_t const count = ::write(candidate_input.get().value(), bytes.data(), bytes.size());
+    if (count > 0) {
+      return static_cast<std::size_t>(count);
+    }
+    if (count < 0 && errno == EINTR) {
+      continue;
+    }
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      return 0;
+    }
+    throw errno_error("write path picker input");
+  }
 }
 
 void PathPickerProcess::close_candidate_input() { candidate_input.reset(); }
@@ -217,6 +296,13 @@ std::optional<base::FileDescriptor> PathPickerProcess::file_descriptor() const {
   return terminal_master.get();
 }
 
+std::optional<base::FileDescriptor> PathPickerProcess::candidate_input_file_descriptor() const {
+  if (!candidate_input.get().is_valid()) {
+    return std::nullopt;
+  }
+  return candidate_input.get();
+}
+
 bool PathPickerProcess::finished() const noexcept { return process_finished; }
 
 bool PathPickerProcess::result_succeeded() const noexcept {
@@ -231,16 +317,7 @@ void PathPickerProcess::reset() noexcept {
     return;
   }
 
-  int status = 0;
-  base::ProcessId result(::waitpid(child_process_id.value(), &status, WNOHANG));
-  if (result.is_child_process()) {
-    if (::kill(-child_process_id.value(), SIGHUP) != 0) {
-      static_cast<void>(::kill(child_process_id.value(), SIGHUP));
-    }
-    do {
-      result = base::ProcessId(::waitpid(child_process_id.value(), &status, 0));
-    } while (result.is_error() && errno == EINTR);
-  }
+  terminate_child_process(child_process_id);
   child_process_id = base::ProcessId{};
 }
 

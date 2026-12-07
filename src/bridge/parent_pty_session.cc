@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -61,7 +62,27 @@ base::ProcessId wait_for_child(base::ProcessId const child_pid, int const option
   return result;
 }
 
-void wait_for_child_exit(base::ProcessId const child_pid) noexcept {
+void send_signal(base::ProcessId const child_pid, int const signal_number) noexcept {
+  if (::kill(-child_pid.value(), signal_number) != 0) {
+    static_cast<void>(::kill(child_pid.value(), signal_number));
+  }
+}
+
+void terminate_child_process(base::ProcessId const child_pid) noexcept {
+  base::ProcessId result = wait_for_child(child_pid, WNOHANG);
+  if (!result.is_child_process()) {
+    return;
+  }
+  send_signal(child_pid, SIGHUP);
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  while (std::chrono::steady_clock::now() < deadline) {
+    result = wait_for_child(child_pid, WNOHANG);
+    if (!result.is_child_process()) {
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  send_signal(child_pid, SIGKILL);
   static_cast<void>(wait_for_child(child_pid, 0));
 }
 
@@ -130,11 +151,17 @@ std::unique_ptr<ParentPtySession> ParentPtySession::start(
 
   ::close(status_pipe[1]);
   ::close(view_socket[1]);
-  return std::unique_ptr<ParentPtySession>(new ParentPtySession(
+  std::unique_ptr<ParentPtySession> session(new ParentPtySession(
       Handles{.master_fd = base::OwnedFileDescriptor(base::FileDescriptor(raw_master_fd)),
               .status_fd = OwnedFileDescriptor(FileDescriptor(status_pipe[0])),
               .view_fd = OwnedFileDescriptor(FileDescriptor(view_socket[0])),
               .child_pid = child_pid}));
+  int const master_flags = ::fcntl(session->file_descriptor().value(), F_GETFD);
+  if (master_flags < 0 ||
+      ::fcntl(session->file_descriptor().value(), F_SETFD, master_flags | FD_CLOEXEC) != 0) {
+    throw errno_error("set FD_CLOEXEC on parent pty master failed");
+  }
+  return session;
 }
 
 ParentPtySession::ParentPtySession(Handles handles)
@@ -256,11 +283,7 @@ void ParentPtySession::reset() noexcept {
   master_file_descriptor.reset();
 
   if (child_process_id.is_valid_parent_process()) {
-    base::ProcessId const result = wait_for_child(child_process_id, WNOHANG);
-    if (result.is_child_process()) {
-      ::kill(child_process_id.value(), SIGHUP);
-      wait_for_child_exit(child_process_id);
-    }
+    terminate_child_process(child_process_id);
     child_process_id = base::ProcessId{};
   }
   status_descriptor.reset();

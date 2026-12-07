@@ -16,6 +16,8 @@ struct WebsocketFrame {
     TEXT = 0x1U,
     BINARY = 0x2U,
     CLOSE = 0x8U,
+    PING = 0x9U,
+    PONG = 0xAU,
   };
 
   Opcode opcode;

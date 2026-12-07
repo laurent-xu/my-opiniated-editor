@@ -1,6 +1,10 @@
 #include "src/parent/overlay/path_picker_overlay.h"
 
+#include <poll.h>
+
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstdlib>
 #include <limits>
@@ -136,10 +140,40 @@ base::TerminalSize PathPickerOverlay::available_region_above() const noexcept {
 }
 
 void PathPickerOverlay::write_candidates() {
+  std::string payload;
   for (std::filesystem::path const& candidate : candidate_paths) {
-    std::string bytes = candidate.string();
-    bytes.push_back('\0');
-    process->write_candidate_input(bytes);
+    payload.append(candidate.string());
+    payload.push_back('\0');
+  }
+
+  std::size_t offset = 0;
+  std::optional<base::FileDescriptor> const candidate_fd =
+      process->candidate_input_file_descriptor();
+  while (offset < payload.size() && candidate_fd.has_value()) {
+    std::optional<base::FileDescriptor> const terminal_fd = process->file_descriptor();
+    std::array<pollfd, 2> descriptors{
+        pollfd{.fd = terminal_fd.has_value() ? terminal_fd->value() : -1,
+               .events = POLLIN,
+               .revents = 0},
+        pollfd{.fd = candidate_fd->value(), .events = POLLOUT, .revents = 0},
+    };
+    int const ready = ::poll(descriptors.data(), static_cast<nfds_t>(descriptors.size()), -1);
+    if (ready < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if ((descriptors[0].revents & POLLIN) != 0) {
+      static_cast<void>(read_process_output());
+    }
+    if ((descriptors[1].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      break;
+    }
+    if ((descriptors[1].revents & POLLOUT) != 0) {
+      std::string_view const remaining(payload.data() + offset, payload.size() - offset);
+      offset += process->write_candidate_input_nonblocking(remaining);
+    }
   }
   process->close_candidate_input();
 }

@@ -21,6 +21,7 @@ cc_test(
     srcs = ["http_protocol_test.cc"],
     deps = [
         ":http_protocol",
+        "//src/base:file_descriptor",
         "@googletest//:gtest_main",
     ],
 )
@@ -36,6 +37,17 @@ cc_library(
         "//src/base:file_descriptor",
         "//src/base:owned_file_descriptor",
     ],
+)
+
+cc_test(
+    name = "websocket_protocol_test",
+    srcs = ["websocket_protocol_test.cc"],
+    deps = [
+        ":websocket_protocol",
+        "//src/base:file_descriptor",
+        "@googletest//:gtest_main",
+    ],
+    tags = ["unit"],
 )
 
 cc_library(
@@ -69,7 +81,6 @@ cc_library(
         "//src/bridge/protocol:browser_application_message_parser",
         "//src/bridge/server:pty_websocket_hub",
         "//src/parent/input/command:parent_input_commands",
-        "//src/parent/input:parent_input_protocol",
         "//src/parent/view:pane_view_protocol",
     ],
 )
@@ -80,6 +91,7 @@ cc_test(
     data = ["//src/parent:workspace_parent"],
     deps = [
         ":parent_pty_session",
+        "//src/parent/view:pane_view_protocol",
         "@googletest//:gtest_main",
     ],
     tags = ["integration"],

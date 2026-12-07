@@ -185,7 +185,12 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
     }
     bool const trays_destroyed =
         resolve_tray_action_confirmation(resolve_action->decision == ConfirmationDecision::CONFIRM);
-    return {.publish_status = true, .redraw = true, .trays_destroyed = trays_destroyed};
+    return {
+        .publish_status = true,
+        .redraw = true,
+        .trays_destroyed = trays_destroyed,
+        .output_sources_invalidated = trays_destroyed,
+    };
   }
   if (PaneCommand const* const pane_command = std::get_if<PaneCommand>(&command);
       pane_command != nullptr) {
@@ -198,7 +203,12 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
       }
       pending_pane_close.reset();
       bool const closed = trays.close_active_focused_pane();
-      return {.publish_status = true, .redraw = closed, .trays_destroyed = closed};
+      return {
+          .publish_status = true,
+          .redraw = closed,
+          .trays_destroyed = closed,
+          .output_sources_invalidated = closed,
+      };
     }
     if (std::optional<PaneFocusDirection> const direction =
             pane_focus_direction(pane_command->action);
@@ -212,8 +222,13 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
       return {.publish_status = true};
     }
     bool const changed = dispatch_pane_command(pane_command->action);
+    bool const closed_pane = pane_command->action == PaneCommandAction::CLOSE && changed;
     return {
-        .publish_status = changed, .redraw = changed, .trays_destroyed = closes_tray && changed};
+        .publish_status = changed,
+        .redraw = changed,
+        .trays_destroyed = closes_tray && changed,
+        .output_sources_invalidated = closed_pane,
+    };
   }
   return {};
 }
@@ -332,6 +347,7 @@ bool ParentCommandDispatcher::resolve_tray_action_confirmation(bool const confir
   }
 
   bool const target_is_active = request->tray_id == trays.active_id();
+  std::optional<std::string> post_purge_error;
   if (request->kind == TrayActionKind::REMOVE && request->tray_id.kind() == TrayIdKind::WORKTREE) {
     try {
       WorktreeRemover(config.git_executable)
@@ -341,8 +357,14 @@ bool ParentCommandDispatcher::resolve_tray_action_confirmation(bool const confir
               .protected_worktree_path = config.protected_worktree_path,
           });
     } catch (std::exception const& error) {
-      overlay->set_picker_action_error("Remove failed: " + std::string(error.what()));
-      return false;
+      std::error_code exists_error;
+      bool const still_exists =
+          std::filesystem::exists(request->tray_id.worktree_root(), exists_error);
+      if (still_exists || exists_error != std::error_code{}) {
+        overlay->set_picker_action_error("Remove failed: " + std::string(error.what()));
+        return false;
+      }
+      post_purge_error = "Remove failed: " + std::string(error.what());
     }
   }
 
@@ -355,6 +377,9 @@ bool ParentCommandDispatcher::resolve_tray_action_confirmation(bool const confir
     overlay = trays.active_worktree_management_overlay();
     if (overlay != nullptr) {
       overlay->refresh_worktree_picker();
+      if (post_purge_error.has_value()) {
+        overlay->set_picker_action_error(*post_purge_error);
+      }
     }
   }
   return destroyed;

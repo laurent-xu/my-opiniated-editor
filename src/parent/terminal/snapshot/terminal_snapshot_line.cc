@@ -91,8 +91,15 @@ void append_cell_text(std::string& line, VTermScreenCell const& cell) {
     line.push_back(' ');
     return;
   }
+  std::size_t const start_size = line.size();
   for (std::uint32_t const character : cell.chars) {
+    if (character == 0) {
+      break;
+    }
     append_utf8(line, character);
+  }
+  if (line.size() == start_size) {
+    line.push_back(' ');
   }
 }
 
@@ -183,7 +190,11 @@ std::string render_terminal_snapshot_line(int const columns, VTermScreenCell con
       line.append(sgr_sequence(next_style));
       current_style = next_style;
     }
-    append_cell_text(line, cell);
+    if (col + cell.width > columns) {
+      line.push_back(' ');
+    } else {
+      append_cell_text(line, cell);
+    }
   }
   if (erase_to_end_of_line) {
     CellStyle const erase_style = effective_cell_style(

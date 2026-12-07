@@ -32,6 +32,7 @@ class Pane {
   [[nodiscard]] std::string preview_output(TerminalPosition origin,
                                            base::TerminalSize region_size) const;
   void resize(base::TerminalSize size);
+  [[nodiscard]] base::TerminalSize size() const noexcept;
   [[nodiscard]] std::optional<process::ProcessExitStatus> try_wait_for_exit() noexcept;
   [[nodiscard]] base::FileDescriptor file_descriptor() const;
   [[nodiscard]] base::ProcessId child_pid() const;

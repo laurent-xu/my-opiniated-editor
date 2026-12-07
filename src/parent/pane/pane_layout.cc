@@ -28,6 +28,18 @@ PanePercentage required_percentage(int const value) {
   return percentage.value();
 }
 
+void enforce_split_minimum_percentages(PaneSplit& split) {
+  std::vector<int> raw;
+  raw.reserve(split.children.size());
+  for (PaneSplitChild const& child : split.children) {
+    raw.push_back(child.percentage.value());
+  }
+  std::vector<PanePercentage> const enforced = enforce_minimum_pane_percentages(raw);
+  for (std::size_t index = 0; index < split.children.size(); ++index) {
+    split.children[index].percentage = enforced[index];
+  }
+}
+
 std::size_t child_index(PaneSplit const& split, PaneNodeId const child) {
   auto const position = std::ranges::find_if(
       split.children,
@@ -146,6 +158,7 @@ PaneNodeId PaneLayout::split_leaf(PaneNodeId const target, PaneSplitAxis const a
             .percentage = required_percentage(
                 insertion == PaneInsertion::BEFORE ? first_percentage : second_percentage),
         });
+    enforce_split_minimum_percentages(parent_split);
     nodes.emplace(new_leaf_id, PaneLayoutNode(new_leaf_id, parent_id, new_pane));
     return new_leaf_id;
   }

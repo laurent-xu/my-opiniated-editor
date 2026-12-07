@@ -68,4 +68,23 @@ TEST(TerminalSnapshotLineTest, SerializesCombiningCodepointsFromOneCell) {
             "e\xCC\x81");
 }
 
+TEST(TerminalSnapshotLineTest, PreservesColumnWidthForSkippedReplacementCharacter) {
+  std::array<VTermScreenCell, 3> cells{
+      default_cell('A'),
+      default_cell(0xFFFDU),
+      default_cell('B'),
+  };
+
+  EXPECT_EQ(render_terminal_snapshot_line(static_cast<int>(cells.size()), cells.data()), "A B");
+}
+
+TEST(TerminalSnapshotLineTest, ReplacesWideCellOverflowingRightEdgeWithSpace) {
+  std::array<VTermScreenCell, 2> cells{
+      default_cell('A'),
+      wide_cell(0x754CU),
+  };
+
+  EXPECT_EQ(render_terminal_snapshot_line(static_cast<int>(cells.size()), cells.data()), "A ");
+}
+
 }  // namespace

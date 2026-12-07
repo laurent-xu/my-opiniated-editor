@@ -190,7 +190,28 @@ TEST_F(WorktreeRemoverTest, ReportsBranchDeletionFailureAfterPurgingWorktree) {
                 .load()
                 .repositories(0)
                 .worktrees_size(),
-            1);
+            0);
+}
+
+TEST_F(WorktreeRemoverTest, SkipsDeletingDefaultBranchWhenRemovingDefaultBranchWorktree) {
+  TestState const state = create_state("remove-default-branch");
+  EnvironmentGuard const default_branch_guard("MOE_FAKE_GIT_DEFAULT_BRANCH");
+  ASSERT_EQ(::setenv("MOE_FAKE_GIT_DEFAULT_BRANCH", "refs/heads/topic", 1), 0);
+  configure_list(porcelain(state, true));
+  std::filesystem::path const git_log = state.root / "git.log";
+  ASSERT_EQ(::setenv("MOE_FAKE_GIT_LOG", git_log.c_str(), 1), 0);
+  ASSERT_EQ(::setenv("MOE_FAKE_GIT_FAIL_OPERATION", "branch", 1), 0);
+
+  remover().remove(removal_request(state));
+
+  EXPECT_FALSE(std::filesystem::exists(state.worktree));
+  EXPECT_EQ(moe::parent::WorktreeRegistryStore(state.registry_path)
+                .load()
+                .repositories(0)
+                .worktrees_size(),
+            0);
+  std::string const invocations = read_file(git_log);
+  EXPECT_EQ(invocations.find(R"("branch", "--delete")"), std::string::npos);
 }
 
 TEST_F(WorktreeRemoverTest, FailedAtomicSaveLeavesPreviousRegistryReadable) {

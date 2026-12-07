@@ -1,5 +1,6 @@
 #include "src/parent/overlay/path_picker_process.h"
 
+#include <fcntl.h>
 #include <poll.h>
 
 #include <cstdlib>
@@ -28,6 +29,14 @@ std::filesystem::path runfile_path(std::filesystem::path const& path) {
 TEST(PathPickerProcessTest, RunsPickerThroughPtyAndReturnsRawSelection) {
   std::unique_ptr<moe::parent::PathPickerProcess> process = moe::parent::PathPickerProcess::start(
       runfile_path("test/fixtures/fake_fzf").string(), "Pick> ", {.rows = 12, .cols = 80});
+  std::optional<moe::base::FileDescriptor> const initial_fd = process->file_descriptor();
+  if (!initial_fd.has_value()) {
+    FAIL() << "expected valid path picker descriptor";
+    return;
+  }
+  int const initial_flags = ::fcntl(initial_fd->value(), F_GETFD);
+  ASSERT_GE(initial_flags, 0);
+  EXPECT_NE(initial_flags & FD_CLOEXEC, 0);
   process->write_candidate_input(std::string_view("first\0second\0", 13));
   process->close_candidate_input();
 

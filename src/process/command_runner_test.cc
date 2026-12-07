@@ -1,5 +1,8 @@
 #include "src/process/command_runner.h"
 
+#include <sys/wait.h>
+
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -59,6 +62,8 @@ TEST(CommandRunnerTest, ReportsSignalAsShellCompatibleStatus) {
 
   EXPECT_FALSE(result.exit_status.succeeded());
   EXPECT_EQ(result.exit_status.value(), 128 + SIGTERM);
+  EXPECT_EQ(::waitpid(-1, nullptr, WNOHANG), -1);
+  EXPECT_EQ(errno, ECHILD);
 }
 
 }  // namespace

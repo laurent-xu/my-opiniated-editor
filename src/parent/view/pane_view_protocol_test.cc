@@ -91,4 +91,45 @@ TEST(PaneViewProtocolTest, BrowserResizePayloadUsesTheSamePaneIdentity) {
   EXPECT_EQ(resize.value().size.cols, 80);
 }
 
+TEST(PaneViewProtocolTest, RoundTripsSyncRequestsForAllAndTargetedPanes) {
+  std::string all_buffer = moe::parent::encode_pane_view_frame(moe::parent::PaneViewSyncRequest{});
+  std::optional<moe::parent::PaneViewMessage> const decoded_all =
+      moe::parent::decode_pane_view_frame(all_buffer);
+  if (!decoded_all.has_value()) {
+    FAIL() << "all-pane sync request was not decoded";
+    return;
+  }
+  auto const& sync_all = std::get<moe::parent::PaneViewSyncRequest>(decoded_all.value());
+  EXPECT_FALSE(sync_all.tray_key.has_value());
+  EXPECT_FALSE(sync_all.pane_id.has_value());
+  EXPECT_TRUE(all_buffer.empty());
+
+  std::string targeted_buffer = moe::parent::encode_pane_view_frame(
+      moe::parent::PaneViewSyncRequest{.tray_key = "anonymous:2", .pane_id = pane_id(5)});
+  std::optional<moe::parent::PaneViewMessage> const decoded_targeted =
+      moe::parent::decode_pane_view_frame(targeted_buffer);
+  if (!decoded_targeted.has_value()) {
+    FAIL() << "targeted pane sync request was not decoded";
+    return;
+  }
+  auto const& sync_targeted = std::get<moe::parent::PaneViewSyncRequest>(decoded_targeted.value());
+  EXPECT_EQ(sync_targeted.tray_key, "anonymous:2");
+  EXPECT_EQ(sync_targeted.pane_id, pane_id(5));
+  EXPECT_TRUE(targeted_buffer.empty());
+}
+
+TEST(PaneViewProtocolTest, RoundTripsParentInputCommands) {
+  std::string buffer = moe::parent::encode_pane_view_frame(
+      moe::parent::PaneViewCommand{.command = moe::parent::ToggleWorktreeOverlayCommand{}});
+  std::optional<moe::parent::PaneViewMessage> const decoded =
+      moe::parent::decode_pane_view_frame(buffer);
+  if (!decoded.has_value()) {
+    FAIL() << "pane view command was not decoded";
+    return;
+  }
+  auto const& command = std::get<moe::parent::PaneViewCommand>(decoded.value());
+  EXPECT_TRUE(std::holds_alternative<moe::parent::ToggleWorktreeOverlayCommand>(command.command));
+  EXPECT_TRUE(buffer.empty());
+}
+
 }  // namespace

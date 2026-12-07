@@ -1,5 +1,6 @@
 #include "src/parent/terminal/content_pty_session.h"
 
+#include <fcntl.h>
 #include <pty.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -7,11 +8,13 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace moe::parent {
@@ -48,6 +51,31 @@ base::ProcessId wait_for_child(base::ProcessId const child_pid, int const option
   return result;
 }
 
+void send_signal(base::ProcessId const child_pid, int const signal_number) noexcept {
+  if (::kill(-child_pid.value(), signal_number) != 0) {
+    static_cast<void>(::kill(child_pid.value(), signal_number));
+  }
+}
+
+void terminate_child_process(base::ProcessId const child_pid) noexcept {
+  int status = 0;
+  base::ProcessId result = wait_for_child(child_pid, WNOHANG, status);
+  if (!result.is_child_process()) {
+    return;
+  }
+  send_signal(child_pid, SIGHUP);
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  while (std::chrono::steady_clock::now() < deadline) {
+    result = wait_for_child(child_pid, WNOHANG, status);
+    if (!result.is_child_process()) {
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  send_signal(child_pid, SIGKILL);
+  static_cast<void>(wait_for_child(child_pid, 0, status));
+}
+
 }  // namespace
 
 std::unique_ptr<ContentPtySession> ContentPtySession::start(
@@ -80,9 +108,14 @@ std::unique_ptr<ContentPtySession> ContentPtySession::start(
     _exit(127);
   }
 
-  return std::unique_ptr<ContentPtySession>(new ContentPtySession(
+  std::unique_ptr<ContentPtySession> session(new ContentPtySession(
       Handles{.master_fd = base::OwnedFileDescriptor(base::FileDescriptor(raw_master_fd)),
               .child_pid = child_pid}));
+  int const flags = ::fcntl(session->file_descriptor().value(), F_GETFD);
+  if (flags < 0 || ::fcntl(session->file_descriptor().value(), F_SETFD, flags | FD_CLOEXEC) != 0) {
+    throw errno_error("set FD_CLOEXEC on content pty master failed");
+  }
+  return session;
 }
 
 ContentPtySession::ContentPtySession(Handles handles)
@@ -168,14 +201,7 @@ void ContentPtySession::reset() noexcept {
   master_file_descriptor.reset();
 
   if (child_process_id.is_valid_parent_process()) {
-    int status = 0;
-    base::ProcessId const result = wait_for_child(child_process_id, WNOHANG, status);
-    if (result.is_child_process()) {
-      if (::kill(-child_process_id.value(), SIGHUP) != 0) {
-        static_cast<void>(::kill(child_process_id.value(), SIGHUP));
-      }
-      static_cast<void>(wait_for_child(child_process_id, 0, status));
-    }
+    terminate_child_process(child_process_id);
     child_process_id = base::ProcessId{};
   }
 }

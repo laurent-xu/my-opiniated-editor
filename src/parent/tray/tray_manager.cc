@@ -1,6 +1,7 @@
 #include "src/parent/tray/tray_manager.h"
 
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -87,6 +88,10 @@ std::optional<std::string> TrayManager::read_output(TrayId const& id) {
 }
 
 std::optional<std::string> TrayManager::read_output(TrayId const& id, PaneId const pane_id) {
+  Tray const* const existing = find_tray(id);
+  if (existing == nullptr) {
+    return std::nullopt;
+  }
   return mutable_tray(id).read_output(pane_id);
 }
 
@@ -108,6 +113,24 @@ bool TrayManager::resize_pane_viewport(std::string_view const tray_key, PaneId c
     return false;
   }
   return target->resize_pane_viewport(pane_id, size);
+}
+
+std::optional<base::TerminalSize> TrayManager::pane_size(std::string_view const tray_key,
+                                                         PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return target->pane_size(pane_id);
+}
+
+std::optional<std::string> TrayManager::pane_snapshot(std::string_view const tray_key,
+                                                      PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return target->pane_snapshot(pane_id);
 }
 
 PaneId TrayManager::split_active_focused_pane(PaneSplitAxis const axis,
@@ -440,18 +463,22 @@ Tray const* TrayManager::find_tray(TrayId const& id) const {
   return candidate.get();
 }
 
-Tray* TrayManager::find_tray(std::string_view const tray_key) {
-  for (std::unique_ptr<Tray>& candidate : anonymous_trays) {
+Tray const* TrayManager::find_tray(std::string_view const tray_key) const {
+  for (std::unique_ptr<Tray> const& candidate : anonymous_trays) {
     if (candidate != nullptr && candidate->id().key() == tray_key) {
       return candidate.get();
     }
   }
-  for (auto& entry : worktree_trays) {
+  for (auto const& entry : worktree_trays) {
     if (entry.second->id().key() == tray_key) {
       return entry.second.get();
     }
   }
   return nullptr;
+}
+
+Tray* TrayManager::find_tray(std::string_view const tray_key) {
+  return const_cast<Tray*>(std::as_const(*this).find_tray(tray_key));
 }
 
 Tray& TrayManager::mutable_tray(TrayId const& id) {
@@ -475,7 +502,8 @@ Tray& TrayManager::ensure_tray(TrayNumber const number) {
                            .working_directory = config.working_directory,
                            .initial_size = current_size,
                            .estimate_layout_sizes = config.estimate_layout_sizes,
-                       });
+                       },
+                       [this] { return allocate_pane_id(); });
   }
   return *tray;
 }
@@ -491,7 +519,8 @@ Tray& TrayManager::ensure_worktree_tray(std::filesystem::path const& root) {
                                            .working_directory = root,
                                            .initial_size = current_size,
                                            .estimate_layout_sizes = config.estimate_layout_sizes,
-                                       }))
+                                       },
+                                       [this] { return allocate_pane_id(); }))
             .first;
   }
   return *iterator->second;
@@ -533,6 +562,18 @@ void TrayManager::activate_tray(Tray& tray) {
   }
   tray.resize(current_size);
   refresh_active_overlay_session_trays();
+}
+
+PaneId TrayManager::allocate_pane_id() {
+  if (next_pane_value == 0 || next_pane_value == std::numeric_limits<PaneId::Value>::max()) {
+    throw std::overflow_error("tray manager exhausted pane ids");
+  }
+  std::optional<PaneId> const pane_id = PaneId::from_value(next_pane_value);
+  if (!pane_id.has_value()) {
+    throw std::logic_error("pane id cannot be zero");
+  }
+  ++next_pane_value;
+  return *pane_id;
 }
 
 std::size_t TrayManager::tray_index(TrayNumber const number) {

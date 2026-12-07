@@ -78,4 +78,36 @@ TEST(WorktreeManagementOverlayTest, PreservesSs3ArrowSequencesInTextFields) {
   EXPECT_EQ(form.find("> acD"), std::string::npos);
 }
 
+TEST(WorktreeManagementOverlayTest, SlicesAndAlignsCursorByUtf8DisplayColumns) {
+  std::filesystem::path const root = required_environment_path("TEST_TMPDIR") / "overlay-utf8";
+  std::filesystem::path const registry_path = root / "state" / "worktrees.pb";
+  moe::base::TerminalSize const size{.rows = 24, .cols = 12};
+  save_empty_worktree_registry(registry_path);
+
+  std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
+      moe::parent::WorktreeManagementOverlay::start("/unused/workspace_parent", registry_path, root,
+                                                    "/unused/git", "/unused/fzf", {}, size);
+  overlay->write_input("\t\tcaf\xC3\xA9");
+  std::string const form = overlay->redraw_output();
+
+  // "> " (2 cols) + "cafe" with e-acute (4 cols) = 6 display cols -> 1-based cursor column 7.
+  EXPECT_NE(form.find("> caf\xC3\xA9      "), std::string::npos);
+  EXPECT_NE(form.find(";7H"), std::string::npos);
+
+  // Add enough UTF-8 characters to force horizontal scrolling past width=12 without splitting
+  // multi-byte UTF-8 sequences.
+  overlay->write_input("-\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9");
+  std::string const scrolled = overlay->redraw_output();
+  for (std::size_t index = 0; index < scrolled.size(); ++index) {
+    auto const byte = static_cast<unsigned char>(scrolled[index]);
+    if (byte == 0xC3U) {
+      ASSERT_LT(index + 1U, scrolled.size());
+      EXPECT_EQ(static_cast<unsigned char>(scrolled[index + 1U]), 0xA9U);
+    } else if (byte == 0xA9U) {
+      ASSERT_GT(index, 0U);
+      EXPECT_EQ(static_cast<unsigned char>(scrolled[index - 1U]), 0xC3U);
+    }
+  }
+}
+
 }  // namespace

@@ -1,4 +1,5 @@
 #include <string>
+#include <utility>
 
 #include "gtest/gtest.h"
 #include "src/parent/terminal/screen/terminal_screen.h"
@@ -66,6 +67,17 @@ TEST(TerminalScreenTest, RedrawKeepsBackgroundFromSplitEraseToEndOfLine) {
   screen.ingest("K\x1b[0m");
 
   std::string const redraw = screen.render_snapshot();
+  EXPECT_NE(redraw.find("48;5;242m>\x1b[K\x1b[0m"), std::string::npos);
+}
+
+TEST(TerminalScreenTest, MovePreservesPendingSnapshotControlBytes) {
+  moe::parent::TerminalScreen first(moe::base::TerminalSize{.rows = 3, .cols = 10});
+  first.ingest("\x1b[48;5;242m>\x1b[");
+
+  moe::parent::TerminalScreen moved(std::move(first));
+  moved.ingest("K\x1b[0m");
+
+  std::string const redraw = moved.render_snapshot();
   EXPECT_NE(redraw.find("48;5;242m>\x1b[K\x1b[0m"), std::string::npos);
 }
 

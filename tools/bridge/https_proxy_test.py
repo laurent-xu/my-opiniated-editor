@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import ssl
 import sys
 import tempfile
 import threading
@@ -20,6 +21,7 @@ from https_proxy import (
     SECURITY_SUMMARY_INTERVAL_SECONDS,
     SESSION_COOKIE_NAME,
     SESSION_DURATION_SECONDS,
+    ProxyHandler,
     ProxyServer,
     SessionStore,
     default_session_database,
@@ -746,6 +748,160 @@ class HttpsProxyTest(unittest.TestCase):
             proxy.server_close()
             listener.close()
             upstream_thread.join(timeout=1)
+
+    def test_websocket_tunnel_handles_simultaneous_bidirectional_traffic(self):
+        client_payload = b"client-frame-" * 20_000
+        upstream_payload = b"bridge-frame-" * 20_000
+        upstream_received = bytearray()
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+
+        def fake_websocket_bridge():
+            connection, _address = listener.accept()
+            with connection:
+                request = bytearray()
+                while b"\r\n\r\n" not in request:
+                    request.extend(connection.recv(4096))
+                connection.sendall(
+                    b"HTTP/1.1 101 Switching Protocols\r\n"
+                    b"Upgrade: websocket\r\n"
+                    b"Connection: Upgrade\r\n\r\n"
+                )
+
+                def send_stream():
+                    for offset in range(0, len(upstream_payload), 4096):
+                        connection.sendall(upstream_payload[offset : offset + 4096])
+
+                sender = threading.Thread(target=send_stream, daemon=True)
+                sender.start()
+                while len(upstream_received) < len(client_payload):
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        break
+                    upstream_received.extend(chunk)
+                sender.join(timeout=5)
+
+        upstream_thread = threading.Thread(target=fake_websocket_bridge, daemon=True)
+        upstream_thread.start()
+        proxy = self.proxy_server(listener.getsockname()[1])
+        proxy_thread = self.start(proxy)[0]
+        token, _expires_at = proxy.session_store.create(
+            USERNAME, SESSION_DURATION_SECONDS
+        )
+        client_received = bytearray()
+        try:
+            with socket.create_connection(("127.0.0.1", proxy.server_port)) as client:
+                client.sendall(
+                    (
+                        "GET /ws HTTP/1.1\r\n"
+                        "Host: example\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Cookie: {SESSION_COOKIE_NAME}={token}\r\n\r\n"
+                    ).encode()
+                )
+                response = bytearray()
+                while b"\r\n\r\n" not in response:
+                    response.extend(client.recv(4096))
+                self.assertTrue(response.startswith(b"HTTP/1.1 101 "))
+                headers_end = response.index(b"\r\n\r\n") + 4
+                client_received.extend(response[headers_end:])
+
+                def send_client_stream():
+                    for offset in range(0, len(client_payload), 4096):
+                        client.sendall(client_payload[offset : offset + 4096])
+
+                sender = threading.Thread(target=send_client_stream, daemon=True)
+                sender.start()
+                while len(client_received) < len(upstream_payload):
+                    chunk = client.recv(4096)
+                    if not chunk:
+                        break
+                    client_received.extend(chunk)
+                sender.join(timeout=5)
+            upstream_thread.join(timeout=5)
+            self.assertEqual(bytes(upstream_received), client_payload)
+            self.assertEqual(bytes(client_received), upstream_payload)
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            listener.close()
+            upstream_thread.join(timeout=1)
+            proxy_thread.join(timeout=1)
+
+    def test_websocket_tunnel_drives_ssl_socket_on_single_thread(self):
+        client_peer, client_proxy_raw = socket.socketpair()
+        upstream_peer, upstream_proxy = socket.socketpair()
+        thread_ids: set[int] = set()
+        want_write_injected = [False]
+        want_read_injected = [False]
+
+        class FakeSslSocket:
+            def __init__(self, wrapped: socket.socket) -> None:
+                self._wrapped = wrapped
+
+            def fileno(self) -> int:
+                return self._wrapped.fileno()
+
+            def setblocking(self, flag: bool) -> None:
+                thread_ids.add(threading.get_ident())
+                self._wrapped.setblocking(flag)
+
+            def recv(self, size: int) -> bytes:
+                thread_ids.add(threading.get_ident())
+                if not want_write_injected[0]:
+                    want_write_injected[0] = True
+                    raise ssl.SSLWantWriteError("renegotiate on recv")
+                return self._wrapped.recv(size)
+
+            def send(self, data: bytes) -> int:
+                thread_ids.add(threading.get_ident())
+                if not want_read_injected[0]:
+                    want_read_injected[0] = True
+                    raise ssl.SSLWantReadError("renegotiate on send")
+                return self._wrapped.send(data)
+
+            def shutdown(self, how: int) -> None:
+                thread_ids.add(threading.get_ident())
+                self._wrapped.shutdown(how)
+
+        proxy = self.proxy_server(1)
+        handler = object.__new__(ProxyHandler)
+        handler.connection = FakeSslSocket(client_proxy_raw)
+        handler.server = proxy
+
+        try:
+            tunnel = threading.Thread(
+                target=handler._tunnel_websocket,
+                args=(upstream_proxy, int(time.time()) + 10),
+                daemon=True,
+            )
+            tunnel.start()
+
+            upstream_peer.sendall(b"from-upstream")
+            client_peer.sendall(b"from-client")
+            self.assertEqual(upstream_peer.recv(4096), b"from-client")
+            client_peer.sendall(b"-2")
+            self.assertEqual(upstream_peer.recv(4096), b"-2")
+            self.assertEqual(client_peer.recv(4096), b"from-upstream")
+
+            client_peer.shutdown(socket.SHUT_WR)
+            tunnel.join(timeout=5)
+            self.assertFalse(tunnel.is_alive())
+            self.assertEqual(len(thread_ids), 1)
+            self.assertTrue(want_write_injected[0])
+            self.assertTrue(want_read_injected[0])
+        finally:
+            proxy.server_close()
+            for sock in (
+                client_peer,
+                client_proxy_raw,
+                upstream_peer,
+                upstream_proxy,
+            ):
+                sock.close()
 
 
 if __name__ == "__main__":

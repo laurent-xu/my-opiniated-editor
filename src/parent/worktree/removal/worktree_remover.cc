@@ -103,18 +103,51 @@ struct GitWorktreeQuery {
   std::filesystem::path worktree_path;
 };
 
-std::optional<GitWorktreeListEntry> find_git_worktree(std::string const& git_executable,
-                                                      GitWorktreeQuery const& query) {
+class ChildProcessGuard {
+ public:
+  ChildProcessGuard(base::ProcessId const pid, int& read_fd) noexcept
+      : child_pid(pid), read_descriptor(read_fd) {}
+  ChildProcessGuard(ChildProcessGuard const&) = delete;
+  ChildProcessGuard& operator=(ChildProcessGuard const&) = delete;
+  ~ChildProcessGuard() {
+    if (read_descriptor >= 0) {
+      static_cast<void>(::close(read_descriptor));
+      read_descriptor = -1;
+    }
+    if (!child_pid.is_valid_parent_process()) {
+      return;
+    }
+    int ignored_status = 0;
+    base::ProcessId waited;
+    do {
+      waited = base::ProcessId(::waitpid(child_pid.value(), &ignored_status, 0));
+    } while (waited.is_error() && errno == EINTR);
+  }
+
+  void release() noexcept { child_pid = base::ProcessId{}; }
+
+ private:
+  base::ProcessId child_pid;
+  int& read_descriptor;
+};
+
+struct CapturedCommandResult {
+  process::ProcessExitStatus exit_status;
+  std::string standard_output;
+};
+
+CapturedCommandResult run_command_capture(std::vector<std::string> const& command,
+                                          std::string const& description) {
   std::array<int, 2> raw_pipe{-1, -1};
-  if (::pipe(raw_pipe.data()) != 0) {
-    throw std::system_error(errno, std::generic_category(), "create Git worktree-list pipe");
+  if (::pipe2(raw_pipe.data(), O_CLOEXEC) != 0) {
+    throw std::system_error(errno, std::generic_category(), "create " + description + " pipe");
   }
 
   base::ProcessId const child_pid(::fork());
   if (child_pid.is_error()) {
     static_cast<void>(::close(raw_pipe[0]));
     static_cast<void>(::close(raw_pipe[1]));
-    throw std::system_error(errno, std::generic_category(), "fork Git worktree-list command");
+    throw std::system_error(errno, std::generic_category(), "fork " + description + " command");
   }
   if (child_pid.is_child_process()) {
     static_cast<void>(::close(raw_pipe[0]));
@@ -127,15 +160,13 @@ std::optional<GitWorktreeListEntry> find_git_worktree(std::string const& git_exe
       _exit(126);
     }
     static_cast<void>(::close(null_descriptor));
-    std::vector<std::string> const command{
-        git_executable, "--git-dir", query.bare_directory.string(), "worktree", "list",
-        "--porcelain",  "-z"};
     std::vector<char*> arguments = command_argv(command);
     ::execvp(arguments[0], arguments.data());
     _exit(127);
   }
 
   static_cast<void>(::close(raw_pipe[1]));
+  ChildProcessGuard child_guard(child_pid, raw_pipe[0]);
   std::string output;
   std::array<char, 4096> buffer{};
   while (true) {
@@ -149,28 +180,60 @@ std::optional<GitWorktreeListEntry> find_git_worktree(std::string const& git_exe
     }
     if (errno != EINTR) {
       int const error = errno;
-      static_cast<void>(::close(raw_pipe[0]));
-      throw std::system_error(error, std::generic_category(), "read Git worktree list");
+      throw std::system_error(error, std::generic_category(), "read " + description);
     }
   }
   static_cast<void>(::close(raw_pipe[0]));
+  raw_pipe[0] = -1;
 
   int status = 0;
   base::ProcessId waited;
   do {
     waited = base::ProcessId(::waitpid(child_pid.value(), &status, 0));
   } while (waited.is_error() && errno == EINTR);
+  child_guard.release();
   if (waited != child_pid) {
-    throw std::system_error(errno, std::generic_category(), "wait for Git worktree list");
+    throw std::system_error(errno, std::generic_category(), "wait for " + description);
   }
-  process::ProcessExitStatus const exit_status =
-      process::ProcessExitStatus::from_wait_status(process::ProcessWaitStatus(status));
-  if (!exit_status.succeeded()) {
+  return {
+      .exit_status =
+          process::ProcessExitStatus::from_wait_status(process::ProcessWaitStatus(status)),
+      .standard_output = std::move(output),
+  };
+}
+
+std::optional<std::string> default_branch_name(std::string const& git_executable,
+                                               std::filesystem::path const& bare_directory) {
+  CapturedCommandResult const result = run_command_capture(
+      {git_executable, "--git-dir", bare_directory.string(), "symbolic-ref", "--quiet", "HEAD"},
+      "Git default branch");
+  if (!result.exit_status.succeeded()) {
+    return std::nullopt;
+  }
+  std::string ref = result.standard_output;
+  while (!ref.empty() &&
+         (ref.back() == '\n' || ref.back() == '\r' || ref.back() == ' ' || ref.back() == '\t')) {
+    ref.pop_back();
+  }
+  constexpr std::string_view HEADS_PREFIX = "refs/heads/";
+  if (!ref.starts_with(HEADS_PREFIX) || ref.size() == HEADS_PREFIX.size()) {
+    return std::nullopt;
+  }
+  return ref.substr(HEADS_PREFIX.size());
+}
+
+std::optional<GitWorktreeListEntry> find_git_worktree(std::string const& git_executable,
+                                                      GitWorktreeQuery const& query) {
+  CapturedCommandResult const result =
+      run_command_capture({git_executable, "--git-dir", query.bare_directory.string(), "worktree",
+                           "list", "--porcelain", "-z"},
+                          "Git worktree list");
+  if (!result.exit_status.succeeded()) {
     throw std::runtime_error("git worktree list failed with exit code " +
-                             std::to_string(exit_status.value()));
+                             std::to_string(result.exit_status.value()));
   }
 
-  std::vector<GitWorktreeListEntry> const entries = parse_git_worktree_list(output);
+  std::vector<GitWorktreeListEntry> const entries = parse_git_worktree_list(result.standard_output);
   auto const found = std::ranges::find_if(entries, [&query](GitWorktreeListEntry const& entry) {
     return normalized_path(entry.path, "Git worktree path") == query.worktree_path;
   });
@@ -212,6 +275,7 @@ void WorktreeRemover::remove(WorktreeRemovalRequest const& request) const {
   std::filesystem::path const bare_directory = tracked.repository_root / ".bare";
 
   bool git_owned_worktree = false;
+  std::optional<std::string> branch_delete_error;
   if (path_exists(bare_directory)) {
     GitWorktreeQuery const query{
         .bare_directory = bare_directory,
@@ -223,7 +287,7 @@ void WorktreeRemover::remove(WorktreeRemovalRequest const& request) const {
     if (git_worktree.has_value()) {
       process::ProcessExitStatus const remove_status =
           run_command({git_executable, "--git-dir", bare_directory.string(), "worktree", "remove",
-                       "--force", "--force", worktree_path.string()});
+                       "--force", "--force", "--", worktree_path.string()});
       if (!remove_status.succeeded()) {
         if (path_exists(worktree_path)) {
           throw std::runtime_error("git worktree remove failed with exit code " +
@@ -237,13 +301,17 @@ void WorktreeRemover::remove(WorktreeRemovalRequest const& request) const {
         }
       }
       if (git_worktree->branch.has_value()) {
-        process::ProcessExitStatus const branch_status =
-            run_command({git_executable, "--git-dir", bare_directory.string(), "branch", "--delete",
-                         "--force", "--", *git_worktree->branch});
-        if (!branch_status.succeeded()) {
-          throw std::runtime_error(
-              "worktree was purged but git branch delete failed with exit code " +
-              std::to_string(branch_status.value()));
+        std::optional<std::string> const default_branch =
+            default_branch_name(git_executable, bare_directory);
+        if (!default_branch.has_value() || *default_branch != *git_worktree->branch) {
+          process::ProcessExitStatus const branch_status =
+              run_command({git_executable, "--git-dir", bare_directory.string(), "branch",
+                           "--delete", "--force", "--", *git_worktree->branch});
+          if (!branch_status.succeeded()) {
+            branch_delete_error =
+                "worktree was purged but git branch delete failed with exit code " +
+                std::to_string(branch_status.value());
+          }
         }
       }
     }
@@ -260,6 +328,9 @@ void WorktreeRemover::remove(WorktreeRemovalRequest const& request) const {
                                std::string(error.what()));
     }
     throw;
+  }
+  if (branch_delete_error.has_value()) {
+    throw std::runtime_error(*branch_delete_error);
   }
 }
 

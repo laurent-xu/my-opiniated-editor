@@ -92,4 +92,38 @@ std::vector<int> distribute_pane_percentage_total(std::vector<int> const& weight
   return result;
 }
 
+std::vector<PanePercentage> enforce_minimum_pane_percentages(std::vector<int> const& percentages,
+                                                             int const minimum) {
+  validate_weights(percentages);
+  int const child_count = static_cast<int>(percentages.size());
+  int const floor = std::min(std::max(0, minimum), PanePercentage::MAX_VALUE / child_count);
+  std::vector<int> normalized =
+      distribute_pane_percentage_total(percentages, PanePercentage::MAX_VALUE);
+  if (floor > 0) {
+    int deficit = 0;
+    std::vector<int> surpluses(normalized.size(), 0);
+    for (std::size_t index = 0; index < normalized.size(); ++index) {
+      if (normalized[index] < floor) {
+        deficit += floor - normalized[index];
+        normalized[index] = floor;
+      } else {
+        surpluses[index] = normalized[index] - floor;
+      }
+    }
+    if (deficit > 0) {
+      std::vector<int> const deductions = distribute_pane_percentage_total(surpluses, deficit);
+      for (std::size_t index = 0; index < normalized.size(); ++index) {
+        normalized[index] -= deductions[index];
+      }
+    }
+  }
+
+  std::vector<PanePercentage> result;
+  result.reserve(normalized.size());
+  for (int const value : normalized) {
+    result.push_back(required_percentage(value));
+  }
+  return result;
+}
+
 }  // namespace moe::parent

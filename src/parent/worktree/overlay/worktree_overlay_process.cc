@@ -31,8 +31,7 @@ WorktreeOverlayProcess::~WorktreeOverlayProcess() = default;
 void WorktreeOverlayProcess::start(std::vector<std::string> const& command,
                                    std::filesystem::path const& working_directory,
                                    base::TerminalSize const size) {
-  lines.clear();
-  current_line.clear();
+  clear();
   process = ContentPtySession::start(command, working_directory, size);
 }
 

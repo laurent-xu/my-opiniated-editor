@@ -63,7 +63,7 @@ void validate_branch(std::string const& branch) {
   if (branch.empty()) {
     throw std::invalid_argument("Branch must not be empty");
   }
-  if (branch == "@" || branch.front() == '/' || branch.back() == '/' ||
+  if (branch == "@" || branch.front() == '-' || branch.front() == '/' || branch.back() == '/' ||
       branch.find("//") != std::string::npos || branch.find("..") != std::string::npos ||
       branch.find("@{") != std::string::npos) {
     throw std::invalid_argument("Branch is not a valid Git branch name");
@@ -258,18 +258,17 @@ WorktreeProvisionResult WorktreeProvisioner::provision(WorktreeProvisionRequest 
   std::string const local_reference = "refs/heads/" + request.branch;
   if (resolves_to_commit(git_executable, bare_directory, local_reference)) {
     progress << "Checking out existing branch " << request.branch << "...\n";
-    create_command.push_back(worktree_path.string());
-    create_command.push_back(request.branch);
+    create_command.insert(create_command.end(), {"--", worktree_path.string(), request.branch});
   } else if (resolves_to_commit(git_executable, bare_directory, remote_reference)) {
     progress << "Creating tracking worktree for origin/" << request.branch << "...\n";
-    create_command.insert(
-        create_command.end(),
-        {"--track", "-b", request.branch, worktree_path.string(), "origin/" + request.branch});
+    create_command.insert(create_command.end(),
+                          {"--track", "-b", request.branch, "--", worktree_path.string(),
+                           "origin/" + request.branch});
   } else {
     std::string const default_branch = resolve_default_branch(git_executable, bare_directory);
     progress << "Creating worktree from " << default_branch << "...\n";
     create_command.insert(create_command.end(),
-                          {"-b", request.branch, worktree_path.string(), default_branch});
+                          {"-b", request.branch, "--", worktree_path.string(), default_branch});
   }
 
   process::CommandResult const create =

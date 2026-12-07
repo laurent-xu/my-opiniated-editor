@@ -186,22 +186,24 @@ base::TerminalSize pty_size(PaneRegion const& region) {
 
 }  // namespace
 
-std::unique_ptr<Tray> Tray::start(TrayId id, TrayConfig const& config) {
-  PaneId const initial_pane_id = required_pane_id(1);
+std::unique_ptr<Tray> Tray::start(TrayId id, TrayConfig const& config,
+                                  PaneIdAllocator pane_id_allocator) {
+  PaneId const initial_pane_id = pane_id_allocator ? pane_id_allocator() : required_pane_id(1);
   std::unique_ptr<Pane> initial_pane = Pane::start(config);
-  return std::unique_ptr<Tray>(
-      new Tray(std::move(id), config, initial_pane_id, std::move(initial_pane)));
+  return std::unique_ptr<Tray>(new Tray(std::move(id), config, initial_pane_id,
+                                        std::move(initial_pane), std::move(pane_id_allocator)));
 }
 
 Tray::Tray(TrayId id, PaneConfig config, PaneId const initial_pane_id,
-           std::unique_ptr<Pane> initial_pane)
+           std::unique_ptr<Pane> initial_pane, PaneIdAllocator pane_id_allocator)
     : tray_id(std::move(id)),
       tray_label(tray_id.label()),
       cwd(config.working_directory),
       pane_config(std::move(config)),
       current_size(pane_config.initial_size),
       pane_layout(PaneLayout::single(initial_pane_id)),
-      focused_pane(initial_pane_id) {
+      focused_pane(initial_pane_id),
+      pane_id_allocator(std::move(pane_id_allocator)) {
   if (initial_pane == nullptr) {
     throw std::invalid_argument("tray requires an initial pane");
   }
@@ -226,7 +228,11 @@ bool Tray::write_input(PaneId const pane_id, std::string_view const bytes) const
 std::optional<std::string> Tray::read_output() { return mutable_pane(focused_pane).read_output(); }
 
 std::optional<std::string> Tray::read_output(PaneId const pane_id) {
-  return mutable_pane(pane_id).read_output();
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return std::nullopt;
+  }
+  return found->second->read_output();
 }
 
 bool Tray::can_passthrough_output(PaneId const pane_id) const {
@@ -262,6 +268,22 @@ bool Tray::resize_pane_viewport(PaneId const pane_id, base::TerminalSize const s
   }
   mutable_pane(pane_id).resize(size);
   return true;
+}
+
+std::optional<base::TerminalSize> Tray::pane_size(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return std::nullopt;
+  }
+  return found->second->size();
+}
+
+std::optional<std::string> Tray::pane_snapshot(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return std::nullopt;
+  }
+  return found->second->redraw_output();
 }
 
 TrayExitUpdate Tray::reap_exited_panes() {
@@ -612,6 +634,9 @@ Pane& Tray::mutable_pane(PaneId const pane_id) {
 }
 
 PaneId Tray::allocate_pane_id() {
+  if (pane_id_allocator) {
+    return pane_id_allocator();
+  }
   if (next_pane_value == 0 || next_pane_value == std::numeric_limits<PaneId::Value>::max()) {
     throw std::overflow_error("tray exhausted pane ids");
   }

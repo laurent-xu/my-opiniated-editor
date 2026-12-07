@@ -1,12 +1,17 @@
 #include "src/parent/overlay/path_picker_overlay.h"
 
+#include <poll.h>
+
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "src/base/terminal_size.h"
@@ -53,6 +58,55 @@ TEST(PathPickerOverlayTest, ReportsEmptyRegionWhenPickerUsesFullHeight) {
   moe::base::TerminalSize const region = picker->available_region_above();
   EXPECT_EQ(region.rows, 0);
   EXPECT_EQ(region.cols, 37);
+}
+
+TEST(PathPickerOverlayTest, StreamsLargeCandidateListWhileDrainingPtyOutput) {
+  std::filesystem::path const script_path =
+      required_environment_path("TEST_TMPDIR") / "chatty_picker.sh";
+  {
+    std::ofstream script(script_path);
+    ASSERT_TRUE(script.is_open());
+    script << R"(#!/bin/sh
+i=0
+while [ "$i" -lt 256 ]; do
+  printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n' > /dev/tty
+  i=$((i + 1))
+done
+cat > /dev/null
+printf '1\000'
+)";
+  }
+  std::filesystem::permissions(script_path,
+                               std::filesystem::perms::owner_read |
+                                   std::filesystem::perms::owner_write |
+                                   std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::replace);
+
+  std::vector<std::filesystem::path> candidates;
+  candidates.reserve(2000);
+  for (int index = 0; index < 2000; ++index) {
+    candidates.emplace_back("/workspace/repository/long/candidate/path/number/" +
+                            std::to_string(index) + "/entry");
+  }
+
+  std::unique_ptr<moe::parent::PathPickerOverlay> picker = moe::parent::PathPickerOverlay::start(
+      script_path.string(), candidates, "Pick> ", {.rows = 24, .cols = 80});
+
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!picker->finished() && std::chrono::steady_clock::now() < deadline) {
+    static_cast<void>(picker->refresh_process_state());
+    std::optional<moe::base::FileDescriptor> const descriptor = picker->process_file_descriptor();
+    if (descriptor.has_value()) {
+      pollfd readable{.fd = descriptor->value(), .events = POLLIN, .revents = 0};
+      if (::poll(&readable, 1, 20) == 1 && (readable.revents & POLLIN) != 0) {
+        static_cast<void>(picker->read_process_output());
+      }
+    }
+  }
+
+  ASSERT_TRUE(picker->finished());
+  EXPECT_EQ(picker->selected_index(), std::optional<std::size_t>(1U));
+  EXPECT_EQ(picker->selected_path(), std::optional<std::filesystem::path>(candidates[1]));
 }
 
 }  // namespace
