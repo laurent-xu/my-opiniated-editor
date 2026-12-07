@@ -119,6 +119,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('element.classList.add("pane-muted")', client_js)
     test_case.assertIn('element.classList.add("pane-hierarchy-group")', client_js)
     test_case.assertIn('element.classList.add("pane-hierarchy-active")', client_js)
+    test_case.assertIn("convertEol: false", client_js)
+    test_case.assertNotIn("convertEol: true", client_js)
     test_case.assertIn("customGlyphs: true", client_js)
     test_case.assertIn(f"fontFamily: '{expected_font_stack}'", client_js)
     test_case.assertIn("lineHeight: 1.15", client_js)
