@@ -23,17 +23,15 @@ review before starting the next milestone.
 
 ## Shortcuts
 
-- Outside command mode, `Shift+Esc`: forward a literal Escape to the focused
-  pane or overlay.
-- `Esc`, `Shift+1` through `Shift+9`: switch anonymous trays.
-- `Esc`, `Shift+W`: toggle the active tray's worktree overlay.
-- In command mode while the Worktrees picker is visible, `Shift+C`: ask for
-  `y/N` confirmation, then clear the highlighted tray without changing Git or
-  the persistent registry.
-- In command mode while the Worktrees picker is visible, `Shift+R`: ask for
-  `y/N` confirmation, then purge and unregister the highlighted worktree. For
-  an anonymous tray, this behaves like `Shift+C` because there is no persistent
-  worktree to remove.
+- Hold `Esc` and press `1` through `9` to switch anonymous trays.
+- Hold `Esc` and press `W` to toggle the active tray's Worktrees overlay.
+- Hold `Esc` and press `C` on a live tray row to ask for confirmation before
+  clearing its panes. Git and the registry stay intact.
+- Hold `Esc` and press `D` on a worktree row to ask for confirmation before
+  removing it from disk and the registry.
+- Tap `Esc` to cancel a confirmation or dismiss Worktrees. A Git operation
+  in progress keeps its overlay open. In a terminal pane a tap sends Escape
+  to the terminal program.
 
 The worktree overlay provides three modes, in this order:
 
@@ -50,13 +48,9 @@ unfinished forms so users can return to their draft. The Worktrees picker also
 includes every anonymous tray used in the current session as `/anonymous/N`. Its highlighted
 tray is previewed above fzf with the same one-pixel DOM separators and live PTY
 rendering as the normal tray; the preview itself is read-only. A registered
-worktree without an in-session tray has a dark preview. Opening the overlay
-leaves command mode so typing, arrows, and Enter are routed to fzf. `Esc`
-continues to toggle command mode with the overlay open. Plain arrows, `Tab`,
-`Shift+Tab`, and `Enter` navigate or select from the overlay while command mode
-is active. `Shift+Arrow` moves the active tray's pane focus in either keyboard
-mode and exits command mode with the overlay still open. From command mode,
-`Shift+W` closes the overlay and leaves command mode active.
+worktree without an in-session tray has a dark preview. In Worktrees, typing
+and arrows go to the picker or form. Enter selects or submits, and a pending
+confirmation uses Y to confirm or N, Enter, and Escape to cancel.
 
 Outside fzf, the active tray remains live behind repository/worktree forms and
 confirmation rows using the same DOM pane tree as normal mode. The outer xterm

@@ -164,6 +164,21 @@ std::size_t active_pane_selected_nodes(TrayManager const& trays) {
   return selection.has_value() ? selection->nodes().size() : 0U;
 }
 
+std::optional<WorktreeOverlayControls> worktree_controls(
+    TrayManager const& trays, WorktreeManagementOverlay const* const overlay) {
+  if (overlay == nullptr) {
+    return std::nullopt;
+  }
+  std::optional<TrayId> const target = overlay->highlighted_tray_id();
+  return WorktreeOverlayControls{
+      .can_clear = target.has_value() && trays.has_tray(*target),
+      .can_remove = target.has_value() && target->kind() == TrayIdKind::WORKTREE,
+      .confirming = overlay->has_tray_action_confirmation(),
+      .editing = overlay->is_editing(),
+      .running = overlay->is_running(),
+  };
+}
+
 void publish_parent_status(TrayManager const& trays, bool const command_mode,
                            std::optional<base::FileDescriptor> const status_descriptor) {
   if (!status_descriptor.has_value()) {
@@ -180,6 +195,7 @@ void publish_parent_status(TrayManager const& trays, bool const command_mode,
           worktree_overlay == nullptr
               ? std::nullopt
               : std::optional<int>(worktree_overlay->opaque_region_start_row()),
+      .worktree_overlay_controls = worktree_controls(trays, worktree_overlay),
       .pane_mode = active_pane_mode(trays),
       .pane_selected_nodes = active_pane_selected_nodes(trays),
   };

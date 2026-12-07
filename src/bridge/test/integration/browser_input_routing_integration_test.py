@@ -252,7 +252,7 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
-    def test_command_mode_forwards_navigation_to_worktree_overlay(self):
+    def test_worktree_navigation_and_confirmation_need_no_command_mode(self):
         port = free_loopback_port()
         process = start_bridge(port)
 
@@ -266,16 +266,11 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.send_tray_switch(1)
             client.read_parent_status_until({"trayKey": "anonymous:1"})
 
-            client.toggle_command_mode()
-            client.read_parent_status_until({"commandMode": True})
             client.open_worktree_manager()
             client.read_parent_status_until(
                 {"commandMode": False, "overlay": "worktreeManagement"}
             )
             client.read_terminal_output_until("/anonymous/2")
-            client.toggle_command_mode()
-            client.read_parent_status_until({"commandMode": True})
-
             client.send_worktree_overlay_navigation("down")
             client.read_terminal_output_until("Preview: /anonymous/2")
             client.send_worktree_overlay_navigation("down")
@@ -294,16 +289,28 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.read_parent_status_until(
                 {"overlay": "worktreeManagement", "panePreview": preview}
             )
+            worktree_controls = {
+                "canClear": True,
+                "canRemove": False,
+                "confirming": False,
+                "editing": False,
+                "running": False,
+            }
             client.send_worktree_picker_command("c")
+            client.read_parent_status_until(
+                {"worktreeControls": {**worktree_controls, "confirming": True}}
+            )
             confirmation = client.read_terminal_output_until("[y/N]")
             self.assertIn("Clear /anonymous/2? [y/N]", confirmation)
             client.send_escape()
             client.read_parent_status_until(
-                {"commandMode": False, "overlay": "worktreeManagement"}
+                {
+                    "commandMode": False,
+                    "overlay": "worktreeManagement",
+                    "worktreeControls": worktree_controls,
+                }
             )
 
-            client.toggle_command_mode()
-            client.read_parent_status_until({"commandMode": True})
             client.send_worktree_overlay_navigation("tab")
             add_worktree_status = client.read_parent_status_until(
                 {"overlay": "worktreeManagement", "panePreview": None}

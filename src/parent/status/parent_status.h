@@ -17,11 +17,20 @@ enum class ParentPaneMode : std::uint8_t {
   SWAP_TARGET,
 };
 
+struct WorktreeOverlayControls {
+  bool can_clear;
+  bool can_remove;
+  bool confirming;
+  bool editing;
+  bool running;
+};
+
 struct ParentStatus {
   bool command_mode;
   TrayId active_tray;
   ParentOverlayKind overlay;
   std::optional<int> worktree_overlay_start_row = std::nullopt;
+  std::optional<WorktreeOverlayControls> worktree_overlay_controls = std::nullopt;
   ParentPaneMode pane_mode;
   std::size_t pane_selected_nodes;
 };

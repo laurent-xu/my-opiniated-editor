@@ -26,7 +26,7 @@ constexpr std::array<std::string_view, 3> MODE_LABELS{
     "Add repository",
 };
 
-TEST(ParentCommandDispatcherOverlayTest, NavigationRequiresCommandModeAndThenReachesOverlay) {
+TEST(ParentCommandDispatcherOverlayTest, NavigationReachesOverlayWithoutCommandMode) {
   std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
   moe::parent::ParentCommandDispatcher dispatcher(
       *trays, command_dispatcher_test_config("overlay-navigation"));
@@ -45,14 +45,6 @@ TEST(ParentCommandDispatcherOverlayTest, NavigationRequiresCommandModeAndThenRea
   moe::parent::NavigateOverlayCommand const tab{
       .navigation = moe::parent::OverlayNavigation::TAB,
   };
-  moe::parent::ParentCommandDispatchEffects const ignored =
-      dispatcher.dispatch(tab, COMMAND_DISPATCHER_TEST_SIZE);
-  EXPECT_TRUE(overlay->redraw_output().starts_with(initial_footer));
-  EXPECT_FALSE(ignored.publish_status);
-  EXPECT_FALSE(ignored.redraw);
-
-  static_cast<void>(
-      dispatcher.dispatch(moe::parent::ToggleCommandModeCommand{}, COMMAND_DISPATCHER_TEST_SIZE));
   moe::parent::ParentCommandDispatchEffects const forwarded =
       dispatcher.dispatch(tab, COMMAND_DISPATCHER_TEST_SIZE);
   EXPECT_TRUE(overlay->redraw_output().starts_with(worktree_footer));

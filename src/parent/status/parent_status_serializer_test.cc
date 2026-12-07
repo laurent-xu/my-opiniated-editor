@@ -27,13 +27,21 @@ TEST(ParentStatusTest, SerializesAnonymousTrayStatus) {
       .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
       .overlay = moe::parent::ParentOverlayKind::WORKTREE_MANAGEMENT,
       .worktree_overlay_start_row = 12,
+      .worktree_overlay_controls =
+          moe::parent::WorktreeOverlayControls{
+              .can_clear = true,
+              .can_remove = false,
+              .confirming = true,
+              .editing = false,
+              .running = false,
+          },
       .pane_mode = moe::parent::ParentPaneMode::MOVE_DROP,
       .pane_selected_nodes = 2,
   };
 
   EXPECT_EQ(
       moe::parent::serialize_parent_status(status),
-      R"({"type":"parent.status","commandMode":true,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"worktreeManagement","worktreeOverlayStartRow":12,"paneMode":"moveDrop","paneSelectedNodes":2})");
+      R"({"type":"parent.status","commandMode":true,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"worktreeManagement","worktreeOverlayStartRow":12,"worktreeControls":{"canClear":true,"canRemove":false,"confirming":true,"editing":false,"running":false},"paneMode":"moveDrop","paneSelectedNodes":2})");
 }
 
 TEST(ParentStatusTest, EscapesWorktreeStatusStrings) {

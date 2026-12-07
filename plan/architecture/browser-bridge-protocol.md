@@ -33,8 +33,8 @@ Current owned bridge endpoints:
   command byte `4` followed by the source tray key, pane ID, and raw bytes in a
   compact binary payload. This keeps xterm-generated terminal replies attached
   to the child PTY that emitted the query instead of treating every pane as the
-  currently focused surface. Toggling
-  parent-owned command mode uses command byte `5` with an empty payload.
+  currently focused surface. Command byte `5` retains the legacy command-mode
+  toggle for older clients. The browser uses context-specific actions.
   Worktree confirmation actions use command byte `6`, overlay navigation uses
   command byte `7`, and typed pane actions use command byte `8`. Pane actions
   name intent such as `splitLeftToRight`, `toggleSelectionOrSwap`,
@@ -56,7 +56,9 @@ Current owned bridge endpoints:
   Status includes the parent-owned pane interaction mode (`none`, `selection`,
   `moveTarget`, `moveDrop`, or `swapTarget`) and the selected source-node
   count, allowing contextual browser hints and reconnect without browser-owned
-  pane state.
+  pane state. While Worktrees is active, `worktreeControls` reports which tray
+  actions are available and whether the overlay is confirming, editing, or
+  running a Git operation.
 - Server pane output frames use command byte `2`. Their payload identifies the
   parent tray and pane, followed by the child PTY bytes unchanged. The bridge
   keeps message boundaries and a bounded reconnect backlog but does not

@@ -85,6 +85,7 @@ class TrayManager {
   [[nodiscard]] bool destroy_exited_trays();
   [[nodiscard]] base::FileDescriptor active_content_file_descriptor() const;
   [[nodiscard]] TrayId active_id() const;
+  [[nodiscard]] bool has_tray(TrayId const& id) const;
   [[nodiscard]] TraySnapshot active_snapshot() const;
   [[nodiscard]] std::vector<TraySnapshot> tray_snapshots() const;
   [[nodiscard]] std::vector<TrayPaneOutputSource> output_sources() const;

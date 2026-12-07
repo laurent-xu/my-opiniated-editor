@@ -272,6 +272,8 @@ base::FileDescriptor TrayManager::active_content_file_descriptor() const {
 
 TrayId TrayManager::active_id() const { return active_tray_id; }
 
+bool TrayManager::has_tray(TrayId const& id) const { return find_tray(id) != nullptr; }
+
 TraySnapshot TrayManager::active_snapshot() const { return active_tray().snapshot(); }
 
 std::vector<TraySnapshot> TrayManager::tray_snapshots() const {

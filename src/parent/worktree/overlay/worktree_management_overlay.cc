@@ -97,7 +97,10 @@ WorktreeManagementOverlay::WorktreeManagementOverlay(std::filesystem::path execu
 WorktreeManagementOverlay::~WorktreeManagementOverlay() = default;
 
 void WorktreeManagementOverlay::write_input(std::string_view const bytes) {
-  if (workflow_state.current_stage() == Stage::RUNNING) {
+  if (has_tray_action_confirmation()) {
+    return;
+  }
+  if (is_running()) {
     helper_process->write(bytes);
     return;
   }
@@ -136,7 +139,7 @@ bool WorktreeManagementOverlay::refresh_process_state() {
       }
       if (!switch_candidate_available[*selected_index]) {
         start_switch_worktree_picker();
-        set_picker_action_error("Worktree is unavailable; use Shift+R to remove it");
+        set_picker_action_error("Worktree is unavailable; use Remove worktree");
         return true;
       }
       tray_to_open = switch_candidate_tray_ids[*selected_index];
@@ -235,6 +238,14 @@ bool WorktreeManagementOverlay::begin_tray_action_confirmation(TrayActionKind co
 
 bool WorktreeManagementOverlay::has_tray_action_confirmation() const noexcept {
   return tray_action_confirmation.has_value();
+}
+
+bool WorktreeManagementOverlay::is_editing() const noexcept {
+  return workflow_state.active_text_field() != nullptr;
+}
+
+bool WorktreeManagementOverlay::is_running() const noexcept {
+  return workflow_state.current_stage() == Stage::RUNNING;
 }
 
 std::optional<TrayActionRequest> WorktreeManagementOverlay::resolve_tray_action_confirmation(

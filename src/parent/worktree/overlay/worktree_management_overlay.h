@@ -51,6 +51,8 @@ class WorktreeManagementOverlay : public Overlay {
   [[nodiscard]] std::optional<TrayId> highlighted_tray_id() const;
   [[nodiscard]] bool begin_tray_action_confirmation(TrayActionKind kind);
   [[nodiscard]] bool has_tray_action_confirmation() const noexcept;
+  [[nodiscard]] bool is_editing() const noexcept;
+  [[nodiscard]] bool is_running() const noexcept;
   [[nodiscard]] std::optional<TrayActionRequest> resolve_tray_action_confirmation(bool confirmed);
   void cancel_tray_action_confirmation();
   void set_picker_action_error(std::string message);

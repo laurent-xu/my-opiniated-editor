@@ -69,7 +69,7 @@ std::string browser_client_js() {
   let connectionState = "connecting";
   let activeTrayKey = "anonymous:1";
   let activeTrayLabel = "tray 1";
-  let commandMode = false;
+  let worktreeControls = null;
   let activeOverlay = "none";
   let paneMode = "none";
   let paneSelectedNodes = 0;
@@ -81,15 +81,9 @@ std::string browser_client_js() {
   let worktreeOverlayStartRow = null;
   const paneTerminals = new Map();
 
-  const KeyboardState = Object.freeze({
-    TERMINAL: "terminal",
-    COMMAND: "command",
-  });
   const KeyActionType = Object.freeze({
     PASS_TO_XTERM: "passToXterm",
     CONSUME: "consume",
-    REFRESH_STATUS: "refreshStatus",
-    TOGGLE_COMMAND_MODE: "toggleCommandMode",
     SWITCH_TRAY: "switchTray",
     TOGGLE_WORKTREE_MANAGER: "toggleWorktreeManager",
     WORKTREE_PICKER_COMMAND: "worktreePickerCommand",
@@ -108,8 +102,6 @@ std::string browser_client_js() {
          protocol::browser_to_bridge_discriminator::TOGGLE_WORKTREE_OVERLAY + R"JS(",
     PANE_INPUT: ")JS" +
          protocol::browser_to_bridge_discriminator::PANE_INPUT + R"JS(",
-    TOGGLE_COMMAND_MODE: ")JS" +
-         protocol::browser_to_bridge_discriminator::TOGGLE_COMMAND_MODE + R"JS(",
     WORKTREE_PICKER_ACTION: ")JS" +
          protocol::browser_to_bridge_discriminator::WORKTREE_PICKER_ACTION + R"JS(",
     OVERLAY_NAVIGATION: ")JS" +
@@ -133,11 +125,19 @@ std::string browser_client_js() {
   function renderStatus() {
     const parts = [connectionState, activeTrayLabel];
     if (activeOverlay === "worktreeManagement") {
-      parts.push("Worktrees", "Esc close");
-      if (commandMode) {
-        parts.push("Arrows navigate; Shift+C clear; Shift+R remove");
+      parts.push("Worktrees");
+      if (worktreeControls?.running) {
+        parts.push("Git operation in progress");
+      } else if (worktreeControls?.confirming) {
+        parts.push("Y confirm; Enter or Esc cancel");
       } else {
-        parts.push("Shift+Esc for tray actions");
+        parts.push("Esc close");
+        if (worktreeControls?.canClear) {
+          parts.push("Hold Esc + C clear tray and stop its panes");
+        }
+        if (worktreeControls?.canRemove) {
+          parts.push("Hold Esc + D remove worktree from disk and registry");
+        }
       }
     } else if (paneMode === "selection") {
       parts.push(`${paneSelectedNodes} selected`, "Arrows extend; hold Esc + [ or ] for group; Esc cancel");
@@ -575,7 +575,7 @@ std::string browser_client_js() {
     if (status.type !== "parent.status") {
       return;
     }
-    commandMode = status.commandMode === true;
+    worktreeControls = status.worktreeControls || null;
     if (typeof status.trayKey === "string" && status.trayKey.length > 0) {
       activeTrayKey = status.trayKey;
     }
@@ -651,11 +651,11 @@ std::string browser_client_js() {
   }
 
   function paneTerminalOwnsInput() {
-    return !commandMode && activeOverlay === "none";
+    return activeOverlay === "none";
   }
 
   function primaryTerminalOwnsInput() {
-    return !commandMode && (activeOverlay !== "none" || activePaneView === null);
+    return activeOverlay !== "none" || activePaneView === null;
   }
 
   function isTabKey(event) {
@@ -664,10 +664,6 @@ std::string browser_client_js() {
 
   function isEscapeKey(event) {
     return event.key === "Escape" || event.code === "Escape" || event.keyCode === 27;
-  }
-
-  function isShiftEscapeKey(event) {
-    return isEscapeKey(event) && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey;
   }
 
   function isModifierOnlyKey(event) {
@@ -710,38 +706,6 @@ std::string browser_client_js() {
     return directions[event.key] || directions[event.code] || null;
   }
 
-  function worktreeOverlayNavigationFromKey(event) {
-    if (event.altKey || event.ctrlKey || event.metaKey) {
-      return null;
-    }
-    if (event.key === "Enter" || event.code === "Enter") {
-      return "enter";
-    }
-    if (isTabKey(event)) {
-      return event.shiftKey ? "backtab" : "tab";
-    }
-    return arrowDirectionFromKey(event);
-  }
-
-  const globalShiftedCommandBindings = [
-    {
-      code: "KeyW",
-      key: "W",
-      action: { type: KeyActionType.TOGGLE_WORKTREE_MANAGER },
-    },
-  ];
-  const worktreeShiftedCommandBindings = [
-    {
-      code: "KeyC",
-      key: "C",
-      action: { type: KeyActionType.WORKTREE_PICKER_COMMAND, command: "c" },
-    },
-    {
-      code: "KeyR",
-      key: "R",
-      action: { type: KeyActionType.WORKTREE_PICKER_COMMAND, command: "r" },
-    },
-  ];
   const heldEscapePaneBindings = new Map([
     ["v", "splitLeftToRight"],
     ["h", "splitAboveBelow"],
@@ -758,18 +722,6 @@ std::string browser_client_js() {
     ["x", "close"],
   ]);
 
-  function classifyModifierOnlyAction(event) {
-    return isModifierOnlyKey(event) ? { type: KeyActionType.CONSUME } : null;
-  }
-
-  function classifyTraySwitchAction(event) {
-    if (!event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
-      return null;
-    }
-    const trayNumber = trayNumberFromDigit(event);
-    return trayNumber === null ? null : { type: KeyActionType.SWITCH_TRAY, trayNumber };
-  }
-
   function classifyHeldEscapeAction(event) {
     if (event.altKey || event.ctrlKey || event.metaKey) {
       return null;
@@ -783,6 +735,14 @@ std::string browser_client_js() {
         return { type: KeyActionType.TOGGLE_WORKTREE_MANAGER };
       }
     }
+    if (activeOverlay === "worktreeManagement" && !worktreeControls?.confirming) {
+      if (worktreeControls?.canClear && event.key?.toLowerCase() === "c") {
+        return { type: KeyActionType.WORKTREE_PICKER_COMMAND, command: "c" };
+      }
+      if (worktreeControls?.canRemove && event.key?.toLowerCase() === "d") {
+        return { type: KeyActionType.WORKTREE_PICKER_COMMAND, command: "r" };
+      }
+    }
     if (activeOverlay === "none") {
       const action = heldEscapePaneBindings.get(event.key?.toLowerCase());
       if (action !== undefined) {
@@ -792,51 +752,18 @@ std::string browser_client_js() {
     return null;
   }
 
-  function classifyShiftedCommandAction(event) {
-    if (!event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
-      return null;
-    }
-    const binding = [...globalShiftedCommandBindings, ...worktreeShiftedCommandBindings].find(
-      (candidate) => event.code === candidate.code ||
-        (candidate.key !== undefined && event.key === candidate.key),
-    );
-    return binding ? binding.action : null;
-  }
-
-  function classifyTrayConfirmationAction(event) {
-    const command = trayActionConfirmationFromKey(event);
-    return command === null ? null : { type: KeyActionType.WORKTREE_PICKER_COMMAND, command };
-  }
-
-  function classifyOverlayNavigationAction(event) {
-    const navigation = worktreeOverlayNavigationFromKey(event);
-    return navigation === null ? null : {
-      type: KeyActionType.WORKTREE_OVERLAY_NAVIGATION,
-      navigation,
-    };
-  }
-
-  const commandModeActionClassifiers = [
-    classifyModifierOnlyAction,
-    classifyTraySwitchAction,
-    classifyShiftedCommandAction,
-    classifyTrayConfirmationAction,
-    classifyOverlayNavigationAction,
-  ];
-
-  function classifyCommandModeAction(event) {
-    for (const classifyAction of commandModeActionClassifiers) {
-      const action = classifyAction(event);
-      if (action !== null) {
-        return action;
+  function classifyTerminalKey(event) {
+    if (worktreeControls?.confirming && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (!event.repeat) {
+        const command = trayActionConfirmationFromKey(event);
+        if (command !== null) {
+          return { type: KeyActionType.WORKTREE_PICKER_COMMAND, command };
+        }
+        if (event.key === "Enter") {
+          return { type: KeyActionType.WORKTREE_OVERLAY_NAVIGATION, navigation: "enter" };
+        }
       }
-    }
-    return { type: KeyActionType.REFRESH_STATUS };
-  }
-
-  function classifyTerminalKey(event, state) {
-    if (isShiftEscapeKey(event) && activeOverlay === "worktreeManagement") {
-      return { type: KeyActionType.TOGGLE_COMMAND_MODE };
+      return { type: KeyActionType.CONSUME };
     }
     if (activeOverlay === "none" && !event.altKey && !event.ctrlKey && !event.metaKey) {
       if (event.shiftKey || paneMode !== "none") {
@@ -850,9 +777,6 @@ std::string browser_client_js() {
           ? { type: KeyActionType.CONSUME }
           : { type: KeyActionType.PANE_ACTION, action: "confirmMove" };
       }
-    }
-    if (state === KeyboardState.COMMAND) {
-      return classifyCommandModeAction(event);
     }
     if (isTabKey(event) && !event.altKey && !event.ctrlKey && !event.metaKey) {
       return {
@@ -869,11 +793,7 @@ std::string browser_client_js() {
     }
 
     event.preventDefault();
-    if (action.type === KeyActionType.TOGGLE_COMMAND_MODE) {
-      if (!event.repeat) {
-        sendCommand(BrowserToBridgeDiscriminator.TOGGLE_COMMAND_MODE, "");
-      }
-    } else if (action.type === KeyActionType.SWITCH_TRAY) {
+    if (action.type === KeyActionType.SWITCH_TRAY) {
       sendTraySwitch(action.trayNumber);
     } else if (action.type === KeyActionType.TOGGLE_WORKTREE_MANAGER) {
       toggleWorktreeManager();
@@ -885,8 +805,6 @@ std::string browser_client_js() {
       sendPaneAction(action.action);
     } else if (action.type === KeyActionType.TERMINAL_INPUT) {
       sendCommand(BrowserToBridgeDiscriminator.TERMINAL_INPUT, action.data);
-    } else if (action.type === KeyActionType.REFRESH_STATUS) {
-      renderStatus();
     }
     return true;
   }
@@ -923,8 +841,7 @@ std::string browser_client_js() {
         return dispatchKeyAction(event, action);
       }
     }
-    const state = commandMode ? KeyboardState.COMMAND : KeyboardState.TERMINAL;
-    return dispatchKeyAction(event, classifyTerminalKey(event, state));
+    return dispatchKeyAction(event, classifyTerminalKey(event));
   }
 
   document.addEventListener("keydown", (event) => {

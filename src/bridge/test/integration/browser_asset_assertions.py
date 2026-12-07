@@ -42,7 +42,6 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     SWITCH_ANONYMOUS_TRAY: "2",
     TOGGLE_WORKTREE_OVERLAY: "3",
     PANE_INPUT: "4",
-    TOGGLE_COMMAND_MODE: "5",
     WORKTREE_PICKER_ACTION: "6",
     OVERLAY_NAVIGATION: "7",
     PANE_ACTION: "8",
@@ -65,7 +64,6 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "BrowserToBridgeDiscriminator.SWITCH_ANONYMOUS_TRAY,\n"
         "      JSON.stringify({ tray: trayNumber })",
         'sendCommand(BrowserToBridgeDiscriminator.TOGGLE_WORKTREE_OVERLAY, "")',
-        'sendCommand(BrowserToBridgeDiscriminator.TOGGLE_COMMAND_MODE, "")',
         "sendCommand(BrowserToBridgeDiscriminator.WORKTREE_PICKER_ACTION, command)",
         "sendCommand(BrowserToBridgeDiscriminator.OVERLAY_NAVIGATION, navigation)",
         "sendCommand(BrowserToBridgeDiscriminator.PANE_ACTION, action)",
@@ -145,14 +143,15 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("terminal.attachCustomKeyEventHandler", client_js)
     test_case.assertIn("PANE_INPUT:", client_js)
     test_case.assertIn("sendPaneInput(record, data)", client_js)
-    test_case.assertIn('return !commandMode && activeOverlay === "none"', client_js)
+    test_case.assertIn('return activeOverlay === "none"', client_js)
     test_case.assertIn(
-        'return !commandMode && (activeOverlay !== "none" || activePaneView === null)',
+        'return activeOverlay !== "none" || activePaneView === null',
         client_js,
     )
     test_case.assertIn('document.addEventListener("keydown"', client_js)
     test_case.assertIn('let activeTrayLabel = "tray 1"', client_js)
-    test_case.assertIn("let commandMode = false", client_js)
+    test_case.assertNotIn("let commandMode", client_js)
+    test_case.assertIn("worktreeControls = status.worktreeControls || null", client_js)
     test_case.assertIn('let activeOverlay = "none"', client_js)
     test_case.assertIn('let paneMode = "none"', client_js)
     test_case.assertIn("let paneSelectedNodes = 0", client_js)
@@ -171,22 +170,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         client_js,
     )
     test_case.assertIn('event.key === "Escape"', client_js)
-    test_case.assertIn(
-        "return isEscapeKey(event) && event.shiftKey && !event.altKey && "
-        "!event.ctrlKey && !event.metaKey",
-        client_js,
-    )
     test_case.assertIn('event.key === "Shift"', client_js)
-    test_case.assertIn('TERMINAL: "terminal"', client_js)
-    test_case.assertIn('COMMAND: "command"', client_js)
     test_case.assertIn('PASS_TO_XTERM: "passToXterm"', client_js)
-    test_case.assertIn("const commandModeActionClassifiers = [", client_js)
-    test_case.assertIn("classifyModifierOnlyAction", client_js)
-    test_case.assertIn("classifyTraySwitchAction", client_js)
-    test_case.assertIn("classifyShiftedCommandAction", client_js)
-    test_case.assertIn("classifyTrayConfirmationAction", client_js)
-    test_case.assertIn("classifyOverlayNavigationAction", client_js)
-    test_case.assertIn("function classifyTerminalKey(event, state)", client_js)
+    test_case.assertIn("function classifyTerminalKey(event)", client_js)
     test_case.assertIn('document.addEventListener("keyup"', client_js)
     test_case.assertIn("function classifyHeldEscapeAction(event)", client_js)
     test_case.assertIn("heldShortcutKeys.has(key)", client_js)
@@ -194,17 +180,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         'sendCommand(BrowserToBridgeDiscriminator.ESCAPE, "")', client_js
     )
     test_case.assertIn(
-        "const state = commandMode ? KeyboardState.COMMAND : KeyboardState.TERMINAL",
-        client_js,
-    )
-    test_case.assertIn(
-        "return dispatchKeyAction(event, classifyTerminalKey(event, state))", client_js
+        "return dispatchKeyAction(event, classifyTerminalKey(event))", client_js
     )
     test_case.assertIn('/^Digit([1-9])$/.exec(event.code || "")', client_js)
     test_case.assertNotIn('event.code === "KeyT" || event.key === "T"', client_js)
-    test_case.assertIn('code: "KeyW"', client_js)
-    test_case.assertIn('code: "KeyC"', client_js)
-    test_case.assertIn('code: "KeyR"', client_js)
     test_case.assertIn('if (event.shiftKey || paneMode !== "none")', client_js)
     test_case.assertIn('["v", "splitLeftToRight"]', client_js)
     test_case.assertIn('["h", "splitAboveBelow"]', client_js)
@@ -219,8 +198,6 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('command: "r"', client_js)
     test_case.assertIn('ArrowUp: "up"', client_js)
     test_case.assertIn('ArrowDown: "down"', client_js)
-    test_case.assertIn('return "enter"', client_js)
-    test_case.assertIn('return event.shiftKey ? "backtab" : "tab"', client_js)
     test_case.assertNotIn("toggleWorktreePicker()", client_js)
     test_case.assertNotIn("tray find not implemented", client_js)
     test_case.assertIn('event.key === "Tab"', client_js)

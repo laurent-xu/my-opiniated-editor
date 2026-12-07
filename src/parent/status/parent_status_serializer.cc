@@ -209,6 +209,20 @@ std::string serialize_parent_status(ParentStatus const& status) {
     output.append(R"(,"worktreeOverlayStartRow":)");
     output.append(std::to_string(*status.worktree_overlay_start_row));
   }
+  if (status.worktree_overlay_controls.has_value()) {
+    WorktreeOverlayControls const& controls = *status.worktree_overlay_controls;
+    output.append(R"(,"worktreeControls":{"canClear":)");
+    output.append(controls.can_clear ? "true" : "false");
+    output.append(R"(,"canRemove":)");
+    output.append(controls.can_remove ? "true" : "false");
+    output.append(R"(,"confirming":)");
+    output.append(controls.confirming ? "true" : "false");
+    output.append(R"(,"editing":)");
+    output.append(controls.editing ? "true" : "false");
+    output.append(R"(,"running":)");
+    output.append(controls.running ? "true" : "false");
+    output.push_back('}');
+  }
   output.append(R"(,"paneMode":)");
   append_json_string(output, pane_mode_name(status.pane_mode));
   output.append(R"(,"paneSelectedNodes":)");

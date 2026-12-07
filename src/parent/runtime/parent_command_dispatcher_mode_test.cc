@@ -39,7 +39,7 @@ TEST(ParentCommandDispatcherModeTest, ToggleCommandOwnsCommandModeTransition) {
   EXPECT_FALSE(disabled.trays_destroyed);
 }
 
-TEST(ParentCommandDispatcherModeTest, TrayActionCommandsRemainGuardedByCommandMode) {
+TEST(ParentCommandDispatcherModeTest, TrayActionsUsePickerContextWithoutCommandMode) {
   std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
   moe::parent::ParentCommandDispatcher dispatcher(
       *trays, command_dispatcher_test_config("tray-action-guard"));
@@ -53,13 +53,15 @@ TEST(ParentCommandDispatcherModeTest, TrayActionCommandsRemainGuardedByCommandMo
   EXPECT_FALSE(ignored.redraw);
   EXPECT_FALSE(ignored.trays_destroyed);
 
-  static_cast<void>(
-      dispatcher.dispatch(moe::parent::ToggleCommandModeCommand{}, COMMAND_DISPATCHER_TEST_SIZE));
+  static_cast<void>(dispatcher.dispatch(moe::parent::ToggleWorktreeOverlayCommand{},
+                                        COMMAND_DISPATCHER_TEST_SIZE));
   moe::parent::ParentCommandDispatchEffects const handled =
       dispatcher.dispatch(clear, COMMAND_DISPATCHER_TEST_SIZE);
   EXPECT_TRUE(handled.publish_status);
   EXPECT_TRUE(handled.redraw);
   EXPECT_FALSE(handled.trays_destroyed);
+  EXPECT_FALSE(dispatcher.command_mode());
+  EXPECT_TRUE(trays->active_worktree_management_overlay()->has_tray_action_confirmation());
 }
 
 TEST(ParentCommandDispatcherModeTest, OpeningOverlayLeavesCommandModeAndClosingPreservesIt) {

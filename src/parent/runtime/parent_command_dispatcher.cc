@@ -66,6 +66,9 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
   if (std::holds_alternative<EscapeCommand>(command)) {
     WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
     if (overlay != nullptr) {
+      if (overlay->is_running()) {
+        return {};
+      }
       if (overlay->has_tray_action_confirmation()) {
         overlay->cancel_tray_action_confirmation();
       } else {
@@ -113,7 +116,7 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
   if (NavigateOverlayCommand const* const navigate = std::get_if<NavigateOverlayCommand>(&command);
       navigate != nullptr) {
     WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
-    if (command_mode_enabled && overlay != nullptr) {
+    if (overlay != nullptr) {
       if (overlay->has_tray_action_confirmation()) {
         if (navigate->navigation == OverlayNavigation::ENTER) {
           static_cast<void>(overlay->resolve_tray_action_confirmation(false));
@@ -128,29 +131,28 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
   if (BeginTrayActionCommand const* const begin_action =
           std::get_if<BeginTrayActionCommand>(&command);
       begin_action != nullptr) {
-    if (!command_mode_enabled) {
+    WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+    if (overlay == nullptr || overlay->has_tray_action_confirmation()) {
       return {};
     }
-    WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
-    if (overlay != nullptr) {
-      TrayActionKind const kind = begin_action->action == TrayActionIntent::CLEAR
-                                      ? TrayActionKind::CLEAR
-                                      : TrayActionKind::REMOVE;
-      std::optional<TrayId> const highlighted = overlay->highlighted_tray_id();
-      if (kind == TrayActionKind::REMOVE && highlighted.has_value() &&
-          highlighted->kind() == TrayIdKind::WORKTREE &&
-          highlighted->worktree_root() == config.protected_worktree_path) {
-        overlay->set_picker_action_error("Remove blocked: this worktree runs my-opiniated-editor");
-        return {.publish_status = true, .redraw = true};
-      }
-      static_cast<void>(overlay->begin_tray_action_confirmation(kind));
+    TrayActionKind const kind = begin_action->action == TrayActionIntent::CLEAR
+                                    ? TrayActionKind::CLEAR
+                                    : TrayActionKind::REMOVE;
+    std::optional<TrayId> const highlighted = overlay->highlighted_tray_id();
+    if (kind == TrayActionKind::REMOVE && highlighted.has_value() &&
+        highlighted->kind() == TrayIdKind::WORKTREE &&
+        highlighted->worktree_root() == config.protected_worktree_path) {
+      overlay->set_picker_action_error("Remove blocked: this worktree runs my-opiniated-editor");
+      return {.publish_status = true, .redraw = true};
     }
-    return {.publish_status = true, .redraw = true};
+    bool const started = overlay->begin_tray_action_confirmation(kind);
+    return {.publish_status = started, .redraw = started};
   }
   if (ResolveTrayActionCommand const* const resolve_action =
           std::get_if<ResolveTrayActionCommand>(&command);
       resolve_action != nullptr) {
-    if (!command_mode_enabled) {
+    WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+    if (overlay == nullptr || !overlay->has_tray_action_confirmation()) {
       return {};
     }
     bool const trays_destroyed =
@@ -264,8 +266,11 @@ bool ParentCommandDispatcher::dispatch_pane_edit_direction(PaneFocusDirection co
 }
 
 bool ParentCommandDispatcher::toggle_worktree_management_overlay(base::TerminalSize const size) {
-  if (trays.active_worktree_management_overlay() != nullptr) {
-    trays.clear_active_worktree_management_overlay();
+  WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+  if (overlay != nullptr) {
+    if (!overlay->is_running()) {
+      trays.clear_active_worktree_management_overlay();
+    }
     return true;
   }
 
