@@ -1,6 +1,7 @@
 #include "src/parent/tray/tray_manager.h"
 
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -475,7 +476,8 @@ Tray& TrayManager::ensure_tray(TrayNumber const number) {
                            .working_directory = config.working_directory,
                            .initial_size = current_size,
                            .estimate_layout_sizes = config.estimate_layout_sizes,
-                       });
+                       },
+                       [this] { return allocate_pane_id(); });
   }
   return *tray;
 }
@@ -491,7 +493,8 @@ Tray& TrayManager::ensure_worktree_tray(std::filesystem::path const& root) {
                                            .working_directory = root,
                                            .initial_size = current_size,
                                            .estimate_layout_sizes = config.estimate_layout_sizes,
-                                       }))
+                                       },
+                                       [this] { return allocate_pane_id(); }))
             .first;
   }
   return *iterator->second;
@@ -533,6 +536,18 @@ void TrayManager::activate_tray(Tray& tray) {
   }
   tray.resize(current_size);
   refresh_active_overlay_session_trays();
+}
+
+PaneId TrayManager::allocate_pane_id() {
+  if (next_pane_value == 0 || next_pane_value == std::numeric_limits<PaneId::Value>::max()) {
+    throw std::overflow_error("tray manager exhausted pane ids");
+  }
+  std::optional<PaneId> const pane_id = PaneId::from_value(next_pane_value);
+  if (!pane_id.has_value()) {
+    throw std::logic_error("pane id cannot be zero");
+  }
+  ++next_pane_value;
+  return *pane_id;
 }
 
 std::size_t TrayManager::tray_index(TrayNumber const number) {

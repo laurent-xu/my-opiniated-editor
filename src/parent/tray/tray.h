@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -34,7 +35,10 @@ struct TrayExitUpdate {
 
 class Tray {
  public:
-  static std::unique_ptr<Tray> start(TrayId id, TrayConfig const& config);
+  using PaneIdAllocator = std::function<PaneId()>;
+
+  static std::unique_ptr<Tray> start(TrayId id, TrayConfig const& config,
+                                     PaneIdAllocator pane_id_allocator = {});
 
   Tray(Tray const&) = delete;
   Tray& operator=(Tray const&) = delete;
@@ -85,7 +89,8 @@ class Tray {
   [[nodiscard]] WorktreeManagementOverlay const* worktree_management_overlay() const noexcept;
 
  private:
-  Tray(TrayId id, PaneConfig config, PaneId initial_pane_id, std::unique_ptr<Pane> initial_pane);
+  Tray(TrayId id, PaneConfig config, PaneId initial_pane_id, std::unique_ptr<Pane> initial_pane,
+       PaneIdAllocator pane_id_allocator);
 
   [[nodiscard]] Pane const& pane(PaneId pane_id) const;
   [[nodiscard]] Pane& mutable_pane(PaneId pane_id);
@@ -102,6 +107,7 @@ class Tray {
   base::TerminalSize current_size;
   PaneLayout pane_layout;
   PaneId focused_pane;
+  PaneIdAllocator pane_id_allocator;
   PaneId::Value next_pane_value{2};
   std::map<PaneId, std::unique_ptr<Pane>> panes;
   bool pane_maximized{false};
