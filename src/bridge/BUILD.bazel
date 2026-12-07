@@ -39,6 +39,17 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "websocket_protocol_test",
+    srcs = ["websocket_protocol_test.cc"],
+    deps = [
+        ":websocket_protocol",
+        "//src/base:file_descriptor",
+        "@googletest//:gtest_main",
+    ],
+    tags = ["unit"],
+)
+
 cc_library(
     name = "parent_pty_session",
     srcs = ["parent_pty_session.cc"],

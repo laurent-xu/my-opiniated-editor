@@ -136,27 +136,14 @@ std::string websocket_accept_key(std::string const& client_key) {
   return base64_encode(sha1_digest(client_key + std::string(WEBSOCKET_GUID)));
 }
 
-}  // namespace
+struct RawWebsocketFrame {
+  bool fin;
+  std::uint8_t raw_opcode;
+  std::string payload;
+};
 
-void send_websocket_frame(base::FileDescriptor const file_descriptor,
-                          WebsocketFrame::Opcode const opcode, std::string_view const payload) {
-  std::string frame;
-  frame.push_back(static_cast<char>(0x80U | static_cast<std::uint8_t>(opcode)));
-  if (payload.size() < 126U) {
-    frame.push_back(static_cast<char>(payload.size()));
-  } else if (payload.size() <= std::numeric_limits<std::uint16_t>::max()) {
-    frame.push_back(static_cast<char>(126U));
-    frame.push_back(static_cast<char>((payload.size() >> 8U) & 0xFFU));
-    frame.push_back(static_cast<char>(payload.size() & 0xFFU));
-  } else {
-    frame.push_back(static_cast<char>(127U));
-    append_big_endian_64(frame, payload.size());
-  }
-  frame.append(payload);
-  send_all(file_descriptor, frame);
-}
-
-std::optional<WebsocketFrame> read_websocket_frame(base::FileDescriptor const file_descriptor) {
+std::optional<RawWebsocketFrame> read_single_websocket_frame(
+    base::FileDescriptor const file_descriptor) {
   std::optional<std::string> const header =
       read_exact_or_closed(file_descriptor, ByteCount{.value = 2});
   if (!header.has_value()) {
@@ -165,7 +152,8 @@ std::optional<WebsocketFrame> read_websocket_frame(base::FileDescriptor const fi
 
   auto const first_byte = static_cast<std::uint8_t>((*header)[0]);
   auto const second_byte = static_cast<std::uint8_t>((*header)[1]);
-  auto const opcode = static_cast<WebsocketFrame::Opcode>(first_byte & 0x0FU);
+  bool const fin = (first_byte & 0x80U) != 0;
+  auto const raw_opcode = static_cast<std::uint8_t>(first_byte & 0x0FU);
   bool const masked = (second_byte & 0x80U) != 0;
   std::uint64_t payload_length = second_byte & 0x7FU;
 
@@ -219,7 +207,84 @@ std::optional<WebsocketFrame> read_websocket_frame(base::FileDescriptor const fi
     }
   }
 
-  return WebsocketFrame{.opcode = opcode, .payload = *payload};
+  return RawWebsocketFrame{
+      .fin = fin,
+      .raw_opcode = raw_opcode,
+      .payload = std::move(*payload),
+  };
+}
+
+}  // namespace
+
+void send_websocket_frame(base::FileDescriptor const file_descriptor,
+                          WebsocketFrame::Opcode const opcode, std::string_view const payload) {
+  std::string frame;
+  frame.push_back(static_cast<char>(0x80U | static_cast<std::uint8_t>(opcode)));
+  if (payload.size() < 126U) {
+    frame.push_back(static_cast<char>(payload.size()));
+  } else if (payload.size() <= std::numeric_limits<std::uint16_t>::max()) {
+    frame.push_back(static_cast<char>(126U));
+    frame.push_back(static_cast<char>((payload.size() >> 8U) & 0xFFU));
+    frame.push_back(static_cast<char>(payload.size() & 0xFFU));
+  } else {
+    frame.push_back(static_cast<char>(127U));
+    append_big_endian_64(frame, payload.size());
+  }
+  frame.append(payload);
+  send_all(file_descriptor, frame);
+}
+
+std::optional<WebsocketFrame> read_websocket_frame(base::FileDescriptor const file_descriptor) {
+  constexpr std::uint8_t CONTINUATION_OPCODE = 0x0U;
+  constexpr std::uint8_t CONTROL_OPCODE_MASK = 0x08U;
+
+  std::optional<RawWebsocketFrame> first = read_single_websocket_frame(file_descriptor);
+  if (!first.has_value()) {
+    return std::nullopt;
+  }
+  if (first->raw_opcode == CONTINUATION_OPCODE) {
+    throw std::runtime_error("unexpected websocket continuation frame");
+  }
+  if (first->fin) {
+    return WebsocketFrame{
+        .opcode = static_cast<WebsocketFrame::Opcode>(first->raw_opcode),
+        .payload = std::move(first->payload),
+    };
+  }
+  if ((first->raw_opcode & CONTROL_OPCODE_MASK) != 0) {
+    throw std::runtime_error("fragmented websocket control frame");
+  }
+
+  auto const initial_opcode = static_cast<WebsocketFrame::Opcode>(first->raw_opcode);
+  std::string assembled = std::move(first->payload);
+  while (true) {
+    std::optional<RawWebsocketFrame> next = read_single_websocket_frame(file_descriptor);
+    if (!next.has_value()) {
+      return std::nullopt;
+    }
+    if ((next->raw_opcode & CONTROL_OPCODE_MASK) != 0) {
+      if (!next->fin) {
+        throw std::runtime_error("fragmented websocket control frame");
+      }
+      if (next->raw_opcode == static_cast<std::uint8_t>(WebsocketFrame::Opcode::CLOSE)) {
+        return WebsocketFrame{
+            .opcode = WebsocketFrame::Opcode::CLOSE,
+            .payload = std::move(next->payload),
+        };
+      }
+      continue;
+    }
+    if (next->raw_opcode != CONTINUATION_OPCODE) {
+      throw std::runtime_error("expected websocket continuation frame");
+    }
+    if (next->payload.size() > MAX_FRAME_SIZE - assembled.size()) {
+      throw std::runtime_error("websocket frame too large");
+    }
+    assembled.append(next->payload);
+    if (next->fin) {
+      return WebsocketFrame{.opcode = initial_opcode, .payload = std::move(assembled)};
+    }
+  }
 }
 
 bool send_websocket_handshake(base::OwnedFileDescriptor const& client, HttpRequest const& request) {
