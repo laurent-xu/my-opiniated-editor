@@ -18,6 +18,23 @@ mapfile -t python_files < <(
 status=0
 readonly CLANG_TIDY_PARALLELISM=10
 
+print_file() {
+  local file="$1"
+  local line
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    printf '%s\n' "$line"
+  done <"$file"
+}
+
+print_stderr() {
+  local line
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    printf '%s\n' "$line" >&2
+  done
+}
+
 mapfile -t cpp_files < <(
   list_proposed_commit_files "$commit_base_tree" -- \
     '*.cc' '*.cpp' '*.cxx' '*.h' '*.hpp' '*.hh'
@@ -48,7 +65,7 @@ fi
 
 # The C++ checks use LLVM tools directly. On NixOS they come from clang-tools.
 if ! command -v clang-tidy >/dev/null 2>&1; then
-  cat >&2 <<'EOF'
+  print_stderr <<'EOF'
 clang-tidy is required for this repo's pre-commit hook.
 
 On NixOS, install the package that provides clang-tidy:
@@ -61,7 +78,7 @@ EOF
 fi
 
 if ! command -v clang-format >/dev/null 2>&1; then
-  cat >&2 <<'EOF'
+  print_stderr <<'EOF'
 clang-format is required for this repo's pre-commit hook.
 
 On NixOS, install the package that provides clang-format:
@@ -133,7 +150,7 @@ finish_clang_tidy_batch() {
 
   for output_file in "${tidy_output_files[@]}"; do
     if [[ -s "$output_file" ]]; then
-      cat "$output_file"
+      print_file "$output_file"
     fi
   done
 
