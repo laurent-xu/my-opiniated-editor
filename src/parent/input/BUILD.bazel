@@ -13,7 +13,7 @@ cc_library(
     name = "parent_input_protocol",
     srcs = ["parent_input_protocol.cc"],
     hdrs = ["parent_input_protocol.h"],
-    visibility = ["//src/bridge:__pkg__"],
+    visibility = ["//src/parent/view:__pkg__"],
     deps = ["//src/parent/input/command:parent_input_commands"],
 )
 

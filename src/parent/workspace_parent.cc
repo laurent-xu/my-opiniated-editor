@@ -253,6 +253,39 @@ std::filesystem::path current_parent_executable() {
   return executable;
 }
 
+void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const& command_dispatcher,
+                              std::optional<base::FileDescriptor> const status_descriptor,
+                              bool const browser_pane_view, bool const status_published) {
+  WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+  if (overlay == nullptr) {
+    return;
+  }
+  if (overlay->take_full_redraw_request()) {
+    if (!status_published) {
+      publish_parent_status(trays, command_dispatcher, status_descriptor);
+    }
+    redraw_active_surface(trays, browser_pane_view);
+  } else {
+    write_all(PARENT_OUTPUT_DESCRIPTOR,
+              trays.active_worktree_management_overlay_redraw_output(true));
+  }
+}
+
+bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,
+                             ParentInputCommand const& command, TerminalSize const size,
+                             std::optional<base::FileDescriptor> const status_descriptor,
+                             bool const browser_pane_view, bool& status_published) {
+  ParentCommandDispatchEffects const effects = command_dispatcher.dispatch(command, size);
+  if (effects.publish_status) {
+    publish_parent_status(trays, command_dispatcher, status_descriptor);
+    status_published = true;
+  }
+  if (effects.redraw) {
+    redraw_active_surface(trays, browser_pane_view);
+  }
+  return effects.trays_destroyed || effects.output_sources_invalidated;
+}
+
 bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view const bytes,
                                        ParentInputDecoder& input_decoder,
                                        ParentCommandDispatcher& command_dispatcher,
@@ -261,40 +294,30 @@ bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view cons
                                        bool const browser_pane_view) {
   bool sources_invalidated = false;
   bool status_published = false;
-  for (ParentInputEvent const& event : input_decoder.consume(bytes)) {
-    if (LiteralInputEvent const* const literal = std::get_if<LiteralInputEvent>(&event);
-        literal != nullptr) {
-      if (!command_dispatcher.command_mode()) {
-        write_active_surface_input(trays, literal->bytes);
+  if (browser_pane_view) {
+    if (!command_dispatcher.command_mode()) {
+      write_active_surface_input(trays, bytes);
+    }
+  } else {
+    for (ParentInputEvent const& event : input_decoder.consume(bytes)) {
+      if (LiteralInputEvent const* const literal = std::get_if<LiteralInputEvent>(&event);
+          literal != nullptr) {
+        if (!command_dispatcher.command_mode()) {
+          write_active_surface_input(trays, literal->bytes);
+        }
+        continue;
       }
-      continue;
-    }
 
-    ParentInputCommand const& command = std::get<CommandInputEvent>(event).command;
-    ParentCommandDispatchEffects const effects = command_dispatcher.dispatch(command, size);
-    if (effects.publish_status) {
-      publish_parent_status(trays, command_dispatcher, status_descriptor);
-      status_published = true;
+      ParentInputCommand const& command = std::get<CommandInputEvent>(event).command;
+      sources_invalidated =
+          dispatch_parent_command(trays, command_dispatcher, command, size, status_descriptor,
+                                  browser_pane_view, status_published) ||
+          sources_invalidated;
     }
-    if (effects.redraw) {
-      redraw_active_surface(trays, browser_pane_view);
-    }
-    sources_invalidated =
-        effects.trays_destroyed || effects.output_sources_invalidated || sources_invalidated;
   }
 
-  WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
-  if (overlay != nullptr) {
-    if (overlay->take_full_redraw_request()) {
-      if (!status_published) {
-        publish_parent_status(trays, command_dispatcher, status_descriptor);
-      }
-      redraw_active_surface(trays, browser_pane_view);
-    } else {
-      write_all(PARENT_OUTPUT_DESCRIPTOR,
-                trays.active_worktree_management_overlay_redraw_output(true));
-    }
-  }
+  redraw_overlay_if_active(trays, command_dispatcher, status_descriptor, browser_pane_view,
+                           status_published);
   return sources_invalidated;
 }
 
@@ -358,18 +381,21 @@ void send_pane_snapshot(TrayManager const& trays, base::FileDescriptor const vie
                              }));
 }
 
-void read_pane_view_input(TrayManager& trays, base::FileDescriptor const view_descriptor,
-                          std::string& view_buffer) {
+bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,
+                          base::FileDescriptor const view_descriptor, std::string& view_buffer,
+                          TerminalSize const size,
+                          std::optional<base::FileDescriptor> const status_descriptor) {
   std::array<char, 4096> buffer{};
   ssize_t const read_count = ::read(view_descriptor.value(), buffer.data(), buffer.size());
   if (read_count <= 0) {
-    return;
+    return false;
   }
   view_buffer.append(buffer.data(), static_cast<std::size_t>(read_count));
+  bool sources_invalidated = false;
   while (true) {
     std::optional<PaneViewMessage> const message = decode_pane_view_frame(view_buffer);
     if (!message.has_value()) {
-      return;
+      return sources_invalidated;
     }
     if (auto const* const resize = std::get_if<PaneViewResize>(&*message); resize != nullptr) {
       std::optional<TerminalSize> const previous_size =
@@ -393,6 +419,15 @@ void read_pane_view_input(TrayManager& trays, base::FileDescriptor const view_de
           redraw_active_surface(trays, true);
         }
       }
+    } else if (auto const* const command = std::get_if<PaneViewCommand>(&*message);
+               command != nullptr) {
+      bool status_published = false;
+      sources_invalidated =
+          dispatch_parent_command(trays, command_dispatcher, command->command, size,
+                                  status_descriptor, true, status_published) ||
+          sources_invalidated;
+      redraw_overlay_if_active(trays, command_dispatcher, status_descriptor, true,
+                               status_published);
     }
   }
 }
@@ -500,7 +535,10 @@ int run_workspace_parent() {
       if (!parent_view_descriptor.has_value()) {
         throw std::logic_error("pane view poll index has no descriptor");
       }
-      read_pane_view_input(*trays, parent_view_descriptor.value(), parent_view_buffer);
+      if (read_pane_view_input(*trays, command_dispatcher, parent_view_descriptor.value(),
+                               parent_view_buffer, last_size, parent_status_descriptor)) {
+        continue;
+      }
     }
 
     if ((descriptors[0].revents & POLLIN) != 0) {

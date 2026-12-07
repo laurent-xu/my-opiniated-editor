@@ -34,7 +34,7 @@
 #include "src/bridge/socket_io.h"
 #include "src/bridge/websocket_protocol.h"
 #include "src/parent/input/command/parent_input_command.h"
-#include "src/parent/input/parent_input_protocol.h"
+#include "src/parent/view/pane_view_protocol.h"
 
 namespace moe::bridge {
 namespace {
@@ -58,8 +58,7 @@ bool is_loopback_interface(std::string_view const interface) {
 
 void send_parent_input_command(ParentPtySession const& session,
                                parent::ParentInputCommand const& command) {
-  auto const encoded = parent::encode_parent_input_command(command);
-  session.write(std::string_view(encoded.data(), encoded.size()));
+  session.write_view(parent::encode_pane_view_frame(parent::PaneViewCommand{.command = command}));
 }
 
 void handle_websocket_payload(ParentPtySession const& session, std::string_view const payload) {

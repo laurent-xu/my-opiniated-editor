@@ -118,4 +118,18 @@ TEST(PaneViewProtocolTest, RoundTripsSyncRequestsForAllAndTargetedPanes) {
   EXPECT_TRUE(targeted_buffer.empty());
 }
 
+TEST(PaneViewProtocolTest, RoundTripsParentInputCommands) {
+  std::string buffer = moe::parent::encode_pane_view_frame(
+      moe::parent::PaneViewCommand{.command = moe::parent::ToggleWorktreeOverlayCommand{}});
+  std::optional<moe::parent::PaneViewMessage> const decoded =
+      moe::parent::decode_pane_view_frame(buffer);
+  if (!decoded.has_value()) {
+    FAIL() << "pane view command was not decoded";
+    return;
+  }
+  auto const& command = std::get<moe::parent::PaneViewCommand>(decoded.value());
+  EXPECT_TRUE(std::holds_alternative<moe::parent::ToggleWorktreeOverlayCommand>(command.command));
+  EXPECT_TRUE(buffer.empty());
+}
+
 }  // namespace

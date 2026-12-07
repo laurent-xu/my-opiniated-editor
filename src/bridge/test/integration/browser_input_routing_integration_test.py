@@ -340,6 +340,35 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
+    def test_literal_ctrl_x_terminal_input_does_not_trigger_parent_commands(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until(
+                {"trayKey": "anonymous:1", "overlay": "none"}
+            )
+            client.send_terminal_input(
+                b"saved_tty=$(stty -g); stty -icanon -echo min 1 time 0; "
+                b"printf '__moe_%s__\\n' ctrl_x_ready; "
+                b"bytes=$(dd bs=1 count=2 2>/dev/null | od -An -tu1 | tr -s ' '); "
+                b'stty "$saved_tty"; printf \'__moe_ctrl_x_%s__\\n\' "$bytes"\n'
+            )
+            client.read_pane_output_until("__moe_ctrl_x_ready__")
+            client.send_terminal_input(b"\x18w")
+            client.read_pane_output_until("__moe_ctrl_x_ 24 119__")
+            client.send_tray_switch(2)
+            client.read_parent_status_until(
+                {"trayKey": "anonymous:2", "overlay": "none"}
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()

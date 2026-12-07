@@ -11,6 +11,8 @@ cc_library(
     ],
     deps = [
         "//src/base:terminal_size",
+        "//src/parent/input:parent_input_protocol",
+        "//src/parent/input/command:parent_input_commands",
         "//src/parent/pane:pane_identity",
     ],
 )
