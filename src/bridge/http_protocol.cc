@@ -3,6 +3,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <stdexcept>
@@ -55,17 +56,30 @@ HttpRequest read_http_request(base::FileDescriptor const file_descriptor,
     }
 
     std::array<char, 4096> buffer{};
-    ssize_t const received = ::recv(file_descriptor.value(), buffer.data(), buffer.size(), 0);
-    if (received < 0 && errno == EINTR) {
+    ssize_t const peeked = ::recv(file_descriptor.value(), buffer.data(), buffer.size(), MSG_PEEK);
+    if (peeked < 0 && errno == EINTR) {
       continue;
     }
-    if (received <= 0) {
+    if (peeked <= 0) {
       throw std::runtime_error("connection closed while reading HTTP request");
     }
-    request.append(buffer.data(), static_cast<std::size_t>(received));
-    if (request.size() > 16384U) {
+
+    std::size_t const tail_size = std::min<std::size_t>(request.size(), 3U);
+    std::string combined = request.substr(request.size() - tail_size);
+    combined.append(buffer.data(), static_cast<std::size_t>(peeked));
+    std::size_t const header_end = combined.find("\r\n\r\n");
+    std::size_t const to_consume = header_end == std::string::npos
+                                       ? static_cast<std::size_t>(peeked)
+                                       : (header_end + 4U - tail_size);
+    if (request.size() + to_consume > 16384U) {
       throw std::runtime_error("HTTP request headers too large");
     }
+    std::optional<std::string> const consumed =
+        read_exact_or_closed(file_descriptor, ByteCount{.value = to_consume});
+    if (!consumed.has_value()) {
+      throw std::runtime_error("connection closed while reading HTTP request");
+    }
+    request.append(*consumed);
   }
 
   std::size_t const method_end = request.find(' ');
