@@ -1,5 +1,6 @@
 #include "src/parent/terminal/control_sequence/control_sequence_introducer_parser.h"
 
+#include <limits>
 #include <optional>
 #include <string_view>
 
@@ -19,7 +20,11 @@ std::optional<int> first_control_sequence_introducer_parameter(
   for (char const character : parameter_bytes) {
     if (is_ascii_digit(character)) {
       has_digit = true;
-      value = (value * 10) + (character - '0');
+      int const digit = character - '0';
+      if (value > (std::numeric_limits<int>::max() - digit) / 10) {
+        return std::nullopt;
+      }
+      value = (value * 10) + digit;
       continue;
     }
     if (character == ';' || character == ':') {
