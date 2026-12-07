@@ -70,6 +70,30 @@ class BrowserParentStatusIntegrationTest(unittest.TestCase):
                 reconnected_client.close()
             stop_bridge(process)
 
+    def test_resize_publishes_updated_worktree_overlay_start_row(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+            client.open_worktree_manager()
+            client.read_parent_status_until({"overlay": "worktreeManagement"})
+            client.send_worktree_overlay_navigation("tab")
+            client.read_parent_status_until(
+                {"overlay": "worktreeManagement", "worktreeOverlayStartRow": 16}
+            )
+            client.send_resize(100, 40)
+            client.read_parent_status_until(
+                {"overlay": "worktreeManagement", "worktreeOverlayStartRow": 32}
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()
