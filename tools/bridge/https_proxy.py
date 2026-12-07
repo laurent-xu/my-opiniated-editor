@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import secrets
+import selectors
 import shutil
 import socket
 import sqlite3
@@ -1222,26 +1223,172 @@ class ProxyHandler(BaseHTTPRequestHandler):
         return bytes(response)
 
     @staticmethod
-    def _pump(source: socket.socket, destination: socket.socket) -> None:
-        try:
-            while data := source.recv(65_536):
-                destination.sendall(data)
-        except OSError:
-            pass
-        finally:
-            for current in (source, destination):
-                try:
-                    current.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-
-    @staticmethod
     def _shutdown_sockets(*sockets: socket.socket) -> None:
         for current in sockets:
             try:
                 current.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+
+    def _tunnel_websocket(self, upstream: socket.socket, expires_at: int) -> None:
+        client = self.connection
+        client.setblocking(False)
+        upstream.setblocking(False)
+        to_upstream = bytearray()
+        to_client = bytearray()
+        pending_client_write = b""
+        max_buffer = 256 * 1024
+        client_want_read_for_write = False
+        client_want_write_for_read = False
+        client_eof = False
+        upstream_eof = False
+        selector = selectors.DefaultSelector()
+        registered: dict[socket.socket, int] = {}
+
+        def update_registration(sock: socket.socket, events: int) -> None:
+            previous = registered.get(sock, 0)
+            if events == previous:
+                return
+            if events == 0:
+                selector.unregister(sock)
+                registered.pop(sock, None)
+            elif previous == 0:
+                selector.register(sock, events)
+                registered[sock] = events
+            else:
+                selector.modify(sock, events)
+                registered[sock] = events
+
+        try:
+            while True:
+                remaining = expires_at - self.proxy_server.wall_time()
+                if remaining <= 0:
+                    break
+
+                if not pending_client_write and to_client:
+                    pending_client_write = bytes(to_client[:65_536])
+                    del to_client[: len(pending_client_write)]
+
+                if upstream_eof and not pending_client_write and not to_client:
+                    break
+                if client_eof and not to_upstream:
+                    break
+
+                if (
+                    not client_eof
+                    and isinstance(client, ssl.SSLSocket)
+                    and client.pending() > 0
+                    and len(to_upstream) < max_buffer
+                ):
+                    try:
+                        chunk = client.recv(65_536)
+                        if not chunk:
+                            client_eof = True
+                        else:
+                            to_upstream.extend(chunk)
+                    except ssl.SSLWantReadError:
+                        pass
+                    except ssl.SSLWantWriteError:
+                        client_want_write_for_read = True
+                    except OSError:
+                        break
+                    if client_eof and not to_upstream:
+                        break
+
+                client_events = 0
+                if (
+                    not client_eof and len(to_upstream) < max_buffer
+                ) or client_want_read_for_write:
+                    client_events |= selectors.EVENT_READ
+                if pending_client_write or client_want_write_for_read:
+                    client_events |= selectors.EVENT_WRITE
+
+                upstream_events = 0
+                if not upstream_eof and len(to_client) < max_buffer:
+                    upstream_events |= selectors.EVENT_READ
+                if to_upstream:
+                    upstream_events |= selectors.EVENT_WRITE
+
+                update_registration(client, client_events)
+                update_registration(upstream, upstream_events)
+                if not registered:
+                    break
+
+                ready = selector.select(timeout=min(0.2, remaining))
+                failed = False
+                for key, mask in ready:
+                    if key.fileobj is client:
+                        if not client_eof and (
+                            (mask & selectors.EVENT_READ)
+                            or (
+                                client_want_write_for_read
+                                and (mask & selectors.EVENT_WRITE)
+                            )
+                        ):
+                            client_want_write_for_read = False
+                            if len(to_upstream) < max_buffer:
+                                try:
+                                    chunk = client.recv(65_536)
+                                    if not chunk:
+                                        client_eof = True
+                                    else:
+                                        to_upstream.extend(chunk)
+                                except (BlockingIOError, ssl.SSLWantReadError):
+                                    pass
+                                except ssl.SSLWantWriteError:
+                                    client_want_write_for_read = True
+                                except OSError:
+                                    failed = True
+                                    break
+                        if pending_client_write and (
+                            (mask & selectors.EVENT_WRITE)
+                            or (
+                                client_want_read_for_write
+                                and (mask & selectors.EVENT_READ)
+                            )
+                        ):
+                            client_want_read_for_write = False
+                            try:
+                                sent = client.send(pending_client_write)
+                                pending_client_write = pending_client_write[sent:]
+                            except (BlockingIOError, ssl.SSLWantWriteError):
+                                pass
+                            except ssl.SSLWantReadError:
+                                client_want_read_for_write = True
+                            except OSError:
+                                failed = True
+                                break
+                    elif key.fileobj is upstream:
+                        if (
+                            not upstream_eof
+                            and (mask & selectors.EVENT_READ)
+                            and len(to_client) < max_buffer
+                        ):
+                            try:
+                                chunk = upstream.recv(65_536)
+                                if not chunk:
+                                    upstream_eof = True
+                                else:
+                                    to_client.extend(chunk)
+                            except BlockingIOError:
+                                pass
+                            except OSError:
+                                failed = True
+                                break
+                        if (mask & selectors.EVENT_WRITE) and to_upstream:
+                            try:
+                                sent = upstream.send(to_upstream)
+                                del to_upstream[:sent]
+                            except BlockingIOError:
+                                pass
+                            except OSError:
+                                failed = True
+                                break
+                if failed:
+                    break
+        finally:
+            selector.close()
+            self._shutdown_sockets(client, upstream)
 
     def _proxy_websocket(self, session: AuthenticatedSession) -> None:
         self.close_connection = True
@@ -1266,22 +1413,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if not response.startswith(b"HTTP/1.1 101 "):
             upstream.close()
             return
-        upstream.settimeout(None)
-        expiration_delay = max(0.0, session.expires_at - self.proxy_server.wall_time())
-        expiration_timer = threading.Timer(
-            expiration_delay,
-            self._shutdown_sockets,
-            args=(self.connection, upstream),
-        )
-        expiration_timer.daemon = True
-        expiration_timer.start()
-        browser_to_bridge = threading.Thread(
-            target=self._pump, args=(self.connection, upstream), daemon=True
-        )
-        browser_to_bridge.start()
-        self._pump(upstream, self.connection)
-        expiration_timer.cancel()
-        browser_to_bridge.join(timeout=1)
+        self._tunnel_websocket(upstream, session.expires_at)
         upstream.close()
         print(
             f"https-proxy websocket client={self.client_address[0]} closed",
