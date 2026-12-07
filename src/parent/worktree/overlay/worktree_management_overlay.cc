@@ -391,7 +391,10 @@ void WorktreeManagementOverlay::start_switch_worktree_picker() {
       if (tray_id.kind() != TrayIdKind::ANONYMOUS) {
         continue;
       }
-      candidates.emplace_back("/anonymous/" + std::to_string(tray_id.anonymous_number().value()));
+      std::string const number = std::to_string(tray_id.anonymous_number().value());
+      std::string label("Esc+");
+      label.append(number).append("  /anonymous/").append(number);
+      candidates.emplace_back(std::move(label));
       switch_candidate_tray_ids.push_back(tray_id);
       switch_candidate_available.push_back(true);
     }

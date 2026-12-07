@@ -21,6 +21,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     html = fetch_text(port, "/")
     test_case.assertIn('id="pane-root"', html)
     test_case.assertIn('id="pane-preview-root"', html)
+    test_case.assertIn('id="shortcut-help"', html)
+    test_case.assertIn('<dialog id="shortcut-reference"', html)
     test_case.assertIn("@xterm/xterm@6.0.0/css/xterm.css", html)
     test_case.assertIn("@xterm/xterm@6.0.0/lib/xterm.js", html)
     test_case.assertIn("@xterm/addon-fit@0.11.0/lib/addon-fit.js", html)
@@ -175,6 +177,11 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("function classifyTerminalKey(event)", client_js)
     test_case.assertIn('document.addEventListener("keyup"', client_js)
     test_case.assertIn("function classifyHeldEscapeAction(event)", client_js)
+    test_case.assertIn('event.key === "?"', client_js)
+    test_case.assertIn("shortcutReference.showModal()", client_js)
+    test_case.assertIn(
+        'shortcutReference.addEventListener("close", focusActiveTerminal)', client_js
+    )
     test_case.assertIn("heldShortcutKeys.has(key)", client_js)
     test_case.assertIn(
         'sendCommand(BrowserToBridgeDiscriminator.ESCAPE, "")', client_js

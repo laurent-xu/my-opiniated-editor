@@ -127,7 +127,8 @@ rotating it a second time restores the original hierarchy and percentages.
 
 The browser status line publishes selection count and the active interaction
 stage, with contextual hints for pane commands, selection, move target, move
-side, swap target, and the worktree overlay.
+side, swap target, and the worktree overlay. The Keys button and hold Escape
+with `?` open the shortcut reference.
 
 ## Browser Keyboard Follow-up
 

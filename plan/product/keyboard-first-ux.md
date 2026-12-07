@@ -83,8 +83,8 @@ rules are:
 - Select only contiguous complete nodes at one direct-parent level.
 - Move complete nodes through explicit source, target, preview, and confirm
   stages; swap uses one complete source and target.
-- Use Shift-first command-mode bindings so unshifted keys remain available for
-  editor and clipboard commands.
+- Use held Escape for workspace layout actions so ordinary typing reaches the
+  terminal. Plain arrows and Enter act on a visible selection or move preview.
 - Support focus, split, close, group resize, equalize, rotate, maximize, move,
   and swap.
 - Do not provide undo or redo for layout mutations.

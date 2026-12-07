@@ -229,12 +229,75 @@ body {
   content: "\2195";
 }
 
-#status {
-  align-content: center;
+#workspace-footer {
+  align-items: center;
   border-top: 1px solid #27302d;
   color: #9fb2ab;
+  display: grid;
   font-size: 12px;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr) auto;
   padding: 0 10px;
+  position: relative;
+}
+
+#status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#shortcut-help,
+#shortcut-reference button {
+  background: #18201e;
+  border: 1px solid #35443e;
+  border-radius: 3px;
+  color: #d9e2df;
+  cursor: pointer;
+  font: inherit;
+  padding: 2px 6px;
+}
+
+#shortcut-reference {
+  background: #111617;
+  border: 1px solid #35443e;
+  box-sizing: border-box;
+  color: #d9e2df;
+  font-size: 13px;
+  line-height: 1.4;
+  max-height: calc(100dvh - 40px);
+  overflow: auto;
+  padding: 14px;
+  border-radius: 6px;
+  width: min(460px, calc(100vw - 12px));
+}
+
+#shortcut-reference::backdrop {
+  background: rgba(0, 0, 0, 0.55);
+}
+
+#shortcut-reference form {
+  float: right;
+}
+
+#shortcut-reference h2 {
+  font-size: 13px;
+  margin: 0 0 6px;
+}
+
+#shortcut-reference dl {
+  display: grid;
+  gap: 4px 12px;
+  grid-template-columns: max-content 1fr;
+  margin: 0 0 10px;
+}
+
+#shortcut-reference dl:last-child {
+  margin-bottom: 0;
+}
+
+#shortcut-reference dd {
+  margin: 0;
 }
 )CSS";
 }

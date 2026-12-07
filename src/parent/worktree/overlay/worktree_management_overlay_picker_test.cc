@@ -107,7 +107,7 @@ TEST(WorktreeManagementOverlayTest, WorktreePickerIncludesAndPreviewsUsedAnonymo
   pollfd readable{.fd = descriptor->value(), .events = POLLIN, .revents = 0};
   ASSERT_EQ(::poll(&readable, 1, 1000), 1);
   EXPECT_TRUE(overlay->read_process_output());
-  EXPECT_NE(overlay->redraw_output().find("/anonymous/1"), std::string::npos);
+  EXPECT_NE(overlay->redraw_output().find("Esc+1  /anonymous/1"), std::string::npos);
 }
 
 TEST(WorktreeManagementOverlayTest, WorktreePickerIgnoresTerminalFocusReports) {

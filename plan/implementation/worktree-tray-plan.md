@@ -47,7 +47,8 @@ so their complete candidate lists remain visible and searchable. One shared
 parent-rendered mode footer stays on the bottom row while either the fzf dialog
 or a form dialog is drawn independently above it. Changing sections preserves
 unfinished forms so users can return to their draft. The Worktrees picker also
-includes every anonymous tray used in the current session as `/anonymous/N`. Its highlighted
+includes every used anonymous tray with its numbered shortcut next to
+`/anonymous/N`. Its highlighted
 tray is previewed above fzf with the same one-pixel DOM separators and live PTY
 rendering as the normal tray; the preview itself is read-only. A registered
 worktree without an in-session tray has a dark preview. In Worktrees, typing

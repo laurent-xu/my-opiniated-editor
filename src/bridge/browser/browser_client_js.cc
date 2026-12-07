@@ -14,6 +14,8 @@ std::string browser_client_js() {
     document.getElementById("worktree-overlay-background");
   const surfaceElement = document.getElementById("surface");
   const statusElement = document.getElementById("status");
+  const shortcutHelpButton = document.getElementById("shortcut-help");
+  const shortcutReference = document.getElementById("shortcut-reference");
 
   async function awaitTerminalFont() {
     if (!document.fonts || !document.fonts.load) {
@@ -86,6 +88,7 @@ std::string browser_client_js() {
     CONSUME: "consume",
     SWITCH_TRAY: "switchTray",
     SWITCH_PREVIOUS_TRAY: "switchPreviousTray",
+    SHOW_SHORTCUTS: "showShortcuts",
     TOGGLE_WORKTREE_MANAGER: "toggleWorktreeManager",
     WORKTREE_PICKER_COMMAND: "worktreePickerCommand",
     WORKTREE_OVERLAY_NAVIGATION: "worktreeOverlayNavigation",
@@ -145,15 +148,16 @@ std::string browser_client_js() {
     } else if (paneMode === "selection") {
       parts.push(`${paneSelectedNodes} selected`, "Arrows extend; hold Esc + [ or ] for group; Esc cancel");
     } else if (paneMode === "moveTarget") {
-      parts.push("Arrows choose move target; Enter lock; Esc cancel");
+      parts.push("Arrows choose move target; Enter lock; hold Esc + S swap; Esc cancel");
     } else if (paneMode === "moveDrop") {
       parts.push("Arrows choose side; Enter apply move; Esc cancel");
     } else if (paneMode === "swapTarget") {
-      parts.push("Arrows choose swap target; Enter swap; Esc cancel");
+      parts.push("Arrows choose swap target; Enter swap; hold Esc + S move; Esc cancel");
     } else {
       parts.push("Hold Esc + W Worktrees; V split right; H split below");
     }
     statusElement.textContent = parts.join(" | ");
+    statusElement.title = statusElement.textContent;
   }
 
   function setConnectionState(text) {
@@ -469,10 +473,7 @@ std::string browser_client_js() {
     requestAnimationFrame(() => {
       fitVisiblePaneTerminals();
       if (panesVisible) {
-        const focused = paneTerminals.get(paneTerminalKey(activeTrayKey, paneView.focusedPane));
-        if (focused !== undefined && focused.terminal !== null) {
-          focused.terminal.focus();
-        }
+        focusActiveTerminal();
       }
     });
   }
@@ -648,10 +649,38 @@ std::string browser_client_js() {
   }
 
   function terminalShouldReceiveKey() {
+    if (shortcutReference.open) {
+      return false;
+    }
     const activeElement = document.activeElement;
     return activeElement === document.body || activeElement === surfaceElement ||
       surfaceElement.contains(activeElement);
   }
+
+  function focusActiveTerminal() {
+    if (activeOverlay === "none" && activePaneView !== null) {
+      const focused = paneTerminals.get(paneTerminalKey(activeTrayKey, activePaneView.focusedPane));
+      if (focused?.terminal) {
+        focused.terminal.focus();
+        return;
+      }
+    }
+    terminal.focus();
+  }
+
+  function showShortcutReference() {
+    if (!shortcutReference.open) {
+      shortcutReference.showModal();
+    }
+  }
+
+  shortcutHelpButton.addEventListener("click", showShortcutReference);
+  shortcutReference.addEventListener("close", focusActiveTerminal);
+  shortcutReference.addEventListener("keydown", (event) => {
+    if (isEscapeKey(event) && event.repeat) {
+      event.preventDefault();
+    }
+  });
 
   function paneTerminalOwnsInput() {
     return activeOverlay === "none";
@@ -728,6 +757,9 @@ std::string browser_client_js() {
   function classifyHeldEscapeAction(event) {
     if (event.altKey || event.ctrlKey || event.metaKey) {
       return null;
+    }
+    if (event.key === "?") {
+      return { type: KeyActionType.SHOW_SHORTCUTS };
     }
     if (!event.shiftKey) {
       const trayNumber = trayNumberFromDigit(event);
@@ -817,6 +849,8 @@ std::string browser_client_js() {
       sendTraySwitch(action.trayNumber);
     } else if (action.type === KeyActionType.SWITCH_PREVIOUS_TRAY) {
       sendCommand(BrowserToBridgeDiscriminator.SWITCH_ANONYMOUS_TRAY, "previous");
+    } else if (action.type === KeyActionType.SHOW_SHORTCUTS) {
+      showShortcutReference();
     } else if (action.type === KeyActionType.TOGGLE_WORKTREE_MANAGER) {
       toggleWorktreeManager();
     } else if (action.type === KeyActionType.WORKTREE_PICKER_COMMAND) {

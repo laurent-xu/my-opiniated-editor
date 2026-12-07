@@ -364,7 +364,9 @@ class WorkspaceParentPtyTest(unittest.TestCase):
             environment["MOE_FAKE_FZF_CANDIDATES_LOG"], encoding="utf-8"
         ) as candidate_log:
             candidates = json.loads(candidate_log.readline())
-        self.assertEqual(candidates, [feature_worktree, main_worktree, "/anonymous/1"])
+        self.assertEqual(
+            candidates, [feature_worktree, main_worktree, "Esc+1  /anonymous/1"]
+        )
         os.write(master_fd, b"\x1b[B\r")
         read_until(master_fd, "\x1b[H\x1b[2J")
         os.write(master_fd, b"pwd\n")
