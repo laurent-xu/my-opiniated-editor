@@ -157,7 +157,6 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('let paneMode = "none"', client_js)
     test_case.assertIn("let paneSelectedNodes = 0", client_js)
     test_case.assertNotIn("let worktreeManagerOpen", client_js)
-    test_case.assertIn('parts.push("command")', client_js)
     test_case.assertNotIn("activeTrayNumber", client_js)
     test_case.assertNotIn("setCommandMode", client_js)
     test_case.assertIn("activeTrayLabel = status.trayLabel", client_js)
@@ -165,10 +164,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("paneMode = status.paneMode", client_js)
     test_case.assertIn("paneSelectedNodes = status.paneSelectedNodes", client_js)
     test_case.assertIn(
-        'parts.push("Shift+V/H split; Shift+S select; Shift+M move")', client_js
+        "Hold Esc + W Worktrees; V split right; H split below", client_js
     )
     test_case.assertIn(
-        'parts.push("Shift+Arrows side; Shift+Enter confirm; Shift+M cancel")',
+        "Arrows choose side; Enter apply move; Esc cancel",
         client_js,
     )
     test_case.assertIn('event.key === "Escape"', client_js)
@@ -206,26 +205,14 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('code: "KeyW"', client_js)
     test_case.assertIn('code: "KeyC"', client_js)
     test_case.assertIn('code: "KeyR"', client_js)
-    test_case.assertIn(
-        """\
-    if (event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
-      const direction = arrowDirectionFromKey(event);
-      if (direction !== null) {
-        return { type: KeyActionType.PANE_ACTION, action: direction };
-      }
-    }
-    if (state === KeyboardState.COMMAND) {
-      return classifyCommandModeAction(event);
-    }""",
-        client_js,
-    )
-    test_case.assertIn('action: "splitLeftToRight"', client_js)
-    test_case.assertIn('action: "splitAboveBelow"', client_js)
-    test_case.assertIn('action: "toggleSelectionOrSwap"', client_js)
-    test_case.assertIn('action: "toggleMove"', client_js)
+    test_case.assertIn('if (event.shiftKey || paneMode !== "none")', client_js)
+    test_case.assertIn('["v", "splitLeftToRight"]', client_js)
+    test_case.assertIn('["h", "splitAboveBelow"]', client_js)
+    test_case.assertIn('["s", "toggleSelectionOrSwap"]', client_js)
+    test_case.assertIn('["m", "toggleMove"]', client_js)
     test_case.assertIn('action: "confirmMove"', client_js)
-    test_case.assertIn('action: "rotate"', client_js)
-    test_case.assertIn('action: "close"', client_js)
+    test_case.assertIn('["r", "rotate"]', client_js)
+    test_case.assertIn('["x", "close"]', client_js)
     test_case.assertIn('activeOverlay === "worktreeManagement"', client_js)
     test_case.assertIn("toggleWorktreeManager()", client_js)
     test_case.assertIn('command: "c"', client_js)

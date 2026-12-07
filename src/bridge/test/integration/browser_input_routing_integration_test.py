@@ -23,8 +23,6 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             wait_for_health(port, process)
             client = WebSocketClient(port)
             client.read_parent_status_until({"trayKey": "anonymous:1"})
-            client.toggle_command_mode()
-            client.read_parent_status_until({"commandMode": True})
             client.send_pane_action("splitLeftToRight")
             client.read_parent_status_until({"paneMode": "none"})
             client.send_pane_action("splitAboveBelow")
@@ -129,7 +127,7 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
-    def test_command_mode_routes_pane_actions_to_the_parent_layout(self):
+    def test_pane_actions_work_without_entering_command_mode(self):
         port = free_loopback_port()
         process = start_bridge(port)
 
@@ -138,15 +136,13 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             wait_for_health(port, process)
             client = WebSocketClient(port)
             client.read_parent_status_until({"commandMode": False})
-            client.toggle_command_mode()
-            client.read_parent_status_until({"commandMode": True})
 
             client.send_pane_action("splitLeftToRight")
             redraw = client.read_terminal_output_until("\x1b[0;48;5;240m")
             self.assertIn("\x1b[0;48;5;240m", redraw)
 
             client.send_pane_action("close")
-            client.read_parent_status_until({"commandMode": True})
+            client.read_parent_status_until({"commandMode": False})
         finally:
             if client is not None:
                 client.close()
@@ -217,7 +213,7 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
-    def test_pane_focus_moves_in_both_modes_with_worktree_overlay_open(self):
+    def test_pane_focus_stays_put_with_worktree_overlay_open(self):
         port = free_loopback_port()
         process = start_bridge(port)
 
@@ -235,21 +231,20 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.open_worktree_manager()
             overlay_status = {"commandMode": False, "overlay": "worktreeManagement"}
             client.read_parent_status_until(overlay_status)
-            client.toggle_command_mode()
-            client.read_parent_status_until({"commandMode": True})
             client.send_pane_action("left")
+            client.send_escape()
             client.read_parent_status_until(
                 {
-                    **overlay_status,
-                    "paneView": {**split["paneView"], "focusedPane": left["pane"]},
+                    "overlay": "none",
+                    "paneView": {**split["paneView"], "focusedPane": right["pane"]},
                 }
             )
 
-            client.send_pane_action("right")
+            client.send_pane_action("left")
             client.read_parent_status_until(
                 {
-                    **overlay_status,
-                    "paneView": {**split["paneView"], "focusedPane": right["pane"]},
+                    "overlay": "none",
+                    "paneView": {**split["paneView"], "focusedPane": left["pane"]},
                 }
             )
         finally:
@@ -306,7 +301,6 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.read_parent_status_until(
                 {"commandMode": False, "overlay": "worktreeManagement"}
             )
-            client.read_terminal_output_until("Worktree> ")
 
             client.toggle_command_mode()
             client.read_parent_status_until({"commandMode": True})

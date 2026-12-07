@@ -133,31 +133,22 @@ std::string browser_client_js() {
   function renderStatus() {
     const parts = [connectionState, activeTrayLabel];
     if (activeOverlay === "worktreeManagement") {
-      parts.push("worktrees");
-    } else if (paneMode === "selection") {
-      parts.push(`selection ${paneSelectedNodes}`);
-    } else if (paneMode === "moveTarget") {
-      parts.push(`move ${paneSelectedNodes}: choose target`);
-    } else if (paneMode === "moveDrop") {
-      parts.push(`move ${paneSelectedNodes}: choose side`);
-    } else if (paneMode === "swapTarget") {
-      parts.push("swap: choose target");
-    }
-    if (commandMode) {
-      parts.push("command");
-      if (activeOverlay === "worktreeManagement") {
+      parts.push("Worktrees", "Esc close");
+      if (commandMode) {
         parts.push("Arrows navigate; Shift+C clear; Shift+R remove");
-      } else if (paneMode === "selection") {
-        parts.push("Shift+Arrows range; Shift+[ ] level; Shift++/- size; Shift+M move");
-      } else if (paneMode === "moveTarget") {
-        parts.push("Shift+Arrows target; Shift+[ ] level; Shift+Enter lock; Shift+M cancel");
-      } else if (paneMode === "moveDrop") {
-        parts.push("Shift+Arrows side; Shift+Enter confirm; Shift+M cancel");
-      } else if (paneMode === "swapTarget") {
-        parts.push("Shift+Arrows target; Shift+Enter confirm; Shift+S move; Shift+M cancel");
       } else {
-        parts.push("Shift+V/H split; Shift+S select; Shift+M move");
+        parts.push("Shift+Esc for tray actions");
       }
+    } else if (paneMode === "selection") {
+      parts.push(`${paneSelectedNodes} selected`, "Arrows extend; hold Esc + [ or ] for group; Esc cancel");
+    } else if (paneMode === "moveTarget") {
+      parts.push("Arrows choose move target; Enter lock; Esc cancel");
+    } else if (paneMode === "moveDrop") {
+      parts.push("Arrows choose side; Enter apply move; Esc cancel");
+    } else if (paneMode === "swapTarget") {
+      parts.push("Arrows choose swap target; Enter swap; Esc cancel");
+    } else {
+      parts.push("Hold Esc + W Worktrees; V split right; H split below");
     }
     statusElement.textContent = parts.join(" | ");
   }
@@ -751,21 +742,21 @@ std::string browser_client_js() {
       action: { type: KeyActionType.WORKTREE_PICKER_COMMAND, command: "r" },
     },
   ];
-  const paneShiftedCommandBindings = [
-    { code: "KeyV", action: { type: KeyActionType.PANE_ACTION, action: "splitLeftToRight" } },
-    { code: "KeyH", action: { type: KeyActionType.PANE_ACTION, action: "splitAboveBelow" } },
-    { code: "KeyS", action: { type: KeyActionType.PANE_ACTION, action: "toggleSelectionOrSwap" } },
-    { code: "BracketLeft", action: { type: KeyActionType.PANE_ACTION, action: "promote" } },
-    { code: "BracketRight", action: { type: KeyActionType.PANE_ACTION, action: "descend" } },
-    { code: "Equal", key: "+", action: { type: KeyActionType.PANE_ACTION, action: "grow" } },
-    { code: "Minus", action: { type: KeyActionType.PANE_ACTION, action: "shrink" } },
-    { code: "KeyE", action: { type: KeyActionType.PANE_ACTION, action: "equalize" } },
-    { code: "KeyM", action: { type: KeyActionType.PANE_ACTION, action: "toggleMove" } },
-    { code: "Enter", action: { type: KeyActionType.PANE_ACTION, action: "confirmMove" } },
-    { code: "KeyR", action: { type: KeyActionType.PANE_ACTION, action: "rotate" } },
-    { code: "KeyZ", action: { type: KeyActionType.PANE_ACTION, action: "toggleMaximize" } },
-    { code: "KeyX", action: { type: KeyActionType.PANE_ACTION, action: "close" } },
-  ];
+  const heldEscapePaneBindings = new Map([
+    ["v", "splitLeftToRight"],
+    ["h", "splitAboveBelow"],
+    ["s", "toggleSelectionOrSwap"],
+    ["[", "promote"],
+    ["]", "descend"],
+    ["=", "grow"],
+    ["+", "grow"],
+    ["-", "shrink"],
+    ["e", "equalize"],
+    ["m", "toggleMove"],
+    ["r", "rotate"],
+    ["z", "toggleMaximize"],
+    ["x", "close"],
+  ]);
 
   function classifyModifierOnlyAction(event) {
     return isModifierOnlyKey(event) ? { type: KeyActionType.CONSUME } : null;
@@ -780,15 +771,23 @@ std::string browser_client_js() {
   }
 
   function classifyHeldEscapeAction(event) {
-    if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
       return null;
     }
-    const trayNumber = trayNumberFromDigit(event);
-    if (trayNumber !== null) {
-      return { type: KeyActionType.SWITCH_TRAY, trayNumber };
+    if (!event.shiftKey) {
+      const trayNumber = trayNumberFromDigit(event);
+      if (trayNumber !== null) {
+        return { type: KeyActionType.SWITCH_TRAY, trayNumber };
+      }
+      if (event.key?.toLowerCase() === "w") {
+        return { type: KeyActionType.TOGGLE_WORKTREE_MANAGER };
+      }
     }
-    if (event.code === "KeyW" || event.key === "w") {
-      return { type: KeyActionType.TOGGLE_WORKTREE_MANAGER };
+    if (activeOverlay === "none") {
+      const action = heldEscapePaneBindings.get(event.key?.toLowerCase());
+      if (action !== undefined) {
+        return { type: KeyActionType.PANE_ACTION, action };
+      }
     }
     return null;
   }
@@ -797,10 +796,7 @@ std::string browser_client_js() {
     if (!event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
       return null;
     }
-    const contextualBindings = activeOverlay === "worktreeManagement"
-      ? worktreeShiftedCommandBindings
-      : paneShiftedCommandBindings;
-    const binding = [...globalShiftedCommandBindings, ...contextualBindings].find(
+    const binding = [...globalShiftedCommandBindings, ...worktreeShiftedCommandBindings].find(
       (candidate) => event.code === candidate.code ||
         (candidate.key !== undefined && event.key === candidate.key),
     );
@@ -839,13 +835,20 @@ std::string browser_client_js() {
   }
 
   function classifyTerminalKey(event, state) {
-    if (isShiftEscapeKey(event)) {
+    if (isShiftEscapeKey(event) && activeOverlay === "worktreeManagement") {
       return { type: KeyActionType.TOGGLE_COMMAND_MODE };
     }
-    if (event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
-      const direction = arrowDirectionFromKey(event);
-      if (direction !== null) {
-        return { type: KeyActionType.PANE_ACTION, action: direction };
+    if (activeOverlay === "none" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (event.shiftKey || paneMode !== "none") {
+        const direction = arrowDirectionFromKey(event);
+        if (direction !== null) {
+          return { type: KeyActionType.PANE_ACTION, action: direction };
+        }
+      }
+      if (paneMode !== "none" && paneMode !== "selection" && event.key === "Enter") {
+        return event.repeat
+          ? { type: KeyActionType.CONSUME }
+          : { type: KeyActionType.PANE_ACTION, action: "confirmMove" };
       }
     }
     if (state === KeyboardState.COMMAND) {
@@ -889,6 +892,9 @@ std::string browser_client_js() {
   }
 
   function handleTerminalKey(event) {
+    if (event.isComposing) {
+      return false;
+    }
     if (isEscapeKey(event) && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
       if (!event.repeat) {
         escapeHeld = true;

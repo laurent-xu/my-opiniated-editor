@@ -164,7 +164,7 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
         direction.has_value()) {
       return dispatch_pane_direction(*direction);
     }
-    if (!command_mode_enabled || trays.active_worktree_management_overlay() != nullptr) {
+    if (trays.active_worktree_management_overlay() != nullptr) {
       return {};
     }
     bool const closes_tray = pane_command->action == PaneCommandAction::CLOSE &&
@@ -228,20 +228,19 @@ bool ParentCommandDispatcher::dispatch_pane_command(PaneCommandAction const acti
 
 ParentCommandDispatchEffects ParentCommandDispatcher::dispatch_pane_direction(
     PaneFocusDirection const direction) {
-  WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
-  if (command_mode_enabled && overlay == nullptr &&
-      (trays.active_pane_move_session().has_value() || trays.active_pane_selection().has_value())) {
+  if (trays.active_worktree_management_overlay() != nullptr) {
+    return {};
+  }
+  if (trays.active_pane_move_session().has_value() || trays.active_pane_selection().has_value()) {
     bool const changed = dispatch_pane_edit_direction(direction);
     return {.publish_status = changed, .redraw = changed};
   }
 
-  bool const exited_command_mode = std::exchange(command_mode_enabled, false);
-  bool const canceled_action = overlay != nullptr && overlay->has_tray_action_confirmation();
-  if (canceled_action) {
-    overlay->cancel_tray_action_confirmation();
-  }
   bool const changed = trays.focus_active_pane_direction(direction);
-  return {.publish_status = changed || exited_command_mode, .redraw = changed || canceled_action};
+  if (changed) {
+    command_mode_enabled = false;
+  }
+  return {.publish_status = changed, .redraw = changed};
 }
 
 bool ParentCommandDispatcher::dispatch_pane_edit_direction(PaneFocusDirection const direction) {

@@ -69,14 +69,14 @@ earlier binary-tree and layout-history ideas.
 Move is a visible two-stage transaction. The live tree does not change until
 confirmation.
 
-1. `Shift+M` captures the complete selected range, or the focused leaf when
+1. `hold Esc + M` captures the complete selected range, or the focused leaf when
    there is no selection, and enters target selection.
-2. `Shift+Arrow` chooses a complete target by geometry. `Shift+[` promotes the
-   target to its parent; `Shift+]` descends into a selected target group.
-3. `Shift+Enter` locks the target.
-4. `Shift+Arrow` now means place the source immediately left, right, above, or
+2. `Arrow` chooses a complete target by geometry. `hold Esc + [` promotes the
+   target to its parent; `hold Esc + ]` descends into a selected target group.
+3. `Enter` locks the target.
+4. `Arrow` now means place the source immediately left, right, above, or
    below that target. The parent renders the derived layout as a preview.
-5. A second `Shift+Enter` commits the preview. `Shift+M` cancels at any stage.
+5. A second `Enter` commits the preview. `hold Esc + M` cancels at any stage.
 
 For example, in `A | (B-C)`, select `B-C`, start move, choose `A`, lock the
 target, and choose left. The preview is `(B-C) | A`; confirmation reparents the
@@ -86,39 +86,38 @@ A same-axis placement inserts or reorders at the existing N-ary level. A
 different-axis placement wraps the target in the one necessary nested split.
 Normalization removes any redundant same-axis level afterward.
 
-`Shift+S` during target selection changes a single-node move into swap. The
+`hold Esc + S` during target selection changes a single-node move into swap. The
 target is the complete highlighted tree node. Swap exchanges source and target
 while their destination slots retain their percentages; normalization may
 flatten a moved group when its new parent has the same axis. Swap previews can
-be confirmed immediately with `Shift+Enter`.
+be confirmed immediately with `Enter`.
 
 Multi-node ranges cannot swap. Source and target cannot be the same node or
 have an ancestor/descendant relationship. Cross-tray moves and multiple
 disjoint source ranges are not supported.
 
-### Command-Mode Keymap
+### Browser Pane Keymap
 
-Shift+Arrow moves pane focus in either keyboard mode and exits command mode
-even at a pane boundary. In command mode, an active pane selection or move
-uses Shift+Arrow for the editing actions below. The other pane bindings require
-command mode.
+`Shift+Arrow` moves pane focus while no layout edit or Worktrees overlay is
+active. Plain arrows extend a selection or steer a move. Pane commands use
+held Escape, and a tap of Escape cancels the active edit.
 
 | Binding | Normal or selection context | Move context |
 | --- | --- | --- |
-| `Shift+Arrow` | Focus, or extend the same-level range | Choose target, then choose placement side |
-| `Shift+V` | Add a pane to the right; vertical divider | - |
-| `Shift+H` | Add a pane below; horizontal divider | - |
-| `Shift+S` | Start or clear selection | Toggle move/swap while choosing a target |
-| `Shift+[` / `Shift+]` | Promote / descend selection | Promote / descend target |
-| `Shift++` / `Shift+-` | Grow / shrink by five percentage points | - |
-| `Shift+E` | Equalize sibling level | - |
-| `Shift+M` | Start move | Cancel move |
-| `Shift+Enter` | - | Lock target or confirm preview |
-| `Shift+R` | Rotate selected hierarchy, or the focused level | - |
-| `Shift+Z` | Maximize / restore focused pane | - |
-| `Shift+X` | Close focused pane | - |
+| `Arrow` | Extend the same-level range | Choose target, then choose placement side |
+| `hold Esc + V` | Add a pane to the right; vertical divider | - |
+| `hold Esc + H` | Add a pane below; horizontal divider | - |
+| `hold Esc + S` | Start or clear selection | Toggle move/swap while choosing a target |
+| `hold Esc + [` / `hold Esc + ]` | Promote / descend selection | Promote / descend target |
+| `hold Esc + =` / `hold Esc + -` | Grow / shrink by five percentage points | - |
+| `hold Esc + E` | Equalize sibling level | - |
+| `hold Esc + M` | Start move | Cancel move |
+| `Enter` | - | Lock target or confirm preview |
+| `hold Esc + R` | Rotate selected hierarchy, or the focused level | - |
+| `hold Esc + Z` | Maximize / restore focused pane | - |
+| `hold Esc + X` | Close focused pane | - |
 
-`Shift+R` rotates every split axis inside the selected hierarchy. A proper
+`hold Esc + R` rotates every split axis inside the selected hierarchy. A proper
 subset selection is wrapped on the opposite axis while keeping its combined
 share; only percentages inside that selected range are renormalized, and
 unselected sibling percentages do not change. If the rotated selection then
@@ -127,7 +126,7 @@ of a top-level pane. The logical selection follows that normalization, and
 rotating it a second time restores the original hierarchy and percentages.
 
 The browser status line publishes selection count and the active interaction
-stage, with contextual hints for normal commands, selection, move target, move
+stage, with contextual hints for pane commands, selection, move target, move
 side, swap target, and the worktree overlay.
 
 ## Browser Keyboard Follow-up

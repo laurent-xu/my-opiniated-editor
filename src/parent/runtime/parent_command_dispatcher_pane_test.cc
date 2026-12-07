@@ -31,17 +31,11 @@ moe::parent::ParentCommandDispatchEffects dispatch_pane(
                              COMMAND_DISPATCHER_TEST_SIZE);
 }
 
-TEST(ParentCommandDispatcherPaneTest, PaneEditsRequireCommandModeAndNoOverlay) {
+TEST(ParentCommandDispatcherPaneTest, PaneEditsRequireNoOverlay) {
   std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
   moe::parent::ParentCommandDispatcher dispatcher(*trays,
                                                   command_dispatcher_test_config("pane-guard"));
 
-  EXPECT_FALSE(
-      dispatch_pane(dispatcher, moe::parent::PaneCommandAction::SPLIT_LEFT_TO_RIGHT).redraw);
-  EXPECT_EQ(trays->active_pane_layout().leaf_nodes().size(), 1U);
-
-  static_cast<void>(
-      dispatcher.dispatch(moe::parent::ToggleCommandModeCommand{}, COMMAND_DISPATCHER_TEST_SIZE));
   EXPECT_TRUE(
       dispatch_pane(dispatcher, moe::parent::PaneCommandAction::SPLIT_LEFT_TO_RIGHT).redraw);
   EXPECT_EQ(trays->active_pane_layout().leaf_nodes().size(), 2U);
@@ -51,6 +45,7 @@ TEST(ParentCommandDispatcherPaneTest, PaneEditsRequireCommandModeAndNoOverlay) {
   static_cast<void>(
       dispatcher.dispatch(moe::parent::ToggleCommandModeCommand{}, COMMAND_DISPATCHER_TEST_SIZE));
   EXPECT_FALSE(dispatch_pane(dispatcher, moe::parent::PaneCommandAction::CLOSE).redraw);
+  EXPECT_FALSE(dispatch_pane(dispatcher, moe::parent::PaneCommandAction::LEFT).redraw);
   EXPECT_EQ(trays->active_pane_layout().leaf_nodes().size(), 2U);
 }
 
@@ -58,9 +53,6 @@ TEST(ParentCommandDispatcherPaneTest, DirectionKeysFollowFocusSelectionAndMoveCo
   std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
   moe::parent::ParentCommandDispatcher dispatcher(*trays,
                                                   command_dispatcher_test_config("pane-context"));
-  static_cast<void>(
-      dispatcher.dispatch(moe::parent::ToggleCommandModeCommand{}, COMMAND_DISPATCHER_TEST_SIZE));
-
   moe::parent::PaneId const pane_a = trays->active_focused_pane_id();
   static_cast<void>(dispatch_pane(dispatcher, moe::parent::PaneCommandAction::SPLIT_LEFT_TO_RIGHT));
   moe::parent::PaneId const pane_b = trays->active_focused_pane_id();
@@ -75,12 +67,10 @@ TEST(ParentCommandDispatcherPaneTest, DirectionKeysFollowFocusSelectionAndMoveCo
   EXPECT_EQ(trays->active_focused_pane_id(), pane_b);
   EXPECT_FALSE(dispatcher.command_mode());
 
-  static_cast<void>(
-      dispatcher.dispatch(moe::parent::ToggleCommandModeCommand{}, COMMAND_DISPATCHER_TEST_SIZE));
   ASSERT_TRUE(
       dispatch_pane(dispatcher, moe::parent::PaneCommandAction::TOGGLE_SELECTION_OR_SWAP).redraw);
   ASSERT_TRUE(dispatch_pane(dispatcher, moe::parent::PaneCommandAction::RIGHT).redraw);
-  EXPECT_TRUE(dispatcher.command_mode());
+  EXPECT_FALSE(dispatcher.command_mode());
   ASSERT_EQ(required(trays->active_pane_selection()).nodes().size(), 2U);
   EXPECT_EQ(trays->active_focused_pane_id(), pane_b);
 
@@ -89,7 +79,7 @@ TEST(ParentCommandDispatcherPaneTest, DirectionKeysFollowFocusSelectionAndMoveCo
   ASSERT_TRUE(dispatch_pane(dispatcher, moe::parent::PaneCommandAction::CONFIRM_MOVE).redraw);
   EXPECT_EQ(required(trays->active_pane_move_session()).stage(), moe::parent::PaneMoveStage::DROP);
   ASSERT_TRUE(dispatch_pane(dispatcher, moe::parent::PaneCommandAction::UP).redraw);
-  EXPECT_TRUE(dispatcher.command_mode());
+  EXPECT_FALSE(dispatcher.command_mode());
   ASSERT_TRUE(dispatch_pane(dispatcher, moe::parent::PaneCommandAction::CONFIRM_MOVE).redraw);
 
   EXPECT_FALSE(trays->active_pane_move_session().has_value());
@@ -98,7 +88,7 @@ TEST(ParentCommandDispatcherPaneTest, DirectionKeysFollowFocusSelectionAndMoveCo
   EXPECT_NE(trays->active_focused_pane_id(), pane_c);
 }
 
-TEST(ParentCommandDispatcherPaneTest, FocusDirectionExitsCommandModeAtAnEdge) {
+TEST(ParentCommandDispatcherPaneTest, FocusDirectionAtAnEdgeDoesNotChangeMode) {
   std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
   moe::parent::ParentCommandDispatcher dispatcher(
       *trays, command_dispatcher_test_config("pane-focus-edge"));
@@ -108,8 +98,8 @@ TEST(ParentCommandDispatcherPaneTest, FocusDirectionExitsCommandModeAtAnEdge) {
   moe::parent::ParentCommandDispatchEffects const effects =
       dispatch_pane(dispatcher, moe::parent::PaneCommandAction::LEFT);
 
-  EXPECT_FALSE(dispatcher.command_mode());
-  EXPECT_TRUE(effects.publish_status);
+  EXPECT_TRUE(dispatcher.command_mode());
+  EXPECT_FALSE(effects.publish_status);
   EXPECT_FALSE(effects.redraw);
 }
 

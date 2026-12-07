@@ -32,9 +32,10 @@ Already done:
   sends their raw bytes through a tagged view stream. The browser mirrors the
   parent tree with one xterm.js instance per leaf; the outer PTY remains the
   overlay and compatibility surface.
-- Shift-first command-mode pane controls now cover split, focus, contiguous
+- Browser pane controls use held Escape for split, contiguous
   same-level selection, group resize/equalize, rotate, maximize,
-  close, and previewed move/swap with explicit confirmation.
+  close, and previewed move/swap with explicit confirmation. Shift+Arrow
+  focuses panes outside an active layout edit or Worktrees.
 - Pane layout, focus, selection, and move state are parent-owned, tray-local,
   and preserved across browser reconnect.
 - C++ `ParentPtySession` using `forkpty`, with tests for shell I/O, strong
