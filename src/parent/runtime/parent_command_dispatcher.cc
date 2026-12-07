@@ -28,12 +28,11 @@ std::string_view overlay_navigation_sequence(OverlayNavigation const navigation)
       return "\x1b[C";
     case OverlayNavigation::LEFT:
       return "\x1b[D";
-    case OverlayNavigation::TAB:
-      return "\t";
-    case OverlayNavigation::BACKTAB:
-      return "\x1b[Z";
     case OverlayNavigation::ENTER:
       return "\r";
+    case OverlayNavigation::TAB:
+    case OverlayNavigation::BACKTAB:
+      break;
   }
   return {};
 }
@@ -122,9 +121,17 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
           static_cast<void>(overlay->resolve_tray_action_confirmation(false));
           return {.publish_status = true, .redraw = true};
         }
-      } else {
-        overlay->write_input(overlay_navigation_sequence(navigate->navigation));
+        return {};
       }
+      if (navigate->navigation == OverlayNavigation::TAB ||
+          navigate->navigation == OverlayNavigation::BACKTAB) {
+        auto const direction = navigate->navigation == OverlayNavigation::TAB
+                                   ? WorktreeOverlayModeDirection::NEXT
+                                   : WorktreeOverlayModeDirection::PREVIOUS;
+        static_cast<void>(overlay->cycle_mode(direction));
+        return {};
+      }
+      overlay->write_input(overlay_navigation_sequence(navigate->navigation));
     }
     return {};
   }

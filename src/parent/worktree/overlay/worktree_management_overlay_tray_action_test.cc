@@ -65,6 +65,7 @@ TEST(WorktreeManagementOverlayTest, CancelsRemovalAndRejectsItOutsideWorktreePic
 
   ASSERT_TRUE(overlay->begin_tray_action_confirmation(moe::parent::TrayActionKind::CLEAR));
   EXPECT_NE(overlay->redraw_output().find("Clear /anonymous/1? [y/N]"), std::string::npos);
+  EXPECT_FALSE(overlay->cycle_mode(moe::parent::WorktreeOverlayModeDirection::NEXT));
   EXPECT_FALSE(overlay->resolve_tray_action_confirmation(false).has_value());
   EXPECT_FALSE(overlay->has_tray_action_confirmation());
 

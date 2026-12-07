@@ -53,7 +53,10 @@ TEST(WorktreeManagementOverlayTest, CyclesThreeModesAndPreservesRepositoryInput)
 
   overlay->write_input("\rpartial-clone-url");
   ASSERT_NE(overlay->redraw_output().find("> partial-clone-url"), std::string::npos);
-  overlay->write_input("\t\x1b[Z");
+  overlay->write_input("\t");
+  EXPECT_TRUE(overlay->redraw_output().starts_with(
+      moe::parent::render_overlay_footer(worktree_overlay_mode_labels(), 0, size)));
+  overlay->write_input("\x1b[Z");
   std::string const restored_clone_form = overlay->redraw_output();
   EXPECT_NE(restored_clone_form.find("Clone URL:"), std::string::npos);
   EXPECT_NE(restored_clone_form.find("> partial-clone-url"), std::string::npos);

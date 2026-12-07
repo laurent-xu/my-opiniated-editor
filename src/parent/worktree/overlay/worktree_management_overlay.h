@@ -53,6 +53,7 @@ class WorktreeManagementOverlay : public Overlay {
   [[nodiscard]] bool has_tray_action_confirmation() const noexcept;
   [[nodiscard]] bool is_editing() const noexcept;
   [[nodiscard]] bool is_running() const noexcept;
+  [[nodiscard]] bool cycle_mode(WorktreeOverlayModeDirection direction);
   [[nodiscard]] std::optional<TrayActionRequest> resolve_tray_action_confirmation(bool confirmed);
   void cancel_tray_action_confirmation();
   void set_picker_action_error(std::string message);
@@ -79,7 +80,6 @@ class WorktreeManagementOverlay : public Overlay {
   [[nodiscard]] std::string picker_action_output() const;
   [[nodiscard]] std::optional<std::filesystem::path> selected_repository_root() const;
   void load_repositories();
-  void cycle_mode(WorktreeOverlayModeDirection direction);
   void activate_mode();
   void start_switch_worktree_picker();
   void start_repository_picker();

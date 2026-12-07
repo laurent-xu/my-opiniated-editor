@@ -153,10 +153,9 @@ Implement the following as separate commits:
    worktree actions. Keep confirmation tied to its highlighted tray, with
    Escape or Enter canceling in place and an affirmative key confirming.
    Explain which state each action will discard.
-4. Preserve Worktrees drafts when changing sections. Keep Tab and
-   Shift+Tab for section cycling while browsing and make section cycling
-   explicit in a form. Give any form with several fields ordinary Tab
-   navigation. Keep an in-progress Git operation safe from section changes.
+4. Preserve Worktrees drafts when changing sections. Use Tab and Shift+Tab
+   for section cycling in the picker and in forms. Keep an in-progress Git
+   operation safe from section changes.
 5. Confirm closing the last pane of a tray, and make closing panes,
    confirming actions, and toggling surfaces one action per keypress.
 6. Publish context-sensitive keyboard help with the current move stage

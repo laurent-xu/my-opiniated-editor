@@ -212,6 +212,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         'if (event.type === "keydown" && handleTerminalKey(event))', client_js
     )
     test_case.assertIn('data: event.shiftKey ? "\\x1b[Z" : "\\t"', client_js)
+    test_case.assertIn('navigation: event.shiftKey ? "backtab" : "tab"', client_js)
+    test_case.assertIn("Tab / Shift+Tab switch sections", client_js)
 
     css = fetch_text(port, "/style.css")
     test_case.assertIn("#terminal", css)

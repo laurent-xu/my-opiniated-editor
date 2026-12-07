@@ -331,7 +331,10 @@ TerminalSize WorktreeManagementOverlay::dialog_terminal_size() const {
   };
 }
 
-void WorktreeManagementOverlay::cycle_mode(ModeDirection const direction) {
+bool WorktreeManagementOverlay::cycle_mode(ModeDirection const direction) {
+  if (is_running() || has_tray_action_confirmation()) {
+    return false;
+  }
   if (workflow_state.current_stage() == Stage::RESULT) {
     if (workflow_state.mode() == Mode::ADD_WORKTREE) {
       selected_repository.reset();
@@ -350,6 +353,7 @@ void WorktreeManagementOverlay::cycle_mode(ModeDirection const direction) {
   }
   activate_mode();
   full_redraw_requested = true;
+  return true;
 }
 
 void WorktreeManagementOverlay::activate_mode() {
@@ -439,7 +443,7 @@ void WorktreeManagementOverlay::write_mode_input(std::string_view const bytes) {
 void WorktreeManagementOverlay::write_mode_switch_input(unsigned char const byte) {
   if (mode_switch_sequence.empty()) {
     if (byte == '\t') {
-      cycle_mode(ModeDirection::NEXT);
+      static_cast<void>(cycle_mode(ModeDirection::NEXT));
       return;
     }
     if (byte == ESCAPE) {
@@ -457,7 +461,7 @@ void WorktreeManagementOverlay::write_mode_switch_input(unsigned char const byte
   }
   if (mode_switch_sequence == "\x1b[Z") {
     mode_switch_sequence.clear();
-    cycle_mode(ModeDirection::PREVIOUS);
+    static_cast<void>(cycle_mode(ModeDirection::PREVIOUS));
     return;
   }
   if (mode_switch_sequence.size() == 2U || (byte >= 0x40U && byte <= 0x7EU)) {
@@ -567,7 +571,7 @@ std::string WorktreeManagementOverlay::dialog_redraw_output() const {
       lines[5] = displayed_input(*workflow_state.active_text_field());
     }
     if (height > 6) {
-      lines[6] = "Enter: continue | Tab: mode";
+      lines[6] = "Enter: continue | Tab / Shift+Tab: change section";
     }
   } else if (stage == Stage::REPOSITORY_ROOT || stage == Stage::REPOSITORY_CLONE_URL) {
     if (height > 1 && stage == Stage::REPOSITORY_CLONE_URL && repository_root.has_value()) {
@@ -583,7 +587,7 @@ std::string WorktreeManagementOverlay::dialog_redraw_output() const {
       lines[5] = displayed_input(*workflow_state.active_text_field());
     }
     if (height > 6) {
-      lines[6] = "Enter: continue | Tab: mode";
+      lines[6] = "Enter: continue | Tab / Shift+Tab: change section";
     }
   } else {
     std::vector<std::string> const& transcript_lines = helper_process->transcript_lines();

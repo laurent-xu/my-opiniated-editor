@@ -39,8 +39,9 @@ The worktree overlay provides three modes, in this order:
 - Add worktree: select a registered repository and create or adopt a worktree.
 - Add repository: register an existing bare root or create a new one.
 
-`Tab` and `Shift+Tab` cycle directly through those modes. Worktrees and the
-repository-selection step of Add worktree use the same fzf-backed path picker,
+`Tab` and `Shift+Tab` cycle through sections in the picker and in forms.
+Worktrees and the repository-selection step of Add worktree use the same
+fzf-backed path picker,
 so their complete candidate lists remain visible and searchable. One shared
 parent-rendered mode footer stays on the bottom row while either the fzf dialog
 or a form dialog is drawn independently above it. Changing sections preserves

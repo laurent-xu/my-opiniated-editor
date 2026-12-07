@@ -131,7 +131,7 @@ std::string browser_client_js() {
       } else if (worktreeControls?.confirming) {
         parts.push("Y confirm; Enter or Esc cancel");
       } else {
-        parts.push("Esc close");
+        parts.push("Esc close; Tab / Shift+Tab switch sections");
         if (worktreeControls?.canClear) {
           parts.push("Hold Esc + C clear tray and stop its panes");
         }
@@ -779,6 +779,14 @@ std::string browser_client_js() {
       }
     }
     if (isTabKey(event) && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (activeOverlay === "worktreeManagement") {
+        return event.repeat
+          ? { type: KeyActionType.CONSUME }
+          : {
+            type: KeyActionType.WORKTREE_OVERLAY_NAVIGATION,
+            navigation: event.shiftKey ? "backtab" : "tab",
+          };
+      }
       return {
         type: KeyActionType.TERMINAL_INPUT,
         data: event.shiftKey ? "\x1b[Z" : "\t",
