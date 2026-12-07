@@ -81,6 +81,7 @@ class TrayManager {
   [[nodiscard]] PaneId active_focused_pane_id() const;
   [[nodiscard]] TraySnapshot switch_to(TrayNumber number);
   [[nodiscard]] TraySnapshot switch_to_worktree(std::filesystem::path const& path);
+  [[nodiscard]] bool switch_to_previous();
   [[nodiscard]] bool destroy_tray(TrayId const& id);
   [[nodiscard]] bool destroy_exited_trays();
   [[nodiscard]] base::FileDescriptor active_content_file_descriptor() const;
@@ -116,11 +117,13 @@ class TrayManager {
   [[nodiscard]] Tray& mutable_worktree_tray(std::filesystem::path const& root);
   void refresh_active_overlay_session_trays();
   void activate_anonymous_tray_one();
+  void activate_tray(Tray& tray);
   [[nodiscard]] static std::size_t tray_index(TrayNumber number);
 
   TrayConfig config;
   base::TerminalSize current_size;
   TrayId active_tray_id;
+  std::optional<TrayId> previous_tray_id;
   std::array<std::unique_ptr<Tray>, TrayNumber::MAX_VALUE> anonymous_trays;
   std::map<std::filesystem::path, std::unique_ptr<Tray>> worktree_trays;
 };

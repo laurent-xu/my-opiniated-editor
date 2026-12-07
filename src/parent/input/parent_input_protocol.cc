@@ -21,6 +21,8 @@ char command_byte(ParentInputCommand const& command) {
           return 'E';
         } else if constexpr (std::is_same_v<Command, SwitchAnonymousTrayCommand>) {
           return static_cast<char>('0' + value.tray_number.value());
+        } else if constexpr (std::is_same_v<Command, SwitchPreviousTrayCommand>) {
+          return 'p';
         } else if constexpr (std::is_same_v<Command, ToggleWorktreeOverlayCommand>) {
           return 'w';
         } else if constexpr (std::is_same_v<Command, BeginTrayActionCommand>) {
@@ -112,6 +114,8 @@ std::optional<ParentInputCommand> decode_parent_input_command(std::uint8_t const
       return EscapeCommand{};
     case 'w':
       return ToggleWorktreeOverlayCommand{};
+    case 'p':
+      return SwitchPreviousTrayCommand{};
     case 'c':
       return BeginTrayActionCommand{.action = TrayActionIntent::CLEAR};
     case 'r':

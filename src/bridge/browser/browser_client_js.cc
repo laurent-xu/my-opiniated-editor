@@ -85,6 +85,7 @@ std::string browser_client_js() {
     PASS_TO_XTERM: "passToXterm",
     CONSUME: "consume",
     SWITCH_TRAY: "switchTray",
+    SWITCH_PREVIOUS_TRAY: "switchPreviousTray",
     TOGGLE_WORKTREE_MANAGER: "toggleWorktreeManager",
     WORKTREE_PICKER_COMMAND: "worktreePickerCommand",
     WORKTREE_OVERLAY_NAVIGATION: "worktreeOverlayNavigation",
@@ -736,6 +737,9 @@ std::string browser_client_js() {
       if (event.key?.toLowerCase() === "w") {
         return { type: KeyActionType.TOGGLE_WORKTREE_MANAGER };
       }
+      if (event.key?.toLowerCase() === "p") {
+        return { type: KeyActionType.SWITCH_PREVIOUS_TRAY };
+      }
     }
     if (activeOverlay === "worktreeManagement" && !worktreeControls?.confirming) {
       if (worktreeControls?.canClear && event.key?.toLowerCase() === "c") {
@@ -811,6 +815,8 @@ std::string browser_client_js() {
     event.preventDefault();
     if (action.type === KeyActionType.SWITCH_TRAY) {
       sendTraySwitch(action.trayNumber);
+    } else if (action.type === KeyActionType.SWITCH_PREVIOUS_TRAY) {
+      sendCommand(BrowserToBridgeDiscriminator.SWITCH_ANONYMOUS_TRAY, "previous");
     } else if (action.type === KeyActionType.TOGGLE_WORKTREE_MANAGER) {
       toggleWorktreeManager();
     } else if (action.type === KeyActionType.WORKTREE_PICKER_COMMAND) {

@@ -57,6 +57,9 @@ class WebSocketClient:
         payload = json.dumps({"tray": tray_number}, separators=(",", ":")).encode()
         self.send_binary(b"2" + payload)
 
+    def switch_to_previous_tray(self):
+        self.send_binary(b"2previous")
+
     def open_worktree_manager(self):
         self.send_binary(b"3")
 

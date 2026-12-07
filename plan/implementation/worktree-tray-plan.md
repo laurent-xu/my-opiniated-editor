@@ -24,6 +24,7 @@ review before starting the next milestone.
 ## Shortcuts
 
 - Hold `Esc` and press `1` through `9` to switch anonymous trays.
+- Hold `Esc` and press `P` to switch to the previous live tray.
 - Hold `Esc` and press `W` to toggle the active tray's Worktrees overlay.
 - Hold `Esc` and press `C` on a live tray row to ask for confirmation before
   clearing its panes. Git and the registry stay intact.

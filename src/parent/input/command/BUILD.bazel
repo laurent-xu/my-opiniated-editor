@@ -10,6 +10,7 @@ cc_library(
         "parent_input_command.h",
         "resolve_tray_action_command.h",
         "switch_anonymous_tray_command.h",
+        "switch_previous_tray_command.h",
         "toggle_command_mode_command.h",
         "toggle_worktree_overlay_command.h",
         "tray_action_intent.h",

@@ -205,19 +205,23 @@ PaneId TrayManager::active_focused_pane_id() const { return active_tray().focuse
 
 TraySnapshot TrayManager::switch_to(TrayNumber const number) {
   Tray& tray = ensure_tray(number);
-  active_tray_id = TrayId::anonymous(number);
-  tray.resize(current_size);
-  refresh_active_overlay_session_trays();
+  activate_tray(tray);
   return tray.snapshot();
 }
 
 TraySnapshot TrayManager::switch_to_worktree(std::filesystem::path const& path) {
   std::filesystem::path const root = worktree_root_for(path);
   Tray& tray = ensure_worktree_tray(root);
-  active_tray_id = TrayId::worktree(root);
-  tray.resize(current_size);
-  refresh_active_overlay_session_trays();
+  activate_tray(tray);
   return tray.snapshot();
+}
+
+bool TrayManager::switch_to_previous() {
+  if (!previous_tray_id.has_value()) {
+    return false;
+  }
+  activate_tray(mutable_tray(*previous_tray_id));
+  return true;
 }
 
 bool TrayManager::destroy_tray(TrayId const& id) {
@@ -233,8 +237,14 @@ bool TrayManager::destroy_tray(TrayId const& id) {
   if (!destroyed) {
     return false;
   }
+  if (previous_tray_id == id) {
+    previous_tray_id.reset();
+  }
   if (id == active_tray_id) {
     activate_anonymous_tray_one();
+    if (previous_tray_id == active_tray_id) {
+      previous_tray_id.reset();
+    }
   }
   refresh_active_overlay_session_trays();
   return true;
@@ -514,6 +524,15 @@ void TrayManager::activate_anonymous_tray_one() {
   active_tray_id = TrayId::anonymous(TrayNumber::one());
   Tray& tray = ensure_tray(TrayNumber::one());
   tray.resize(current_size);
+}
+
+void TrayManager::activate_tray(Tray& tray) {
+  if (tray.id() != active_tray_id) {
+    previous_tray_id = active_tray_id;
+    active_tray_id = tray.id();
+  }
+  tray.resize(current_size);
+  refresh_active_overlay_session_trays();
 }
 
 std::size_t TrayManager::tray_index(TrayNumber const number) {

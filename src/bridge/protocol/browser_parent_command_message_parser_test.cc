@@ -60,6 +60,11 @@ TEST(BrowserApplicationMessageParserTest, ParsesOnlyAnonymousTrayNumbersOneThrou
   }
 }
 
+TEST(BrowserApplicationMessageParserTest, ParsesPreviousTraySwitch) {
+  expect_parent_command<moe::parent::SwitchPreviousTrayCommand>(
+      "2previous", [](moe::parent::SwitchPreviousTrayCommand const&) {});
+}
+
 TEST(BrowserApplicationMessageParserTest, ToggleMessagesContinueToIgnoreTheirPayloads) {
   for (std::string_view const message : {"3", "3ignored"}) {
     expect_parent_command<moe::parent::ToggleWorktreeOverlayCommand>(

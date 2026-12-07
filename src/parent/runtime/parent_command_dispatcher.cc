@@ -118,6 +118,13 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
     static_cast<void>(trays.switch_to(switch_tray->tray_number));
     return {.publish_status = true, .redraw = true};
   }
+  if (std::holds_alternative<SwitchPreviousTrayCommand>(command)) {
+    bool const switched = trays.switch_to_previous();
+    if (switched) {
+      pending_pane_close.reset();
+    }
+    return {.publish_status = switched, .redraw = switched};
+  }
   if (std::holds_alternative<ToggleWorktreeOverlayCommand>(command)) {
     pending_pane_close.reset();
     bool const closed = toggle_worktree_management_overlay(size);

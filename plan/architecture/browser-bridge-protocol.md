@@ -27,7 +27,8 @@ Current owned bridge endpoints:
 - `WS /ws`: parent PTY bytes. Client input frames use command byte `0`; server
   output frames use command byte `0`; resize frames use command byte `1` plus
   JSON `{columns, rows}`. Anonymous tray switching uses command byte `2` plus
-  JSON `{tray}`. Toggling the active tray's parent-owned worktree manager uses
+  JSON `{tray}`. The same command with the payload `previous` returns to the
+  previous live tray. Toggling the active tray's parent-owned worktree manager uses
   command byte `3` with an empty payload. The manager contains worktree
   switching, worktree creation, and repository registration. Pane input uses
   command byte `4` followed by the source tray key, pane ID, and raw bytes in a

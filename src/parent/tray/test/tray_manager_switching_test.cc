@@ -82,6 +82,23 @@ TEST(TrayManagerTest, SwitchingBackPreservesFocusedPane) {
   EXPECT_EQ(manager->active_focused_pane_id(), second_pane);
 }
 
+TEST(TrayManagerTest, PreviousTrayTogglesBetweenLiveWorktreeAndAnonymousTrays) {
+  std::unique_ptr<moe::parent::TrayManager> manager = start_manager();
+  EXPECT_FALSE(manager->switch_to_previous());
+  moe::parent::TraySnapshot const anonymous = manager->switch_to(required_tray_number(2));
+  moe::parent::TraySnapshot const worktree =
+      manager->switch_to_worktree(create_fake_worktree("previous-worktree"));
+  static_cast<void>(manager->switch_to_worktree(worktree.working_directory));
+
+  ASSERT_TRUE(manager->switch_to_previous());
+  EXPECT_EQ(manager->active_id(), anonymous.id);
+  EXPECT_EQ(manager->active_snapshot().child_pid, anonymous.child_pid);
+  ASSERT_TRUE(manager->switch_to_previous());
+  EXPECT_EQ(manager->active_id(), worktree.id);
+  ASSERT_TRUE(manager->destroy_tray(anonymous.id));
+  EXPECT_FALSE(manager->switch_to_previous());
+}
+
 TEST(TrayManagerTest, MaximizeStateBelongsToItsTray) {
   std::unique_ptr<moe::parent::TrayManager> manager = start_manager();
   static_cast<void>(manager->split_active_focused_pane(moe::parent::PaneSplitAxis::LEFT_TO_RIGHT,

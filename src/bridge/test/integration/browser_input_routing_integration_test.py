@@ -184,7 +184,7 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.read_parent_status_until(
                 {"trayKey": "anonymous:2", "overlay": "none"}
             )
-            client.send_tray_switch(1)
+            client.switch_to_previous_tray()
             client.read_parent_status_until(
                 {"trayKey": "anonymous:1", "overlay": "worktreeManagement"}
             )

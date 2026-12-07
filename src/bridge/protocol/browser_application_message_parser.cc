@@ -49,7 +49,10 @@ BrowserTerminalResize parse_resize(std::string_view const payload) {
   return {.size = {.rows = *rows, .cols = *columns}};
 }
 
-parent::ParentInputCommand parse_anonymous_tray_switch(std::string_view const payload) {
+parent::ParentInputCommand parse_tray_switch(std::string_view const payload) {
+  if (payload == "previous") {
+    return parent::SwitchPreviousTrayCommand{};
+  }
   std::optional<int> const tray = parse_json_int(payload, JsonKey{.value = "tray"});
   std::optional<parent::TrayNumber> const tray_number =
       tray.has_value() ? parent::TrayNumber::from_int(*tray) : std::nullopt;
@@ -177,7 +180,7 @@ std::optional<BrowserApplicationMessage> parse_browser_application_message(
     case Type::RESIZE:
       return BrowserApplicationMessage{parse_resize(decoded->payload)};
     case Type::SWITCH_ANONYMOUS_TRAY:
-      return BrowserApplicationMessage{parse_anonymous_tray_switch(decoded->payload)};
+      return BrowserApplicationMessage{parse_tray_switch(decoded->payload)};
     case Type::TOGGLE_WORKTREE_OVERLAY:
       return BrowserApplicationMessage{
           parent::ParentInputCommand{parent::ToggleWorktreeOverlayCommand{}}};
