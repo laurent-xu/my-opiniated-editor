@@ -185,7 +185,12 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
     }
     bool const trays_destroyed =
         resolve_tray_action_confirmation(resolve_action->decision == ConfirmationDecision::CONFIRM);
-    return {.publish_status = true, .redraw = true, .trays_destroyed = trays_destroyed};
+    return {
+        .publish_status = true,
+        .redraw = true,
+        .trays_destroyed = trays_destroyed,
+        .output_sources_invalidated = trays_destroyed,
+    };
   }
   if (PaneCommand const* const pane_command = std::get_if<PaneCommand>(&command);
       pane_command != nullptr) {
@@ -198,7 +203,12 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
       }
       pending_pane_close.reset();
       bool const closed = trays.close_active_focused_pane();
-      return {.publish_status = true, .redraw = closed, .trays_destroyed = closed};
+      return {
+          .publish_status = true,
+          .redraw = closed,
+          .trays_destroyed = closed,
+          .output_sources_invalidated = closed,
+      };
     }
     if (std::optional<PaneFocusDirection> const direction =
             pane_focus_direction(pane_command->action);
@@ -212,8 +222,13 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
       return {.publish_status = true};
     }
     bool const changed = dispatch_pane_command(pane_command->action);
+    bool const closed_pane = pane_command->action == PaneCommandAction::CLOSE && changed;
     return {
-        .publish_status = changed, .redraw = changed, .trays_destroyed = closes_tray && changed};
+        .publish_status = changed,
+        .redraw = changed,
+        .trays_destroyed = closes_tray && changed,
+        .output_sources_invalidated = closed_pane,
+    };
   }
   return {};
 }

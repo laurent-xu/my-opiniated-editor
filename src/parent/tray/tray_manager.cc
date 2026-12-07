@@ -88,6 +88,10 @@ std::optional<std::string> TrayManager::read_output(TrayId const& id) {
 }
 
 std::optional<std::string> TrayManager::read_output(TrayId const& id, PaneId const pane_id) {
+  Tray const* const existing = find_tray(id);
+  if (existing == nullptr) {
+    return std::nullopt;
+  }
   return mutable_tray(id).read_output(pane_id);
 }
 

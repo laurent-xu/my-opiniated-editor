@@ -228,7 +228,11 @@ bool Tray::write_input(PaneId const pane_id, std::string_view const bytes) const
 std::optional<std::string> Tray::read_output() { return mutable_pane(focused_pane).read_output(); }
 
 std::optional<std::string> Tray::read_output(PaneId const pane_id) {
-  return mutable_pane(pane_id).read_output();
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return std::nullopt;
+  }
+  return found->second->read_output();
 }
 
 bool Tray::can_passthrough_output(PaneId const pane_id) const {

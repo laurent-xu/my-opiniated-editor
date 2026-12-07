@@ -203,4 +203,21 @@ TEST(ParentCommandDispatcherPaneTest, TraySwitchDiscardsLastPaneConfirmation) {
   EXPECT_EQ(trays->active_snapshot().child_pid, original.child_pid);
 }
 
+TEST(ParentCommandDispatcherPaneTest, ClosingOneOfMultiplePanesInvalidatesOutputSources) {
+  std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
+  moe::parent::ParentCommandDispatcher dispatcher(
+      *trays, command_dispatcher_test_config("pane-close-multi"));
+  using Action = moe::parent::PaneCommandAction;
+  ASSERT_TRUE(dispatch_pane(dispatcher, Action::SPLIT_LEFT_TO_RIGHT).publish_status);
+  moe::parent::PaneId const closed_pane = trays->active_focused_pane_id();
+
+  moe::parent::ParentCommandDispatchEffects const effects =
+      dispatch_pane(dispatcher, Action::CLOSE);
+  EXPECT_TRUE(effects.publish_status);
+  EXPECT_TRUE(effects.redraw);
+  EXPECT_FALSE(effects.trays_destroyed);
+  EXPECT_TRUE(effects.output_sources_invalidated);
+  EXPECT_FALSE(trays->read_output(trays->active_id(), closed_pane).has_value());
+}
+
 }  // namespace

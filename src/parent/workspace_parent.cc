@@ -259,7 +259,7 @@ bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view cons
                                        TerminalSize const size,
                                        std::optional<base::FileDescriptor> const status_descriptor,
                                        bool const browser_pane_view) {
-  bool trays_destroyed = false;
+  bool sources_invalidated = false;
   bool status_published = false;
   for (ParentInputEvent const& event : input_decoder.consume(bytes)) {
     if (LiteralInputEvent const* const literal = std::get_if<LiteralInputEvent>(&event);
@@ -279,7 +279,8 @@ bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view cons
     if (effects.redraw) {
       redraw_active_surface(trays, browser_pane_view);
     }
-    trays_destroyed = effects.trays_destroyed || trays_destroyed;
+    sources_invalidated =
+        effects.trays_destroyed || effects.output_sources_invalidated || sources_invalidated;
   }
 
   WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
@@ -294,7 +295,7 @@ bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view cons
                 trays.active_worktree_management_overlay_redraw_output(true));
     }
   }
-  return trays_destroyed;
+  return sources_invalidated;
 }
 
 bool forward_parent_input_to_active_tray(
