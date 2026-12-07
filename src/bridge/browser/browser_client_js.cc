@@ -8,7 +8,6 @@ std::string browser_client_js() {
   return std::string(R"JS((async () => {
   const terminalElement = document.getElementById("terminal");
   const paneRootElement = document.getElementById("pane-root");
-  const panePreviewRootElement = document.getElementById("pane-preview-root");
   const paneStagingElement = document.getElementById("pane-staging");
   const worktreeOverlayBackgroundElement =
     document.getElementById("worktree-overlay-background");
@@ -79,7 +78,6 @@ std::string browser_client_js() {
   let escapeUsed = false;
   const heldShortcutKeys = new Set();
   let activePaneView = null;
-  let activePanePreview = null;
   let worktreeOverlayStartRow = null;
   const paneTerminals = new Map();
 
@@ -276,30 +274,10 @@ std::string browser_client_js() {
     }
   }
 
-  function fitPreviewPaneTerminalsIn(rootElement) {
-    for (const record of paneTerminals.values()) {
-      if (record.terminal === null || !rootElement.contains(record.element) ||
-          record.element.clientWidth < 4 || record.element.clientHeight < 4) {
-        continue;
-      }
-      const dimensions = record.fitAddon.proposeDimensions();
-      if (dimensions === undefined || dimensions.rows <= 0) {
-        continue;
-      }
-      const preservedCols = record.lastCols > 0 ? record.lastCols : record.terminal.cols;
-      if (record.terminal.rows !== dimensions.rows || record.terminal.cols !== preservedCols) {
-        record.terminal.resize(preservedCols, dimensions.rows);
-      }
-    }
-  }
-
   function fitVisiblePaneTerminals() {
     if (surfaceElement.classList.contains("pane-view-active") ||
         surfaceElement.classList.contains("pane-overlay-background-active")) {
       fitPaneTerminalsIn(paneRootElement);
-    }
-    if (surfaceElement.classList.contains("pane-preview-active")) {
-      fitPreviewPaneTerminalsIn(panePreviewRootElement);
     }
   }
 
@@ -472,27 +450,8 @@ std::string browser_client_js() {
     }
     requestAnimationFrame(() => {
       fitVisiblePaneTerminals();
-      if (panesVisible) {
-        focusActiveTerminal();
-      }
+      focusActiveTerminal();
     });
-  }
-
-  function positionPanePreview(preview) {
-    const screen = terminalElement.querySelector(".xterm-screen");
-    if (screen === null || terminal.rows <= 0 || terminal.cols <= 0) {
-      return;
-    }
-    const terminalRect = terminalElement.getBoundingClientRect();
-    const screenRect = screen.getBoundingClientRect();
-    const cellWidth = screenRect.width / terminal.cols;
-    const cellHeight = screenRect.height / terminal.rows;
-    panePreviewRootElement.style.left =
-      `${screenRect.left - terminalRect.left + preview.origin.column * cellWidth}px`;
-    panePreviewRootElement.style.top =
-      `${screenRect.top - terminalRect.top + preview.origin.row * cellHeight}px`;
-    panePreviewRootElement.style.width = `${preview.size.cols * cellWidth}px`;
-    panePreviewRootElement.style.height = `${preview.size.rows * cellHeight}px`;
   }
 
   function renderWorktreeOverlayBackground() {
@@ -515,43 +474,6 @@ std::string browser_client_js() {
       `${screenRect.top - terminalRect.top + startRow * cellHeight}px`;
     worktreeOverlayBackgroundElement.style.width = `${screenRect.width}px`;
     worktreeOverlayBackgroundElement.style.height = `${(terminal.rows - startRow) * cellHeight}px`;
-  }
-
-  function renderPanePreview(preview) {
-    activePanePreview = preview;
-    stagePaneTerminalsIn(panePreviewRootElement);
-    const previewVisible = preview !== null && activeOverlay === "worktreeManagement" &&
-      preview.paneView !== undefined && preview.paneView.layout !== undefined;
-    surfaceElement.classList.toggle("pane-preview-active", previewVisible);
-    if (!previewVisible) {
-      panePreviewRootElement.replaceChildren();
-      requestAnimationFrame(() => {
-        if (activeOverlay !== "none") {
-          terminal.focus();
-        }
-      });
-      return;
-    }
-
-    const paneView = preview.paneView;
-    const renderedRoot = paneView.maximized
-      ? findPaneNode(paneView.layout, paneView.focusedPane)
-      : paneView.layout;
-    if (renderedRoot === null) {
-      return;
-    }
-    const recordsToMount = [];
-    panePreviewRootElement.replaceChildren(buildPaneNode(
-      renderedRoot, paneView, preview.trayKey, paneDecorations(paneView), recordsToMount));
-    for (const record of recordsToMount) {
-      mountPaneTerminal(record);
-    }
-    positionPanePreview(preview);
-    requestAnimationFrame(() => {
-      positionPanePreview(preview);
-      fitVisiblePaneTerminals();
-      terminal.focus();
-    });
   }
 
   function consumePaneOutput(payload) {
@@ -599,7 +521,6 @@ std::string browser_client_js() {
       paneSelectedNodes = status.paneSelectedNodes;
     }
     renderPaneView(status.paneView || null);
-    renderPanePreview(status.panePreview || null);
     renderWorktreeOverlayBackground();
     renderStatus();
   }
@@ -643,9 +564,6 @@ std::string browser_client_js() {
     );
     requestAnimationFrame(fitVisiblePaneTerminals);
     requestAnimationFrame(renderWorktreeOverlayBackground);
-    if (activePanePreview !== null) {
-      requestAnimationFrame(() => positionPanePreview(activePanePreview));
-    }
   }
 
   function terminalShouldReceiveKey() {
