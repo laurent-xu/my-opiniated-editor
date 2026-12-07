@@ -53,6 +53,12 @@ class WebSocketClient:
     def send_terminal_input(self, payload: bytes):
         self.send_binary(b"0" + payload)
 
+    def send_resize(self, columns: int, rows: int):
+        payload = json.dumps(
+            {"columns": columns, "rows": rows}, separators=(",", ":")
+        ).encode()
+        self.send_binary(b"1" + payload)
+
     def send_tray_switch(self, tray_number: int):
         payload = json.dumps({"tray": tray_number}, separators=(",", ":")).encode()
         self.send_binary(b"2" + payload)

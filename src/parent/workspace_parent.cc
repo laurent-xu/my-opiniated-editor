@@ -366,13 +366,15 @@ void read_pane_view_input(TrayManager& trays, base::FileDescriptor const view_de
   }
 }
 
-void synchronize_active_tray_size_if_changed(TrayManager& trays, TerminalSize& last_size,
-                                             bool const browser_pane_view) {
+void synchronize_active_tray_size_if_changed(
+    TrayManager& trays, ParentCommandDispatcher const& command_dispatcher, TerminalSize& last_size,
+    std::optional<base::FileDescriptor> const status_descriptor, bool const browser_pane_view) {
   TerminalSize const current_size = terminal_size_from(PARENT_OUTPUT_DESCRIPTOR);
   if (same_size(current_size, last_size)) {
     return;
   }
   trays.resize_active(current_size);
+  publish_parent_status(trays, command_dispatcher, status_descriptor);
   redraw_active_surface(trays, browser_pane_view);
   last_size = current_size;
 }
@@ -423,7 +425,8 @@ int run_workspace_parent() {
       redraw_active_surface(*trays, browser_pane_view);
     }
 
-    synchronize_active_tray_size_if_changed(*trays, last_size, browser_pane_view);
+    synchronize_active_tray_size_if_changed(*trays, command_dispatcher, last_size,
+                                            parent_status_descriptor, browser_pane_view);
 
     std::vector<TrayOutputSource> overlay_sources =
         trays->worktree_management_overlay_output_sources();
@@ -458,7 +461,8 @@ int run_workspace_parent() {
       continue;
     }
 
-    synchronize_active_tray_size_if_changed(*trays, last_size, browser_pane_view);
+    synchronize_active_tray_size_if_changed(*trays, command_dispatcher, last_size,
+                                            parent_status_descriptor, browser_pane_view);
 
     if (view_descriptor_index.has_value() &&
         (descriptors[*view_descriptor_index].revents & POLLIN) != 0) {
