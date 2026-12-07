@@ -195,16 +195,22 @@ bool PtyWebsocketHub::read_pane_view() {
     return read_count < 0 && errno == EINTR;
   }
   pane_view_buffer.append(buffer.data(), static_cast<std::size_t>(read_count));
-  while (true) {
-    std::optional<parent::PaneViewMessage> const message =
-        parent::decode_pane_view_frame(pane_view_buffer);
-    if (!message.has_value()) {
-      return true;
+  try {
+    while (true) {
+      std::optional<parent::PaneViewMessage> const message =
+          parent::decode_pane_view_frame(pane_view_buffer);
+      if (!message.has_value()) {
+        return true;
+      }
+      if (auto const* const output = std::get_if<parent::PaneViewOutput>(&*message);
+          output != nullptr) {
+        broadcast_pane_output(parent::encode_pane_output_payload(*output));
+      }
     }
-    if (auto const* const output = std::get_if<parent::PaneViewOutput>(&*message);
-        output != nullptr) {
-      broadcast_pane_output(parent::encode_pane_output_payload(*output));
-    }
+  } catch (std::exception const& error) {
+    std::cerr << "pane view decode error: " << error.what() << '\n';
+    pane_view_buffer.clear();
+    return true;
   }
 }
 
