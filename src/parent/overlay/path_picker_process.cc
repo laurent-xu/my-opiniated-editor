@@ -1,6 +1,7 @@
 #include "src/parent/overlay/path_picker_process.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <pty.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -120,6 +121,11 @@ std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_exec
 
   candidate_read.reset();
   result_write.reset();
+  int const candidate_flags = ::fcntl(candidate_write.get().value(), F_GETFL);
+  if (candidate_flags < 0 ||
+      ::fcntl(candidate_write.get().value(), F_SETFL, candidate_flags | O_NONBLOCK) != 0) {
+    throw errno_error("set O_NONBLOCK on path picker candidate pipe");
+  }
   std::unique_ptr<PathPickerProcess> process(
       new PathPickerProcess(base::OwnedFileDescriptor(base::FileDescriptor(raw_master)),
                             std::move(candidate_write), std::move(result_read), child_pid));
@@ -145,8 +151,39 @@ void PathPickerProcess::write(std::string_view const bytes) const {
   write_all(terminal_master.get(), bytes, "write path picker input");
 }
 
-void PathPickerProcess::write_candidate_input(std::string_view const bytes) const {
-  write_all(candidate_input.get(), bytes, "write path picker input");
+void PathPickerProcess::write_candidate_input(std::string_view bytes) const {
+  while (!bytes.empty()) {
+    std::size_t const written = write_candidate_input_nonblocking(bytes);
+    if (written > 0) {
+      bytes.remove_prefix(written);
+      continue;
+    }
+    pollfd writable{.fd = candidate_input.get().value(), .events = POLLOUT, .revents = 0};
+    int const ready = ::poll(&writable, 1, -1);
+    if (ready < 0 && errno != EINTR) {
+      throw errno_error("poll path picker candidate input");
+    }
+  }
+}
+
+std::size_t PathPickerProcess::write_candidate_input_nonblocking(
+    std::string_view const bytes) const {
+  if (bytes.empty() || !candidate_input.get().is_valid()) {
+    return 0;
+  }
+  while (true) {
+    ssize_t const count = ::write(candidate_input.get().value(), bytes.data(), bytes.size());
+    if (count > 0) {
+      return static_cast<std::size_t>(count);
+    }
+    if (count < 0 && errno == EINTR) {
+      continue;
+    }
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      return 0;
+    }
+    throw errno_error("write path picker input");
+  }
 }
 
 void PathPickerProcess::close_candidate_input() { candidate_input.reset(); }
@@ -221,6 +258,13 @@ std::optional<base::FileDescriptor> PathPickerProcess::file_descriptor() const {
     return std::nullopt;
   }
   return terminal_master.get();
+}
+
+std::optional<base::FileDescriptor> PathPickerProcess::candidate_input_file_descriptor() const {
+  if (!candidate_input.get().is_valid()) {
+    return std::nullopt;
+  }
+  return candidate_input.get();
 }
 
 bool PathPickerProcess::finished() const noexcept { return process_finished; }
