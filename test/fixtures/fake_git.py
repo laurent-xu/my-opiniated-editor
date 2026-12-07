@@ -47,9 +47,13 @@ def main() -> int:
         return 23
 
     if operation == "clone":
-        if len(arguments) != 4 or arguments[1] != "--bare":
+        if len(arguments) == 5 and arguments[1] == "--bare" and arguments[2] == "--":
+            destination = arguments[4]
+        elif len(arguments) == 4 and arguments[1] == "--bare":
+            destination = arguments[3]
+        else:
             return 2
-        pathlib.Path(arguments[3]).mkdir(parents=True)
+        pathlib.Path(destination).mkdir(parents=True)
         return 0
 
     if operation == "rev-parse":
@@ -83,15 +87,16 @@ def main() -> int:
     if operation.startswith("worktree-"):
         if len(arguments) >= 6 and arguments[3] == "add":
             bare_directory = pathlib.Path(arguments[1])
-            if arguments[4] == "-b" and len(arguments) == 8:
-                branch = arguments[5]
-                worktree = pathlib.Path(arguments[6])
-            elif arguments[4:6] == ["--track", "-b"] and len(arguments) == 9:
-                branch = arguments[6]
-                worktree = pathlib.Path(arguments[7])
-            elif len(arguments) == 6:
-                worktree = pathlib.Path(arguments[4])
-                branch = arguments[5]
+            rest = [arg for arg in arguments[4:] if arg != "--"]
+            if len(rest) == 4 and rest[0] == "-b":
+                branch = rest[1]
+                worktree = pathlib.Path(rest[2])
+            elif len(rest) == 5 and rest[:2] == ["--track", "-b"]:
+                branch = rest[2]
+                worktree = pathlib.Path(rest[3])
+            elif len(rest) == 2:
+                worktree = pathlib.Path(rest[0])
+                branch = rest[1]
             else:
                 return 2
             administrative = bare_directory / "worktrees" / branch.replace("/", "-")
@@ -104,7 +109,7 @@ def main() -> int:
                 f"ref: refs/heads/{branch}\n", encoding="utf-8"
             )
             return 0
-        if arguments[3] == "remove" and len(arguments) in {6, 7}:
+        if arguments[3] == "remove" and len(arguments) in {6, 7, 8}:
             shutil.rmtree(arguments[-1], ignore_errors=True)
             return 0
         if arguments[3] == "prune":

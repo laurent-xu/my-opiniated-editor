@@ -253,7 +253,7 @@ void WorktreeRemover::remove(WorktreeRemovalRequest const& request) const {
     if (git_worktree.has_value()) {
       process::ProcessExitStatus const remove_status =
           run_command({git_executable, "--git-dir", bare_directory.string(), "worktree", "remove",
-                       "--force", "--force", worktree_path.string()});
+                       "--force", "--force", "--", worktree_path.string()});
       if (!remove_status.succeeded()) {
         if (path_exists(worktree_path)) {
           throw std::runtime_error("git worktree remove failed with exit code " +

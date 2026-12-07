@@ -72,7 +72,7 @@ TEST_F(WorktreeRepositoryRegistrarTest, CreatesBareRootWithoutInitialWorktree) {
   EXPECT_TRUE(registry.repositories(0).worktrees().empty());
 
   std::string const invocations = read_file(git_log);
-  EXPECT_NE(invocations.find("\"clone\", \"--bare\""), std::string::npos);
+  EXPECT_NE(invocations.find("\"clone\", \"--bare\", \"--\""), std::string::npos);
   EXPECT_NE(invocations.find("\"config\", \"remote.origin.fetch\""), std::string::npos);
   EXPECT_NE(invocations.find("\"fetch\", \"origin\""), std::string::npos);
 }

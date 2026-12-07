@@ -85,4 +85,21 @@ TEST_F(WorktreeRepositoryRegistrarTest, FetchFailureLeavesRecoverableBareRootUnr
   EXPECT_FALSE(std::filesystem::exists(registry_path));
 }
 
+TEST_F(WorktreeRepositoryRegistrarTest, RejectsCloneUrlStartingWithDashBeforeGit) {
+  std::filesystem::path const repository = root / "dash-url";
+  std::ostringstream progress;
+
+  EXPECT_THROW(registrar.register_repository(
+                   RepositoryRegistrationRequest{
+                       .repository_root = repository,
+                       .clone_url = "--upload-pack=evil",
+                       .registry_path = registry_path,
+                   },
+                   progress),
+               std::invalid_argument);
+  EXPECT_FALSE(std::filesystem::exists(git_log));
+  EXPECT_FALSE(std::filesystem::exists(repository));
+  EXPECT_FALSE(std::filesystem::exists(registry_path));
+}
+
 }  // namespace

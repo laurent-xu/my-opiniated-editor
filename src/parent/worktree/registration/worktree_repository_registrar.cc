@@ -175,8 +175,15 @@ void WorktreeRepositoryRegistrar::register_repository(RepositoryRegistrationRequ
   bool created_root = false;
 
   if (state == RepositoryRootState::EMPTY) {
-    if (!request.clone_url.has_value() || base::trim_ascii_whitespace(*request.clone_url).empty()) {
+    if (!request.clone_url.has_value()) {
       throw std::invalid_argument("clone URL is required for a new repository root");
+    }
+    std::string const clone_url = base::trim_ascii_whitespace(*request.clone_url);
+    if (clone_url.empty()) {
+      throw std::invalid_argument("clone URL is required for a new repository root");
+    }
+    if (clone_url.front() == '-') {
+      throw std::invalid_argument("clone URL must not start with '-'");
     }
 
     std::error_code create_error;
@@ -190,8 +197,7 @@ void WorktreeRepositoryRegistrar::register_repository(RepositoryRegistrationRequ
 
     progress << "Cloning bare repository...\n";
     process::CommandResult const clone = process::run_command(
-        {git_executable, "clone", "--bare", base::trim_ascii_whitespace(*request.clone_url),
-         (root / ".bare").string()},
+        {git_executable, "clone", "--bare", "--", clone_url, (root / ".bare").string()},
         process::StandardOutputMode::INHERIT);
     if (!clone.exit_status.succeeded()) {
       std::error_code cleanup_error;
