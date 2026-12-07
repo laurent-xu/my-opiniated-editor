@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdlib>
 #include <filesystem>
+#include <ranges>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -47,21 +48,129 @@ std::string position_cursor(int const row, int const column) {
   return "\x1b[" + std::to_string(row) + ";" + std::to_string(column) + "H";
 }
 
-std::string visible_tail(std::string const& value, std::size_t const width) {
-  if (value.size() <= width) {
-    return value;
+struct Utf8Glyph {
+  std::size_t byte_offset;
+  std::size_t byte_length;
+  std::size_t column_width;
+};
+
+std::size_t code_point_display_width(char32_t const code_point) {
+  if (code_point == 0) {
+    return 0;
   }
-  return value.substr(value.size() - width);
+  if ((code_point >= 0x0300U && code_point <= 0x036FU) ||
+      (code_point >= 0x1AB0U && code_point <= 0x1AFFU) ||
+      (code_point >= 0x1DC0U && code_point <= 0x1DFFU) ||
+      (code_point >= 0x20D0U && code_point <= 0x20FFU) ||
+      (code_point >= 0xFE20U && code_point <= 0xFE2FU)) {
+    return 0;
+  }
+  if (code_point >= 0x1100U &&
+      (code_point <= 0x115FU || code_point == 0x2329U || code_point == 0x232AU ||
+       (code_point >= 0x2E80U && code_point <= 0xA4CFU && code_point != 0x303FU) ||
+       (code_point >= 0xAC00U && code_point <= 0xD7A3U) ||
+       (code_point >= 0xF900U && code_point <= 0xFAFFU) ||
+       (code_point >= 0xFE10U && code_point <= 0xFE19U) ||
+       (code_point >= 0xFE30U && code_point <= 0xFE6FU) ||
+       (code_point >= 0xFF00U && code_point <= 0xFF60U) ||
+       (code_point >= 0xFFE0U && code_point <= 0xFFE6U) ||
+       (code_point >= 0x1F300U && code_point <= 0x1FAFFU) ||
+       (code_point >= 0x20000U && code_point <= 0x3FFFDU))) {
+    return 2;
+  }
+  return 1;
+}
+
+std::vector<Utf8Glyph> decode_utf8_glyphs(std::string_view const text) {
+  std::vector<Utf8Glyph> glyphs;
+  std::size_t index = 0;
+  while (index < text.size()) {
+    auto const lead = static_cast<unsigned char>(text[index]);
+    if (lead < 0x80U) {
+      glyphs.push_back({.byte_offset = index, .byte_length = 1U, .column_width = 1U});
+      ++index;
+      continue;
+    }
+    std::size_t length = 1U;
+    char32_t code_point = lead;
+    if ((lead & 0xE0U) == 0xC0U && index + 1U < text.size() &&
+        (static_cast<unsigned char>(text[index + 1U]) & 0xC0U) == 0x80U) {
+      length = 2U;
+      code_point = ((lead & 0x1FU) << 6U) | (static_cast<unsigned char>(text[index + 1U]) & 0x3FU);
+    } else if ((lead & 0xF0U) == 0xE0U && index + 2U < text.size() &&
+               (static_cast<unsigned char>(text[index + 1U]) & 0xC0U) == 0x80U &&
+               (static_cast<unsigned char>(text[index + 2U]) & 0xC0U) == 0x80U) {
+      length = 3U;
+      code_point = ((lead & 0x0FU) << 12U) |
+                   ((static_cast<unsigned char>(text[index + 1U]) & 0x3FU) << 6U) |
+                   (static_cast<unsigned char>(text[index + 2U]) & 0x3FU);
+    } else if ((lead & 0xF8U) == 0xF0U && index + 3U < text.size() &&
+               (static_cast<unsigned char>(text[index + 1U]) & 0xC0U) == 0x80U &&
+               (static_cast<unsigned char>(text[index + 2U]) & 0xC0U) == 0x80U &&
+               (static_cast<unsigned char>(text[index + 3U]) & 0xC0U) == 0x80U) {
+      length = 4U;
+      code_point = ((lead & 0x07U) << 18U) |
+                   ((static_cast<unsigned char>(text[index + 1U]) & 0x3FU) << 12U) |
+                   ((static_cast<unsigned char>(text[index + 2U]) & 0x3FU) << 6U) |
+                   (static_cast<unsigned char>(text[index + 3U]) & 0x3FU);
+    }
+    glyphs.push_back({.byte_offset = index,
+                      .byte_length = length,
+                      .column_width = code_point_display_width(code_point)});
+    index += length;
+  }
+  return glyphs;
+}
+
+struct SlicedLine {
+  std::string text;
+  std::size_t columns;
+};
+
+SlicedLine utf8_prefix(std::string_view const text, std::size_t const max_columns) {
+  std::vector<Utf8Glyph> const glyphs = decode_utf8_glyphs(text);
+  std::size_t used_columns = 0;
+  std::size_t end_byte = 0;
+  for (Utf8Glyph const& glyph : glyphs) {
+    if (used_columns + glyph.column_width > max_columns) {
+      break;
+    }
+    used_columns += glyph.column_width;
+    end_byte = glyph.byte_offset + glyph.byte_length;
+  }
+  return {.text = std::string(text.substr(0, end_byte)), .columns = used_columns};
+}
+
+std::size_t utf8_display_width(std::string_view const text) {
+  std::size_t total = 0;
+  for (Utf8Glyph const& glyph : decode_utf8_glyphs(text)) {
+    total += glyph.column_width;
+  }
+  return total;
+}
+
+std::string visible_tail(std::string const& value, std::size_t const width) {
+  std::vector<Utf8Glyph> const glyphs = decode_utf8_glyphs(value);
+  std::size_t used_columns = 0;
+  std::size_t start_byte = value.size();
+  for (Utf8Glyph const& glyph : std::ranges::reverse_view(glyphs)) {
+    if (used_columns + glyph.column_width > width) {
+      break;
+    }
+    used_columns += glyph.column_width;
+    start_byte = glyph.byte_offset;
+  }
+  return value.substr(start_byte);
 }
 
 void append_filled_line(std::string& output, int const row, std::string const& text,
                         int const columns) {
   std::size_t const width = static_cast<std::size_t>(std::max(columns, 1));
-  std::string displayed = text.substr(0, width);
+  SlicedLine const displayed = utf8_prefix(text, width);
   output += position_cursor(row, 1);
   output += "\x1b[48;5;236m\x1b[38;5;252m";
-  output += displayed;
-  output.append(width - displayed.size(), ' ');
+  output += displayed.text;
+  output.append(width - displayed.columns, ' ');
   output += "\x1b[0m";
 }
 
@@ -519,10 +628,13 @@ std::string WorktreeManagementOverlay::picker_action_output() const {
 
   int const columns = std::max(size.cols, 1);
   auto const width = static_cast<std::size_t>(columns);
-  if (message.size() > width) {
+  if (utf8_display_width(message) > width) {
     message = visible_tail(message, width);
   }
-  message.resize(width, ' ');
+  std::size_t const used_columns = utf8_display_width(message);
+  if (used_columns < width) {
+    message.append(width - used_columns, ' ');
+  }
   int const row = std::max(size.rows - OVERLAY_FOOTER_HEIGHT, 1);
   return position_cursor(row, 1) + background + "\x1b[38;5;255m" + message + "\x1b[0m";
 }
@@ -541,10 +653,36 @@ std::string WorktreeManagementOverlay::dialog_redraw_output() const {
   std::size_t input_cursor_column = 1;
   auto const displayed_input = [&](TerminalTextField const& field) {
     std::string const prompt = "> " + field.value();
-    std::size_t const prompt_cursor = 2U + std::min(field.cursor_offset(), field.value().size());
-    std::size_t const first_visible = prompt_cursor >= width ? prompt_cursor - width + 1U : 0U;
-    input_cursor_column = prompt_cursor - first_visible + 1U;
-    return prompt.substr(first_visible, width);
+    std::size_t const cursor_byte = 2U + std::min(field.cursor_offset(), field.value().size());
+    std::vector<Utf8Glyph> const glyphs = decode_utf8_glyphs(prompt);
+    std::size_t cursor_column = 0;
+    for (Utf8Glyph const& glyph : glyphs) {
+      if (glyph.byte_offset >= cursor_byte) {
+        break;
+      }
+      cursor_column += glyph.column_width;
+    }
+    std::size_t const target_start_column =
+        cursor_column >= width ? cursor_column - width + 1U : 0U;
+    std::size_t start_index = 0;
+    std::size_t start_column = 0;
+    while (start_index < glyphs.size() && start_column < target_start_column) {
+      start_column += glyphs[start_index].column_width;
+      ++start_index;
+    }
+    std::size_t const start_byte =
+        start_index < glyphs.size() ? glyphs[start_index].byte_offset : prompt.size();
+    std::size_t visible_columns = 0;
+    std::size_t end_byte = start_byte;
+    for (std::size_t index = start_index; index < glyphs.size(); ++index) {
+      if (visible_columns + glyphs[index].column_width > width) {
+        break;
+      }
+      visible_columns += glyphs[index].column_width;
+      end_byte = glyphs[index].byte_offset + glyphs[index].byte_length;
+    }
+    input_cursor_column = cursor_column >= start_column ? (cursor_column - start_column + 1U) : 1U;
+    return prompt.substr(start_byte, end_byte - start_byte);
   };
 
   Stage const stage = workflow_state.current_stage();
