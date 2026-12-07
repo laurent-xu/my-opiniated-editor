@@ -120,6 +120,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn(f"fontFamily: '{expected_font_stack}'", client_js)
     test_case.assertIn("lineHeight: 1.15", client_js)
     test_case.assertIn("new WebglAddon.WebglAddon()", client_js)
+    test_case.assertIn("webglAddon.onContextLoss(", client_js)
     test_case.assertIn("terminal.loadAddon(webglAddon)", client_js)
     test_case.assertIn('console.warn("WebGL terminal renderer unavailable"', client_js)
     test_case.assertIn(

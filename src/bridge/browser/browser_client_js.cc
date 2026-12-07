@@ -55,6 +55,9 @@ std::string browser_client_js() {
   terminal.open(terminalElement);
   try {
     const webglAddon = new WebglAddon.WebglAddon();
+    webglAddon.onContextLoss(() => {
+      webglAddon.dispose();
+    });
     terminal.loadAddon(webglAddon);
   } catch (error) {
     console.warn("WebGL terminal renderer unavailable", error);
