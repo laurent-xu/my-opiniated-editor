@@ -27,7 +27,6 @@ std::string browser_html() {
         <div id="pane-staging" aria-hidden="true"></div>
         <div id="worktree-overlay-background" aria-hidden="true"></div>
         <div id="terminal" aria-label="workspace terminal"></div>
-        <div id="pane-preview-root" aria-label="read-only pane preview"></div>
       </div>
       <footer id="workspace-footer">
         <div id="status" aria-live="polite">connecting</div>

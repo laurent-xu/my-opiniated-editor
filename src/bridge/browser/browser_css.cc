@@ -30,7 +30,6 @@ body {
 #surface,
 #terminal,
 #pane-root,
-#pane-preview-root,
 #worktree-overlay-background,
 .pane-node,
 .pane-terminal {
@@ -71,14 +70,6 @@ body {
   z-index: 1;
 }
 
-#pane-preview-root {
-  background: #0b0d0e;
-  pointer-events: none;
-  position: absolute;
-  visibility: hidden;
-  z-index: 4;
-}
-
 #worktree-overlay-background {
   background: #0b0d0e;
   pointer-events: none;
@@ -104,12 +95,7 @@ body {
   visibility: visible;
 }
 
-#surface.pane-preview-active #pane-preview-root {
-  visibility: visible;
-}
-
-#pane-root > .pane-node,
-#pane-preview-root > .pane-node {
+#pane-root > .pane-node {
   height: 100%;
   width: 100%;
 }

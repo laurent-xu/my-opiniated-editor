@@ -20,7 +20,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
 
     html = fetch_text(port, "/")
     test_case.assertIn('id="pane-root"', html)
-    test_case.assertIn('id="pane-preview-root"', html)
+    test_case.assertNotIn('id="pane-preview-root"', html)
     test_case.assertIn('id="shortcut-help"', html)
     test_case.assertIn('<dialog id="shortcut-reference"', html)
     test_case.assertIn("@xterm/xterm@6.0.0/css/xterm.css", html)
@@ -101,17 +101,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("record.terminal.write(bytes)", client_js)
     test_case.assertIn("record.fitAddon.fit()", client_js)
     test_case.assertIn("renderPaneView(status.paneView || null)", client_js)
-    test_case.assertIn("renderPanePreview(status.panePreview || null)", client_js)
-    test_case.assertIn("function positionPanePreview(preview)", client_js)
-    test_case.assertIn("fitPreviewPaneTerminalsIn(panePreviewRootElement)", client_js)
-    test_case.assertNotIn("fitPaneTerminalsIn(panePreviewRootElement)", client_js)
-    test_case.assertIn("record.fitAddon.proposeDimensions()", client_js)
-    test_case.assertIn(
-        "record.lastCols > 0 ? record.lastCols : record.terminal.cols", client_js
-    )
-    test_case.assertIn(
-        "record.terminal.resize(preservedCols, dimensions.rows)", client_js
-    )
+    test_case.assertNotIn("renderPanePreview", client_js)
+    test_case.assertNotIn("fitPreviewPaneTerminalsIn", client_js)
+    test_case.assertNotIn("pane-preview-root", client_js)
     test_case.assertIn("function renderWorktreeOverlayBackground()", client_js)
     test_case.assertIn("status.worktreeOverlayStartRow", client_js)
     test_case.assertIn("`${(terminal.rows - startRow) * cellHeight}px`", client_js)
@@ -226,7 +218,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
 
     css = fetch_text(port, "/style.css")
     test_case.assertIn("#terminal", css)
-    test_case.assertIn("#surface.pane-preview-active #pane-preview-root", css)
+    test_case.assertNotIn("#pane-preview-root", css)
     test_case.assertIn("#surface.pane-overlay-background-active #pane-root", css)
     test_case.assertIn("#worktree-overlay-background", css)
     test_case.assertIn(

@@ -176,8 +176,8 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             )
             output = client.read_terminal_output_until("/anonymous/1")
             self.assertIn("\x1b[48;5;244mWorktrees\x1b[48;5;236m", output)
-            self.assertIn("/anonymous/1", output)
-            self.assertNotIn("\x1b[0;48;5;240m", output)
+            self.assertIn("Preview: /anonymous/1", output)
+            self.assertIn("\x1b[0;48;5;240m", output)
 
             client.send_tray_switch(2)
             client.read_parent_status_until(
@@ -281,32 +281,24 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.read_parent_status_until({"trayKey": "anonymous:1"})
             client.send_tray_switch(2)
             client.read_parent_status_until({"trayKey": "anonymous:2"})
+            client.send_shell_marker("__moe_preview_snapshot_marker__")
+            client.read_pane_output_until("__moe_preview_snapshot_marker__")
             client.send_tray_switch(1)
             client.read_parent_status_until({"trayKey": "anonymous:1"})
 
             client.open_worktree_manager()
-            client.read_parent_status_until(
-                {"commandMode": False, "overlay": "worktreeManagement"}
+            overlay_status = client.read_parent_status_until(
+                {
+                    "commandMode": False,
+                    "overlay": "worktreeManagement",
+                    "worktreeOverlayStartRow": 0,
+                }
             )
+            self.assertNotIn("panePreview", overlay_status)
             client.read_terminal_output_until("/anonymous/2")
             client.send_worktree_overlay_navigation("down")
-            client.read_terminal_output_until("Preview: /anonymous/2")
-            client.send_worktree_overlay_navigation("down")
-            preview = {
-                "trayKey": "anonymous:2",
-                "origin": {"row": 1, "column": 0},
-                "size": {"rows": 11, "cols": 80},
-                "paneView": {
-                    "focusedPane": "1",
-                    "maximized": False,
-                    "layout": {"id": "1", "pane": "1"},
-                    "selection": None,
-                    "move": None,
-                },
-            }
-            client.read_parent_status_until(
-                {"overlay": "worktreeManagement", "panePreview": preview}
-            )
+            preview_output = client.read_terminal_output_until("Preview: /anonymous/2")
+            self.assertIn("__moe_preview_snapshot_marker__", preview_output)
             worktree_controls = {
                 "canClear": True,
                 "canRemove": False,
@@ -331,7 +323,7 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
 
             client.send_worktree_overlay_navigation("tab")
             add_worktree_status = client.read_parent_status_until(
-                {"overlay": "worktreeManagement", "panePreview": None}
+                {"overlay": "worktreeManagement", "worktreeOverlayStartRow": 16}
             )
             self.assertNotIn("panePreview", add_worktree_status)
             client.send_worktree_overlay_navigation("backtab")

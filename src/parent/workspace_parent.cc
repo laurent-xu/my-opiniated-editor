@@ -197,7 +197,9 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
       .worktree_overlay_start_row =
           worktree_overlay == nullptr
               ? std::nullopt
-              : std::optional<int>(worktree_overlay->opaque_region_start_row()),
+              : std::optional<int>(worktree_overlay->preview_request().has_value()
+                                       ? 0
+                                       : worktree_overlay->opaque_region_start_row()),
       .worktree_overlay_controls = worktree_controls(trays, worktree_overlay),
       .pane_mode =
           dispatcher.pane_close_pending() ? ParentPaneMode::CLOSE_CONFIRM : active_pane_mode(trays),
@@ -210,19 +212,7 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
       .selection = trays.active_pane_selection(),
       .move = trays.active_pane_move_session(),
   };
-  std::optional<TrayPanePreview> const preview = trays.active_worktree_management_pane_preview();
-  std::string message = preview.has_value()
-                            ? serialize_parent_status(status, pane_view,
-                                                      ParentPanePreview{
-                                                          .tray_key = preview->tray_id.key(),
-                                                          .origin_row = preview->origin.row,
-                                                          .origin_column = preview->origin.column,
-                                                          .size = preview->size,
-                                                          .layout = preview->layout,
-                                                          .focused_pane = preview->focused_pane,
-                                                          .maximized = preview->maximized,
-                                                      })
-                            : serialize_parent_status(status, pane_view);
+  std::string message = serialize_parent_status(status, pane_view);
   message.push_back('\n');
   write_all(*status_descriptor, message);
 }
@@ -242,7 +232,7 @@ void redraw_active_surface(TrayManager const& trays, bool const browser_pane_vie
     write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
     if (overlay != nullptr) {
       write_all(PARENT_OUTPUT_DESCRIPTOR,
-                trays.active_worktree_management_overlay_redraw_output(false));
+                trays.active_worktree_management_overlay_redraw_output(true));
     }
     return;
   }
@@ -301,7 +291,7 @@ bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view cons
       redraw_active_surface(trays, browser_pane_view);
     } else {
       write_all(PARENT_OUTPUT_DESCRIPTOR,
-                trays.active_worktree_management_overlay_redraw_output(!browser_pane_view));
+                trays.active_worktree_management_overlay_redraw_output(true));
     }
   }
   return trays_destroyed;
@@ -336,6 +326,10 @@ void draw_tray_output(TrayManager& trays, TrayPaneOutputSource const& source,
         *view_descriptor,
         encode_pane_view_frame(PaneViewOutput{
             .tray_key = source.tray_id.key(), .pane_id = source.pane_id, .bytes = output.value()}));
+    if (trays.active_worktree_management_overlay_previews(source.tray_id)) {
+      write_all(PARENT_OUTPUT_DESCRIPTOR,
+                trays.active_worktree_management_overlay_redraw_output(true));
+    }
     return;
   }
   if (source.tray_id == trays.active_id() &&
@@ -524,7 +518,7 @@ int run_workspace_parent() {
           redraw_active_surface(*trays, browser_pane_view);
         } else {
           write_all(PARENT_OUTPUT_DESCRIPTOR,
-                    trays->active_worktree_management_overlay_redraw_output(!browser_pane_view));
+                    trays->active_worktree_management_overlay_redraw_output(true));
         }
       }
     }
