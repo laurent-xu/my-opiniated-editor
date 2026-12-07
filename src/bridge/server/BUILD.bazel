@@ -36,3 +36,14 @@ cc_library(
         "//src/parent/view:pane_view_protocol",
     ],
 )
+
+cc_test(
+    name = "pty_websocket_hub_test",
+    srcs = ["pty_websocket_hub_test.cc"],
+    deps = [
+        ":pty_websocket_hub",
+        "//src/bridge:parent_pty_session",
+        "@googletest//:gtest_main",
+    ],
+    tags = ["unit"],
+)

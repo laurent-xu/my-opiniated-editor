@@ -38,6 +38,7 @@ class PtyWebsocketHub {
   ~PtyWebsocketHub();
 
   void serve_client(base::OwnedFileDescriptor client_descriptor);
+  [[nodiscard]] bool reader_finished() const noexcept;
 
  private:
   static constexpr std::size_t MAX_PARENT_STATUS_BUFFER = static_cast<std::size_t>(64U) * 1024U;
@@ -49,9 +50,9 @@ class PtyWebsocketHub {
   void broadcast_parent_status(std::string status);
   void broadcast_pane_output(std::string const& pane_output);
   void send_to_clients(std::string_view payload);
-  void read_terminal_output();
-  void read_parent_status();
-  void read_pane_view();
+  [[nodiscard]] bool read_terminal_output();
+  [[nodiscard]] bool read_parent_status();
+  [[nodiscard]] bool read_pane_view();
   void read_pty_loop();
 
   ParentPtySession const& session;
@@ -59,6 +60,7 @@ class PtyWebsocketHub {
   ContinuePredicate continue_predicate;
   ClientPayloadHandler client_payload_handler;
   std::atomic<bool> stopping{false};
+  std::atomic<bool> pty_reader_finished{false};
   std::thread pty_reader;
   std::mutex parent_input_mutex;
   std::mutex state_mutex;
