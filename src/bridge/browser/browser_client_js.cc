@@ -78,6 +78,7 @@ std::string browser_client_js() {
   let escapeUsed = false;
   const heldShortcutKeys = new Set();
   let activePaneView = null;
+  let renderedPaneLayoutKey = null;
   let worktreeOverlayStartRow = null;
   const paneTerminals = new Map();
 
@@ -349,10 +350,28 @@ std::string browser_client_js() {
     };
   }
 
-  function buildPaneNode(node, paneView, trayKey, decorations, recordsToMount) {
-    const element = document.createElement("div");
-    element.classList.add("pane-node");
-    element.dataset.nodeId = node.id;
+  function paneLayoutStructureKey(trayKey, node) {
+    if (typeof node.pane === "string") {
+      return `${trayKey}:L:${node.id}:${node.pane}`;
+    }
+    const children = (node.children || [])
+      .map((child) => paneLayoutStructureKey(trayKey, child))
+      .join(",");
+    return `${trayKey}:S:${node.id}:${node.axis}:[${children}]`;
+  }
+
+  function applyPaneNodeDecorations(element, node, paneView, decorations) {
+    element.classList.remove(
+      "pane-selected",
+      "pane-selection-active",
+      "pane-move-preview",
+      "pane-move-source",
+      "pane-move-target",
+      "pane-focused",
+      "pane-muted",
+      "pane-hierarchy-group",
+      "pane-hierarchy-active",
+    );
     const selected = paneView.selection;
     if (selected !== null && selected.nodes.includes(node.id)) {
       element.classList.add("pane-selected");
@@ -369,7 +388,6 @@ std::string browser_client_js() {
     }
 
     if (typeof node.pane === "string") {
-      element.classList.add("pane-leaf");
       if (node.pane === paneView.focusedPane) {
         element.classList.add("pane-focused");
       }
@@ -377,6 +395,36 @@ std::string browser_client_js() {
           (selected === null && move === null && node.pane !== paneView.focusedPane)) {
         element.classList.add("pane-muted");
       }
+      return;
+    }
+
+    if (selected !== null) {
+      element.classList.add("pane-hierarchy-group");
+      if (node.id === decorations.selectionParentId) {
+        element.classList.add("pane-hierarchy-active");
+      }
+    }
+  }
+
+  function updatePaneNodeInPlace(element, node, paneView, decorations) {
+    applyPaneNodeDecorations(element, node, paneView, decorations);
+    if (typeof node.pane === "string") {
+      return;
+    }
+    for (let index = 0; index < node.children.length; ++index) {
+      const childElement = element.children[index];
+      childElement.style.flex = `0 0 ${node.percentages[index]}%`;
+      updatePaneNodeInPlace(childElement, node.children[index], paneView, decorations);
+    }
+  }
+
+  function buildPaneNode(node, paneView, trayKey, decorations, recordsToMount) {
+    const element = document.createElement("div");
+    element.classList.add("pane-node");
+    element.dataset.nodeId = node.id;
+    if (typeof node.pane === "string") {
+      element.classList.add("pane-leaf");
+      applyPaneNodeDecorations(element, node, paneView, decorations);
       const record = paneRecord(trayKey, node.pane);
       element.append(record.element);
       recordsToMount.push(record);
@@ -387,12 +435,7 @@ std::string browser_client_js() {
     element.classList.add(node.axis === "leftToRight"
       ? "pane-split-left-to-right"
       : "pane-split-top-to-bottom");
-    if (selected !== null) {
-      element.classList.add("pane-hierarchy-group");
-      if (node.id === decorations.selectionParentId) {
-        element.classList.add("pane-hierarchy-active");
-      }
-    }
+    applyPaneNodeDecorations(element, node, paneView, decorations);
     for (let index = 0; index < node.children.length; ++index) {
       const child = buildPaneNode(
         node.children[index], paneView, trayKey, decorations, recordsToMount);
@@ -400,6 +443,30 @@ std::string browser_client_js() {
       element.append(child);
     }
     return element;
+  }
+
+  function capturePaneScrollTops() {
+    const scrollTops = new Map();
+    for (const [key, record] of paneTerminals) {
+      const viewport = record.element.querySelector(".xterm-viewport");
+      if (viewport !== null) {
+        scrollTops.set(key, viewport.scrollTop);
+      }
+    }
+    return scrollTops;
+  }
+
+  function restorePaneScrollTops(scrollTops) {
+    for (const [key, scrollTop] of scrollTops) {
+      const record = paneTerminals.get(key);
+      if (record === undefined) {
+        continue;
+      }
+      const viewport = record.element.querySelector(".xterm-viewport");
+      if (viewport !== null) {
+        viewport.scrollTop = scrollTop;
+      }
+    }
   }
 
   function stagePaneTerminalsIn(rootElement) {
@@ -419,6 +486,7 @@ std::string browser_client_js() {
     surfaceElement.classList.toggle(
       "pane-overlay-background-active", overlayBackgroundVisible);
     if (paneView === null || paneView.layout === undefined) {
+      renderedPaneLayoutKey = null;
       paneRootElement.replaceChildren();
       return;
     }
@@ -435,21 +503,35 @@ std::string browser_client_js() {
       }
     }
 
-    stagePaneTerminalsIn(paneRootElement);
     const renderedRoot = paneView.maximized
       ? findPaneNode(paneView.layout, paneView.focusedPane)
       : paneView.layout;
     if (renderedRoot === null) {
       return;
     }
+    const decorations = paneDecorations(paneView);
+    const nextLayoutKey = paneLayoutStructureKey(activeTrayKey, renderedRoot);
+    if (nextLayoutKey === renderedPaneLayoutKey && paneRootElement.firstElementChild !== null) {
+      updatePaneNodeInPlace(paneRootElement.firstElementChild, renderedRoot, paneView, decorations);
+      requestAnimationFrame(() => {
+        fitVisiblePaneTerminals();
+        focusActiveTerminal();
+      });
+      return;
+    }
+
+    const savedScrollTops = capturePaneScrollTops();
+    stagePaneTerminalsIn(paneRootElement);
     const recordsToMount = [];
     paneRootElement.replaceChildren(buildPaneNode(
-      renderedRoot, paneView, activeTrayKey, paneDecorations(paneView), recordsToMount));
+      renderedRoot, paneView, activeTrayKey, decorations, recordsToMount));
+    renderedPaneLayoutKey = nextLayoutKey;
     for (const record of recordsToMount) {
       mountPaneTerminal(record);
     }
     requestAnimationFrame(() => {
       fitVisiblePaneTerminals();
+      restorePaneScrollTops(savedScrollTops);
       focusActiveTerminal();
     });
   }
