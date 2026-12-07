@@ -65,6 +65,12 @@ void PtyWebsocketHub::serve_client(base::OwnedFileDescriptor client_descriptor) 
     if (!frame.has_value() || frame->opcode == WebsocketFrame::Opcode::CLOSE) {
       break;
     }
+    if (frame->opcode == WebsocketFrame::Opcode::PING) {
+      if (!client->send_pong(frame->payload)) {
+        break;
+      }
+      continue;
+    }
     if (frame->opcode == WebsocketFrame::Opcode::BINARY ||
         frame->opcode == WebsocketFrame::Opcode::TEXT) {
       std::scoped_lock const lock(parent_input_mutex);

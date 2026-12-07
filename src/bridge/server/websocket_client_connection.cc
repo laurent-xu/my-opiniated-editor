@@ -40,4 +40,18 @@ bool WebsocketClientConnection::send_binary(std::string_view const payload) {
   }
 }
 
+bool WebsocketClientConnection::send_pong(std::string_view payload) {
+  constexpr std::size_t MAX_CONTROL_PAYLOAD_SIZE = 125U;
+  if (payload.size() > MAX_CONTROL_PAYLOAD_SIZE) {
+    payload = payload.substr(0, MAX_CONTROL_PAYLOAD_SIZE);
+  }
+  std::scoped_lock const lock(send_mutex);
+  try {
+    send_websocket_frame(client.get(), WebsocketFrame::Opcode::PONG, payload);
+    return true;
+  } catch (std::exception const&) {
+    return false;
+  }
+}
+
 }  // namespace moe::bridge::server

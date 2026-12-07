@@ -18,6 +18,7 @@ class WebsocketClientConnection {
 
   [[nodiscard]] base::FileDescriptor file_descriptor() const;
   [[nodiscard]] bool send_binary(std::string_view payload);
+  [[nodiscard]] bool send_pong(std::string_view payload);
 
  private:
   base::OwnedFileDescriptor client;

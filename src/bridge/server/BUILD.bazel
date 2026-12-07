@@ -42,7 +42,10 @@ cc_test(
     srcs = ["pty_websocket_hub_test.cc"],
     deps = [
         ":pty_websocket_hub",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
         "//src/bridge:parent_pty_session",
+        "//src/bridge:websocket_protocol",
         "@googletest//:gtest_main",
     ],
     tags = ["unit"],
