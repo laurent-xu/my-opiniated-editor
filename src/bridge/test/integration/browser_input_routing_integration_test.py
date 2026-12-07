@@ -195,17 +195,23 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             )
             self.assertIn("\x1b[H\x1b[2J\x1b[3J", repository_mode)
             self.assertNotIn("\x1b[0;48;5;240m", repository_mode)
-            client.toggle_command_mode()
-            client.read_parent_status_until({"commandMode": True})
-            client.open_worktree_manager()
-            client.read_parent_status_until({"commandMode": True, "overlay": "none"})
-            client.toggle_command_mode()
-            client.read_parent_status_until({"commandMode": False})
+            client.send_escape()
+            client.read_parent_status_until({"commandMode": False, "overlay": "none"})
             client.send_shell_marker("__moe_after_worktree_manager_close__")
             shell_output = client.read_terminal_output_until(
                 "__moe_after_worktree_manager_close__"
             )
             self.assertIn("__moe_after_worktree_manager_close__", shell_output)
+
+            client.send_terminal_input(
+                b"saved_tty=$(stty -g); stty -icanon -echo min 1 time 0; "
+                b"printf '__moe_%s__\\n' escape_ready; "
+                b"byte=$(dd bs=1 count=1 2>/dev/null | od -An -tu1 | tr -d ' '); "
+                b'stty "$saved_tty"; printf \'__moe_escape_%s__\\n\' "$byte"\n'
+            )
+            client.read_terminal_output_until("__moe_escape_ready__")
+            client.send_escape()
+            client.read_terminal_output_until("__moe_escape_27__")
         finally:
             if client is not None:
                 client.close()
@@ -232,12 +238,20 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.toggle_command_mode()
             client.read_parent_status_until({"commandMode": True})
             client.send_pane_action("left")
-            focused_left = client.read_parent_status_until(overlay_status)
-            self.assertEqual(focused_left["paneView"]["focusedPane"], left["pane"])
+            client.read_parent_status_until(
+                {
+                    **overlay_status,
+                    "paneView": {**split["paneView"], "focusedPane": left["pane"]},
+                }
+            )
 
             client.send_pane_action("right")
-            focused_right = client.read_parent_status_until(overlay_status)
-            self.assertEqual(focused_right["paneView"]["focusedPane"], right["pane"])
+            client.read_parent_status_until(
+                {
+                    **overlay_status,
+                    "paneView": {**split["paneView"], "focusedPane": right["pane"]},
+                }
+            )
         finally:
             if client is not None:
                 client.close()
@@ -288,9 +302,14 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.send_worktree_picker_command("c")
             confirmation = client.read_terminal_output_until("[y/N]")
             self.assertIn("Clear /anonymous/2? [y/N]", confirmation)
-            client.send_worktree_picker_command("n")
+            client.send_escape()
+            client.read_parent_status_until(
+                {"commandMode": False, "overlay": "worktreeManagement"}
+            )
             client.read_terminal_output_until("Worktree> ")
 
+            client.toggle_command_mode()
+            client.read_parent_status_until({"commandMode": True})
             client.send_worktree_overlay_navigation("tab")
             add_worktree_status = client.read_parent_status_until(
                 {"overlay": "worktreeManagement", "panePreview": None}

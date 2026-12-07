@@ -29,6 +29,7 @@ TEST(ApplicationMessageCodecTest, PreservesNamedWireDiscriminatorMapping) {
   EXPECT_EQ(browser_discriminator::OVERLAY_NAVIGATION, '7');
   EXPECT_EQ(browser_discriminator::PANE_ACTION, '8');
   EXPECT_EQ(browser_discriminator::PANE_RESIZE, '9');
+  EXPECT_EQ(browser_discriminator::ESCAPE, 'A');
 
   EXPECT_EQ(bridge_discriminator::TERMINAL_OUTPUT, '0');
   EXPECT_EQ(bridge_discriminator::PARENT_STATUS, '1');
@@ -76,7 +77,7 @@ TEST(ApplicationMessageCodecTest, RejectsReservedAndUnknownBrowserDiscriminators
 
 TEST(ApplicationMessageCodecTest, DecodesEveryExistingBrowserMessageType) {
   using Type = BrowserToBridgeMessage::Type;
-  constexpr std::array<std::pair<char, Type>, 10> CASES{{
+  constexpr std::array<std::pair<char, Type>, 11> CASES{{
       {browser_discriminator::TERMINAL_INPUT, Type::TERMINAL_INPUT},
       {browser_discriminator::RESIZE, Type::RESIZE},
       {browser_discriminator::SWITCH_ANONYMOUS_TRAY, Type::SWITCH_ANONYMOUS_TRAY},
@@ -87,6 +88,7 @@ TEST(ApplicationMessageCodecTest, DecodesEveryExistingBrowserMessageType) {
       {browser_discriminator::OVERLAY_NAVIGATION, Type::OVERLAY_NAVIGATION},
       {browser_discriminator::PANE_ACTION, Type::PANE_ACTION},
       {browser_discriminator::PANE_RESIZE, Type::PANE_RESIZE},
+      {browser_discriminator::ESCAPE, Type::ESCAPE},
   }};
 
   for (auto const& [discriminator, expected_type] : CASES) {

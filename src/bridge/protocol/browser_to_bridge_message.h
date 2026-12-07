@@ -17,6 +17,7 @@ struct BrowserToBridgeMessage {
     OVERLAY_NAVIGATION,
     PANE_ACTION,
     PANE_RESIZE,
+    ESCAPE,
   };
 
   Type type;

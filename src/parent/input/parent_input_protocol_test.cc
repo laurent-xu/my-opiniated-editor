@@ -14,6 +14,7 @@ namespace {
 
 using moe::parent::BeginTrayActionCommand;
 using moe::parent::ConfirmationDecision;
+using moe::parent::EscapeCommand;
 using moe::parent::NavigateOverlayCommand;
 using moe::parent::OverlayNavigation;
 using moe::parent::PaneCommand;
@@ -36,9 +37,10 @@ Value require_value(std::optional<Value> value) {
   return std::move(*value);
 }
 
-std::array<std::pair<ParentInputCommand, char>, 13> fixed_command_cases() {
+std::array<std::pair<ParentInputCommand, char>, 14> fixed_command_cases() {
   return {{
       {ToggleCommandModeCommand{}, 'e'},
+      {EscapeCommand{}, 'E'},
       {ToggleWorktreeOverlayCommand{}, 'w'},
       {BeginTrayActionCommand{.action = TrayActionIntent::CLEAR}, 'c'},
       {BeginTrayActionCommand{.action = TrayActionIntent::REMOVE}, 'r'},
@@ -92,6 +94,8 @@ TEST(ParentInputProtocolTest, DecodesEveryFixedCommandToItsTypedMeaning) {
       require_value(moe::parent::decode_parent_input_command('w'));
   EXPECT_TRUE(std::holds_alternative<ToggleCommandModeCommand>(toggle_mode));
   EXPECT_TRUE(std::holds_alternative<ToggleWorktreeOverlayCommand>(toggle_worktree));
+  EXPECT_TRUE(std::holds_alternative<EscapeCommand>(
+      require_value(moe::parent::decode_parent_input_command('E'))));
 
   ParentInputCommand const clear = require_value(moe::parent::decode_parent_input_command('c'));
   ParentInputCommand const remove = require_value(moe::parent::decode_parent_input_command('r'));

@@ -189,6 +189,11 @@ std::optional<BrowserApplicationMessage> parse_browser_application_message(
     case Type::TOGGLE_COMMAND_MODE:
       return BrowserApplicationMessage{
           parent::ParentInputCommand{parent::ToggleCommandModeCommand{}}};
+    case Type::ESCAPE:
+      if (!decoded->payload.empty()) {
+        throw std::runtime_error("Escape command requires an empty payload");
+      }
+      return BrowserApplicationMessage{parent::ParentInputCommand{parent::EscapeCommand{}}};
     case Type::WORKTREE_PICKER_ACTION:
       return BrowserApplicationMessage{parse_worktree_picker_action(decoded->payload)};
     case Type::OVERLAY_NAVIGATION:

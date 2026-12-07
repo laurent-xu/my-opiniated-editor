@@ -63,6 +63,31 @@ bool ParentCommandDispatcher::command_mode() const noexcept { return command_mod
 
 ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputCommand const& command,
                                                                base::TerminalSize const size) {
+  if (std::holds_alternative<EscapeCommand>(command)) {
+    WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+    if (overlay != nullptr) {
+      if (overlay->has_tray_action_confirmation()) {
+        overlay->cancel_tray_action_confirmation();
+      } else {
+        trays.clear_active_worktree_management_overlay();
+      }
+      command_mode_enabled = false;
+      return {.publish_status = true, .redraw = true};
+    }
+    if (trays.active_pane_move_session().has_value()) {
+      static_cast<void>(trays.toggle_active_pane_move());
+      return {.publish_status = true, .redraw = true};
+    }
+    if (trays.active_pane_selection().has_value()) {
+      static_cast<void>(trays.toggle_active_pane_selection());
+      return {.publish_status = true, .redraw = true};
+    }
+    if (std::exchange(command_mode_enabled, false)) {
+      return {.publish_status = true};
+    }
+    trays.write_input("\x1b");
+    return {};
+  }
   if (std::holds_alternative<ToggleCommandModeCommand>(command)) {
     WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
     bool const canceled_action = overlay != nullptr && overlay->has_tray_action_confirmation();

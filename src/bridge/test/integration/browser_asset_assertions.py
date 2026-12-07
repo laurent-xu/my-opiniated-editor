@@ -47,6 +47,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     OVERLAY_NAVIGATION: "7",
     PANE_ACTION: "8",
     PANE_RESIZE: "9",
+    ESCAPE: "A",
   });"""
     expected_bridge_to_browser_discriminators = """\
   const BridgeToBrowserDiscriminator = Object.freeze({
@@ -187,14 +188,12 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("classifyTrayConfirmationAction", client_js)
     test_case.assertIn("classifyOverlayNavigationAction", client_js)
     test_case.assertIn("function classifyTerminalKey(event, state)", client_js)
-    expected_escape_routing = """\
-    if (isShiftEscapeKey(event) && state === KeyboardState.TERMINAL) {
-      return { type: KeyActionType.TERMINAL_INPUT, data: "\\x1b" };
-    }
-    if (isEscapeKey(event)) {
-      return { type: KeyActionType.TOGGLE_COMMAND_MODE };
-    }"""
-    test_case.assertIn(expected_escape_routing, client_js)
+    test_case.assertIn('document.addEventListener("keyup"', client_js)
+    test_case.assertIn("function classifyHeldEscapeAction(event)", client_js)
+    test_case.assertIn("heldShortcutKeys.has(key)", client_js)
+    test_case.assertIn(
+        'sendCommand(BrowserToBridgeDiscriminator.ESCAPE, "")', client_js
+    )
     test_case.assertIn(
         "const state = commandMode ? KeyboardState.COMMAND : KeyboardState.TERMINAL",
         client_js,

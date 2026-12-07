@@ -63,6 +63,9 @@ class WebSocketClient:
     def toggle_command_mode(self):
         self.send_binary(b"5")
 
+    def send_escape(self):
+        self.send_binary(b"A")
+
     def send_worktree_picker_command(self, command: str):
         self.send_binary(b"6" + command.encode())
 

@@ -17,6 +17,8 @@ char command_byte(ParentInputCommand const& command) {
         using Command = std::decay_t<decltype(value)>;
         if constexpr (std::is_same_v<Command, ToggleCommandModeCommand>) {
           return 'e';
+        } else if constexpr (std::is_same_v<Command, EscapeCommand>) {
+          return 'E';
         } else if constexpr (std::is_same_v<Command, SwitchAnonymousTrayCommand>) {
           return static_cast<char>('0' + value.tray_number.value());
         } else if constexpr (std::is_same_v<Command, ToggleWorktreeOverlayCommand>) {
@@ -104,6 +106,8 @@ std::optional<ParentInputCommand> decode_parent_input_command(std::uint8_t const
   switch (command_byte) {
     case 'e':
       return ToggleCommandModeCommand{};
+    case 'E':
+      return EscapeCommand{};
     case 'w':
       return ToggleWorktreeOverlayCommand{};
     case 'c':

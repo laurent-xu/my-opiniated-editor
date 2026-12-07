@@ -45,6 +45,10 @@ Current owned bridge endpoints:
   report onto the parent view socket. The parent accepts reports for an active
   pane view or a visible inactive-tray preview and ignores unknown tray or pane
   identities.
+- A tap of Escape sends command byte `A` with an empty payload. The parent
+  cancels the topmost interaction or sends a literal Escape to the active
+  terminal pane. The browser resolves held-Escape chords from key events
+  and sends their existing workspace commands.
 - Server status frames use command byte `1` plus a `parent.status` JSON object.
   The parent sends these events to the bridge over a dedicated inherited pipe,
   separate from terminal output. The bridge caches the latest status and sends

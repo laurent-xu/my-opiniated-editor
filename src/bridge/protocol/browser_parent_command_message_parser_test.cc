@@ -71,6 +71,12 @@ TEST(BrowserApplicationMessageParserTest, ToggleMessagesContinueToIgnoreTheirPay
   }
 }
 
+TEST(BrowserApplicationMessageParserTest, ParsesAnEmptyEscapeCommand) {
+  expect_parent_command<moe::parent::EscapeCommand>("A", [](moe::parent::EscapeCommand const&) {});
+  expect_parse_error(
+      {.message = "Aextra", .expected_error = "Escape command requires an empty payload"});
+}
+
 TEST(BrowserApplicationMessageParserTest, ParsesEveryWorktreePickerAction) {
   constexpr std::array<std::pair<std::string_view, moe::parent::TrayActionIntent>, 2> BEGIN_CASES{{
       {"6c", moe::parent::TrayActionIntent::CLEAR},

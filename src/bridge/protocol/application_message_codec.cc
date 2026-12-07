@@ -62,6 +62,9 @@ std::optional<BrowserToBridgeMessage> decode_browser_to_bridge_message(
     case browser_to_bridge_discriminator::PANE_RESIZE:
       type = BrowserToBridgeMessage::Type::PANE_RESIZE;
       break;
+    case browser_to_bridge_discriminator::ESCAPE:
+      type = BrowserToBridgeMessage::Type::ESCAPE;
+      break;
     default:
       return std::nullopt;
   }

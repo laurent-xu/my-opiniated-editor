@@ -139,6 +139,33 @@ TEST(ParentCommandDispatcherPaneTest, DirectActionsChangeTheActiveLayout) {
   EXPECT_EQ(trays->active_pane_layout().leaf_nodes().size(), 1U);
 }
 
+TEST(ParentCommandDispatcherPaneTest, EscapeCancelsMoveAndSelectionWithoutChangingLayout) {
+  std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
+  moe::parent::ParentCommandDispatcher dispatcher(*trays,
+                                                  command_dispatcher_test_config("pane-escape"));
+  using Action = moe::parent::PaneCommandAction;
+  static_cast<void>(
+      dispatcher.dispatch(moe::parent::ToggleCommandModeCommand{}, COMMAND_DISPATCHER_TEST_SIZE));
+  ASSERT_TRUE(dispatch_pane(dispatcher, Action::SPLIT_LEFT_TO_RIGHT).redraw);
+  moe::parent::PaneId const source = trays->active_focused_pane_id();
+  ASSERT_TRUE(dispatch_pane(dispatcher, Action::TOGGLE_MOVE).redraw);
+  ASSERT_TRUE(dispatch_pane(dispatcher, Action::LEFT).redraw);
+  ASSERT_TRUE(dispatch_pane(dispatcher, Action::CONFIRM_MOVE).redraw);
+  ASSERT_TRUE(dispatch_pane(dispatcher, Action::UP).redraw);
+
+  EXPECT_TRUE(
+      dispatcher.dispatch(moe::parent::EscapeCommand{}, COMMAND_DISPATCHER_TEST_SIZE).redraw);
+  EXPECT_FALSE(trays->active_pane_move_session().has_value());
+  EXPECT_EQ(trays->active_focused_pane_id(), source);
+  EXPECT_EQ(trays->active_pane_layout().node(trays->active_pane_layout().root_id()).split().axis,
+            moe::parent::PaneSplitAxis::LEFT_TO_RIGHT);
+
+  ASSERT_TRUE(dispatch_pane(dispatcher, Action::TOGGLE_SELECTION_OR_SWAP).redraw);
+  EXPECT_TRUE(
+      dispatcher.dispatch(moe::parent::EscapeCommand{}, COMMAND_DISPATCHER_TEST_SIZE).redraw);
+  EXPECT_FALSE(trays->active_pane_selection().has_value());
+}
+
 TEST(ParentCommandDispatcherPaneTest, ClosingOnlyPaneReportsDestroyedTray) {
   std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
   moe::parent::ParentCommandDispatcher dispatcher(

@@ -73,6 +73,9 @@ std::string browser_client_js() {
   let activeOverlay = "none";
   let paneMode = "none";
   let paneSelectedNodes = 0;
+  let escapeHeld = false;
+  let escapeUsed = false;
+  const heldShortcutKeys = new Set();
   let activePaneView = null;
   let activePanePreview = null;
   let worktreeOverlayStartRow = null;
@@ -115,6 +118,8 @@ std::string browser_client_js() {
          protocol::browser_to_bridge_discriminator::PANE_ACTION + R"JS(",
     PANE_RESIZE: ")JS" +
          protocol::browser_to_bridge_discriminator::PANE_RESIZE + R"JS(",
+    ESCAPE: ")JS" +
+         protocol::browser_to_bridge_discriminator::ESCAPE + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     TERMINAL_OUTPUT: ")JS" +
@@ -682,10 +687,7 @@ std::string browser_client_js() {
       event.code === "MetaLeft" || event.code === "MetaRight";
   }
 
-  function trayNumberFromShiftDigit(event) {
-    if (!event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
-      return null;
-    }
+  function trayNumberFromDigit(event) {
     const codeMatch = /^Digit([1-9])$/.exec(event.code || "");
     if (codeMatch) {
       return Number(codeMatch[1]);
@@ -770,8 +772,25 @@ std::string browser_client_js() {
   }
 
   function classifyTraySwitchAction(event) {
-    const trayNumber = trayNumberFromShiftDigit(event);
+    if (!event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
+      return null;
+    }
+    const trayNumber = trayNumberFromDigit(event);
     return trayNumber === null ? null : { type: KeyActionType.SWITCH_TRAY, trayNumber };
+  }
+
+  function classifyHeldEscapeAction(event) {
+    if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) {
+      return null;
+    }
+    const trayNumber = trayNumberFromDigit(event);
+    if (trayNumber !== null) {
+      return { type: KeyActionType.SWITCH_TRAY, trayNumber };
+    }
+    if (event.code === "KeyW" || event.key === "w") {
+      return { type: KeyActionType.TOGGLE_WORKTREE_MANAGER };
+    }
+    return null;
   }
 
   function classifyShiftedCommandAction(event) {
@@ -820,10 +839,7 @@ std::string browser_client_js() {
   }
 
   function classifyTerminalKey(event, state) {
-    if (isShiftEscapeKey(event) && state === KeyboardState.TERMINAL) {
-      return { type: KeyActionType.TERMINAL_INPUT, data: "\x1b" };
-    }
-    if (isEscapeKey(event)) {
+    if (isShiftEscapeKey(event)) {
       return { type: KeyActionType.TOGGLE_COMMAND_MODE };
     }
     if (event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
@@ -851,7 +867,9 @@ std::string browser_client_js() {
 
     event.preventDefault();
     if (action.type === KeyActionType.TOGGLE_COMMAND_MODE) {
-      sendCommand(BrowserToBridgeDiscriminator.TOGGLE_COMMAND_MODE, "");
+      if (!event.repeat) {
+        sendCommand(BrowserToBridgeDiscriminator.TOGGLE_COMMAND_MODE, "");
+      }
     } else if (action.type === KeyActionType.SWITCH_TRAY) {
       sendTraySwitch(action.trayNumber);
     } else if (action.type === KeyActionType.TOGGLE_WORKTREE_MANAGER) {
@@ -871,6 +889,34 @@ std::string browser_client_js() {
   }
 
   function handleTerminalKey(event) {
+    if (isEscapeKey(event) && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (!event.repeat) {
+        escapeHeld = true;
+        escapeUsed = false;
+      }
+      event.preventDefault();
+      return true;
+    }
+    const key = event.code || event.key;
+    if (heldShortcutKeys.has(key)) {
+      if (event.repeat) {
+        event.preventDefault();
+        return true;
+      }
+      heldShortcutKeys.delete(key);
+    }
+    if (escapeHeld && !isModifierOnlyKey(event)) {
+      escapeUsed = true;
+      const action = classifyHeldEscapeAction(event);
+      if (action !== null) {
+        heldShortcutKeys.add(key);
+        if (event.repeat) {
+          event.preventDefault();
+          return true;
+        }
+        return dispatchKeyAction(event, action);
+      }
+    }
     const state = commandMode ? KeyboardState.COMMAND : KeyboardState.TERMINAL;
     return dispatchKeyAction(event, classifyTerminalKey(event, state));
   }
@@ -880,6 +926,32 @@ std::string browser_client_js() {
       event.stopImmediatePropagation();
     }
   }, true);
+
+  document.addEventListener("keyup", (event) => {
+    if (heldShortcutKeys.delete(event.code || event.key)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    if (isEscapeKey(event) && escapeHeld) {
+      escapeHeld = false;
+      if (!escapeUsed && terminalShouldReceiveKey()) {
+        sendCommand(BrowserToBridgeDiscriminator.ESCAPE, "");
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+
+  function resetHeldEscape() {
+    escapeHeld = false;
+  }
+
+  window.addEventListener("blur", resetHeldEscape);
+  document.addEventListener("focusin", () => {
+    if (!terminalShouldReceiveKey()) {
+      resetHeldEscape();
+    }
+  });
 
   terminal.attachCustomKeyEventHandler((event) => {
     if (event.type === "keydown" && handleTerminalKey(event)) {
