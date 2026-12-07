@@ -212,6 +212,13 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
                     "commandMode": True,
                     "trayKey": "anonymous:2",
                     "overlay": "worktreeManagement",
+                    "worktreeControls": {
+                        "canClear": True,
+                        "canRemove": False,
+                        "confirming": False,
+                        "editing": False,
+                        "running": False,
+                    },
                 }
             )
             refreshed_picker = client.read_terminal_output_until("/anonymous/2")

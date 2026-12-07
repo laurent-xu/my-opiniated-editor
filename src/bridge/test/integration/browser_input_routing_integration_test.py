@@ -200,12 +200,13 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
 
             client.send_terminal_input(b"\t\t")
             repository_mode = client.read_terminal_output_until("Repository root:")
+            self.assertIn("\x1b[H\x1b[2J\x1b[3J", repository_mode)
+            after_clear = repository_mode.rsplit("\x1b[H\x1b[2J\x1b[3J", 1)[1]
             self.assertIn(
                 "\x1b[48;5;244mAdd repository\x1b[48;5;236m",
-                repository_mode,
+                after_clear,
             )
-            self.assertIn("\x1b[H\x1b[2J\x1b[3J", repository_mode)
-            self.assertNotIn("\x1b[0;48;5;240m", repository_mode)
+            self.assertNotIn("\x1b[0;48;5;240m", after_clear)
             client.send_terminal_input(b"draft-repo")
             client.read_terminal_output_until("> draft-repo")
             client.send_worktree_overlay_navigation("tab")
