@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <mutex>
 #include <string_view>
 
@@ -10,7 +11,10 @@ namespace moe::bridge::server {
 
 class WebsocketClientConnection {
  public:
-  explicit WebsocketClientConnection(base::OwnedFileDescriptor client_descriptor);
+  static constexpr std::chrono::milliseconds DEFAULT_SEND_TIMEOUT{2000};
+
+  explicit WebsocketClientConnection(base::OwnedFileDescriptor client_descriptor,
+                                     std::chrono::milliseconds send_timeout = DEFAULT_SEND_TIMEOUT);
 
   [[nodiscard]] base::FileDescriptor file_descriptor() const;
   [[nodiscard]] bool send_binary(std::string_view payload);

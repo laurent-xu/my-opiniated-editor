@@ -9,6 +9,18 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "websocket_client_connection_test",
+    srcs = ["websocket_client_connection_test.cc"],
+    deps = [
+        ":websocket_client_connection",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+        "@googletest//:gtest_main",
+    ],
+    tags = ["unit"],
+)
+
 cc_library(
     name = "pty_websocket_hub",
     srcs = ["pty_websocket_hub.cc"],

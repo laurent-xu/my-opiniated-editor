@@ -74,15 +74,19 @@ void PtyWebsocketHub::serve_client(base::OwnedFileDescriptor client_descriptor) 
 }
 
 void PtyWebsocketHub::add_client(std::shared_ptr<WebsocketClientConnection> const& client) {
+  std::string initial_status;
   {
     std::scoped_lock const lock(state_mutex);
     clients.push_back(client);
     if (!latest_parent_status.empty()) {
-      std::string const payload = protocol::encode_bridge_to_browser_message(
+      initial_status = protocol::encode_bridge_to_browser_message(
           {.type = protocol::BridgeToBrowserMessage::Type::PARENT_STATUS,
            .payload = latest_parent_status});
-      static_cast<void>(client->send_binary(payload));
     }
+  }
+  if (!initial_status.empty() && !client->send_binary(initial_status)) {
+    remove_client(client);
+    return;
   }
   request_parent_sync();
 }
@@ -98,17 +102,10 @@ void PtyWebsocketHub::request_parent_sync() {
 
 void PtyWebsocketHub::remove_client(std::shared_ptr<WebsocketClientConnection> const& client) {
   std::scoped_lock const lock(state_mutex);
-  for (auto iterator = clients.begin(); iterator != clients.end();) {
-    if (*iterator == client) {
-      iterator = clients.erase(iterator);
-    } else {
-      ++iterator;
-    }
-  }
+  std::erase(clients, client);
 }
 
 void PtyWebsocketHub::broadcast_terminal_output(std::string const& terminal_output) {
-  std::scoped_lock const lock(state_mutex);
   std::string const payload = protocol::encode_bridge_to_browser_message(
       {.type = protocol::BridgeToBrowserMessage::Type::TERMINAL_OUTPUT,
        .payload = terminal_output});
@@ -116,28 +113,39 @@ void PtyWebsocketHub::broadcast_terminal_output(std::string const& terminal_outp
 }
 
 void PtyWebsocketHub::broadcast_parent_status(std::string status) {
-  std::scoped_lock const lock(state_mutex);
-  latest_parent_status = std::move(status);
-
-  std::string const payload = protocol::encode_bridge_to_browser_message(
-      {.type = protocol::BridgeToBrowserMessage::Type::PARENT_STATUS,
-       .payload = latest_parent_status});
+  std::string payload;
+  {
+    std::scoped_lock const lock(state_mutex);
+    latest_parent_status = std::move(status);
+    payload = protocol::encode_bridge_to_browser_message(
+        {.type = protocol::BridgeToBrowserMessage::Type::PARENT_STATUS,
+         .payload = latest_parent_status});
+  }
   send_to_clients(payload);
 }
 
 void PtyWebsocketHub::broadcast_pane_output(std::string const& pane_output) {
-  std::scoped_lock const lock(state_mutex);
   std::string const payload = protocol::encode_bridge_to_browser_message(
       {.type = protocol::BridgeToBrowserMessage::Type::PANE_OUTPUT, .payload = pane_output});
   send_to_clients(payload);
 }
 
 void PtyWebsocketHub::send_to_clients(std::string_view const payload) {
-  for (auto iterator = clients.begin(); iterator != clients.end();) {
-    if ((*iterator)->send_binary(payload)) {
-      ++iterator;
-    } else {
-      iterator = clients.erase(iterator);
+  std::vector<std::shared_ptr<WebsocketClientConnection>> snapshot;
+  {
+    std::scoped_lock const lock(state_mutex);
+    snapshot = clients;
+  }
+  std::vector<std::shared_ptr<WebsocketClientConnection>> failed;
+  for (std::shared_ptr<WebsocketClientConnection> const& client : snapshot) {
+    if (!client->send_binary(payload)) {
+      failed.push_back(client);
+    }
+  }
+  if (!failed.empty()) {
+    std::scoped_lock const lock(state_mutex);
+    for (std::shared_ptr<WebsocketClientConnection> const& dead : failed) {
+      std::erase(clients, dead);
     }
   }
 }
