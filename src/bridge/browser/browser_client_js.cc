@@ -36,7 +36,7 @@ std::string browser_client_js() {
     return {
       allowTransparency: transparent,
       cursorBlink: true,
-      convertEol: true,
+      convertEol: false,
       customGlyphs: true,
       fontFamily: ')JS" +
          browser::TERMINAL_FONT_FAMILY + R"JS(',
