@@ -53,4 +53,16 @@ TEST(ContentPtySessionTest, MarksMasterDescriptorCloseOnExecAndDoesNotLeakToSibl
   EXPECT_EQ(output.find("LEAKED"), std::string::npos) << output;
 }
 
+TEST(ContentPtySessionTest, EscalatesToSigkillWhenChildIgnoresSighup) {
+  std::unique_ptr<moe::parent::ContentPtySession> session = moe::parent::ContentPtySession::start(
+      {"/bin/sh", "-c", "trap '' HUP; printf READY; exec sleep 60"}, "", {.rows = 24, .cols = 80});
+  std::string const ready = read_until_eof_or_marker(*session, "READY");
+  ASSERT_NE(ready.find("READY"), std::string::npos);
+
+  auto const started = std::chrono::steady_clock::now();
+  session = nullptr;
+  auto const elapsed = std::chrono::steady_clock::now() - started;
+  EXPECT_LT(elapsed, 2s);
+}
+
 }  // namespace

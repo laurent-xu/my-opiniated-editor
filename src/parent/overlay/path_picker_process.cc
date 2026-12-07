@@ -9,10 +9,12 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -61,6 +63,40 @@ void write_all(base::FileDescriptor const descriptor, std::string_view bytes,
     }
     throw errno_error(action);
   }
+}
+
+base::ProcessId wait_for_child(base::ProcessId const child_pid, int const options,
+                               int& status) noexcept {
+  base::ProcessId result;
+  do {
+    result = base::ProcessId(::waitpid(child_pid.value(), &status, options));
+  } while (result.is_error() && errno == EINTR);
+  return result;
+}
+
+void send_signal(base::ProcessId const child_pid, int const signal_number) noexcept {
+  if (::kill(-child_pid.value(), signal_number) != 0) {
+    static_cast<void>(::kill(child_pid.value(), signal_number));
+  }
+}
+
+void terminate_child_process(base::ProcessId const child_pid) noexcept {
+  int status = 0;
+  base::ProcessId result = wait_for_child(child_pid, WNOHANG, status);
+  if (!result.is_child_process()) {
+    return;
+  }
+  send_signal(child_pid, SIGHUP);
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  while (std::chrono::steady_clock::now() < deadline) {
+    result = wait_for_child(child_pid, WNOHANG, status);
+    if (!result.is_child_process()) {
+      return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  send_signal(child_pid, SIGKILL);
+  static_cast<void>(wait_for_child(child_pid, 0, status));
 }
 
 }  // namespace
@@ -281,16 +317,7 @@ void PathPickerProcess::reset() noexcept {
     return;
   }
 
-  int status = 0;
-  base::ProcessId result(::waitpid(child_process_id.value(), &status, WNOHANG));
-  if (result.is_child_process()) {
-    if (::kill(-child_process_id.value(), SIGHUP) != 0) {
-      static_cast<void>(::kill(child_process_id.value(), SIGHUP));
-    }
-    do {
-      result = base::ProcessId(::waitpid(child_process_id.value(), &status, 0));
-    } while (result.is_error() && errno == EINTR);
-  }
+  terminate_child_process(child_process_id);
   child_process_id = base::ProcessId{};
 }
 

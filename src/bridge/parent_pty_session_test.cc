@@ -166,4 +166,15 @@ TEST(ParentPtySessionTest, ParentPersistsForSessionLifetime) {
   EXPECT_EQ(session->child_pid().value(), child_pid.value());
 }
 
+TEST(ParentPtySessionTest, EscalatesToSigkillWhenChildIgnoresSighup) {
+  std::unique_ptr<moe::bridge::ParentPtySession> session = moe::bridge::ParentPtySession::start(
+      {"/bin/sh", "-c", "trap '' HUP; printf READY; exec sleep 60"}, "", {.rows = 24, .cols = 80});
+  EXPECT_NE(session->read_until("READY", 5s).find("READY"), std::string::npos);
+
+  auto const started = std::chrono::steady_clock::now();
+  session = nullptr;
+  auto const elapsed = std::chrono::steady_clock::now() - started;
+  EXPECT_LT(elapsed, 2s);
+}
+
 }  // namespace
