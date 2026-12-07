@@ -64,11 +64,25 @@ struct FloorDistribution {
 
 std::vector<int> distribute_with_floor(std::vector<int> const& weights,
                                        FloorDistribution const distribution) {
-  int const base_total = distribution.minimum_per_child * static_cast<int>(weights.size());
-  std::vector<int> distributed =
-      distribute_pane_percentage_total(weights, distribution.total - base_total);
-  for (int& value : distributed) {
-    value += distribution.minimum_per_child;
+  std::vector<int> distributed = distribute_pane_percentage_total(weights, distribution.total);
+  if (distribution.minimum_per_child <= 0) {
+    return distributed;
+  }
+  int deficit = 0;
+  std::vector<int> surpluses(distributed.size(), 0);
+  for (std::size_t index = 0; index < distributed.size(); ++index) {
+    if (distributed[index] < distribution.minimum_per_child) {
+      deficit += distribution.minimum_per_child - distributed[index];
+      distributed[index] = distribution.minimum_per_child;
+    } else {
+      surpluses[index] = distributed[index] - distribution.minimum_per_child;
+    }
+  }
+  if (deficit > 0) {
+    std::vector<int> const deductions = distribute_pane_percentage_total(surpluses, deficit);
+    for (std::size_t index = 0; index < distributed.size(); ++index) {
+      distributed[index] -= deductions[index];
+    }
   }
   return distributed;
 }
