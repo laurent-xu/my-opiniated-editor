@@ -153,4 +153,76 @@ TEST(ParentStatusTest, SerializesLivePanePreviewGeometryAndLayout) {
   EXPECT_NE(serialized.find(R"("layout":{"id":"1","pane":"1"})"), std::string::npos);
 }
 
+TEST(ParentStatusTest, MapsMovePreviewSourceAndTargetNodesIntoRenderedLayout) {
+  moe::parent::PaneId const pane_one = pane_id(1);
+  moe::parent::PaneId const pane_two = pane_id(2);
+  moe::parent::PaneId const pane_three = pane_id(3);
+  moe::parent::PaneLayout layout = moe::parent::PaneLayout::single(pane_one);
+  moe::parent::PaneNodeId const leaf_one = layout.root_id();
+  moe::parent::PaneNodeId const leaf_two =
+      layout.split_leaf(leaf_one, moe::parent::PaneSplitAxis::TOP_TO_BOTTOM, pane_two,
+                        moe::parent::PaneInsertion::AFTER);
+  static_cast<void>(layout.split_leaf(leaf_two, moe::parent::PaneSplitAxis::LEFT_TO_RIGHT,
+                                      pane_three, moe::parent::PaneInsertion::AFTER));
+
+  std::optional<moe::parent::PaneNodeId> const leaf_two_now = layout.find_pane(pane_two);
+  if (!leaf_two_now.has_value()) {
+    FAIL() << "missing pane two";
+    return;
+  }
+  std::optional<moe::parent::PaneNodeId> const bottom_split = layout.node(*leaf_two_now).parent();
+  if (!bottom_split.has_value()) {
+    FAIL() << "missing bottom split";
+    return;
+  }
+
+  moe::parent::PaneSelection const source =
+      moe::parent::PaneSelection::single(layout, *bottom_split);
+  moe::parent::PaneGeometry const geometry = moe::parent::calculate_pane_geometry(
+      layout, {.origin = {.row = 0, .column = 0}, .size = {.rows = 24, .cols = 80}});
+  std::optional<moe::parent::PaneMoveSession> move = moe::parent::PaneMoveSession::begin(source);
+  ASSERT_TRUE(move->step_target(layout, geometry, moe::parent::PaneFocusDirection::UP));
+  ASSERT_TRUE(move->lock_target());
+  ASSERT_TRUE(move->set_drop_direction(moe::parent::PaneDropDirection::LEFT));
+
+  std::optional<moe::parent::PaneSelection> const no_selection;
+  moe::parent::ParentStatus const status{
+      .command_mode = true,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::MOVE_DROP,
+      .pane_selected_nodes = 1,
+  };
+
+  std::string const serialized =
+      moe::parent::serialize_parent_status(status, {.layout = layout,
+                                                    .focused_pane = pane_two,
+                                                    .maximized = false,
+                                                    .selection = no_selection,
+                                                    .move = move});
+
+  std::optional<moe::parent::PaneLayout> const preview = move->preview(layout);
+  if (!preview.has_value()) {
+    FAIL() << "expected move preview layout";
+    return;
+  }
+  std::optional<moe::parent::PaneNodeId> const preview_two = preview->find_pane(pane_two);
+  std::optional<moe::parent::PaneNodeId> const preview_three = preview->find_pane(pane_three);
+  std::optional<moe::parent::PaneNodeId> const preview_one = preview->find_pane(pane_one);
+  if (!preview_two.has_value() || !preview_three.has_value() || !preview_one.has_value()) {
+    FAIL() << "missing expected panes in preview";
+    return;
+  }
+  EXPECT_EQ(serialized.find("\"sourceNodes\":[\"" + std::to_string(bottom_split->value()) + "\"]"),
+            std::string::npos)
+      << serialized;
+  EXPECT_NE(serialized.find("\"sourceNodes\":[\"" + std::to_string(preview_two->value()) + "\",\"" +
+                            std::to_string(preview_three->value()) + "\"]"),
+            std::string::npos)
+      << serialized;
+  EXPECT_NE(serialized.find("\"targetNode\":\"" + std::to_string(preview_one->value()) + "\""),
+            std::string::npos)
+      << serialized;
+}
+
 }  // namespace

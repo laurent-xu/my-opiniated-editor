@@ -1,5 +1,6 @@
 #include "src/parent/status/parent_status_serializer.h"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string>
@@ -130,6 +131,99 @@ void append_layout_node(std::string& output, PaneLayout const& layout, PaneNodeI
   output.append("]}");
 }
 
+void append_leaf_pane_ids(PaneLayout const& layout, PaneNodeId const node_id,
+                          std::vector<PaneId>& output) {
+  PaneLayoutNode const& node = layout.node(node_id);
+  if (node.is_leaf()) {
+    output.push_back(node.pane_id());
+    return;
+  }
+  for (PaneSplitChild const& child : node.split().children) {
+    append_leaf_pane_ids(layout, child.node_id, output);
+  }
+}
+
+std::vector<PaneId> sorted_leaf_pane_ids(PaneLayout const& layout, PaneNodeId const node_id) {
+  std::vector<PaneId> leaves;
+  append_leaf_pane_ids(layout, node_id, leaves);
+  std::ranges::sort(leaves);
+  return leaves;
+}
+
+std::optional<PaneNodeId> find_node_with_leaves(PaneLayout const& layout, PaneNodeId const current,
+                                                std::vector<PaneId> const& target_leaves) {
+  if (sorted_leaf_pane_ids(layout, current) == target_leaves) {
+    return current;
+  }
+  PaneLayoutNode const& node = layout.node(current);
+  if (node.is_leaf()) {
+    return std::nullopt;
+  }
+  for (PaneSplitChild const& child : node.split().children) {
+    if (std::optional<PaneNodeId> const match =
+            find_node_with_leaves(layout, child.node_id, target_leaves);
+        match.has_value()) {
+      return match;
+    }
+  }
+  return std::nullopt;
+}
+
+void push_unique_node_id(std::vector<PaneNodeId>& output, PaneNodeId const node_id) {
+  if (std::ranges::find(output, node_id) == output.end()) {
+    output.push_back(node_id);
+  }
+}
+
+struct PreviewLayouts {
+  PaneLayout const& original;
+  PaneLayout const& rendered;
+};
+
+std::vector<PaneNodeId> map_preview_source_nodes(PreviewLayouts const layouts,
+                                                 std::vector<PaneNodeId> const& original_sources) {
+  std::vector<PaneNodeId> mapped;
+  for (PaneNodeId const source : original_sources) {
+    std::vector<PaneId> leaves;
+    append_leaf_pane_ids(layouts.original, source, leaves);
+    std::vector<PaneId> sorted = leaves;
+    std::ranges::sort(sorted);
+    if (std::optional<PaneNodeId> const exact =
+            find_node_with_leaves(layouts.rendered, layouts.rendered.root_id(), sorted);
+        exact.has_value()) {
+      push_unique_node_id(mapped, *exact);
+      continue;
+    }
+    for (PaneId const leaf : leaves) {
+      if (std::optional<PaneNodeId> const leaf_node = layouts.rendered.find_pane(leaf);
+          leaf_node.has_value()) {
+        push_unique_node_id(mapped, *leaf_node);
+      }
+    }
+  }
+  return mapped;
+}
+
+std::optional<PaneNodeId> map_preview_target_node(PreviewLayouts const layouts,
+                                                  std::optional<PaneNodeId> const original_target) {
+  if (!original_target.has_value()) {
+    return std::nullopt;
+  }
+  std::vector<PaneId> leaves;
+  append_leaf_pane_ids(layouts.original, *original_target, leaves);
+  if (leaves.empty()) {
+    return std::nullopt;
+  }
+  std::vector<PaneId> sorted = leaves;
+  std::ranges::sort(sorted);
+  if (std::optional<PaneNodeId> const exact =
+          find_node_with_leaves(layouts.rendered, layouts.rendered.root_id(), sorted);
+      exact.has_value()) {
+    return exact;
+  }
+  return layouts.rendered.find_pane(leaves.front());
+}
+
 void append_pane_view(std::string& output, ParentPaneView const& pane_view) {
   std::optional<PaneLayout> preview;
   if (pane_view.move.has_value()) {
@@ -157,11 +251,18 @@ void append_pane_view(std::string& output, ParentPaneView const& pane_view) {
   if (!pane_view.move.has_value()) {
     output.append("null");
   } else {
+    PreviewLayouts const layouts{.original = pane_view.layout, .rendered = rendered_layout};
+    std::vector<PaneNodeId> const source_nodes =
+        preview.has_value() ? map_preview_source_nodes(layouts, pane_view.move->source().nodes())
+                            : pane_view.move->source().nodes();
+    std::optional<PaneNodeId> const target_node =
+        preview.has_value() ? map_preview_target_node(layouts, pane_view.move->target())
+                            : pane_view.move->target();
     output.append(R"({"sourceNodes":)");
-    append_node_ids(output, pane_view.move->source().nodes());
+    append_node_ids(output, source_nodes);
     output.append(R"(,"targetNode":)");
-    if (pane_view.move->target().has_value()) {
-      append_node_id(output, *pane_view.move->target());
+    if (target_node.has_value()) {
+      append_node_id(output, *target_node);
     } else {
       output.append("null");
     }
