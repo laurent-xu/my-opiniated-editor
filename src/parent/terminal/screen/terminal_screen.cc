@@ -95,6 +95,7 @@ TerminalScreen::TerminalScreen(TerminalScreen&& other) noexcept
       screen(std::exchange(other.screen, nullptr)),
       state(std::exchange(other.state, nullptr)),
       pending_utf8_bytes(std::move(other.pending_utf8_bytes)),
+      pending_snapshot_control_bytes(std::move(other.pending_snapshot_control_bytes)),
       alternate_screen_active(other.alternate_screen_active),
       reverse_screen_active(other.reverse_screen_active),
       cursor_visible(other.cursor_visible),
@@ -112,6 +113,7 @@ TerminalScreen& TerminalScreen::operator=(TerminalScreen&& other) noexcept {
     screen = std::exchange(other.screen, nullptr);
     state = std::exchange(other.state, nullptr);
     pending_utf8_bytes = std::move(other.pending_utf8_bytes);
+    pending_snapshot_control_bytes = std::move(other.pending_snapshot_control_bytes);
     alternate_screen_active = other.alternate_screen_active;
     reverse_screen_active = other.reverse_screen_active;
     cursor_visible = other.cursor_visible;
