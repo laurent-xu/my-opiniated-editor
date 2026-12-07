@@ -30,10 +30,10 @@ class BrowserReconnectIntegrationTest(unittest.TestCase):
 
             first_client = WebSocketClient(port)
             first_client.send_shell_marker("__moe_first_client__")
-            first_output = first_client.read_terminal_output_until(
+            _, _, first_output = first_client.read_pane_output_until(
                 "__moe_first_client__"
             )
-            self.assertIn("__moe_first_client__", first_output)
+            self.assertIn(b"__moe_first_client__", first_output)
             html_during_open_websocket = fetch_text(port, "/")
             self.assertIn("@xterm/xterm", html_during_open_websocket)
             first_client.close()
@@ -43,19 +43,21 @@ class BrowserReconnectIntegrationTest(unittest.TestCase):
             self.assertEqual(health_after_reconnect["parentPid"], expected_pid)
 
             second_client = WebSocketClient(port)
-            replayed_output = second_client.read_terminal_output_until(
+            _, _, replayed_output = second_client.read_pane_output_until(
                 "__moe_first_client__"
             )
-            self.assertIn("__moe_first_client__", replayed_output)
+            self.assertIn(b"__moe_first_client__", replayed_output)
             third_client = WebSocketClient(port)
             second_client.send_shell_marker("__moe_broadcast__")
 
-            second_output = second_client.read_terminal_output_until(
+            _, _, second_output = second_client.read_pane_output_until(
                 "__moe_broadcast__"
             )
-            third_output = third_client.read_terminal_output_until("__moe_broadcast__")
-            self.assertIn("__moe_broadcast__", second_output)
-            self.assertIn("__moe_broadcast__", third_output)
+            _, _, third_output = third_client.read_pane_output_until(
+                "__moe_broadcast__"
+            )
+            self.assertIn(b"__moe_broadcast__", second_output)
+            self.assertIn(b"__moe_broadcast__", third_output)
         finally:
             if first_client is not None:
                 first_client.close()

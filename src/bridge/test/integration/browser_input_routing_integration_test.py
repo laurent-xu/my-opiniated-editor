@@ -138,8 +138,8 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.read_parent_status_until({"commandMode": False})
 
             client.send_pane_action("splitLeftToRight")
-            redraw = client.read_terminal_output_until("\x1b[0;48;5;240m")
-            self.assertIn("\x1b[0;48;5;240m", redraw)
+            split = client.read_parent_status_until({"paneMode": "none"})
+            self.assertEqual(split["paneView"]["layout"]["axis"], "leftToRight")
 
             client.send_pane_action("close")
             client.send_pane_action("close")
@@ -170,7 +170,6 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.read_parent_status_until({"commandMode": True})
             client.send_pane_action("splitLeftToRight")
             client.read_parent_status_until({"paneMode": "none"})
-            client.read_terminal_output_until("\x1b[0;48;5;240m")
             client.open_worktree_manager()
             client.read_parent_status_until(
                 {"commandMode": False, "overlay": "worktreeManagement"}
@@ -213,10 +212,10 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.send_escape()
             client.read_parent_status_until({"commandMode": False, "overlay": "none"})
             client.send_shell_marker("__moe_after_worktree_manager_close__")
-            shell_output = client.read_terminal_output_until(
+            _, _, shell_output = client.read_pane_output_until(
                 "__moe_after_worktree_manager_close__"
             )
-            self.assertIn("__moe_after_worktree_manager_close__", shell_output)
+            self.assertIn(b"__moe_after_worktree_manager_close__", shell_output)
 
             client.send_terminal_input(
                 b"saved_tty=$(stty -g); stty -icanon -echo min 1 time 0; "
@@ -224,9 +223,9 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 b"byte=$(dd bs=1 count=1 2>/dev/null | od -An -tu1 | tr -d ' '); "
                 b'stty "$saved_tty"; printf \'__moe_escape_%s__\\n\' "$byte"\n'
             )
-            client.read_terminal_output_until("__moe_escape_ready__")
+            client.read_pane_output_until("__moe_escape_ready__")
             client.send_escape()
-            client.read_terminal_output_until("__moe_escape_27__")
+            client.read_pane_output_until("__moe_escape_27__")
         finally:
             if client is not None:
                 client.close()

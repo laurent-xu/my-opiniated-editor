@@ -459,7 +459,7 @@ void WorktreeManagementOverlay::write_mode_switch_input(unsigned char const byte
   }
 
   mode_switch_sequence.push_back(static_cast<char>(byte));
-  if (mode_switch_sequence.size() == 2U && byte == '[') {
+  if (mode_switch_sequence.size() == 2U && (byte == '[' || byte == 'O')) {
     return;
   }
   if (mode_switch_sequence == "\x1b[Z") {
@@ -467,7 +467,9 @@ void WorktreeManagementOverlay::write_mode_switch_input(unsigned char const byte
     static_cast<void>(cycle_mode(ModeDirection::PREVIOUS));
     return;
   }
-  if (mode_switch_sequence.size() == 2U || (byte >= 0x40U && byte <= 0x7EU)) {
+  if (mode_switch_sequence.size() == 2U ||
+      (mode_switch_sequence.size() == 3U && mode_switch_sequence[1] == 'O') ||
+      (byte >= 0x40U && byte <= 0x7EU)) {
     std::string sequence = std::exchange(mode_switch_sequence, {});
     if (sequence == TERMINAL_FOCUS_IN || sequence == TERMINAL_FOCUS_OUT) {
       return;

@@ -27,27 +27,30 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
             client = WebSocketClient(port)
             client.send_terminal_input(b"export MOE_TRAY_MARKER=tray_one\n")
             client.send_shell_marker("__moe_export_done__")
-            client.read_terminal_output_until("__moe_export_done__")
+            client.read_pane_output_until("__moe_export_done__")
 
             client.send_tray_switch(2)
+            client.read_parent_status_until({"trayKey": "anonymous:2"})
             client.send_terminal_input(
                 b"printf '__moe_tray2_%s__\\n' \"${MOE_TRAY_MARKER:-empty}\"\n"
             )
-            tray_two_output = client.read_terminal_output_until("__moe_tray2_empty__")
-            self.assertIn("__moe_tray2_empty__", tray_two_output)
+            tray_key, _, tray_two_output = client.read_pane_output_until(
+                "__moe_tray2_empty__"
+            )
+            self.assertEqual(tray_key, "anonymous:2")
+            self.assertIn(b"__moe_tray2_empty__", tray_two_output)
 
             client.send_tray_switch(1)
-            redraw_output = client.read_terminal_output_until("__moe_export_done__")
-            self.assertIn("\x1b[H\x1b[2J", redraw_output)
-            self.assertIn("__moe_export_done__", redraw_output)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
 
             client.send_terminal_input(
                 b"printf '__moe_tray1_%s__\\n' \"$MOE_TRAY_MARKER\"\n"
             )
-            tray_one_output = client.read_terminal_output_until(
+            tray_key, _, tray_one_output = client.read_pane_output_until(
                 "__moe_tray1_tray_one__"
             )
-            self.assertIn("__moe_tray1_tray_one__", tray_one_output)
+            self.assertEqual(tray_key, "anonymous:1")
+            self.assertIn(b"__moe_tray1_tray_one__", tray_one_output)
         finally:
             if client is not None:
                 client.close()
@@ -123,7 +126,7 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
             client.read_parent_status_until({"commandMode": False})
             client.send_terminal_input(b"export MOE_CLEAR_MARKER=preserved\n")
             client.send_shell_marker("__moe_clear_exported__")
-            client.read_terminal_output_until("__moe_clear_exported__")
+            client.read_pane_output_until("__moe_clear_exported__")
 
             client.toggle_command_mode()
             client.read_parent_status_until({"commandMode": True})
@@ -143,7 +146,7 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
             client.send_terminal_input(
                 b"printf '__moe_before_clear_%s__\\n' \"$MOE_CLEAR_MARKER\"\n"
             )
-            client.read_terminal_output_until("__moe_before_clear_preserved__")
+            client.read_pane_output_until("__moe_before_clear_preserved__")
 
             client.toggle_command_mode()
             client.read_parent_status_until({"commandMode": True})
@@ -172,7 +175,7 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
             client.send_terminal_input(
                 b"printf '__moe_after_clear_%s__\\n' " b'"${MOE_CLEAR_MARKER:-empty}"\n'
             )
-            client.read_terminal_output_until("__moe_after_clear_empty__")
+            client.read_pane_output_until("__moe_after_clear_empty__")
         finally:
             if client is not None:
                 client.close()
