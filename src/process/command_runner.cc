@@ -1,5 +1,6 @@
 #include "src/process/command_runner.h"
 
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -43,7 +44,7 @@ CommandResult run_command(std::vector<std::string> const& command,
 
   bool const capture_standard_output = standard_output_mode == StandardOutputMode::CAPTURE;
   std::array<int, 2> raw_pipe{-1, -1};
-  if (capture_standard_output && ::pipe(raw_pipe.data()) != 0) {
+  if (capture_standard_output && ::pipe2(raw_pipe.data(), O_CLOEXEC) != 0) {
     throw errno_error("create command output pipe");
   }
   base::OwnedFileDescriptor read_end(capture_standard_output ? base::FileDescriptor(raw_pipe[0])

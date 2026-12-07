@@ -1,5 +1,6 @@
 #include "src/parent/terminal/content_pty_session.h"
 
+#include <fcntl.h>
 #include <pty.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -80,9 +81,14 @@ std::unique_ptr<ContentPtySession> ContentPtySession::start(
     _exit(127);
   }
 
-  return std::unique_ptr<ContentPtySession>(new ContentPtySession(
+  std::unique_ptr<ContentPtySession> session(new ContentPtySession(
       Handles{.master_fd = base::OwnedFileDescriptor(base::FileDescriptor(raw_master_fd)),
               .child_pid = child_pid}));
+  int const flags = ::fcntl(session->file_descriptor().value(), F_GETFD);
+  if (flags < 0 || ::fcntl(session->file_descriptor().value(), F_SETFD, flags | FD_CLOEXEC) != 0) {
+    throw errno_error("set FD_CLOEXEC on content pty master failed");
+  }
+  return session;
 }
 
 ContentPtySession::ContentPtySession(Handles handles)

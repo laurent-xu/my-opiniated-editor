@@ -81,6 +81,7 @@ cc_test(
     data = ["//src/parent:workspace_parent"],
     deps = [
         ":parent_pty_session",
+        "//src/parent/view:pane_view_protocol",
         "@googletest//:gtest_main",
     ],
     tags = ["integration"],

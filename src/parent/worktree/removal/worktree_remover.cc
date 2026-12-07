@@ -106,7 +106,7 @@ struct GitWorktreeQuery {
 std::optional<GitWorktreeListEntry> find_git_worktree(std::string const& git_executable,
                                                       GitWorktreeQuery const& query) {
   std::array<int, 2> raw_pipe{-1, -1};
-  if (::pipe(raw_pipe.data()) != 0) {
+  if (::pipe2(raw_pipe.data(), O_CLOEXEC) != 0) {
     throw std::system_error(errno, std::generic_category(), "create Git worktree-list pipe");
   }
 

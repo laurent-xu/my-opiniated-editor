@@ -1,5 +1,6 @@
 #include "src/bridge/parent_pty_session.h"
 
+#include <fcntl.h>
 #include <poll.h>
 
 #include <array>
@@ -10,9 +11,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "src/parent/view/pane_view_protocol.h"
 
 namespace {
 
@@ -51,10 +54,46 @@ std::string shell_marker_command(std::string const& marker) {
   return command.str();
 }
 
+std::string read_pane_output_until(moe::bridge::ParentPtySession const& session,
+                                   std::string const& marker) {
+  auto const deadline = std::chrono::steady_clock::now() + 5s;
+  std::string framed;
+  std::string output;
+
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto const remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    pollfd descriptor{.fd = session.view_file_descriptor().value(), .events = POLLIN, .revents = 0};
+    int const result = ::poll(&descriptor, 1, static_cast<int>(remaining.count()));
+    if (result <= 0) {
+      continue;
+    }
+
+    std::array<char, 4096> buffer{};
+    ssize_t const read_count =
+        ::read(session.view_file_descriptor().value(), buffer.data(), buffer.size());
+    if (read_count <= 0) {
+      continue;
+    }
+    framed.append(buffer.data(), static_cast<std::size_t>(read_count));
+    while (std::optional<moe::parent::PaneViewMessage> const message =
+               moe::parent::decode_pane_view_frame(framed)) {
+      if (auto const* const pane_output = std::get_if<moe::parent::PaneViewOutput>(&*message);
+          pane_output != nullptr) {
+        output.append(pane_output->bytes);
+      }
+    }
+    if (output.find(marker) != std::string::npos) {
+      return output;
+    }
+  }
+  throw std::runtime_error("timed out waiting for '" + marker + "'; pane output was: " + output);
+}
+
 void wait_for_shell_command(moe::bridge::ParentPtySession const& session,
                             std::string const& marker) {
   session.write(shell_marker_command(marker));
-  std::string const output = session.read_until(marker, 5s);
+  std::string const output = read_pane_output_until(session, marker);
   EXPECT_NE(output.find(marker), std::string::npos);
 }
 
@@ -91,6 +130,9 @@ TEST(ParentPtySessionTest, StartsParentAndExchangesBytes) {
   EXPECT_TRUE(session->file_descriptor().is_valid());
   EXPECT_TRUE(session->status_file_descriptor().is_valid());
   EXPECT_TRUE(session->view_file_descriptor().is_valid());
+  EXPECT_NE(::fcntl(session->file_descriptor().value(), F_GETFD) & FD_CLOEXEC, 0);
+  EXPECT_NE(::fcntl(session->status_file_descriptor().value(), F_GETFD) & FD_CLOEXEC, 0);
+  EXPECT_NE(::fcntl(session->view_file_descriptor().value(), F_GETFD) & FD_CLOEXEC, 0);
 
   wait_for_shell_command(*session, "__moe_parent_pty_ready__");
   EXPECT_EQ(

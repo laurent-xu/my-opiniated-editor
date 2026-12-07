@@ -130,11 +130,17 @@ std::unique_ptr<ParentPtySession> ParentPtySession::start(
 
   ::close(status_pipe[1]);
   ::close(view_socket[1]);
-  return std::unique_ptr<ParentPtySession>(new ParentPtySession(
+  std::unique_ptr<ParentPtySession> session(new ParentPtySession(
       Handles{.master_fd = base::OwnedFileDescriptor(base::FileDescriptor(raw_master_fd)),
               .status_fd = OwnedFileDescriptor(FileDescriptor(status_pipe[0])),
               .view_fd = OwnedFileDescriptor(FileDescriptor(view_socket[0])),
               .child_pid = child_pid}));
+  int const master_flags = ::fcntl(session->file_descriptor().value(), F_GETFD);
+  if (master_flags < 0 ||
+      ::fcntl(session->file_descriptor().value(), F_SETFD, master_flags | FD_CLOEXEC) != 0) {
+    throw errno_error("set FD_CLOEXEC on parent pty master failed");
+  }
+  return session;
 }
 
 ParentPtySession::ParentPtySession(Handles handles)

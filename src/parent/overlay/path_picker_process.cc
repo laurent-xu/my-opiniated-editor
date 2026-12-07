@@ -1,5 +1,6 @@
 #include "src/parent/overlay/path_picker_process.h"
 
+#include <fcntl.h>
 #include <pty.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -71,14 +72,14 @@ std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_exec
   }
 
   std::array<int, 2> raw_candidates{-1, -1};
-  if (::pipe(raw_candidates.data()) != 0) {
+  if (::pipe2(raw_candidates.data(), O_CLOEXEC) != 0) {
     throw errno_error("create path picker candidate pipe");
   }
   base::OwnedFileDescriptor candidate_read{base::FileDescriptor(raw_candidates[0])};
   base::OwnedFileDescriptor candidate_write{base::FileDescriptor(raw_candidates[1])};
 
   std::array<int, 2> raw_result{-1, -1};
-  if (::pipe(raw_result.data()) != 0) {
+  if (::pipe2(raw_result.data(), O_CLOEXEC) != 0) {
     throw errno_error("create path picker result pipe");
   }
   base::OwnedFileDescriptor result_read{base::FileDescriptor(raw_result[0])};
@@ -119,9 +120,14 @@ std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_exec
 
   candidate_read.reset();
   result_write.reset();
-  return std::unique_ptr<PathPickerProcess>(
+  std::unique_ptr<PathPickerProcess> process(
       new PathPickerProcess(base::OwnedFileDescriptor(base::FileDescriptor(raw_master)),
                             std::move(candidate_write), std::move(result_read), child_pid));
+  int const flags = ::fcntl(raw_master, F_GETFD);
+  if (flags < 0 || ::fcntl(raw_master, F_SETFD, flags | FD_CLOEXEC) != 0) {
+    throw errno_error("set FD_CLOEXEC on path picker terminal master");
+  }
+  return process;
 }
 
 PathPickerProcess::PathPickerProcess(base::OwnedFileDescriptor terminal_master_value,
