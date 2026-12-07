@@ -91,8 +91,15 @@ void append_cell_text(std::string& line, VTermScreenCell const& cell) {
     line.push_back(' ');
     return;
   }
+  std::size_t const start_size = line.size();
   for (std::uint32_t const character : cell.chars) {
+    if (character == 0) {
+      break;
+    }
     append_utf8(line, character);
+  }
+  if (line.size() == start_size) {
+    line.push_back(' ');
   }
 }
 
