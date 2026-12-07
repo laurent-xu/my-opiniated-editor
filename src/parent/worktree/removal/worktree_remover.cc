@@ -103,6 +103,34 @@ struct GitWorktreeQuery {
   std::filesystem::path worktree_path;
 };
 
+class ChildProcessGuard {
+ public:
+  ChildProcessGuard(base::ProcessId const pid, int& read_fd) noexcept
+      : child_pid(pid), read_descriptor(read_fd) {}
+  ChildProcessGuard(ChildProcessGuard const&) = delete;
+  ChildProcessGuard& operator=(ChildProcessGuard const&) = delete;
+  ~ChildProcessGuard() {
+    if (read_descriptor >= 0) {
+      static_cast<void>(::close(read_descriptor));
+      read_descriptor = -1;
+    }
+    if (!child_pid.is_valid_parent_process()) {
+      return;
+    }
+    int ignored_status = 0;
+    base::ProcessId waited;
+    do {
+      waited = base::ProcessId(::waitpid(child_pid.value(), &ignored_status, 0));
+    } while (waited.is_error() && errno == EINTR);
+  }
+
+  void release() noexcept { child_pid = base::ProcessId{}; }
+
+ private:
+  base::ProcessId child_pid;
+  int& read_descriptor;
+};
+
 std::optional<GitWorktreeListEntry> find_git_worktree(std::string const& git_executable,
                                                       GitWorktreeQuery const& query) {
   std::array<int, 2> raw_pipe{-1, -1};
@@ -136,6 +164,7 @@ std::optional<GitWorktreeListEntry> find_git_worktree(std::string const& git_exe
   }
 
   static_cast<void>(::close(raw_pipe[1]));
+  ChildProcessGuard child_guard(child_pid, raw_pipe[0]);
   std::string output;
   std::array<char, 4096> buffer{};
   while (true) {
@@ -149,17 +178,18 @@ std::optional<GitWorktreeListEntry> find_git_worktree(std::string const& git_exe
     }
     if (errno != EINTR) {
       int const error = errno;
-      static_cast<void>(::close(raw_pipe[0]));
       throw std::system_error(error, std::generic_category(), "read Git worktree list");
     }
   }
   static_cast<void>(::close(raw_pipe[0]));
+  raw_pipe[0] = -1;
 
   int status = 0;
   base::ProcessId waited;
   do {
     waited = base::ProcessId(::waitpid(child_pid.value(), &status, 0));
   } while (waited.is_error() && errno == EINTR);
+  child_guard.release();
   if (waited != child_pid) {
     throw std::system_error(errno, std::generic_category(), "wait for Git worktree list");
   }

@@ -34,6 +34,31 @@ std::vector<char*> command_argv(std::vector<std::string> const& command) {
   return arguments;
 }
 
+class ChildProcessGuard {
+ public:
+  ChildProcessGuard(base::ProcessId const pid, base::OwnedFileDescriptor& read_pipe) noexcept
+      : child_pid(pid), read_pipe_ref(read_pipe) {}
+  ChildProcessGuard(ChildProcessGuard const&) = delete;
+  ChildProcessGuard& operator=(ChildProcessGuard const&) = delete;
+  ~ChildProcessGuard() {
+    if (!child_pid.is_valid_parent_process()) {
+      return;
+    }
+    read_pipe_ref.reset();
+    int ignored_status = 0;
+    base::ProcessId waited;
+    do {
+      waited = base::ProcessId(::waitpid(child_pid.value(), &ignored_status, 0));
+    } while (waited.is_error() && errno == EINTR);
+  }
+
+  void release() noexcept { child_pid = base::ProcessId{}; }
+
+ private:
+  base::ProcessId child_pid;
+  base::OwnedFileDescriptor& read_pipe_ref;
+};
+
 }  // namespace
 
 CommandResult run_command(std::vector<std::string> const& command,
@@ -70,6 +95,7 @@ CommandResult run_command(std::vector<std::string> const& command,
   }
 
   write_end.reset();
+  ChildProcessGuard child_guard(child_pid, read_end);
   std::string output;
   if (capture_standard_output) {
     std::array<char, 4096> buffer{};
@@ -86,6 +112,7 @@ CommandResult run_command(std::vector<std::string> const& command,
         throw errno_error("read command output");
       }
     }
+    read_end.reset();
   }
 
   int wait_status = 0;
@@ -93,6 +120,7 @@ CommandResult run_command(std::vector<std::string> const& command,
   do {
     waited = base::ProcessId(::waitpid(child_pid.value(), &wait_status, 0));
   } while (waited.is_error() && errno == EINTR);
+  child_guard.release();
   if (waited != child_pid) {
     throw errno_error("wait for command");
   }
