@@ -173,7 +173,102 @@ test_python_only_commit_skips_cpp_setup() {
   fi
 }
 
+test_clang_tidy_output_does_not_invoke_cat_from_path() {
+  local repository="$temp_root/no-cat-tidy"
+  local log_file="$repository/hook.log"
+  local output_file="$repository/commit.out"
+
+  initialize_repository "$repository"
+  printf 'int base;\n' >"$repository/src/base.cc"
+  commit_without_hook "$repository" "base"
+
+  cat >"$repository/fake-bin/cat" <<'EOF'
+#!/usr/bin/env bash
+printf 'cat-invoked\n' >>"$HOOK_TEST_LOG"
+exit 99
+EOF
+  cat >"$repository/fake-bin/clang-tidy" <<'EOF'
+#!/usr/bin/env bash
+printf 'tidy:%s\n' "$1" >>"$HOOK_TEST_LOG"
+printf 'src/broken.cc:1:5: error: unchecked access [bugprone-unchecked-optional-access]\n'
+printf '    1 |   auto const x = "\\n";\n'
+printf '      |   ^~~~\n'
+printf '2 warnings generated.\n'
+exit 1
+EOF
+  chmod +x \
+    "$repository/fake-bin/cat" \
+    "$repository/fake-bin/clang-tidy"
+
+  printf 'int broken;\n' >"$repository/src/broken.cc"
+  git -C "$repository" add src/broken.cc
+  if run_repository_commit "$repository" "$log_file" -q -m "broken" >"$output_file" 2>&1; then
+    fail "expected commit to fail when clang-tidy reports an error"
+  fi
+
+  assert_log_contains "$log_file" "tidy:src/broken.cc"
+  assert_log_excludes "$log_file" "cat-invoked"
+  assert_log_contains \
+    "$output_file" \
+    "src/broken.cc:1:5: error: unchecked access [bugprone-unchecked-optional-access]"
+  assert_log_contains "$output_file" '    1 |   auto const x = "\n";'
+  assert_log_contains "$output_file" "      |   ^~~~"
+  assert_log_excludes "$output_file" "2 warnings generated."
+}
+
+test_missing_tool_message_does_not_invoke_cat_from_path() {
+  local repository="$temp_root/no-cat-missing-tool"
+  local log_file="$repository/hook.log"
+  local output_file="$repository/commit.out"
+  local minimal_bin="$repository/minimal-bin"
+  local git_bin
+  local bash_bin
+  local env_bin
+  local dirname_bin
+
+  initialize_repository "$repository"
+  printf 'int base;\n' >"$repository/src/base.cc"
+  commit_without_hook "$repository" "base"
+
+  git_bin="$(command -v git)"
+  bash_bin="$(command -v bash)"
+  env_bin="$(command -v env)"
+  dirname_bin="$(command -v dirname)"
+  mkdir -p "$minimal_bin"
+  ln -s "$git_bin" "$minimal_bin/git"
+  ln -s "$bash_bin" "$minimal_bin/bash"
+  ln -s "$env_bin" "$minimal_bin/env"
+  ln -s "$dirname_bin" "$minimal_bin/dirname"
+  cat >"$minimal_bin/cat" <<'EOF'
+#!/usr/bin/env bash
+printf 'cat-invoked\n' >>"$HOOK_TEST_LOG"
+exit 99
+EOF
+  cp "$repository/fake-bin/clang-tidy" "$minimal_bin/clang-tidy"
+  chmod +x "$minimal_bin/cat" "$minimal_bin/clang-tidy"
+
+  printf 'int missing_format;\n' >"$repository/src/missing_format.cc"
+  git -C "$repository" add src/missing_format.cc
+  if (
+    cd "$repository"
+    HOOK_TEST_LOG="$log_file" \
+      PATH="$minimal_bin" \
+      "$COMMIT_WRAPPER" -q -m "missing clang-format"
+  ) >"$output_file" 2>&1; then
+    fail "expected commit to fail when clang-format is missing"
+  fi
+
+  if [[ -f "$log_file" ]]; then
+    assert_log_excludes "$log_file" "cat-invoked"
+  fi
+  assert_log_contains \
+    "$output_file" \
+    "clang-format is required for this repo's pre-commit hook."
+}
+
 test_normal_commit_selects_only_index_diff
 test_amend_selects_complete_proposed_commit
 test_root_amend_uses_empty_base_tree
 test_python_only_commit_skips_cpp_setup
+test_clang_tidy_output_does_not_invoke_cat_from_path
+test_missing_tool_message_does_not_invoke_cat_from_path
