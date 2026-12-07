@@ -45,9 +45,9 @@ The worktree overlay provides three modes, in this order:
 repository-selection step of Add worktree use the same fzf-backed path picker,
 so their complete candidate lists remain visible and searchable. One shared
 parent-rendered mode footer stays on the bottom row while either the fzf dialog
-or a form dialog is drawn independently above it. Changing modes resets every
-mode to its initial selector or form. The Worktrees picker also includes every
-anonymous tray used in the current session as `/anonymous/N`. Its highlighted
+or a form dialog is drawn independently above it. Changing sections preserves
+unfinished forms so users can return to their draft. The Worktrees picker also
+includes every anonymous tray used in the current session as `/anonymous/N`. Its highlighted
 tray is previewed above fzf with the same one-pixel DOM separators and live PTY
 rendering as the normal tray; the preview itself is read-only. A registered
 worktree without an in-session tray has a dark preview. Opening the overlay
@@ -238,7 +238,7 @@ Deliverables:
 - Fold existing-worktree selection into `Shift+W` as its first and default
   Worktrees mode.
 - Add mutually exclusive Add worktree and Add repository modes.
-- Use `Tab` or `Shift+Tab` to cycle modes directly and reset mode-local state.
+- Use `Tab` or `Shift+Tab` to cycle modes directly and preserve unfinished forms.
 - Reuse the fzf path picker to show and select all registered repositories in
   Add worktree mode.
 - Ask for a branch name and derive a worktree path below the selected

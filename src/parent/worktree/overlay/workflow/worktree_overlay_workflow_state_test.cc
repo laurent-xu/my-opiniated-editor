@@ -25,7 +25,7 @@ TEST(WorktreeOverlayWorkflowStateTest, StartsInWorktreePickerWithInitialFormStag
   EXPECT_EQ(state.current_stage(), WorktreeOverlayStage::REPOSITORY_ROOT);
 }
 
-TEST(WorktreeOverlayWorkflowStateTest, CyclingWrapsAndResetsFormState) {
+TEST(WorktreeOverlayWorkflowStateTest, CyclingPreservesFormState) {
   WorktreeOverlayWorkflowState state;
   state.cycle_mode(Direction::NEXT);
   state.set_current_stage(WorktreeOverlayStage::WORKTREE_BRANCH);
@@ -38,15 +38,25 @@ TEST(WorktreeOverlayWorkflowStateTest, CyclingWrapsAndResetsFormState) {
 
   EXPECT_EQ(state.mode(), WorktreeOverlayMode::ADD_REPOSITORY);
   EXPECT_EQ(state.current_stage(), WorktreeOverlayStage::REPOSITORY_ROOT);
-  EXPECT_TRUE(state.branch_field().value().empty());
-  EXPECT_TRUE(state.error_message(WorktreeOverlayMode::SWITCH_WORKTREE).empty());
-  EXPECT_TRUE(state.error_message(WorktreeOverlayMode::ADD_WORKTREE).empty());
-  EXPECT_TRUE(state.error_message(WorktreeOverlayMode::ADD_REPOSITORY).empty());
+  EXPECT_EQ(state.active_error_message(), "repository error");
+  state.set_current_stage(WorktreeOverlayStage::REPOSITORY_CLONE_URL);
+  state.repository_root_field().set_value("/tmp/project.git");
+  state.clone_url_field().set_value("draft-url");
 
   state.cycle_mode(Direction::NEXT);
   EXPECT_EQ(state.mode(), WorktreeOverlayMode::SWITCH_WORKTREE);
+  EXPECT_EQ(state.active_error_message(), "switch error");
   state.cycle_mode(Direction::PREVIOUS);
-  EXPECT_EQ(state.mode(), WorktreeOverlayMode::ADD_REPOSITORY);
+  EXPECT_EQ(state.current_stage(), WorktreeOverlayStage::REPOSITORY_CLONE_URL);
+  EXPECT_EQ(state.repository_root_field().value(), "/tmp/project.git");
+  EXPECT_EQ(state.clone_url_field().value(), "draft-url");
+
+  state.cycle_mode(Direction::PREVIOUS);
+  EXPECT_EQ(state.current_stage(), WorktreeOverlayStage::WORKTREE_BRANCH);
+  EXPECT_EQ(state.branch_field().value(), "feature");
+  EXPECT_EQ(state.active_error_message(), "worktree error");
+  state.reset();
+  EXPECT_EQ(state.clone_url_field().value(), "draft-url");
 }
 
 TEST(WorktreeOverlayWorkflowStateTest, CyclesBackwardThroughEveryModeAndWraps) {

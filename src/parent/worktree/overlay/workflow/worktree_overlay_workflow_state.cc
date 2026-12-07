@@ -62,21 +62,27 @@ void WorktreeOverlayWorkflowState::set_current_stage(WorktreeOverlayStage const 
 }
 
 void WorktreeOverlayWorkflowState::reset() noexcept {
-  worktree_stage = WorktreeOverlayStage::WORKTREE_REPOSITORY;
-  repository_stage = WorktreeOverlayStage::REPOSITORY_ROOT;
-  branch.clear();
-  repository_root.clear();
-  clone_url.clear();
-  switch_worktree_error.clear();
-  worktree_error.clear();
-  repository_error.clear();
+  switch (active_mode) {
+    case WorktreeOverlayMode::SWITCH_WORKTREE:
+      switch_worktree_error.clear();
+      break;
+    case WorktreeOverlayMode::ADD_WORKTREE:
+      worktree_stage = WorktreeOverlayStage::WORKTREE_REPOSITORY;
+      branch.clear();
+      worktree_error.clear();
+      break;
+    case WorktreeOverlayMode::ADD_REPOSITORY:
+      repository_stage = WorktreeOverlayStage::REPOSITORY_ROOT;
+      repository_root.clear();
+      clone_url.clear();
+      repository_error.clear();
+      break;
+  }
 }
 
 void WorktreeOverlayWorkflowState::cycle_mode(
     WorktreeOverlayModeDirection const direction) noexcept {
-  WorktreeOverlayMode const next = cycled_mode(active_mode, direction);
-  reset();
-  active_mode = next;
+  active_mode = cycled_mode(active_mode, direction);
 }
 
 TerminalTextField* WorktreeOverlayWorkflowState::active_text_field() noexcept {

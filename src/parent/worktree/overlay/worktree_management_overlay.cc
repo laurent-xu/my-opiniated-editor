@@ -321,14 +321,22 @@ TerminalSize WorktreeManagementOverlay::dialog_terminal_size() const {
 }
 
 void WorktreeManagementOverlay::cycle_mode(ModeDirection const direction) {
-  selected_repository.reset();
-  repository_root.reset();
-  pending_worktree_path.reset();
-  helper_process->clear();
+  if (workflow_state.current_stage() == Stage::RESULT) {
+    if (workflow_state.mode() == Mode::ADD_WORKTREE) {
+      selected_repository.reset();
+      pending_worktree_path.reset();
+    } else {
+      repository_root.reset();
+    }
+    helper_process->clear();
+    workflow_state.reset();
+  }
   tray_action_confirmation.reset();
   picker_action_error.clear();
   workflow_state.cycle_mode(direction);
-  load_repositories();
+  if (workflow_state.current_stage() == Stage::WORKTREE_REPOSITORY) {
+    load_repositories();
+  }
   activate_mode();
   full_redraw_requested = true;
 }

@@ -15,7 +15,7 @@ using moe::parent::test_support::required_environment_path;
 using moe::parent::test_support::save_empty_worktree_registry;
 using moe::parent::test_support::worktree_overlay_mode_labels;
 
-TEST(WorktreeManagementOverlayTest, CyclesThreeModesAndResetsRepositoryInput) {
+TEST(WorktreeManagementOverlayTest, CyclesThreeModesAndPreservesRepositoryInput) {
   std::filesystem::path const root = required_environment_path("TEST_TMPDIR") / "overlay";
   std::filesystem::path const registry_path = root / "state" / "worktrees.pb";
   moe::base::TerminalSize const size{.rows = 24, .cols = 100};
@@ -33,9 +33,9 @@ TEST(WorktreeManagementOverlayTest, CyclesThreeModesAndResetsRepositoryInput) {
   EXPECT_NE(overlay->redraw_output().find("No registered repositories"), std::string::npos);
   EXPECT_EQ(overlay->opaque_region_start_row(), 16);
 
-  overlay->write_input("\t/tmp/new-repository");
+  overlay->write_input("\tnew-repository");
   std::string const repository_form = overlay->redraw_output();
-  std::size_t const form_input_position = repository_form.find("> /tmp/new-repository");
+  std::size_t const form_input_position = repository_form.find("> new-repository");
   ASSERT_NE(form_input_position, std::string::npos);
   EXPECT_EQ(repository_form.find("[Add repository]"), std::string::npos);
   EXPECT_TRUE(repository_form.starts_with(
@@ -47,9 +47,16 @@ TEST(WorktreeManagementOverlayTest, CyclesThreeModesAndResetsRepositoryInput) {
       moe::parent::render_overlay_footer(worktree_overlay_mode_labels(), 1, size)));
 
   overlay->write_input("\t");
-  std::string const reset_repository_form = overlay->redraw_output();
-  EXPECT_EQ(reset_repository_form.find("> /tmp/new-repository"), std::string::npos);
-  EXPECT_NE(reset_repository_form.find("Repository root:"), std::string::npos);
+  std::string const restored_repository_form = overlay->redraw_output();
+  EXPECT_NE(restored_repository_form.find("> new-repository"), std::string::npos);
+  EXPECT_NE(restored_repository_form.find("Repository root:"), std::string::npos);
+
+  overlay->write_input("\rpartial-clone-url");
+  ASSERT_NE(overlay->redraw_output().find("> partial-clone-url"), std::string::npos);
+  overlay->write_input("\t\x1b[Z");
+  std::string const restored_clone_form = overlay->redraw_output();
+  EXPECT_NE(restored_clone_form.find("Clone URL:"), std::string::npos);
+  EXPECT_NE(restored_clone_form.find("> partial-clone-url"), std::string::npos);
 }
 
 }  // namespace
