@@ -130,6 +130,48 @@ The browser status line publishes selection count and the active interaction
 stage, with contextual hints for normal commands, selection, move target, move
 side, swap target, and the worktree overlay.
 
+## Browser Keyboard Follow-up
+
+The browser keymap should give a tap of Escape to the current context and
+use a physically held Escape for workspace shortcuts. The browser recognizes
+the chord using keydown and keyup. The parent still owns the active tray,
+overlays, pane layout, and any pending interaction.
+
+Implement the following as separate commits:
+
+1. Make Escape a held modifier for Worktrees and numbered trays. Hold Escape
+   and press W to toggle Worktrees, or press 1 through 9 to switch trays.
+   Release Escape without a chord to cancel the innermost interaction or
+   send one literal Escape to the focused terminal. Handle key repeat and
+   loss of browser focus without leaking stale keystrokes to a child PTY.
+2. Move pane actions to held Escape with V, H, Z, S, =, -, R, M, X, E, [,
+   and ]. Replace persistent command mode with explicit selection and move
+   contexts. Within a move, arrows choose a target or side, Enter locks or
+   applies, and Escape cancels. Retain the preview and explicit commit.
+   Keep Shift+Arrow for direct pane focus outside an overlay. A picker
+   must keep its own navigation and must not move panes behind it.
+3. Give the Worktrees picker explicit, visible Clear tray and Remove
+   worktree actions. Keep confirmation tied to its highlighted tray, with
+   Escape or Enter canceling in place and an affirmative key confirming.
+   Explain which state each action will discard.
+4. Preserve Worktrees drafts when changing sections. Keep Tab and
+   Shift+Tab for section cycling while browsing and make section cycling
+   explicit in a form. Give any form with several fields ordinary Tab
+   navigation. Keep an in-progress Git operation safe from section changes.
+5. Confirm closing the last pane of a tray, and make closing panes,
+   confirming actions, and toggling surfaces one action per keypress.
+6. Publish context-sensitive keyboard help with the current move stage
+   and a compact shortcut reference. Show used tray numbers alongside
+   their labels and add a shortcut for switching to the previous tray.
+
+The browser must pass ordinary shell, editor, and picker text through. Check
+held versus tapped Escape, fast and repeated key events, opening and dismissing
+Worktrees, numbered and previous-tray switching, layout mutations, cancellation
+before commit, and losing or restoring focus. Exercise browser key routing and
+parent command and PTY integration in the relevant existing targets. Use
+`bazel --batch test //...` for the completion gate. This milestone keeps the
+existing parent PTY architecture and does not add a general keymap editor.
+
 ## UX Precedents
 
 - [tmux](https://man7.org/linux/man-pages/man1/tmux.1.html) separates
