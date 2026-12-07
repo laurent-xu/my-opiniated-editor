@@ -135,7 +135,7 @@ TEST(BrowserApplicationMessageParserTest, ParsesEveryOverlayNavigationAction) {
 
 TEST(BrowserApplicationMessageParserTest, ParsesEveryPaneAction) {
   using Action = moe::parent::PaneCommandAction;
-  constexpr std::array<std::pair<std::string_view, Action>, 17> CASES{{
+  constexpr std::array<std::pair<std::string_view, Action>, 18> CASES{{
       {"8up", Action::UP},
       {"8down", Action::DOWN},
       {"8left", Action::LEFT},
@@ -153,6 +153,7 @@ TEST(BrowserApplicationMessageParserTest, ParsesEveryPaneAction) {
       {"8rotate", Action::ROTATE},
       {"8toggleMaximize", Action::TOGGLE_MAXIMIZE},
       {"8close", Action::CLOSE},
+      {"8confirmClose", Action::CONFIRM_CLOSE},
   }};
 
   for (auto const& [message, expected_action] : CASES) {

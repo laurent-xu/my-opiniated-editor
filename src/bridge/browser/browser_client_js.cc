@@ -139,6 +139,8 @@ std::string browser_client_js() {
           parts.push("Hold Esc + D remove worktree from disk and registry");
         }
       }
+    } else if (paneMode === "closeConfirm") {
+      parts.push("Close last pane and clear this tray? Enter close; Esc cancel");
     } else if (paneMode === "selection") {
       parts.push(`${paneSelectedNodes} selected`, "Arrows extend; hold Esc + [ or ] for group; Esc cancel");
     } else if (paneMode === "moveTarget") {
@@ -753,6 +755,12 @@ std::string browser_client_js() {
   }
 
   function classifyTerminalKey(event) {
+    if (paneMode === "closeConfirm") {
+      if (event.key === "Enter" && !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        return { type: KeyActionType.PANE_ACTION, action: "confirmClose" };
+      }
+      return { type: KeyActionType.CONSUME };
+    }
     if (worktreeControls?.confirming && !event.altKey && !event.ctrlKey && !event.metaKey) {
       if (!event.repeat) {
         const command = trayActionConfirmationFromKey(event);

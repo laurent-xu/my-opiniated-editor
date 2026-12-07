@@ -60,9 +60,21 @@ ParentCommandDispatcher::ParentCommandDispatcher(TrayManager& manager,
 
 bool ParentCommandDispatcher::command_mode() const noexcept { return command_mode_enabled; }
 
+bool ParentCommandDispatcher::pane_close_pending() const {
+  if (!pending_pane_close.has_value() || trays.active_pane_layout().leaf_nodes().size() != 1U) {
+    return false;
+  }
+  TraySnapshot const active = trays.active_snapshot();
+  return active.id == pending_pane_close->id && active.child_pid == pending_pane_close->child_pid;
+}
+
 ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputCommand const& command,
                                                                base::TerminalSize const size) {
   if (std::holds_alternative<EscapeCommand>(command)) {
+    if (pane_close_pending()) {
+      pending_pane_close.reset();
+      return {.publish_status = true};
+    }
     WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
     if (overlay != nullptr) {
       if (overlay->is_running()) {
@@ -102,10 +114,12 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
   if (SwitchAnonymousTrayCommand const* const switch_tray =
           std::get_if<SwitchAnonymousTrayCommand>(&command);
       switch_tray != nullptr) {
+    pending_pane_close.reset();
     static_cast<void>(trays.switch_to(switch_tray->tray_number));
     return {.publish_status = true, .redraw = true};
   }
   if (std::holds_alternative<ToggleWorktreeOverlayCommand>(command)) {
+    pending_pane_close.reset();
     bool const closed = toggle_worktree_management_overlay(size);
     if (!closed) {
       command_mode_enabled = false;
@@ -168,16 +182,28 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
   }
   if (PaneCommand const* const pane_command = std::get_if<PaneCommand>(&command);
       pane_command != nullptr) {
+    if (trays.active_worktree_management_overlay() != nullptr) {
+      return {};
+    }
+    if (pane_close_pending()) {
+      if (pane_command->action != PaneCommandAction::CONFIRM_CLOSE) {
+        return {};
+      }
+      pending_pane_close.reset();
+      bool const closed = trays.close_active_focused_pane();
+      return {.publish_status = true, .redraw = closed, .trays_destroyed = closed};
+    }
     if (std::optional<PaneFocusDirection> const direction =
             pane_focus_direction(pane_command->action);
         direction.has_value()) {
       return dispatch_pane_direction(*direction);
     }
-    if (trays.active_worktree_management_overlay() != nullptr) {
-      return {};
-    }
     bool const closes_tray = pane_command->action == PaneCommandAction::CLOSE &&
                              trays.active_pane_layout().leaf_nodes().size() == 1U;
+    if (closes_tray && config.confirm_last_pane_close) {
+      pending_pane_close = trays.active_snapshot();
+      return {.publish_status = true};
+    }
     bool const changed = dispatch_pane_command(pane_command->action);
     return {
         .publish_status = changed, .redraw = changed, .trays_destroyed = closes_tray && changed};
@@ -231,15 +257,14 @@ bool ParentCommandDispatcher::dispatch_pane_command(PaneCommandAction const acti
       return trays.toggle_active_focused_pane_maximized();
     case PaneCommandAction::CLOSE:
       return trays.close_active_focused_pane();
+    case PaneCommandAction::CONFIRM_CLOSE:
+      return false;
   }
   return false;
 }
 
 ParentCommandDispatchEffects ParentCommandDispatcher::dispatch_pane_direction(
     PaneFocusDirection const direction) {
-  if (trays.active_worktree_management_overlay() != nullptr) {
-    return {};
-  }
   if (trays.active_pane_move_session().has_value() || trays.active_pane_selection().has_value()) {
     bool const changed = dispatch_pane_edit_direction(direction);
     return {.publish_status = changed, .redraw = changed};

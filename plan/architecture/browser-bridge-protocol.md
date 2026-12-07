@@ -38,7 +38,7 @@ Current owned bridge endpoints:
   Worktree confirmation actions use command byte `6`, overlay navigation uses
   command byte `7`, and typed pane actions use command byte `8`. Pane actions
   name intent such as `splitLeftToRight`, `toggleSelectionOrSwap`,
-  `toggleMove`, `confirmMove`, and `rotate`; the bridge does not interpret or
+  `toggleMove`, `confirmMove`, `confirmClose`, and `rotate`; the bridge does not interpret or
   own the resulting layout.
 - Browser pane viewport reports use command byte `9` followed by the tray key,
   pane ID, rows, and columns in a compact binary payload. The bridge frames the
@@ -54,7 +54,7 @@ Current owned bridge endpoints:
   separate from terminal output. The bridge caches the latest status and sends
   it to every connected or newly attached WebSocket.
   Status includes the parent-owned pane interaction mode (`none`, `selection`,
-  `moveTarget`, `moveDrop`, or `swapTarget`) and the selected source-node
+  `moveTarget`, `moveDrop`, `swapTarget`, or `closeConfirm`) and the selected source-node
   count, allowing contextual browser hints and reconnect without browser-owned
   pane state. While Worktrees is active, `worktreeControls` reports which tray
   actions are available and whether the overlay is confirming, editing, or

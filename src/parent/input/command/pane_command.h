@@ -22,6 +22,7 @@ enum class PaneCommandAction : std::uint8_t {
   ROTATE,
   TOGGLE_MAXIMIZE,
   CLOSE,
+  CONFIRM_CLOSE,
 };
 
 struct PaneCommand {

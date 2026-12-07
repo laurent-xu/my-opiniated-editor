@@ -179,7 +179,7 @@ std::optional<WorktreeOverlayControls> worktree_controls(
   };
 }
 
-void publish_parent_status(TrayManager const& trays, bool const command_mode,
+void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,
                            std::optional<base::FileDescriptor> const status_descriptor) {
   if (!status_descriptor.has_value()) {
     return;
@@ -188,7 +188,7 @@ void publish_parent_status(TrayManager const& trays, bool const command_mode,
   WorktreeManagementOverlay const* const worktree_overlay =
       trays.active_worktree_management_overlay();
   ParentStatus const status{
-      .command_mode = command_mode,
+      .command_mode = dispatcher.command_mode(),
       .active_tray = trays.active_id(),
       .overlay = active_overlay_kind(trays),
       .worktree_overlay_start_row =
@@ -196,7 +196,8 @@ void publish_parent_status(TrayManager const& trays, bool const command_mode,
               ? std::nullopt
               : std::optional<int>(worktree_overlay->opaque_region_start_row()),
       .worktree_overlay_controls = worktree_controls(trays, worktree_overlay),
-      .pane_mode = active_pane_mode(trays),
+      .pane_mode =
+          dispatcher.pane_close_pending() ? ParentPaneMode::CLOSE_CONFIRM : active_pane_mode(trays),
       .pane_selected_nodes = active_pane_selected_nodes(trays),
   };
   ParentPaneView const pane_view{
@@ -273,7 +274,7 @@ bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view cons
     ParentInputCommand const& command = std::get<CommandInputEvent>(event).command;
     ParentCommandDispatchEffects const effects = command_dispatcher.dispatch(command, size);
     if (effects.publish_status) {
-      publish_parent_status(trays, command_dispatcher.command_mode(), status_descriptor);
+      publish_parent_status(trays, command_dispatcher, status_descriptor);
       status_published = true;
     }
     if (effects.redraw) {
@@ -286,7 +287,7 @@ bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view cons
   if (overlay != nullptr) {
     if (overlay->take_full_redraw_request()) {
       if (!status_published) {
-        publish_parent_status(trays, command_dispatcher.command_mode(), status_descriptor);
+        publish_parent_status(trays, command_dispatcher, status_descriptor);
       }
       redraw_active_surface(trays, browser_pane_view);
     } else {
@@ -409,12 +410,13 @@ int run_workspace_parent() {
                   .worktree_registry_path = WorktreeRegistryStore::default_registry_path(),
                   .git_executable = configured_git_executable(),
                   .fzf_executable = configured_fzf_executable(),
+                  .confirm_last_pane_close = browser_pane_view,
               });
-  publish_parent_status(*trays, command_dispatcher.command_mode(), parent_status_descriptor);
+  publish_parent_status(*trays, command_dispatcher, parent_status_descriptor);
 
   while (stop_requested == 0) {
     if (trays->destroy_exited_trays()) {
-      publish_parent_status(*trays, command_dispatcher.command_mode(), parent_status_descriptor);
+      publish_parent_status(*trays, command_dispatcher, parent_status_descriptor);
       redraw_active_surface(*trays, browser_pane_view);
     }
 
@@ -499,8 +501,7 @@ int run_workspace_parent() {
           } else {
             static_cast<void>(trays->switch_to_worktree(tray_to_open->worktree_root()));
           }
-          publish_parent_status(*trays, command_dispatcher.command_mode(),
-                                parent_status_descriptor);
+          publish_parent_status(*trays, command_dispatcher, parent_status_descriptor);
           redraw_active_surface(*trays, browser_pane_view);
         } catch (std::exception const& error) {
           write_all(PARENT_OUTPUT_DESCRIPTOR,
@@ -509,7 +510,7 @@ int run_workspace_parent() {
         continue;
       }
       if (changed && overlay_sources[index].tray_id == trays->active_id()) {
-        publish_parent_status(*trays, command_dispatcher.command_mode(), parent_status_descriptor);
+        publish_parent_status(*trays, command_dispatcher, parent_status_descriptor);
         if (overlay->take_full_redraw_request()) {
           redraw_active_surface(*trays, browser_pane_view);
         } else {

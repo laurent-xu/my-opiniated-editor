@@ -1,10 +1,13 @@
 #pragma once
 
+#include <optional>
+
 #include "src/base/terminal_size.h"
 #include "src/parent/input/command/parent_input_command.h"
 #include "src/parent/pane/pane_navigation.h"
 #include "src/parent/runtime/parent_command_dispatch_effects.h"
 #include "src/parent/runtime/parent_command_dispatcher_config.h"
+#include "src/parent/tray/tray_snapshot.h"
 
 namespace moe::parent {
 
@@ -18,6 +21,7 @@ class ParentCommandDispatcher {
   ParentCommandDispatcher& operator=(ParentCommandDispatcher const&) = delete;
 
   [[nodiscard]] bool command_mode() const noexcept;
+  [[nodiscard]] bool pane_close_pending() const;
   [[nodiscard]] ParentCommandDispatchEffects dispatch(ParentInputCommand const& command,
                                                       base::TerminalSize size);
 
@@ -30,6 +34,7 @@ class ParentCommandDispatcher {
 
   TrayManager& trays;
   ParentCommandDispatcherConfig config;
+  std::optional<TraySnapshot> pending_pane_close;
   bool command_mode_enabled = false;
 };
 

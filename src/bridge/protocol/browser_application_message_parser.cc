@@ -155,6 +155,9 @@ parent::ParentInputCommand parse_pane_action(std::string_view const action) {
   if (action == "close") {
     return parent::PaneCommand{.action = Action::CLOSE};
   }
+  if (action == "confirmClose") {
+    return parent::PaneCommand{.action = Action::CONFIRM_CLOSE};
+  }
   throw std::runtime_error("pane action is invalid");
 }
 

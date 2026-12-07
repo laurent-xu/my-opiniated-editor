@@ -124,7 +124,7 @@ TEST(ParentInputProtocolTest, DecodesEveryFixedCommandToItsTypedMeaning) {
 }
 
 TEST(ParentInputProtocolTest, EncodesAndDecodesEveryPaneAction) {
-  constexpr std::array<std::pair<PaneCommandAction, char>, 17> CASES{{
+  constexpr std::array<std::pair<PaneCommandAction, char>, 18> CASES{{
       {PaneCommandAction::UP, 'i'},
       {PaneCommandAction::DOWN, 'k'},
       {PaneCommandAction::LEFT, 'j'},
@@ -142,6 +142,7 @@ TEST(ParentInputProtocolTest, EncodesAndDecodesEveryPaneAction) {
       {PaneCommandAction::ROTATE, 't'},
       {PaneCommandAction::TOGGLE_MAXIMIZE, 'z'},
       {PaneCommandAction::CLOSE, 'x'},
+      {PaneCommandAction::CONFIRM_CLOSE, 'X'},
   }};
 
   for (auto const& [action, command_byte] : CASES) {

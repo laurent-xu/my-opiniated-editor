@@ -81,6 +81,8 @@ char command_byte(ParentInputCommand const& command) {
               return 'z';
             case PaneCommandAction::CLOSE:
               return 'x';
+            case PaneCommandAction::CONFIRM_CLOSE:
+              return 'X';
           }
           throw std::logic_error("invalid pane command action");
         }
@@ -166,6 +168,8 @@ std::optional<ParentInputCommand> decode_parent_input_command(std::uint8_t const
       return PaneCommand{.action = PaneCommandAction::TOGGLE_MAXIMIZE};
     case 'x':
       return PaneCommand{.action = PaneCommandAction::CLOSE};
+    case 'X':
+      return PaneCommand{.action = PaneCommandAction::CONFIRM_CLOSE};
     default:
       return std::nullopt;
   }

@@ -115,7 +115,7 @@ held Escape, and a tap of Escape cancels the active edit.
 | `Enter` | - | Lock target or confirm preview |
 | `hold Esc + R` | Rotate selected hierarchy, or the focused level | - |
 | `hold Esc + Z` | Maximize / restore focused pane | - |
-| `hold Esc + X` | Close focused pane | - |
+| `hold Esc + X` | Close focused pane. Closing the last pane asks for confirmation | - |
 
 `hold Esc + R` rotates every split axis inside the selected hierarchy. A proper
 subset selection is wrapped on the opposite axis while keeping its combined

@@ -156,22 +156,51 @@ TEST(ParentCommandDispatcherPaneTest, EscapeCancelsMoveAndSelectionWithoutChangi
   EXPECT_FALSE(trays->active_pane_selection().has_value());
 }
 
-TEST(ParentCommandDispatcherPaneTest, ClosingOnlyPaneReportsDestroyedTray) {
+TEST(ParentCommandDispatcherPaneTest, ClosingOnlyPaneRequiresSeparateConfirmation) {
   std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
   moe::parent::ParentCommandDispatcher dispatcher(
       *trays, command_dispatcher_test_config("pane-close-last"));
   moe::parent::TraySnapshot const original = trays->active_snapshot();
-  static_cast<void>(
-      dispatcher.dispatch(moe::parent::ToggleCommandModeCommand{}, COMMAND_DISPATCHER_TEST_SIZE));
+  using Action = moe::parent::PaneCommandAction;
 
+  EXPECT_FALSE(dispatch_pane(dispatcher, Action::CONFIRM_CLOSE).trays_destroyed);
+  EXPECT_TRUE(dispatch_pane(dispatcher, Action::CLOSE).publish_status);
+  EXPECT_TRUE(dispatcher.pane_close_pending());
+  EXPECT_FALSE(dispatch_pane(dispatcher, Action::CLOSE).trays_destroyed);
+  EXPECT_EQ(trays->active_snapshot().child_pid, original.child_pid);
+  EXPECT_TRUE(dispatcher.dispatch(moe::parent::EscapeCommand{}, COMMAND_DISPATCHER_TEST_SIZE)
+                  .publish_status);
+  EXPECT_FALSE(dispatcher.pane_close_pending());
+  EXPECT_FALSE(dispatch_pane(dispatcher, Action::CONFIRM_CLOSE).trays_destroyed);
+  EXPECT_EQ(trays->active_snapshot().child_pid, original.child_pid);
+
+  EXPECT_TRUE(dispatch_pane(dispatcher, Action::CLOSE).publish_status);
   moe::parent::ParentCommandDispatchEffects const effects =
-      dispatch_pane(dispatcher, moe::parent::PaneCommandAction::CLOSE);
-
+      dispatch_pane(dispatcher, Action::CONFIRM_CLOSE);
   EXPECT_TRUE(effects.publish_status);
   EXPECT_TRUE(effects.redraw);
   EXPECT_TRUE(effects.trays_destroyed);
   EXPECT_EQ(trays->active_id(), original.id);
   EXPECT_NE(trays->active_snapshot().child_pid.value(), original.child_pid.value());
+}
+
+TEST(ParentCommandDispatcherPaneTest, TraySwitchDiscardsLastPaneConfirmation) {
+  std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
+  moe::parent::ParentCommandDispatcher dispatcher(
+      *trays, command_dispatcher_test_config("pane-close-switch"));
+  using Action = moe::parent::PaneCommandAction;
+  auto const original = trays->active_snapshot();
+  auto const tray_two = moe::parent::test_support::required_tray_number(2);
+  ASSERT_TRUE(dispatch_pane(dispatcher, Action::CLOSE).publish_status);
+
+  static_cast<void>(dispatcher.dispatch(moe::parent::SwitchAnonymousTrayCommand{tray_two},
+                                        COMMAND_DISPATCHER_TEST_SIZE));
+  EXPECT_FALSE(dispatch_pane(dispatcher, Action::CONFIRM_CLOSE).trays_destroyed);
+  static_cast<void>(
+      dispatcher.dispatch(moe::parent::SwitchAnonymousTrayCommand{moe::parent::TrayNumber::one()},
+                          COMMAND_DISPATCHER_TEST_SIZE));
+  EXPECT_FALSE(dispatcher.pane_close_pending());
+  EXPECT_EQ(trays->active_snapshot().child_pid, original.child_pid);
 }
 
 }  // namespace

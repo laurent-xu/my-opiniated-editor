@@ -64,12 +64,13 @@ TEST(ParentStatusTest, SerializesEveryPaneModeName) {
     moe::parent::ParentPaneMode mode;
     std::string_view name;
   };
-  constexpr std::array<TestCase, 5> CASES{{
+  constexpr std::array<TestCase, 6> CASES{{
       {.mode = moe::parent::ParentPaneMode::NONE, .name = "none"},
       {.mode = moe::parent::ParentPaneMode::SELECTION, .name = "selection"},
       {.mode = moe::parent::ParentPaneMode::MOVE_TARGET, .name = "moveTarget"},
       {.mode = moe::parent::ParentPaneMode::MOVE_DROP, .name = "moveDrop"},
       {.mode = moe::parent::ParentPaneMode::SWAP_TARGET, .name = "swapTarget"},
+      {.mode = moe::parent::ParentPaneMode::CLOSE_CONFIRM, .name = "closeConfirm"},
   }};
 
   for (TestCase const& test_case : CASES) {

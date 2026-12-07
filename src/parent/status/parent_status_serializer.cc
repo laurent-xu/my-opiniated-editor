@@ -31,6 +31,8 @@ std::string_view pane_mode_name(ParentPaneMode const mode) {
       return "moveDrop";
     case ParentPaneMode::SWAP_TARGET:
       return "swapTarget";
+    case ParentPaneMode::CLOSE_CONFIRM:
+      return "closeConfirm";
   }
   return "none";
 }

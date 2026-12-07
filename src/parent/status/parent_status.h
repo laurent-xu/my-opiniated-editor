@@ -15,6 +15,7 @@ enum class ParentPaneMode : std::uint8_t {
   MOVE_TARGET,
   MOVE_DROP,
   SWAP_TARGET,
+  CLOSE_CONFIRM,
 };
 
 struct WorktreeOverlayControls {

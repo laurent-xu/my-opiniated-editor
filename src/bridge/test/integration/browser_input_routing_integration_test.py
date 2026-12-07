@@ -142,7 +142,16 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             self.assertIn("\x1b[0;48;5;240m", redraw)
 
             client.send_pane_action("close")
-            client.read_parent_status_until({"commandMode": False})
+            client.send_pane_action("close")
+            client.read_parent_status_until(
+                {"commandMode": False, "paneMode": "closeConfirm"}
+            )
+            client.send_escape()
+            client.read_parent_status_until({"paneMode": "none"})
+            client.send_pane_action("close")
+            client.read_parent_status_until({"paneMode": "closeConfirm"})
+            client.send_pane_action("confirmClose")
+            client.read_parent_status_until({"paneMode": "none"})
         finally:
             if client is not None:
                 client.close()
