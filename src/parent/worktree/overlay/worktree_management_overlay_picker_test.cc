@@ -143,6 +143,7 @@ TEST(WorktreeManagementOverlayTest, WorktreePickerIgnoresTerminalFocusReports) {
   overlay->write_input("\x1b");
   overlay->write_input("[O");
   overlay->write_input("\x1b[I");
+  overlay->write_input("\x1bOB");
   overlay->write_input("\x1b[Btyped\r");
 
   bool input_logged = false;
@@ -162,7 +163,7 @@ TEST(WorktreeManagementOverlayTest, WorktreePickerIgnoresTerminalFocusReports) {
   std::ifstream input(input_log);
   std::string received_hex;
   ASSERT_TRUE(std::getline(input, received_hex));
-  EXPECT_EQ(received_hex, R"("1b5b4274797065640d")");
+  EXPECT_EQ(received_hex, R"("1b4f421b5b4274797065640d")");
   EXPECT_EQ(::unsetenv("MOE_FAKE_FZF_INPUT_LOG"), 0);
 }
 

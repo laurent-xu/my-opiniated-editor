@@ -52,7 +52,10 @@ constexpr char const* PARENT_STATUS_DESCRIPTOR_ENVIRONMENT = "MOE_PARENT_STATUS_
 constexpr char const* PARENT_VIEW_DESCRIPTOR_ENVIRONMENT = "MOE_PARENT_VIEW_FD";
 constexpr base::FileDescriptor PARENT_INPUT_DESCRIPTOR{STDIN_FILENO};
 constexpr base::FileDescriptor PARENT_OUTPUT_DESCRIPTOR{STDOUT_FILENO};
-constexpr std::string_view CLEAR_TERMINAL_SURFACE = "\x1b[0m\x1b[H\x1b[2J\x1b[3J";
+constexpr std::string_view CLEAR_TERMINAL_SURFACE =
+    "\x1b[?1049l\x1b[?1l\x1b[?5l\x1b[?6l\x1b[?7h\x1b[?25h"
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?2026l"
+    "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J";
 
 std::sig_atomic_t volatile stop_requested = 0;
 
@@ -235,12 +238,18 @@ void write_active_surface_input(TrayManager& trays, std::string_view const bytes
 
 void redraw_active_surface(TrayManager const& trays, bool const browser_pane_view) {
   WorktreeManagementOverlay const* const overlay = trays.active_worktree_management_overlay();
-  bool const overlay_over_browser_panes = browser_pane_view && overlay != nullptr;
-  write_all(PARENT_OUTPUT_DESCRIPTOR,
-            overlay_over_browser_panes ? CLEAR_TERMINAL_SURFACE : trays.active_redraw_output());
+  if (browser_pane_view) {
+    write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
+    if (overlay != nullptr) {
+      write_all(PARENT_OUTPUT_DESCRIPTOR,
+                trays.active_worktree_management_overlay_redraw_output(false));
+    }
+    return;
+  }
+  write_all(PARENT_OUTPUT_DESCRIPTOR, trays.active_redraw_output());
   if (overlay != nullptr) {
     write_all(PARENT_OUTPUT_DESCRIPTOR,
-              trays.active_worktree_management_overlay_redraw_output(!overlay_over_browser_panes));
+              trays.active_worktree_management_overlay_redraw_output(true));
   }
 }
 
@@ -327,6 +336,7 @@ void draw_tray_output(TrayManager& trays, TrayPaneOutputSource const& source,
         *view_descriptor,
         encode_pane_view_frame(PaneViewOutput{
             .tray_key = source.tray_id.key(), .pane_id = source.pane_id, .bytes = output.value()}));
+    return;
   }
   if (source.tray_id == trays.active_id() &&
       trays.active_worktree_management_overlay() == nullptr) {
@@ -335,8 +345,7 @@ void draw_tray_output(TrayManager& trays, TrayPaneOutputSource const& source,
     } else {
       write_all(PARENT_OUTPUT_DESCRIPTOR, trays.active_redraw_output());
     }
-  } else if (!view_descriptor.has_value() &&
-             trays.active_worktree_management_overlay_previews(source.tray_id)) {
+  } else if (trays.active_worktree_management_overlay_previews(source.tray_id)) {
     write_all(PARENT_OUTPUT_DESCRIPTOR, trays.active_worktree_management_overlay_redraw_output());
   }
 }

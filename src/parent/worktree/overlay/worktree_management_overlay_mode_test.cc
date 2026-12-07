@@ -62,4 +62,20 @@ TEST(WorktreeManagementOverlayTest, CyclesThreeModesAndPreservesRepositoryInput)
   EXPECT_NE(restored_clone_form.find("> partial-clone-url"), std::string::npos);
 }
 
+TEST(WorktreeManagementOverlayTest, PreservesSs3ArrowSequencesInTextFields) {
+  std::filesystem::path const root = required_environment_path("TEST_TMPDIR") / "overlay-ss3";
+  std::filesystem::path const registry_path = root / "state" / "worktrees.pb";
+  moe::base::TerminalSize const size{.rows = 24, .cols = 100};
+  save_empty_worktree_registry(registry_path);
+
+  std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
+      moe::parent::WorktreeManagementOverlay::start("/unused/workspace_parent", registry_path, root,
+                                                    "/unused/git", "/unused/fzf", {}, size);
+  overlay->write_input("\t\tac");
+  overlay->write_input("\x1bODb");
+  std::string const form = overlay->redraw_output();
+  EXPECT_NE(form.find("> abc"), std::string::npos);
+  EXPECT_EQ(form.find("> acD"), std::string::npos);
+}
+
 }  // namespace
