@@ -148,4 +148,33 @@ TEST(ParentCommandDispatcherRemovalTest, FailedGitRemovalPreservesRegistryAndTra
   EXPECT_FALSE(effects.trays_destroyed);
 }
 
+TEST(ParentCommandDispatcherRemovalTest,
+     DestroysTrayAndUnregistersWhenBranchDeleteFailsAfterPurge) {
+  moe::parent::test_support::EnvironmentGuard const list_guard("MOE_FAKE_GIT_WORKTREE_LIST");
+  moe::parent::test_support::EnvironmentGuard const failure_guard("MOE_FAKE_GIT_FAIL_OPERATION");
+  std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
+  moe::parent::ParentCommandDispatcherConfig config =
+      command_dispatcher_test_config("branch-delete-failure-after-purge");
+  save_tracked_worktree(config, true);
+  std::filesystem::path const worktree = worktree_path(config);
+  std::string const porcelain = "worktree " + (repository_path(config) / ".bare").string() +
+                                "\nHEAD 111\nbare\n\nworktree " + worktree.string() +
+                                "\nHEAD 222\nbranch refs/heads/topic\n\n";
+  ASSERT_EQ(::setenv("MOE_FAKE_GIT_WORKTREE_LIST", porcelain.c_str(), 1), 0);
+  ASSERT_EQ(::setenv("MOE_FAKE_GIT_FAIL_OPERATION", "branch", 1), 0);
+  static_cast<void>(trays->switch_to_worktree(worktree));
+  moe::parent::ParentCommandDispatcher dispatcher(*trays, config);
+  open_overlay_and_begin_removal(dispatcher);
+
+  moe::parent::ParentCommandDispatchEffects const effects = confirm_removal(dispatcher);
+
+  EXPECT_FALSE(std::filesystem::exists(worktree));
+  EXPECT_EQ(trays->active_id(), moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()));
+  moe::parent::persistence::WorktreeRegistry const registry =
+      moe::parent::WorktreeRegistryStore(config.worktree_registry_path).load();
+  ASSERT_EQ(registry.repositories_size(), 1);
+  EXPECT_EQ(registry.repositories(0).worktrees_size(), 0);
+  EXPECT_TRUE(effects.trays_destroyed);
+}
+
 }  // namespace

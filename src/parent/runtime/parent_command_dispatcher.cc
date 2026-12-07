@@ -347,6 +347,7 @@ bool ParentCommandDispatcher::resolve_tray_action_confirmation(bool const confir
   }
 
   bool const target_is_active = request->tray_id == trays.active_id();
+  std::optional<std::string> post_purge_error;
   if (request->kind == TrayActionKind::REMOVE && request->tray_id.kind() == TrayIdKind::WORKTREE) {
     try {
       WorktreeRemover(config.git_executable)
@@ -356,8 +357,14 @@ bool ParentCommandDispatcher::resolve_tray_action_confirmation(bool const confir
               .protected_worktree_path = config.protected_worktree_path,
           });
     } catch (std::exception const& error) {
-      overlay->set_picker_action_error("Remove failed: " + std::string(error.what()));
-      return false;
+      std::error_code exists_error;
+      bool const still_exists =
+          std::filesystem::exists(request->tray_id.worktree_root(), exists_error);
+      if (still_exists || exists_error != std::error_code{}) {
+        overlay->set_picker_action_error("Remove failed: " + std::string(error.what()));
+        return false;
+      }
+      post_purge_error = "Remove failed: " + std::string(error.what());
     }
   }
 
@@ -370,6 +377,9 @@ bool ParentCommandDispatcher::resolve_tray_action_confirmation(bool const confir
     overlay = trays.active_worktree_management_overlay();
     if (overlay != nullptr) {
       overlay->refresh_worktree_picker();
+      if (post_purge_error.has_value()) {
+        overlay->set_picker_action_error(*post_purge_error);
+      }
     }
   }
   return destroyed;
