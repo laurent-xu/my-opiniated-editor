@@ -55,6 +55,8 @@ void Pane::resize(base::TerminalSize const size) {
   current_size = size;
 }
 
+base::TerminalSize Pane::size() const noexcept { return current_size; }
+
 std::optional<process::ProcessExitStatus> Pane::try_wait_for_exit() noexcept {
   return content->try_wait_for_exit();
 }

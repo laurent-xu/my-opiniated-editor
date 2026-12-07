@@ -194,7 +194,12 @@ std::string browser_client_js() {
     if (record.terminal !== null) {
       return;
     }
-    const paneTerminal = new Terminal(terminalOptions());
+    const options = terminalOptions();
+    if (terminal.cols > 0 && terminal.rows > 0) {
+      options.cols = terminal.cols;
+      options.rows = terminal.rows;
+    }
+    const paneTerminal = new Terminal(options);
     const paneFitAddon = new FitAddon.FitAddon();
     paneTerminal.loadAddon(paneFitAddon);
     paneTerminal.open(record.element);
@@ -529,6 +534,7 @@ std::string browser_client_js() {
     for (const record of recordsToMount) {
       mountPaneTerminal(record);
     }
+    fitVisiblePaneTerminals();
     requestAnimationFrame(() => {
       fitVisiblePaneTerminals();
       restorePaneScrollTops(savedScrollTops);

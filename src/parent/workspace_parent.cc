@@ -344,6 +344,19 @@ void draw_tray_output(TrayManager& trays, TrayPaneOutputSource const& source,
   }
 }
 
+void send_pane_snapshot(TrayManager const& trays, base::FileDescriptor const view_descriptor,
+                        std::string_view const tray_key, PaneId const pane_id) {
+  std::optional<std::string> const snapshot = trays.pane_snapshot(tray_key, pane_id);
+  if (!snapshot.has_value()) {
+    return;
+  }
+  write_all(view_descriptor, encode_pane_view_frame(PaneViewOutput{
+                                 .tray_key = std::string(tray_key),
+                                 .pane_id = pane_id,
+                                 .bytes = *snapshot,
+                             }));
+}
+
 void read_pane_view_input(TrayManager& trays, base::FileDescriptor const view_descriptor,
                           std::string& view_buffer) {
   std::array<char, 4096> buffer{};
@@ -358,10 +371,27 @@ void read_pane_view_input(TrayManager& trays, base::FileDescriptor const view_de
       return;
     }
     if (auto const* const resize = std::get_if<PaneViewResize>(&*message); resize != nullptr) {
-      static_cast<void>(
-          trays.resize_pane_viewport(resize->tray_key, resize->pane_id, resize->size));
+      std::optional<TerminalSize> const previous_size =
+          trays.pane_size(resize->tray_key, resize->pane_id);
+      bool const found =
+          trays.resize_pane_viewport(resize->tray_key, resize->pane_id, resize->size);
+      if (found && previous_size.has_value() && same_size(*previous_size, resize->size)) {
+        send_pane_snapshot(trays, view_descriptor, resize->tray_key, resize->pane_id);
+      }
     } else if (auto const* const input = std::get_if<PaneViewInput>(&*message); input != nullptr) {
       static_cast<void>(trays.write_pane_input(input->tray_key, input->pane_id, input->bytes));
+    } else if (auto const* const sync = std::get_if<PaneViewSyncRequest>(&*message);
+               sync != nullptr) {
+      if (sync->tray_key.has_value() && sync->pane_id.has_value()) {
+        send_pane_snapshot(trays, view_descriptor, *sync->tray_key, *sync->pane_id);
+      } else {
+        for (TrayPaneOutputSource const& source : trays.output_sources()) {
+          send_pane_snapshot(trays, view_descriptor, source.tray_id.key(), source.pane_id);
+        }
+        if (trays.active_worktree_management_overlay() != nullptr) {
+          redraw_active_surface(trays, true);
+        }
+      }
     }
   }
 }

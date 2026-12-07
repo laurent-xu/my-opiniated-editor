@@ -90,6 +90,13 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             )
             _, resized_pane, _ = client.read_pane_output_until("__moe_size_7_19__")
             self.assertEqual(resized_pane, 2)
+
+            client.send_pane_resize("anonymous:1", 2, 7, 19)
+            _, snapshot_pane, snapshot = client.read_pane_output_until(
+                "__moe_size_7_19__"
+            )
+            self.assertEqual(snapshot_pane, 2)
+            self.assertIn(b"\x1b[H\x1b[2J", snapshot)
         finally:
             if client is not None:
                 client.close()

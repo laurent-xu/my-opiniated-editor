@@ -266,6 +266,22 @@ bool Tray::resize_pane_viewport(PaneId const pane_id, base::TerminalSize const s
   return true;
 }
 
+std::optional<base::TerminalSize> Tray::pane_size(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return std::nullopt;
+  }
+  return found->second->size();
+}
+
+std::optional<std::string> Tray::pane_snapshot(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return std::nullopt;
+  }
+  return found->second->redraw_output();
+}
+
 TrayExitUpdate Tray::reap_exited_panes() {
   std::vector<std::pair<PaneId, process::ProcessExitStatus>> exited;
   for (auto const& [pane_id, pane] : panes) {
