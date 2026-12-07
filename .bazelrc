@@ -1,6 +1,10 @@
 startup --output_user_root=/tmp/my-opiniated-editor-bazel-cache
 
 build --cxxopt=-std=c++23
+build --per_file_copt=^(src|test)/.*@-Wall,-Wextra,-Werror
+build --host_per_file_copt=^(src|test)/.*@-Wall,-Wextra,-Werror
+build --per_file_copt=^(bazel-out/[^/]+/bin/)?external/.*@-w
+build --host_per_file_copt=^(bazel-out/[^/]+/bin/)?external/.*@-w
 build --color=yes
 build --action_env=PATH=/run/wrappers/bin:/nix/profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin
 build --host_action_env=PATH=/run/wrappers/bin:/nix/profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin

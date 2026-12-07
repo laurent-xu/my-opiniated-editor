@@ -10,7 +10,7 @@ namespace moe::parent {
 
 struct GitWorktreeListEntry {
   std::filesystem::path path;
-  std::optional<std::string> branch;
+  std::optional<std::string> branch = std::nullopt;
   bool bare = false;
   bool prunable = false;
 };

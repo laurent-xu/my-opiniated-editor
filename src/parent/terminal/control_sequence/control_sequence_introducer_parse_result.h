@@ -8,7 +8,7 @@ namespace moe::parent {
 struct ControlSequenceIntroducerParseResult {
   ControlSequenceIntroducerParseStatus status =
       ControlSequenceIntroducerParseStatus::NOT_CONTROL_SEQUENCE_INTRODUCER;
-  ControlSequenceIntroducerSequence sequence;
+  ControlSequenceIntroducerSequence sequence{};
 };
 
 }  // namespace moe::parent

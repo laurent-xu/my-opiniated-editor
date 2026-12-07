@@ -49,6 +49,26 @@ class BazelRcTest(unittest.TestCase):
             self.lines,
         )
 
+    def test_repo_cpp_sources_fail_on_warnings(self):
+        self.assertIn(
+            "build --per_file_copt=^(src|test)/.*@-Wall,-Wextra,-Werror",
+            self.lines,
+        )
+        self.assertIn(
+            "build --host_per_file_copt=^(src|test)/.*@-Wall,-Wextra,-Werror",
+            self.lines,
+        )
+
+    def test_external_dependencies_suppress_warnings(self):
+        self.assertIn(
+            "build --per_file_copt=^(bazel-out/[^/]+/bin/)?external/.*@-w",
+            self.lines,
+        )
+        self.assertIn(
+            "build --host_per_file_copt=^(bazel-out/[^/]+/bin/)?external/.*@-w",
+            self.lines,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
