@@ -61,13 +61,13 @@ class PtyWebsocketHub {
   ClientPayloadHandler client_payload_handler;
   std::atomic<bool> stopping{false};
   std::atomic<bool> pty_reader_finished{false};
-  std::thread pty_reader;
   std::mutex parent_input_mutex;
   std::mutex state_mutex;
   std::vector<std::shared_ptr<WebsocketClientConnection>> clients;
   std::string latest_parent_status;
   std::string parent_status_buffer;
   std::string pane_view_buffer;
+  std::thread pty_reader;
 };
 
 }  // namespace moe::bridge::server
