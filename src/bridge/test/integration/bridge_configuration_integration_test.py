@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import unittest
@@ -126,6 +127,21 @@ class BridgeConfigurationIntegrationTest(unittest.TestCase):
         self.assertIn(
             "unknown argument: --allow-unauthenticated-network", process.stderr
         )
+
+    def test_shutdown_joins_idle_client_connections_cleanly(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+        idle_socket = None
+        try:
+            wait_for_health(port, process)
+            idle_socket = socket.create_connection(("127.0.0.1", port), timeout=5)
+            process.terminate()
+            _, stderr = process.communicate(timeout=5)
+            self.assertEqual(process.returncode, 0, stderr)
+        finally:
+            if idle_socket is not None:
+                idle_socket.close()
+            stop_bridge(process)
 
 
 if __name__ == "__main__":

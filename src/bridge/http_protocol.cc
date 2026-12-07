@@ -1,5 +1,6 @@
 #include "src/bridge/http_protocol.h"
 
+#include <poll.h>
 #include <sys/socket.h>
 
 #include <array>
@@ -33,11 +34,31 @@ bool header_names_equal(std::string_view const left, std::string_view const righ
 
 }  // namespace
 
-HttpRequest read_http_request(base::FileDescriptor const file_descriptor) {
+HttpRequest read_http_request(base::FileDescriptor const file_descriptor,
+                              std::function<bool()> const& continue_predicate) {
+  constexpr int HTTP_POLL_TIMEOUT_MS = 250;
   std::string request;
   while (request.find("\r\n\r\n") == std::string::npos) {
+    pollfd descriptor{.fd = file_descriptor.value(), .events = POLLIN, .revents = 0};
+    int const ready = ::poll(&descriptor, 1, HTTP_POLL_TIMEOUT_MS);
+    if (ready < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      throw errno_error("poll HTTP request failed");
+    }
+    if (ready == 0) {
+      if (continue_predicate && !continue_predicate()) {
+        throw std::runtime_error("server stopping while reading HTTP request");
+      }
+      continue;
+    }
+
     std::array<char, 4096> buffer{};
     ssize_t const received = ::recv(file_descriptor.value(), buffer.data(), buffer.size(), 0);
+    if (received < 0 && errno == EINTR) {
+      continue;
+    }
     if (received <= 0) {
       throw std::runtime_error("connection closed while reading HTTP request");
     }

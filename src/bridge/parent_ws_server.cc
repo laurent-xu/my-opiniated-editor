@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -94,7 +96,7 @@ void send_health(OwnedFileDescriptor const& client, ParentPtySession const& sess
 
 void handle_client(OwnedFileDescriptor client, ParentPtySession const& session,
                    server::PtyWebsocketHub& hub) {
-  HttpRequest const request = read_http_request(client.get());
+  HttpRequest const request = read_http_request(client.get(), should_keep_running);
 
   if (request.path == "/") {
     send_http_response(client.get(), "200 OK", "text/html; charset=utf-8", browser_html());
@@ -175,6 +177,77 @@ OwnedFileDescriptor accept_client(OwnedFileDescriptor const& listener) {
     }
   }
 }
+
+class ActiveClientThreads {
+ public:
+  ActiveClientThreads() = default;
+  ActiveClientThreads(ActiveClientThreads const&) = delete;
+  ActiveClientThreads& operator=(ActiveClientThreads const&) = delete;
+
+  ~ActiveClientThreads() { shutdown_and_join(); }
+
+  void spawn(OwnedFileDescriptor client, ParentPtySession const& session,
+             server::PtyWebsocketHub& hub) {
+    reap_finished();
+    auto worker = std::make_unique<Worker>();
+    worker->raw_fd = client.get().value();
+    Worker* const worker_ptr = worker.get();
+    worker->thread =
+        std::thread([worker_ptr, client = std::move(client), &session, &hub]() mutable {
+          try {
+            handle_client(std::move(client), session, hub);
+          } catch (std::exception const& error) {
+            if (should_keep_running()) {
+              std::cerr << "client error: " << error.what() << '\n';
+            }
+          }
+          {
+            std::scoped_lock const lock(worker_ptr->fd_mutex);
+            worker_ptr->raw_fd = -1;
+          }
+          worker_ptr->done = true;
+        });
+    workers.push_back(std::move(worker));
+  }
+
+  void reap_finished() {
+    for (auto iterator = workers.begin(); iterator != workers.end();) {
+      if ((*iterator)->done) {
+        if ((*iterator)->thread.joinable()) {
+          (*iterator)->thread.join();
+        }
+        iterator = workers.erase(iterator);
+      } else {
+        ++iterator;
+      }
+    }
+  }
+
+ private:
+  struct Worker {
+    std::atomic<bool> done{false};
+    std::mutex fd_mutex;
+    int raw_fd{-1};
+    std::thread thread;
+  };
+
+  void shutdown_and_join() {
+    for (std::unique_ptr<Worker> const& worker : workers) {
+      std::scoped_lock const lock(worker->fd_mutex);
+      if (worker->raw_fd >= 0) {
+        static_cast<void>(::shutdown(worker->raw_fd, SHUT_RDWR));
+      }
+    }
+    for (std::unique_ptr<Worker> const& worker : workers) {
+      if (worker->thread.joinable()) {
+        worker->thread.join();
+      }
+    }
+    workers.clear();
+  }
+
+  std::vector<std::unique_ptr<Worker>> workers;
+};
 
 }  // namespace
 
@@ -258,7 +331,9 @@ void run_server(ServerConfig const& config) {
                               [parent_session = session.get()](std::string_view const payload) {
                                 handle_websocket_payload(*parent_session, payload);
                               });
+  ActiveClientThreads client_threads;
   while (should_keep_running()) {
+    client_threads.reap_finished();
     pollfd descriptor{.fd = listener.get().value(), .events = POLLIN, .revents = 0};
     int const result = poll(&descriptor, 1, static_cast<int>(POLL_TIMEOUT.count()));
     if (result < 0) {
@@ -272,13 +347,7 @@ void run_server(ServerConfig const& config) {
     }
 
     OwnedFileDescriptor client = accept_client(listener);
-    std::thread([client = std::move(client), session = session.get(), &hub]() mutable {
-      try {
-        handle_client(std::move(client), *session, hub);
-      } catch (std::exception const& error) {
-        std::cerr << "client error: " << error.what() << '\n';
-      }
-    }).detach();
+    client_threads.spawn(std::move(client), *session, hub);
   }
 }
 

@@ -21,6 +21,7 @@ cc_test(
     srcs = ["http_protocol_test.cc"],
     deps = [
         ":http_protocol",
+        "//src/base:file_descriptor",
         "@googletest//:gtest_main",
     ],
 )

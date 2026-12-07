@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -13,7 +14,8 @@ struct HttpRequest {
   std::string raw_headers;
 };
 
-[[nodiscard]] HttpRequest read_http_request(base::FileDescriptor file_descriptor);
+[[nodiscard]] HttpRequest read_http_request(base::FileDescriptor file_descriptor,
+                                            std::function<bool()> const& continue_predicate = {});
 [[nodiscard]] std::optional<std::string> header_value(HttpRequest const& request,
                                                       std::string const& header_name);
 void send_http_response(base::FileDescriptor file_descriptor, std::string const& status,
