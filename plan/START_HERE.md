@@ -100,11 +100,18 @@ editor is usable.
 
 ## Agent Workflow Policy
 
-- One primary agent per git worktree.
-- Sub-agents are manually spawned for focused work on the current file,
-  selection, diagnostic, target, or plan section.
+- The queue is provider-neutral and supports Codex, Claude Code, and
+  Antigravity (`agy`) through direct adapters.
+- One tray may contain multiple top-level agent sessions; every live,
+  interactive agent owns a separate parent-owned pane and child PTY.
+- The parent owns session metadata, lifecycle state, ordering, side-pane state,
+  and stable provider references. Providers remain the source of truth for
+  their conversation transcripts.
 - Use a real `fzf` subprocess for session/file/commit pickers early.
 - Keep the selected result as a structured ID in the parent app.
+- See [Agent Session Queue](product/agent-session-queue.md) for the A/B/C/D
+  attention model, side pane, `Hold Esc` shortcuts, archive boundary, and
+  restart contract.
 
 ## Test Policy
 
