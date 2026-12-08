@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdlib>
 #include <filesystem>
+#include <iterator>
 #include <ranges>
 #include <set>
 #include <stdexcept>
@@ -179,23 +180,24 @@ void append_filled_line(std::string& output, int const row, std::string const& t
 std::unique_ptr<WorktreeManagementOverlay> WorktreeManagementOverlay::start(
     std::filesystem::path parent_executable, std::filesystem::path registry_path,
     std::filesystem::path working_directory, std::string git_executable, std::string fzf_executable,
-    std::vector<TraySnapshot> const& session_trays, TerminalSize const size) {
+    TrayId active_tray_id, std::vector<TraySnapshot> const& session_trays,
+    TerminalSize const size) {
   return std::unique_ptr<WorktreeManagementOverlay>(new WorktreeManagementOverlay(
       std::move(parent_executable), std::move(registry_path), std::move(working_directory),
-      std::move(git_executable), std::move(fzf_executable), session_trays, size));
+      std::move(git_executable), std::move(fzf_executable), std::move(active_tray_id),
+      session_trays, size));
 }
 
-WorktreeManagementOverlay::WorktreeManagementOverlay(std::filesystem::path executable,
-                                                     std::filesystem::path registry,
-                                                     std::filesystem::path directory,
-                                                     std::string git, std::string fzf,
-                                                     std::vector<TraySnapshot> const& session_trays,
-                                                     TerminalSize const initial_size)
+WorktreeManagementOverlay::WorktreeManagementOverlay(
+    std::filesystem::path executable, std::filesystem::path registry,
+    std::filesystem::path directory, std::string git, std::string fzf, TrayId active_tray,
+    std::vector<TraySnapshot> const& session_trays, TerminalSize const initial_size)
     : parent_executable(std::move(executable)),
       registry_path(std::move(registry)),
       working_directory(std::move(directory)),
       git_executable(std::move(git)),
       fzf_executable(std::move(fzf)),
+      active_tray_id(std::move(active_tray)),
       size(initial_size),
       helper_process(std::make_unique<WorktreeOverlayProcess>()) {
   update_session_trays(session_trays);
@@ -511,9 +513,15 @@ void WorktreeManagementOverlay::start_switch_worktree_picker() {
       workflow_state.error_message(Mode::SWITCH_WORKTREE) = "No available tracked worktrees";
       return;
     }
+    std::size_t initial_index = 0;
+    if (auto const active_candidate = std::ranges::find(switch_candidate_tray_ids, active_tray_id);
+        active_candidate != switch_candidate_tray_ids.end()) {
+      initial_index = static_cast<std::size_t>(
+          std::distance(switch_candidate_tray_ids.begin(), active_candidate));
+    }
     workflow_state.error_message(Mode::SWITCH_WORKTREE).clear();
-    picker =
-        PathPickerOverlay::start(fzf_executable, candidates, "Worktree> ", dialog_terminal_size());
+    picker = PathPickerOverlay::start(fzf_executable, candidates, "Worktree> ",
+                                      dialog_terminal_size(), initial_index);
   } catch (std::exception const& error) {
     workflow_state.error_message(Mode::SWITCH_WORKTREE) = error.what();
   }

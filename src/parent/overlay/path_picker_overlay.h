@@ -22,7 +22,7 @@ class PathPickerOverlay : public Overlay {
  public:
   static std::unique_ptr<PathPickerOverlay> start(
       std::string fzf_executable, std::vector<std::filesystem::path> const& candidates,
-      std::string prompt, base::TerminalSize parent_size);
+      std::string prompt, base::TerminalSize parent_size, std::size_t initial_index = 0);
 
   PathPickerOverlay(PathPickerOverlay const&) = delete;
   PathPickerOverlay& operator=(PathPickerOverlay const&) = delete;
@@ -43,7 +43,8 @@ class PathPickerOverlay : public Overlay {
 
  private:
   PathPickerOverlay(std::unique_ptr<PathPickerProcess> process,
-                    std::vector<std::filesystem::path> candidates, base::TerminalSize parent_size);
+                    std::vector<std::filesystem::path> candidates, base::TerminalSize parent_size,
+                    std::size_t initial_index);
 
   void write_candidates();
   void ingest_focus_notifications(std::string_view bytes);

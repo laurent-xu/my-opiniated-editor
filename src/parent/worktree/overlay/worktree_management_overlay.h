@@ -30,8 +30,8 @@ class WorktreeManagementOverlay : public Overlay {
   static std::unique_ptr<WorktreeManagementOverlay> start(
       std::filesystem::path parent_executable, std::filesystem::path registry_path,
       std::filesystem::path working_directory, std::string git_executable,
-      std::string fzf_executable, std::vector<TraySnapshot> const& session_trays,
-      base::TerminalSize size);
+      std::string fzf_executable, TrayId active_tray_id,
+      std::vector<TraySnapshot> const& session_trays, base::TerminalSize size);
 
   WorktreeManagementOverlay(WorktreeManagementOverlay const&) = delete;
   WorktreeManagementOverlay& operator=(WorktreeManagementOverlay const&) = delete;
@@ -70,7 +70,7 @@ class WorktreeManagementOverlay : public Overlay {
   WorktreeManagementOverlay(std::filesystem::path parent_executable,
                             std::filesystem::path registry_path,
                             std::filesystem::path working_directory, std::string git_executable,
-                            std::string fzf_executable,
+                            std::string fzf_executable, TrayId active_tray_id,
                             std::vector<TraySnapshot> const& session_trays,
                             base::TerminalSize size);
 
@@ -102,6 +102,7 @@ class WorktreeManagementOverlay : public Overlay {
   std::filesystem::path working_directory;
   std::string git_executable;
   std::string fzf_executable;
+  TrayId active_tray_id;
   base::TerminalSize size;
   WorktreeOverlayWorkflowState workflow_state;
   std::string mode_switch_sequence;

@@ -99,6 +99,7 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
             first_client.read_terminal_output_until("Worktree> ")
             first_client.toggle_command_mode()
             first_client.read_parent_status_until({"commandMode": True})
+            first_client.send_worktree_overlay_navigation("up")
             first_client.send_worktree_overlay_navigation("enter")
 
             expected = {
@@ -200,7 +201,10 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
             client.read_parent_status_until(
                 {"commandMode": False, "overlay": "worktreeManagement"}
             )
-            client.read_terminal_output_until("/anonymous/2")
+            initial_picker = client.read_terminal_output_until("Esc+2  /anonymous/2")
+            self.assertIn("Preview: /anonymous/2", initial_picker)
+            client.send_worktree_overlay_navigation("up")
+            client.read_terminal_output_until("Preview: /anonymous/1")
             client.toggle_command_mode()
             client.read_parent_status_until({"commandMode": True})
 
@@ -221,7 +225,7 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
                     },
                 }
             )
-            refreshed_picker = client.read_terminal_output_until("/anonymous/2")
+            refreshed_picker = client.read_terminal_output_until("Esc+2  /anonymous/2")
             self.assertNotIn("/anonymous/1", refreshed_picker)
 
             client.send_worktree_picker_command("c")

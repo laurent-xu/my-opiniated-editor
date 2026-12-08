@@ -56,6 +56,8 @@ class WorktreeRemovalIntegrationTest(unittest.TestCase):
             client.open_worktree_manager()
             client.read_parent_status_until({"commandMode": False})
             client.read_terminal_output_until("Worktree> ")
+            client.send_worktree_overlay_navigation("up")
+            client.read_terminal_output_until(worktree.name)
             client.toggle_command_mode()
             client.read_parent_status_until({"commandMode": True})
 
@@ -114,7 +116,7 @@ class WorktreeRemovalIntegrationTest(unittest.TestCase):
             first_client.open_worktree_manager()
             first_client.read_parent_status_until({"commandMode": False})
             first_client.read_terminal_output_until("Worktree> ")
-            first_client.send_terminal_input(b"\r")
+            first_client.send_terminal_input(b"\x1b[A\r")
             worktree_status = {
                 "commandMode": False,
                 "trayKey": f"worktree:{worktree}",
@@ -146,7 +148,7 @@ class WorktreeRemovalIntegrationTest(unittest.TestCase):
             first_client.read_parent_status_until({"commandMode": False})
             retained_picker = first_client.read_terminal_output_until("Worktree> ")
             self.assertIn("topic", retained_picker)
-            first_client.send_terminal_input(b"\r")
+            first_client.send_terminal_input(b"\x1b[A\r")
             first_client.read_parent_status_until(worktree_status)
             second_client.read_parent_status_until(worktree_status)
 
@@ -190,7 +192,7 @@ class WorktreeRemovalIntegrationTest(unittest.TestCase):
             first_client.read_parent_status_until(
                 {"commandMode": False, "overlay": "worktreeManagement"}
             )
-            picker = first_client.read_terminal_output_until("/anonymous/1")
+            picker = first_client.read_terminal_output_until("Esc+1  /anonymous/1")
             self.assertNotIn(str(worktree), picker)
         finally:
             if first_client is not None:

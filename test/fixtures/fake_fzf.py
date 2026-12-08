@@ -20,6 +20,22 @@ def focus_notification(index: int) -> bytes:
     return f"\x1b]697;focus;{index}\x07".encode()
 
 
+def initial_selected_index(arguments: list[str], candidate_count: int) -> int:
+    if candidate_count == 0:
+        return 0
+    for argument in arguments:
+        if not argument.startswith("--bind="):
+            continue
+        binding = argument.removeprefix("--bind=")
+        if binding.startswith("start:pos(") and binding.endswith(")"):
+            raw_position = binding.removeprefix("start:pos(").removesuffix(")")
+            if raw_position.isdigit():
+                position = int(raw_position)
+                if position >= 1:
+                    return min(position - 1, candidate_count - 1)
+    return 0
+
+
 def main() -> int:
     prompt = next(
         (
@@ -40,7 +56,7 @@ def main() -> int:
     tty_descriptor = os.open("/dev/tty", os.O_RDWR)
     original_attributes = termios.tcgetattr(tty_descriptor)
     tty.setraw(tty_descriptor)
-    selected_index = 0
+    selected_index = initial_selected_index(sys.argv[1:], len(candidates))
     received = bytearray()
     pending = bytearray()
     try:
@@ -49,7 +65,7 @@ def main() -> int:
             ("\x1b[2J\x1b[H" + prompt + "\r\n" + "\r\n".join(candidates)).encode(
                 errors="surrogateescape"
             )
-            + (focus_notification(0) if candidates else b""),
+            + (focus_notification(selected_index) if candidates else b""),
         )
         while True:
             chunk = os.read(tty_descriptor, 64)

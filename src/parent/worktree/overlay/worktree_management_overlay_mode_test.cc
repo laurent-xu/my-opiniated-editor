@@ -6,6 +6,8 @@
 #include "src/base/terminal_size.h"
 #include "src/parent/overlay/overlay_footer.h"
 #include "src/parent/test/support/test_paths.h"
+#include "src/parent/tray/tray_id.h"
+#include "src/parent/tray/tray_number.h"
 #include "src/parent/worktree/overlay/worktree_management_overlay.h"
 #include "src/parent/worktree/overlay/worktree_management_overlay_test_support.h"
 
@@ -22,8 +24,9 @@ TEST(WorktreeManagementOverlayTest, CyclesThreeModesAndPreservesRepositoryInput)
   save_empty_worktree_registry(registry_path);
 
   std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
-      moe::parent::WorktreeManagementOverlay::start("/unused/workspace_parent", registry_path, root,
-                                                    "/unused/git", "/unused/fzf", {}, size);
+      moe::parent::WorktreeManagementOverlay::start(
+          "/unused/workspace_parent", registry_path, root, "/unused/git", "/unused/fzf",
+          moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()), {}, size);
   EXPECT_TRUE(overlay->redraw_output().starts_with(
       moe::parent::render_overlay_footer(worktree_overlay_mode_labels(), 0, size)));
 
@@ -69,8 +72,9 @@ TEST(WorktreeManagementOverlayTest, PreservesSs3ArrowSequencesInTextFields) {
   save_empty_worktree_registry(registry_path);
 
   std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
-      moe::parent::WorktreeManagementOverlay::start("/unused/workspace_parent", registry_path, root,
-                                                    "/unused/git", "/unused/fzf", {}, size);
+      moe::parent::WorktreeManagementOverlay::start(
+          "/unused/workspace_parent", registry_path, root, "/unused/git", "/unused/fzf",
+          moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()), {}, size);
   overlay->write_input("\t\tac");
   overlay->write_input("\x1bODb");
   std::string const form = overlay->redraw_output();
@@ -85,8 +89,9 @@ TEST(WorktreeManagementOverlayTest, SlicesAndAlignsCursorByUtf8DisplayColumns) {
   save_empty_worktree_registry(registry_path);
 
   std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
-      moe::parent::WorktreeManagementOverlay::start("/unused/workspace_parent", registry_path, root,
-                                                    "/unused/git", "/unused/fzf", {}, size);
+      moe::parent::WorktreeManagementOverlay::start(
+          "/unused/workspace_parent", registry_path, root, "/unused/git", "/unused/fzf",
+          moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()), {}, size);
   overlay->write_input("\t\tcaf\xC3\xA9");
   std::string const form = overlay->redraw_output();
 

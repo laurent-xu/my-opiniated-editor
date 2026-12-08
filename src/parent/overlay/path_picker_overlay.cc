@@ -46,29 +46,34 @@ std::string configured_fzf_executable() {
 
 std::unique_ptr<PathPickerOverlay> PathPickerOverlay::start(
     std::string fzf_executable, std::vector<std::filesystem::path> const& candidates,
-    std::string prompt, base::TerminalSize const parent_size) {
+    std::string prompt, base::TerminalSize const parent_size, std::size_t const initial_index) {
   if (fzf_executable.empty()) {
     throw std::invalid_argument("fzf executable must not be empty");
   }
+  if ((candidates.empty() && initial_index != 0U) ||
+      (!candidates.empty() && initial_index >= candidates.size())) {
+    throw std::invalid_argument("path picker initial index is out of range");
+  }
   base::TerminalSize const picker_size = picker_size_for(parent_size);
-  std::unique_ptr<PathPickerProcess> process =
-      PathPickerProcess::start(std::move(fzf_executable), std::move(prompt), picker_size);
+  std::unique_ptr<PathPickerProcess> process = PathPickerProcess::start(
+      std::move(fzf_executable), std::move(prompt), picker_size, initial_index);
   auto picker = std::unique_ptr<PathPickerOverlay>(
-      new PathPickerOverlay(std::move(process), candidates, parent_size));
+      new PathPickerOverlay(std::move(process), candidates, parent_size, initial_index));
   picker->write_candidates();
   return picker;
 }
 
 PathPickerOverlay::PathPickerOverlay(std::unique_ptr<PathPickerProcess> process_value,
                                      std::vector<std::filesystem::path> candidates,
-                                     base::TerminalSize const parent_size)
+                                     base::TerminalSize const parent_size,
+                                     std::size_t const initial_index)
     : process(std::move(process_value)),
       candidate_paths(std::move(candidates)),
       parent_terminal_size(parent_size),
       picker_terminal_size(picker_size_for(parent_size)),
       terminal_screen(std::make_unique<TerminalScreen>(picker_terminal_size)) {
   if (!candidate_paths.empty()) {
-    highlighted_candidate_index = 0;
+    highlighted_candidate_index = initial_index;
   }
 }
 

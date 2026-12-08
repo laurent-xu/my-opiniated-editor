@@ -109,4 +109,54 @@ printf '1\000'
   EXPECT_EQ(picker->selected_path(), std::optional<std::filesystem::path>(candidates[1]));
 }
 
+TEST(PathPickerOverlayTest, StartsHighlightedAndSelectsRequestedInitialIndex) {
+  std::vector<std::filesystem::path> const candidates{"first", "second", "third"};
+  std::unique_ptr<moe::parent::PathPickerOverlay> picker =
+      moe::parent::PathPickerOverlay::start(runfile_path("test/fixtures/fake_fzf").string(),
+                                            candidates, "Pick> ", {.rows = 24, .cols = 80}, 2U);
+
+  EXPECT_EQ(picker->highlighted_index(), std::optional<std::size_t>(2U));
+
+  std::optional<moe::base::FileDescriptor> const descriptor = picker->process_file_descriptor();
+  if (!descriptor.has_value()) {
+    ADD_FAILURE() << "path picker did not expose its PTY descriptor";
+    return;
+  }
+  pollfd readable{.fd = descriptor->value(), .events = POLLIN, .revents = 0};
+  ASSERT_EQ(::poll(&readable, 1, 1000), 1);
+  EXPECT_TRUE(picker->read_process_output());
+  EXPECT_EQ(picker->highlighted_index(), std::optional<std::size_t>(2U));
+
+  picker->write_input("\r");
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!picker->finished() && std::chrono::steady_clock::now() < deadline) {
+    static_cast<void>(picker->refresh_process_state());
+    if (!picker->finished()) {
+      pollfd pause{.fd = -1, .events = 0, .revents = 0};
+      static_cast<void>(::poll(&pause, 0, 10));
+    }
+  }
+
+  ASSERT_TRUE(picker->finished());
+  EXPECT_EQ(picker->selected_index(), std::optional<std::size_t>(2U));
+  EXPECT_EQ(picker->selected_path(), std::optional<std::filesystem::path>("third"));
+}
+
+TEST(PathPickerOverlayTest, RejectsOutOfRangeInitialIndex) {
+  EXPECT_THROW(
+      {
+        [[maybe_unused]] auto picker =
+            moe::parent::PathPickerOverlay::start(runfile_path("test/fixtures/fake_fzf").string(),
+                                                  {"only"}, "Pick> ", {.rows = 24, .cols = 80}, 1U);
+      },
+      std::invalid_argument);
+  EXPECT_THROW(
+      {
+        [[maybe_unused]] auto picker =
+            moe::parent::PathPickerOverlay::start(runfile_path("test/fixtures/fake_fzf").string(),
+                                                  {}, "Pick> ", {.rows = 24, .cols = 80}, 1U);
+      },
+      std::invalid_argument);
+}
+
 }  // namespace

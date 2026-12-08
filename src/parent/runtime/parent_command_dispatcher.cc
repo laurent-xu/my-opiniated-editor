@@ -328,10 +328,10 @@ bool ParentCommandDispatcher::toggle_worktree_management_overlay(base::TerminalS
     return true;
   }
 
-  std::filesystem::path const working_directory = trays.active_snapshot().working_directory;
+  TraySnapshot const active_tray = trays.active_snapshot();
   trays.set_active_worktree_management_overlay(WorktreeManagementOverlay::start(
-      config.parent_executable, config.worktree_registry_path, working_directory,
-      config.git_executable, config.fzf_executable, trays.tray_snapshots(), size));
+      config.parent_executable, config.worktree_registry_path, active_tray.working_directory,
+      config.git_executable, config.fzf_executable, active_tray.id, trays.tray_snapshots(), size));
   return false;
 }
 

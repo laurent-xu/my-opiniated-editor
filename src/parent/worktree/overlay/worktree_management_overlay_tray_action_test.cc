@@ -35,7 +35,8 @@ TEST(WorktreeManagementOverlayTest, ConfirmsRemovalOfHighlightedWorktreePickerTr
   std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
       moe::parent::WorktreeManagementOverlay::start(
           "/unused/workspace_parent", registry_path, root, "/unused/git",
-          runfile_path("test/fixtures/fake_fzf").string(), session_trays, size);
+          runfile_path("test/fixtures/fake_fzf").string(),
+          moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()), session_trays, size);
 
   ASSERT_TRUE(overlay->begin_tray_action_confirmation(moe::parent::TrayActionKind::REMOVE));
   EXPECT_TRUE(overlay->has_tray_action_confirmation());
@@ -61,7 +62,8 @@ TEST(WorktreeManagementOverlayTest, CancelsRemovalAndRejectsItOutsideWorktreePic
   std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
       moe::parent::WorktreeManagementOverlay::start(
           "/unused/workspace_parent", registry_path, root, "/unused/git",
-          runfile_path("test/fixtures/fake_fzf").string(), session_trays, size);
+          runfile_path("test/fixtures/fake_fzf").string(),
+          moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()), session_trays, size);
 
   ASSERT_TRUE(overlay->begin_tray_action_confirmation(moe::parent::TrayActionKind::CLEAR));
   EXPECT_NE(overlay->redraw_output().find("Clear /anonymous/1? [y/N]"), std::string::npos);
@@ -88,10 +90,11 @@ TEST(WorktreeManagementOverlayTest, MissingTrackedWorktreeRemainsSelectableForRe
   moe::base::TerminalSize const size{.rows = 24, .cols = 100};
 
   std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
-      moe::parent::WorktreeManagementOverlay::start("/unused/workspace_parent", registry_path, root,
-                                                    runfile_path("test/fixtures/fake_git").string(),
-                                                    runfile_path("test/fixtures/fake_fzf").string(),
-                                                    {}, size);
+      moe::parent::WorktreeManagementOverlay::start(
+          "/unused/workspace_parent", registry_path, root,
+          runfile_path("test/fixtures/fake_git").string(),
+          runfile_path("test/fixtures/fake_fzf").string(),
+          moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()), {}, size);
   std::optional<moe::base::FileDescriptor> const descriptor = overlay->process_file_descriptor();
   if (!descriptor.has_value()) {
     ADD_FAILURE() << "missing worktree picker did not expose its PTY descriptor";

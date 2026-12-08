@@ -12,8 +12,10 @@
 #include "src/base/file_descriptor.h"
 #include "src/base/terminal_size.h"
 #include "src/parent/overlay/overlay_footer.h"
+#include "src/parent/test/support/environment_guard.h"
 #include "src/parent/test/support/test_paths.h"
 #include "src/parent/tray/tray_id.h"
+#include "src/parent/tray/tray_number.h"
 #include "src/parent/tray/tray_preview_request.h"
 #include "src/parent/tray/tray_snapshot.h"
 #include "src/parent/worktree/overlay/worktree_management_overlay.h"
@@ -46,7 +48,8 @@ TEST(WorktreeManagementOverlayTest, AddWorktreeModeShowsAllRepositoriesInPathPic
   std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
       moe::parent::WorktreeManagementOverlay::start(
           "/unused/workspace_parent", registry_path, root, "/unused/git",
-          runfile_path("test/fixtures/fake_fzf").string(), {}, size);
+          runfile_path("test/fixtures/fake_fzf").string(),
+          moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()), {}, size);
   overlay->write_input("\t");
   EXPECT_TRUE(overlay->take_full_redraw_request());
   EXPECT_EQ(overlay->opaque_region_start_row(), 12);
@@ -84,7 +87,8 @@ TEST(WorktreeManagementOverlayTest, WorktreePickerIncludesAndPreviewsUsedAnonymo
   std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
       moe::parent::WorktreeManagementOverlay::start(
           "/unused/workspace_parent", registry_path, root, "/unused/git",
-          runfile_path("test/fixtures/fake_fzf").string(), session_trays, size);
+          runfile_path("test/fixtures/fake_fzf").string(),
+          moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()), session_trays, size);
   std::optional<moe::parent::TrayPreviewRequest> const preview = overlay->preview_request();
   if (!preview.has_value()) {
     ADD_FAILURE() << "worktree picker did not expose a tray preview";
@@ -122,7 +126,8 @@ TEST(WorktreeManagementOverlayTest, WorktreePickerIgnoresTerminalFocusReports) {
   std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
       moe::parent::WorktreeManagementOverlay::start(
           "/unused/workspace_parent", registry_path, root, "/unused/git",
-          runfile_path("test/fixtures/fake_fzf").string(), used_anonymous_tray(root),
+          runfile_path("test/fixtures/fake_fzf").string(),
+          moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()), used_anonymous_tray(root),
           {.rows = 24, .cols = 100});
 
   bool picker_rendered = false;
@@ -165,6 +170,170 @@ TEST(WorktreeManagementOverlayTest, WorktreePickerIgnoresTerminalFocusReports) {
   ASSERT_TRUE(std::getline(input, received_hex));
   EXPECT_EQ(received_hex, R"("1b4f421b5b4274797065640d")");
   EXPECT_EQ(::unsetenv("MOE_FAKE_FZF_INPUT_LOG"), 0);
+}
+
+TEST(WorktreeManagementOverlayTest, WorktreePickerDefaultsToActiveAnonymousTray) {
+  moe::parent::test_support::EnvironmentGuard const list_guard("MOE_FAKE_GIT_WORKTREE_LIST");
+  std::filesystem::path const root =
+      required_environment_path("TEST_TMPDIR") / "active-anonymous-default";
+  std::filesystem::path const repository = root / "repository";
+  std::filesystem::path const first_worktree = repository / "first";
+  std::filesystem::path const second_worktree = repository / "second";
+  std::filesystem::create_directories(repository / ".bare");
+  std::filesystem::create_directories(first_worktree / ".git");
+  std::filesystem::create_directories(second_worktree / ".git");
+  std::filesystem::path const canonical_repo = std::filesystem::weakly_canonical(repository);
+  std::filesystem::path const canonical_first = std::filesystem::weakly_canonical(first_worktree);
+  std::filesystem::path const canonical_second = std::filesystem::weakly_canonical(second_worktree);
+  std::filesystem::path const registry_path = root / "state" / "worktrees.pb";
+  moe::parent::persistence::WorktreeRegistry registry =
+      moe::parent::WorktreeRegistryStore::empty_registry();
+  moe::parent::persistence::Repository* const entry = registry.add_repositories();
+  entry->set_root_path(canonical_repo.string());
+  entry->add_worktrees()->set_path(canonical_first.string());
+  entry->add_worktrees()->set_path(canonical_second.string());
+  moe::parent::WorktreeRegistryStore(registry_path).save(registry);
+
+  std::string const porcelain =
+      "worktree " + (canonical_repo / ".bare").string() + "\nHEAD 111\nbare\n\nworktree " +
+      canonical_first.string() + "\nHEAD 222\nbranch refs/heads/first\n\nworktree " +
+      canonical_second.string() + "\nHEAD 333\nbranch refs/heads/second\n\n";
+  ASSERT_EQ(::setenv("MOE_FAKE_GIT_WORKTREE_LIST", porcelain.c_str(), 1), 0);
+
+  moe::parent::TrayId const active_tray =
+      moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one());
+  std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
+      moe::parent::WorktreeManagementOverlay::start("/unused/workspace_parent", registry_path, root,
+                                                    runfile_path("test/fixtures/fake_git").string(),
+                                                    runfile_path("test/fixtures/fake_fzf").string(),
+                                                    active_tray, used_anonymous_tray(root),
+                                                    {.rows = 24, .cols = 100});
+
+  EXPECT_EQ(overlay->highlighted_tray_id(), std::optional<moe::parent::TrayId>(active_tray));
+  std::optional<moe::parent::TrayPreviewRequest> const initial_preview = overlay->preview_request();
+  if (!initial_preview.has_value()) {
+    ADD_FAILURE() << "worktree picker did not expose an initial tray preview";
+    return;
+  }
+  EXPECT_EQ(initial_preview->tray_id, active_tray);
+
+  std::optional<moe::base::FileDescriptor> const descriptor = overlay->process_file_descriptor();
+  if (!descriptor.has_value()) {
+    ADD_FAILURE() << "worktree picker did not expose its PTY descriptor";
+    return;
+  }
+  pollfd readable{.fd = descriptor->value(), .events = POLLIN, .revents = 0};
+  ASSERT_EQ(::poll(&readable, 1, 1000), 1);
+  EXPECT_TRUE(overlay->read_process_output());
+  EXPECT_EQ(overlay->highlighted_tray_id(), std::optional<moe::parent::TrayId>(active_tray));
+  std::optional<moe::parent::TrayPreviewRequest> const rendered_preview =
+      overlay->preview_request();
+  if (!rendered_preview.has_value()) {
+    ADD_FAILURE() << "worktree picker did not expose a rendered tray preview";
+    return;
+  }
+  EXPECT_EQ(rendered_preview->tray_id, active_tray);
+
+  overlay->write_input("\r");
+  bool selected = false;
+  for (int attempt = 0; attempt < 100 && !selected; ++attempt) {
+    static_cast<void>(overlay->refresh_process_state());
+    std::optional<moe::parent::TrayId> const opened = overlay->take_tray_to_open();
+    if (opened.has_value()) {
+      EXPECT_EQ(*opened, active_tray);
+      selected = true;
+      break;
+    }
+    pollfd pause{.fd = -1, .events = 0, .revents = 0};
+    static_cast<void>(::poll(&pause, 0, 10));
+  }
+  EXPECT_TRUE(selected);
+}
+
+TEST(WorktreeManagementOverlayTest, WorktreePickerDefaultsToActiveWorktreeTray) {
+  moe::parent::test_support::EnvironmentGuard const list_guard("MOE_FAKE_GIT_WORKTREE_LIST");
+  std::filesystem::path const root =
+      required_environment_path("TEST_TMPDIR") / "active-worktree-default";
+  std::filesystem::path const repository = root / "repository";
+  std::filesystem::path const first_worktree = repository / "first";
+  std::filesystem::path const second_worktree = repository / "second";
+  std::filesystem::create_directories(repository / ".bare");
+  std::filesystem::create_directories(first_worktree / ".git");
+  std::filesystem::create_directories(second_worktree / ".git");
+  std::filesystem::path const canonical_repo = std::filesystem::weakly_canonical(repository);
+  std::filesystem::path const canonical_first = std::filesystem::weakly_canonical(first_worktree);
+  std::filesystem::path const canonical_second = std::filesystem::weakly_canonical(second_worktree);
+  std::filesystem::path const registry_path = root / "state" / "worktrees.pb";
+  moe::parent::persistence::WorktreeRegistry registry =
+      moe::parent::WorktreeRegistryStore::empty_registry();
+  moe::parent::persistence::Repository* const entry = registry.add_repositories();
+  entry->set_root_path(canonical_repo.string());
+  entry->add_worktrees()->set_path(canonical_first.string());
+  entry->add_worktrees()->set_path(canonical_second.string());
+  moe::parent::WorktreeRegistryStore(registry_path).save(registry);
+
+  std::string const porcelain =
+      "worktree " + (canonical_repo / ".bare").string() + "\nHEAD 111\nbare\n\nworktree " +
+      canonical_first.string() + "\nHEAD 222\nbranch refs/heads/first\n\nworktree " +
+      canonical_second.string() + "\nHEAD 333\nbranch refs/heads/second\n\n";
+  ASSERT_EQ(::setenv("MOE_FAKE_GIT_WORKTREE_LIST", porcelain.c_str(), 1), 0);
+
+  moe::parent::TrayId const active_tray = moe::parent::TrayId::worktree(canonical_second);
+  std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
+      moe::parent::WorktreeManagementOverlay::start(
+          "/unused/workspace_parent", registry_path, canonical_second,
+          runfile_path("test/fixtures/fake_git").string(),
+          runfile_path("test/fixtures/fake_fzf").string(), active_tray, used_anonymous_tray(root),
+          {.rows = 24, .cols = 100});
+
+  EXPECT_EQ(overlay->highlighted_tray_id(), std::optional<moe::parent::TrayId>(active_tray));
+  std::optional<moe::parent::TrayPreviewRequest> const initial_preview = overlay->preview_request();
+  if (!initial_preview.has_value()) {
+    ADD_FAILURE() << "worktree picker did not expose an initial tray preview";
+    return;
+  }
+  EXPECT_EQ(initial_preview->tray_id, active_tray);
+
+  overlay->write_input("\t\x1b[Z");
+  EXPECT_EQ(overlay->highlighted_tray_id(), std::optional<moe::parent::TrayId>(active_tray));
+  std::optional<moe::parent::TrayPreviewRequest> const cycled_preview = overlay->preview_request();
+  if (!cycled_preview.has_value()) {
+    ADD_FAILURE() << "worktree picker did not expose a tray preview after mode cycle";
+    return;
+  }
+  EXPECT_EQ(cycled_preview->tray_id, active_tray);
+
+  std::optional<moe::base::FileDescriptor> const descriptor = overlay->process_file_descriptor();
+  if (!descriptor.has_value()) {
+    ADD_FAILURE() << "worktree picker did not expose its PTY descriptor";
+    return;
+  }
+  pollfd readable{.fd = descriptor->value(), .events = POLLIN, .revents = 0};
+  ASSERT_EQ(::poll(&readable, 1, 1000), 1);
+  EXPECT_TRUE(overlay->read_process_output());
+  EXPECT_EQ(overlay->highlighted_tray_id(), std::optional<moe::parent::TrayId>(active_tray));
+  std::optional<moe::parent::TrayPreviewRequest> const rendered_preview =
+      overlay->preview_request();
+  if (!rendered_preview.has_value()) {
+    ADD_FAILURE() << "worktree picker did not expose a rendered tray preview";
+    return;
+  }
+  EXPECT_EQ(rendered_preview->tray_id, active_tray);
+
+  overlay->write_input("\r");
+  bool selected = false;
+  for (int attempt = 0; attempt < 100 && !selected; ++attempt) {
+    static_cast<void>(overlay->refresh_process_state());
+    std::optional<moe::parent::TrayId> const opened = overlay->take_tray_to_open();
+    if (opened.has_value()) {
+      EXPECT_EQ(*opened, active_tray);
+      selected = true;
+      break;
+    }
+    pollfd pause{.fd = -1, .events = 0, .revents = 0};
+    static_cast<void>(::poll(&pause, 0, 10));
+  }
+  EXPECT_TRUE(selected);
 }
 
 }  // namespace

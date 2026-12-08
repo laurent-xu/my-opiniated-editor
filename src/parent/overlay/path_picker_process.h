@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -17,7 +18,8 @@ class PathPickerProcess {
  public:
   [[nodiscard]] static std::unique_ptr<PathPickerProcess> start(std::string fzf_executable,
                                                                 std::string prompt,
-                                                                base::TerminalSize size);
+                                                                base::TerminalSize size,
+                                                                std::size_t initial_index = 0);
 
   PathPickerProcess(PathPickerProcess const&) = delete;
   PathPickerProcess& operator=(PathPickerProcess const&) = delete;

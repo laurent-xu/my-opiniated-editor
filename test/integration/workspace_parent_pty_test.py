@@ -359,7 +359,8 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         read_until(master_fd, "\x1b[H\x1b[2J")
 
         os.write(master_fd, b"\x18w")
-        read_until(master_fd, "Worktree> ")
+        first_picker = read_until(master_fd, "Worktree> ")
+        self.assertIn("Preview: /anonymous/1", first_picker)
         with open(
             environment["MOE_FAKE_FZF_CANDIDATES_LOG"], encoding="utf-8"
         ) as candidate_log:
@@ -367,7 +368,7 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         self.assertEqual(
             candidates, [feature_worktree, main_worktree, "Esc+1  /anonymous/1"]
         )
-        os.write(master_fd, b"\x1b[B\r")
+        os.write(master_fd, b"\x1b[A\r")
         read_until(master_fd, "\x1b[H\x1b[2J")
         os.write(master_fd, b"pwd\n")
         selected_pwd = read_until(master_fd, main_worktree)
@@ -376,14 +377,21 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         os.write(master_fd, b"export MOE_WORKTREE_TRAY_MARKER=reused\n")
         os.write(master_fd, shell_marker_command("__moe_worktree_exported__"))
         read_until(master_fd, "__moe_worktree_exported__")
+        os.write(master_fd, b"\x18w")
+        worktree_picker = read_until(master_fd, "Worktree> ")
+        self.assertIn("repository/main", worktree_picker)
+        self.assertIn("export MOE_WORKTREE_TRAY_MARKER=reused", worktree_picker)
+        os.write(master_fd, b"\x18w")
+        read_until(master_fd, "\x1b[H\x1b[2J")
+
         os.write(master_fd, b"\x181")
         read_until(master_fd, "\x1b[H\x1b[2J")
 
         os.write(master_fd, b"\x18w")
-        initial_preview = read_until(master_fd, "Preview: ...")
-        self.assertIn("repository/feature", initial_preview)
+        initial_preview = read_until(master_fd, "Preview: /anonymous/1")
+        self.assertIn("Preview: /anonymous/1", initial_preview)
         read_until(master_fd, "Worktree> ")
-        os.write(master_fd, b"\x1b[B")
+        os.write(master_fd, b"\x1b[A")
         focused_preview = read_until(
             master_fd, "export MOE_WORKTREE_TRAY_MARKER=reused"
         )

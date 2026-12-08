@@ -66,8 +66,10 @@ class BridgeConfigurationIntegrationTest(unittest.TestCase):
             first_client.read_parent_status_until(
                 {"commandMode": False, "overlay": "worktreeManagement"}
             )
-            first_output = first_client.read_terminal_output_until("/anonymous/1")
+            first_client.read_terminal_output_until("Esc+1  /anonymous/1")
+            first_client.send_worktree_overlay_navigation("up")
             worktree_suffix = f"{repository.name}/topic"
+            first_output = first_client.read_terminal_output_until(worktree_suffix)
             self.assertIn(worktree_suffix, first_output)
 
             second_client.toggle_command_mode()
@@ -76,7 +78,10 @@ class BridgeConfigurationIntegrationTest(unittest.TestCase):
             second_client.read_parent_status_until(
                 {"commandMode": False, "overlay": "worktreeManagement"}
             )
-            second_output = second_client.read_terminal_output_until("/anonymous/1")
+            second_output = second_client.read_terminal_output_until(
+                "Esc+1  /anonymous/1"
+            )
+            self.assertNotIn("topic", second_output)
             self.assertNotIn(worktree_suffix, second_output)
         finally:
             if first_client is not None:

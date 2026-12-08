@@ -103,9 +103,13 @@ void terminate_child_process(base::ProcessId const child_pid) noexcept {
 
 std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_executable,
                                                             std::string prompt,
-                                                            base::TerminalSize const size) {
+                                                            base::TerminalSize const size,
+                                                            std::size_t const initial_index) {
   if (fzf_executable.empty()) {
     throw std::invalid_argument("fzf executable must not be empty");
+  }
+  if (initial_index == std::numeric_limits<std::size_t>::max()) {
+    throw std::invalid_argument("path picker initial index is out of range");
   }
 
   std::array<int, 2> raw_candidates{-1, -1};
@@ -150,6 +154,10 @@ std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_exec
         "--prompt=" + std::move(prompt),
         "--bind=focus:execute-silent(printf '\\033]697;focus;{n}\\007' > /dev/tty)",
     };
+    if (initial_index > 0U) {
+      command.emplace_back("--sync");
+      command.emplace_back("--bind=start:pos(" + std::to_string(initial_index + 1U) + ")");
+    }
     std::vector<char*> arguments = command_argv(command);
     ::execvp(arguments[0], arguments.data());
     _exit(127);

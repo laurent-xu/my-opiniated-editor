@@ -96,6 +96,7 @@ cc_test(
         "//src/base:terminal_size",
         "//src/parent/overlay:overlay_footer",
         "//src/parent/test/support:test_paths",
+        "//src/parent/tray:tray_identity",
         "@googletest//:gtest_main",
     ],
     tags = ["integration"],
@@ -104,13 +105,17 @@ cc_test(
 cc_test(
     name = "worktree_management_overlay_picker_test",
     srcs = ["worktree_management_overlay_picker_test.cc"],
-    data = ["//test/fixtures:fake_fzf"],
+    data = [
+        "//test/fixtures:fake_fzf",
+        "//test/fixtures:fake_git",
+    ],
     deps = [
         ":worktree_management_overlay",
         ":worktree_management_overlay_test_support",
         "//src/base:file_descriptor",
         "//src/base:terminal_size",
         "//src/parent/overlay:overlay_footer",
+        "//src/parent/test/support:environment_guard",
         "//src/parent/test/support:test_paths",
         "//src/parent/tray:tray_contracts",
         "//src/parent/tray:tray_identity",
