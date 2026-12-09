@@ -1,6 +1,7 @@
 #pragma once
 
 #include <compare>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -33,5 +34,6 @@ class ProviderSessionId {
 };
 
 [[nodiscard]] bool is_valid_agent_identifier(std::string_view value) noexcept;
+[[nodiscard]] std::optional<std::string> sanitize_agent_prompt_snippet(std::string_view raw);
 
 }  // namespace moe::parent

@@ -75,7 +75,11 @@ AgentSessionRegistry AgentSessionRegistry::from_snapshot(
         registry.find(session.provider, *session.provider_session_id) != nullptr) {
       throw std::invalid_argument("duplicate provider session id in snapshot");
     }
-    auto const [iterator, inserted] = registry.sessions.emplace(session.id, session);
+    AgentSession sanitized = session;
+    if (sanitized.prompt_snippet.has_value()) {
+      sanitized.prompt_snippet = sanitize_agent_prompt_snippet(*sanitized.prompt_snippet);
+    }
+    auto const [iterator, inserted] = registry.sessions.emplace(sanitized.id, std::move(sanitized));
     if (!inserted) {
       throw std::invalid_argument("duplicate agent session id in snapshot");
     }
@@ -117,6 +121,7 @@ void AgentSessionRegistry::add(AgentSessionRegistration const& registration,
       .resume_failure_reason = std::nullopt,
       .state_entered_at = now,
       .last_activity_at = now,
+      .prompt_snippet = std::nullopt,
   };
   sessions.emplace(registration.id, std::move(session));
 }
@@ -165,6 +170,20 @@ bool AgentSessionRegistry::attach_provider_session_id(
     return false;
   }
   session->provider_session_id = provider_session_id;
+  return true;
+}
+
+bool AgentSessionRegistry::update_prompt_snippet(AgentSessionId const& id,
+                                                 std::string_view const raw_prompt) {
+  AgentSession* const session = mutable_session(id);
+  if (session == nullptr) {
+    return false;
+  }
+  std::optional<std::string> sanitized = sanitize_agent_prompt_snippet(raw_prompt);
+  if (!sanitized.has_value() || session->prompt_snippet == sanitized) {
+    return false;
+  }
+  session->prompt_snippet = std::move(sanitized);
   return true;
 }
 

@@ -289,6 +289,14 @@ std::string browser_client_js() {
           row.append(reason);
         }
 
+        if (session.prompt) {
+          const prompt = document.createElement("div");
+          prompt.className = "agent-row-prompt";
+          prompt.textContent = session.prompt;
+          prompt.title = session.prompt;
+          row.append(prompt);
+        }
+
         const meta = document.createElement("div");
         meta.className = "agent-row-meta";
         const location = document.createElement("span");

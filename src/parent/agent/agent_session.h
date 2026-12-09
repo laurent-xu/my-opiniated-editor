@@ -98,6 +98,7 @@ struct AgentSession {
   std::optional<AgentResumeFailureReason> resume_failure_reason;
   AgentSessionTimestamp state_entered_at;
   AgentSessionTimestamp last_activity_at;
+  std::optional<std::string> prompt_snippet = std::nullopt;
 };
 
 struct AgentAttentionCounts {

@@ -374,6 +374,10 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
     append_json_string(output, item.age_label);
     output.append(R"(,"resumable":)");
     output.append(item.resumable ? "true" : "false");
+    if (item.prompt_snippet.has_value()) {
+      output.append(R"(,"prompt":)");
+      append_json_string(output, *item.prompt_snippet);
+    }
     output.push_back('}');
   }
   output.append("]}");

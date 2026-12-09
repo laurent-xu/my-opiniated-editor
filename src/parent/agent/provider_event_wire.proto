@@ -20,6 +20,10 @@ message ProviderHookEnvelope {
   // Codex app-server JSON-RPC fields.
   string method = 7;
   google.protobuf.Struct params = 8;
+
+  // Latest user prompt text (Codex/Claude `prompt`, Antigravity `lastUserInput`).
+  string prompt = 9;
+  string last_user_input = 10;
 }
 
 message ForwardedProviderEvent {

@@ -97,6 +97,10 @@ std::vector<AgentSessionPickerRow> build_agent_picker_rows(AgentSessionRuntime c
     } else if (session->archive_reason.has_value()) {
       line.append(archive_reason_label(*session->archive_reason));
     }
+    if (session->prompt_snippet.has_value()) {
+      line.append("  ");
+      line.append(*session->prompt_snippet);
+    }
     if (session->provider_session_id.has_value()) {
       line.append("  [");
       line.append(session->provider_session_id->value());

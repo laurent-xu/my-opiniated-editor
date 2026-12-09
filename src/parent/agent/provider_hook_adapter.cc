@@ -115,6 +115,21 @@ std::optional<ProviderSessionId> extract_session_id_from_envelope(
   return std::nullopt;
 }
 
+std::optional<std::string> extract_prompt_snippet_from_envelope(
+    AgentProvider const provider, agent_wire::ProviderHookEnvelope const& envelope) {
+  if (provider == AgentProvider::ANTIGRAVITY) {
+    if (auto snippet = sanitize_agent_prompt_snippet(envelope.last_user_input());
+        snippet.has_value()) {
+      return snippet;
+    }
+    return sanitize_agent_prompt_snippet(envelope.prompt());
+  }
+  if (auto snippet = sanitize_agent_prompt_snippet(envelope.prompt()); snippet.has_value()) {
+    return snippet;
+  }
+  return sanitize_agent_prompt_snippet(envelope.last_user_input());
+}
+
 ProviderHookParseResult parse_codex_app_server_method(
     ProviderHookParseContext const& context, agent_wire::ProviderHookEnvelope const& envelope,
     std::optional<ProviderSessionId> provider_session_id) {
@@ -251,84 +266,92 @@ ProviderHookParseResult parse_provider_hook_payload(ProviderHookParseContext con
 
   std::optional<ProviderSessionId> provider_session_id =
       extract_session_id_from_envelope(context.provider, envelope);
+  std::optional<std::string> prompt_snippet =
+      extract_prompt_snippet_from_envelope(context.provider, envelope);
+
+  auto finish = [&prompt_snippet](ProviderHookParseResult result) -> ProviderHookParseResult {
+    result.prompt_snippet = std::move(prompt_snippet);
+    return result;
+  };
 
   if (context.provider == AgentProvider::ANTIGRAVITY) {
-    return parse_antigravity_hook(context, envelope, std::move(provider_session_id));
+    return finish(parse_antigravity_hook(context, envelope, std::move(provider_session_id)));
   }
 
   if (!envelope.method().empty() && context.provider == AgentProvider::CODEX) {
-    return parse_codex_app_server_method(context, envelope, std::move(provider_session_id));
+    return finish(parse_codex_app_server_method(context, envelope, std::move(provider_session_id)));
   }
 
   std::string_view const hook = envelope.hook_event_name();
   if (hook == "UserPromptSubmit") {
-    return {.provider_session_id = std::move(provider_session_id),
-            .event = AgentTurnStarted{.session_id = context.session_id, .at = context.received_at},
-            .error = std::nullopt};
+    return finish(
+        {.provider_session_id = std::move(provider_session_id),
+         .event = AgentTurnStarted{.session_id = context.session_id, .at = context.received_at},
+         .error = std::nullopt});
   }
   if (hook == "PermissionRequest") {
-    return {.provider_session_id = std::move(provider_session_id),
-            .event = AgentInputRequired{.session_id = context.session_id,
-                                        .reason = AgentNeedsActionReason::PERMISSION,
-                                        .at = context.received_at},
-            .error = std::nullopt};
+    return finish({.provider_session_id = std::move(provider_session_id),
+                   .event = AgentInputRequired{.session_id = context.session_id,
+                                               .reason = AgentNeedsActionReason::PERMISSION,
+                                               .at = context.received_at},
+                   .error = std::nullopt});
   }
   if (hook == "Elicitation") {
-    return {.provider_session_id = std::move(provider_session_id),
-            .event = AgentInputRequired{.session_id = context.session_id,
-                                        .reason = AgentNeedsActionReason::STRUCTURED_INPUT,
-                                        .at = context.received_at},
-            .error = std::nullopt};
+    return finish({.provider_session_id = std::move(provider_session_id),
+                   .event = AgentInputRequired{.session_id = context.session_id,
+                                               .reason = AgentNeedsActionReason::STRUCTURED_INPUT,
+                                               .at = context.received_at},
+                   .error = std::nullopt});
   }
   if (hook == "ElicitationResult" || hook == "PermissionDenied" || hook == "PostToolUse" ||
       hook == "PostToolUseFailure") {
-    return {
-        .provider_session_id = std::move(provider_session_id),
-        .event = AgentInputResolved{.session_id = context.session_id, .at = context.received_at},
-        .error = std::nullopt};
+    return finish(
+        {.provider_session_id = std::move(provider_session_id),
+         .event = AgentInputResolved{.session_id = context.session_id, .at = context.received_at},
+         .error = std::nullopt});
   }
   if (hook == "Stop") {
-    return {.provider_session_id = std::move(provider_session_id),
-            .event = AgentTurnCompleted{.session_id = context.session_id,
-                                        .outcome = AgentTurnOutcome::COMPLETED,
-                                        .pane_visible = context.pane_visible,
-                                        .at = context.received_at},
-            .error = std::nullopt};
+    return finish({.provider_session_id = std::move(provider_session_id),
+                   .event = AgentTurnCompleted{.session_id = context.session_id,
+                                               .outcome = AgentTurnOutcome::COMPLETED,
+                                               .pane_visible = context.pane_visible,
+                                               .at = context.received_at},
+                   .error = std::nullopt});
   }
   if (hook == "Interrupt") {
-    return {.provider_session_id = std::move(provider_session_id),
-            .event = AgentTurnCompleted{.session_id = context.session_id,
-                                        .outcome = AgentTurnOutcome::INTERRUPTED,
-                                        .pane_visible = context.pane_visible,
-                                        .at = context.received_at},
-            .error = std::nullopt};
+    return finish({.provider_session_id = std::move(provider_session_id),
+                   .event = AgentTurnCompleted{.session_id = context.session_id,
+                                               .outcome = AgentTurnOutcome::INTERRUPTED,
+                                               .pane_visible = context.pane_visible,
+                                               .at = context.received_at},
+                   .error = std::nullopt});
   }
   if (hook == "StopFailure") {
     AgentNeedsActionReason const reason = is_authentication_error(envelope.error())
                                               ? AgentNeedsActionReason::AUTHENTICATION
                                               : AgentNeedsActionReason::RECOVERABLE_FAILURE;
-    return {.provider_session_id = std::move(provider_session_id),
-            .event =
-                AgentInputRequired{
-                    .session_id = context.session_id, .reason = reason, .at = context.received_at},
-            .error = std::nullopt};
+    return finish({.provider_session_id = std::move(provider_session_id),
+                   .event = AgentInputRequired{.session_id = context.session_id,
+                                               .reason = reason,
+                                               .at = context.received_at},
+                   .error = std::nullopt});
   }
   if (hook == "SessionEnd") {
-    return {.provider_session_id = std::move(provider_session_id),
-            .event = AgentSessionEnded{.session_id = context.session_id,
-                                       .pane_visible = context.pane_visible,
-                                       .at = context.received_at},
-            .error = std::nullopt};
+    return finish({.provider_session_id = std::move(provider_session_id),
+                   .event = AgentSessionEnded{.session_id = context.session_id,
+                                              .pane_visible = context.pane_visible,
+                                              .at = context.received_at},
+                   .error = std::nullopt});
   }
   if (hook == "SessionStart") {
-    return {
-        .provider_session_id = std::move(provider_session_id),
-        .event = AgentActivityObserved{.session_id = context.session_id, .at = context.received_at},
-        .error = std::nullopt};
+    return finish({.provider_session_id = std::move(provider_session_id),
+                   .event = AgentActivityObserved{.session_id = context.session_id,
+                                                  .at = context.received_at},
+                   .error = std::nullopt});
   }
-  return {.provider_session_id = std::move(provider_session_id),
-          .event = std::nullopt,
-          .error = std::nullopt};
+  return finish({.provider_session_id = std::move(provider_session_id),
+                 .event = std::nullopt,
+                 .error = std::nullopt});
 }
 
 }  // namespace moe::parent

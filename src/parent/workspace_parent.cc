@@ -246,6 +246,7 @@ AgentQueueStatus build_agent_queue_status(AgentContext const& agent) {
         .age_label = format_agent_relative_age_ms(
             now.milliseconds_since_epoch() - session->last_activity_at.milliseconds_since_epoch()),
         .resumable = session->provider_session_id.has_value(),
+        .prompt_snippet = session->prompt_snippet,
     });
   }
   return status;

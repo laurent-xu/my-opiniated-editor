@@ -306,6 +306,9 @@ AgentSessionRegistry AgentSessionRegistryStore::load() const {
         .resume_failure_reason = from_proto(entry.resume_failure_reason()),
         .state_entered_at = AgentSessionTimestamp(entry.state_entered_at_ms()),
         .last_activity_at = AgentSessionTimestamp(entry.last_activity_at_ms()),
+        .prompt_snippet = entry.prompt_snippet().empty()
+                              ? std::nullopt
+                              : std::optional<std::string>(entry.prompt_snippet()),
     });
   }
   snapshot.priorities.reserve(static_cast<std::size_t>(record.priority_session_ids_size()));
@@ -336,6 +339,9 @@ void AgentSessionRegistryStore::save(AgentSessionRegistry const& registry) const
     entry->set_resume_failure_reason(to_proto(session.resume_failure_reason));
     entry->set_state_entered_at_ms(session.state_entered_at.milliseconds_since_epoch());
     entry->set_last_activity_at_ms(session.last_activity_at.milliseconds_since_epoch());
+    if (session.prompt_snippet.has_value()) {
+      entry->set_prompt_snippet(*session.prompt_snippet);
+    }
   }
   for (AgentSessionId const& id : snapshot.priorities) {
     record.add_priority_session_ids(id.value());

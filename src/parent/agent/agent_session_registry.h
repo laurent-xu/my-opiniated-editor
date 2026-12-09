@@ -26,6 +26,7 @@ class AgentSessionRegistry {
 
   [[nodiscard]] bool attach_provider_session_id(AgentSessionId const& id,
                                                 ProviderSessionId const& provider_session_id);
+  [[nodiscard]] bool update_prompt_snippet(AgentSessionId const& id, std::string_view raw_prompt);
   [[nodiscard]] bool relocate(AgentSessionId const& id, AgentSessionLocation const& location);
   [[nodiscard]] bool discard_unidentified_launch(AgentSessionId const& id);
 

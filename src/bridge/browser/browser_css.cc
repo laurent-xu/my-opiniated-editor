@@ -294,6 +294,14 @@ body {
   font-size: 11px;
 }
 
+.agent-row-prompt {
+  color: #cfd9d5;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .agent-row-actions {
   display: flex;
   gap: 3px;

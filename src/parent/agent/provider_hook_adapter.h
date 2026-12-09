@@ -19,6 +19,7 @@ struct ProviderHookParseResult {
   std::optional<ProviderSessionId> provider_session_id;
   std::optional<AgentLifecycleEvent> event;
   std::optional<std::string> error;
+  std::optional<std::string> prompt_snippet = std::nullopt;
 };
 
 [[nodiscard]] std::optional<ProviderSessionId> extract_provider_session_id(

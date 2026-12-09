@@ -152,6 +152,10 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
             .session_id = session_id,
             .error = parsed.error};
   }
+  if (parsed.prompt_snippet.has_value()) {
+    state_changed =
+        registry.update_prompt_snippet(session_id, *parsed.prompt_snippet) || state_changed;
+  }
   if (parsed.event.has_value()) {
     static_cast<void>(apply_agent_lifecycle_event(registry, *parsed.event));
   }

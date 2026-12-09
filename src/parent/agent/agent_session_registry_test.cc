@@ -185,5 +185,32 @@ TEST(AgentSessionRegistryTest, RejectsInvalidIdentifiers) {
   EXPECT_THROW((void)ProviderSessionId(""), std::invalid_argument);
 }
 
+TEST(AgentSessionRegistryTest, SanitizesAndUpdatesPromptSnippets) {
+  EXPECT_EQ(sanitize_agent_prompt_snippet("   \n\t  "), std::nullopt);
+  EXPECT_EQ(sanitize_agent_prompt_snippet("  Fix\tthe\n  failing   test\r\n "),
+            "Fix the failing test");
+  EXPECT_EQ(sanitize_agent_prompt_snippet("a\x1b[31mb"), "a[31mb");
+
+  std::string const long_prompt(70U, 'x');
+  std::optional<std::string> const truncated = sanitize_agent_prompt_snippet(long_prompt);
+  EXPECT_EQ(truncated, std::optional<std::string>(std::string(56U, 'x') + "..."));
+
+  // Multi-byte UTF-8 sequence at boundary is never split mid-character.
+  std::string utf8_prompt(55U, 'a');
+  utf8_prompt.append("\xc3\xa9\xc3\xa9");  // two 2-byte UTF-8 chars (U+00E9)
+  std::optional<std::string> const utf8_truncated = sanitize_agent_prompt_snippet(utf8_prompt);
+  EXPECT_EQ(utf8_truncated, std::optional<std::string>(std::string(55U, 'a') + "\xc3\xa9..."));
+
+  AgentSessionRegistry registry;
+  registry.add(make_registration("s1", AgentProvider::CODEX, "tray:1", 1),
+               AgentSessionTimestamp(10));
+  EXPECT_TRUE(registry.update_prompt_snippet(AgentSessionId("s1"), "  Refactor\nauth  "));
+  EXPECT_EQ(registry.find(AgentSessionId("s1"))->prompt_snippet, "Refactor auth");
+  // Identical or blank prompt is a no-op.
+  EXPECT_FALSE(registry.update_prompt_snippet(AgentSessionId("s1"), "Refactor auth"));
+  EXPECT_FALSE(registry.update_prompt_snippet(AgentSessionId("s1"), "   "));
+  EXPECT_EQ(registry.find(AgentSessionId("s1"))->prompt_snippet, "Refactor auth");
+}
+
 }  // namespace
 }  // namespace moe::parent

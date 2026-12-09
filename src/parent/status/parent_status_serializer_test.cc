@@ -253,6 +253,7 @@ TEST(ParentStatusTest, SerializesAgentQueueSidePaneAndSessions) {
                           .pane_id = pane_id(2),
                           .age_label = "4m",
                           .resumable = true,
+                          .prompt_snippet = "Refactor \"auth\" flow",
                       },
                   },
           },
@@ -267,6 +268,7 @@ TEST(ParentStatusTest, SerializesAgentQueueSidePaneAndSessions) {
   EXPECT_NE(serialized.find(R"("provider":"antigravity","providerLabel":"Agy")"),
             std::string::npos);
   EXPECT_NE(serialized.find(R"("priorityRank":1)"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("prompt":"Refactor \"auth\" flow")"), std::string::npos);
 }
 
 }  // namespace

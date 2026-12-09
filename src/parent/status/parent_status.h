@@ -40,6 +40,7 @@ struct AgentQueueStatusItem {
   PaneId pane_id;
   std::string age_label;
   bool resumable = false;
+  std::optional<std::string> prompt_snippet = std::nullopt;
 };
 
 struct AgentQueueStatus {

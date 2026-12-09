@@ -173,6 +173,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "Hold Esc + W Worktrees; Q Queue; V split right; H split below", client_js
     )
     test_case.assertIn("function renderAgentSidePane()", client_js)
+    test_case.assertIn('prompt.className = "agent-row-prompt"', client_js)
     test_case.assertIn("function reportRenderedPaneVisibility(", client_js)
     test_case.assertIn(
         "sendCommand(BrowserToBridgeDiscriminator.AGENT_ACTION", client_js
@@ -252,6 +253,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("#terminal", css)
     test_case.assertIn("#workspace-body.agent-side-pane-open", css)
     test_case.assertIn("#agent-side-pane", css)
+    test_case.assertIn(".agent-row-prompt", css)
     test_case.assertNotIn("#pane-preview-root", css)
     test_case.assertIn("#surface.pane-overlay-background-active #pane-root", css)
     test_case.assertIn("#worktree-overlay-background", css)

@@ -159,21 +159,24 @@ TEST(AgentProviderEventChannelTest, IgnoresSubagentLifecycleTransitionsAndSepara
       .allocate_session_id = []() { return AgentSessionId("unused"); },
   };
 
-  // First event binds top-level conversation ID and starts a working turn.
+  // First event binds top-level conversation ID, captures prompt snippet, and starts a working
+  // turn.
   AgentProviderEventRouteResult const bind = route_forwarded_provider_event(
       registry,
-      R"({"launchId":"launch-top","provider":"antigravity","payload":"{\"conversationId\":\"conv-top\",\"hookEventName\":\"PreInvocation\"}"})",
+      R"({"launchId":"launch-top","provider":"antigravity","payload":"{\"conversationId\":\"conv-top\",\"hookEventName\":\"PreInvocation\",\"lastUserInput\":\"Implement queue snippet\"}"})",
       ctx);
   EXPECT_TRUE(bind.state_changed);
   EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->provider_session_id,
             ProviderSessionId("conv-top"));
+  EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->prompt_snippet, "Implement queue snippet");
   EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->state, AgentSessionState::WORKING);
 
-  // Activity-only PostInvocation keeps state_changed=false while updating last_activity_at.
+  // Activity-only PostInvocation with identical lastUserInput keeps state_changed=false while
+  // updating last_activity_at.
   ctx.received_at = AgentSessionTimestamp(250);
   AgentProviderEventRouteResult const activity = route_forwarded_provider_event(
       registry,
-      R"({"launchId":"launch-top","provider":"antigravity","payload":"{\"conversationId\":\"conv-top\",\"hookEventName\":\"PostInvocation\"}"})",
+      R"({"launchId":"launch-top","provider":"antigravity","payload":"{\"conversationId\":\"conv-top\",\"hookEventName\":\"PostInvocation\",\"lastUserInput\":\"Implement queue snippet\"}"})",
       ctx);
   EXPECT_FALSE(activity.state_changed);
   EXPECT_TRUE(activity.activity_updated);

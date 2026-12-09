@@ -9,7 +9,9 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
+#include "src/parent/agent/agent_session_picker_model.h"
 #include "src/parent/test/support/test_paths.h"
 
 namespace moe::parent {
@@ -73,10 +75,10 @@ TEST(AgentSessionRuntimeTest, RefusesBusyPaneAndPersistsRestartReconciliation) {
   ASSERT_NE(runtime.find(launched_id), nullptr);
   EXPECT_EQ(runtime.find(launched_id)->state, AgentSessionState::SEEN_IDLE);
 
-  // Starting a turn transitions the session into WORKING.
+  // Starting a turn transitions the session into WORKING and records the prompt snippet.
   std::string const turn_start =
       R"({"launchId":")" + launched_id.value() +
-      R"(","provider":"antigravity","payload":"{\"hookEventName\":\"PreInvocation\"}"})";
+      R"(","provider":"antigravity","payload":"{\"hookEventName\":\"PreInvocation\",\"lastUserInput\":\"  Fix\\n  auth flow  \"}"})";
   AgentProviderEventRouteResult const started_turn = runtime.handle_provider_event(
       turn_start, AgentProviderEventRouteContext{
                       .received_at = AgentSessionTimestamp(1250),
@@ -86,6 +88,11 @@ TEST(AgentSessionRuntimeTest, RefusesBusyPaneAndPersistsRestartReconciliation) {
                   });
   EXPECT_TRUE(started_turn.state_changed);
   EXPECT_EQ(runtime.find(launched_id)->state, AgentSessionState::WORKING);
+  EXPECT_EQ(runtime.find(launched_id)->prompt_snippet, std::optional<std::string>("Fix auth flow"));
+  std::vector<AgentSessionPickerRow> const picker_rows =
+      build_agent_picker_rows(runtime, AgentPickerView::RECENT, AgentSessionTimestamp(1260));
+  ASSERT_EQ(picker_rows.size(), 1U);
+  EXPECT_NE(picker_rows[0].display_line.find("Fix auth flow"), std::string::npos);
 
   // Working archive requires confirmation.
   EXPECT_EQ(runtime.request_archive(launched_id, AgentSessionTimestamp(1300)),

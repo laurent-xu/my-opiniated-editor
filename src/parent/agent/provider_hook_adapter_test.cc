@@ -23,6 +23,12 @@ TEST(ProviderHookAdapterTest, NormalizesCodexAndClaudeCodeHooks) {
       .pane_visible = false,
   };
 
+  ProviderHookParseResult const user_prompt = parse_provider_hook_payload(
+      context,
+      R"({"session_id":"claude-1","hook_event_name":"UserPromptSubmit","prompt":"  Refactor\n  auth middleware  "})");
+  ASSERT_TRUE(std::holds_alternative<AgentTurnStarted>(require_event(user_prompt)));
+  EXPECT_EQ(user_prompt.prompt_snippet, "Refactor auth middleware");
+
   ProviderHookParseResult const permission = parse_provider_hook_payload(
       context, R"({"session_id":"claude-1","hook_event_name":"PermissionRequest"})");
   EXPECT_EQ(permission.provider_session_id, ProviderSessionId("claude-1"));
@@ -74,8 +80,10 @@ TEST(ProviderHookAdapterTest, NormalizesAntigravityCamelCaseHooks) {
   };
 
   ProviderHookParseResult const start = parse_provider_hook_payload(
-      context, R"({"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":1})");
+      context,
+      R"({"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":1,"lastUserInput":"Fix the failing unit test"})");
   EXPECT_EQ(start.provider_session_id, ProviderSessionId("conv-42"));
+  EXPECT_EQ(start.prompt_snippet, "Fix the failing unit test");
   EXPECT_TRUE(std::holds_alternative<AgentTurnStarted>(require_event(start)));
 
   // Background work still running (fullyIdle=false) keeps session Working.

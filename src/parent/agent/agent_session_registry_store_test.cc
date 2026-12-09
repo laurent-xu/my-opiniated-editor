@@ -79,6 +79,7 @@ TEST(AgentSessionRegistryStoreTest, RoundTripsAllThreeProvidersPrioritiesAndReas
 
   EXPECT_TRUE(registry.input_required(AgentSessionId("s-codex"), AgentNeedsActionReason::PERMISSION,
                                       AgentSessionTimestamp(400)));
+  EXPECT_TRUE(registry.update_prompt_snippet(AgentSessionId("s-agy"), "Fix failing bazel test"));
   EXPECT_TRUE(registry.toggle_priority(AgentSessionId("s-agy")));
   EXPECT_TRUE(registry.toggle_priority(AgentSessionId("s-codex")));
   EXPECT_TRUE(registry.archive(AgentSessionId("s-claude"), AgentArchiveReason::EXPLICIT,
@@ -96,6 +97,7 @@ TEST(AgentSessionRegistryStoreTest, RoundTripsAllThreeProvidersPrioritiesAndReas
   ASSERT_NE(agy, nullptr);
   EXPECT_EQ(agy->provider, AgentProvider::ANTIGRAVITY);
   EXPECT_EQ(agy->provider_session_id, ProviderSessionId("agy-conv-3"));
+  EXPECT_EQ(agy->prompt_snippet, "Fix failing bazel test");
 
   AgentSession const* const claude = reloaded.find(AgentSessionId("s-claude"));
   ASSERT_NE(claude, nullptr);

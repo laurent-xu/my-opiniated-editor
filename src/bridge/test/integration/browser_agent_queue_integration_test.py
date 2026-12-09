@@ -73,7 +73,7 @@ printf '{"session_id":"claude-1","hook_event_name":"Stop"}' | "$MOE_AGENT_HOOK_F
         fake_agy = write_executable_script(
             tmp_dir / "fake-agy.sh",
             """#!/bin/sh
-printf '{"conversationId":"agy-1","hookEventName":"PreInvocation","invocationNum":1}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+printf '{"conversationId":"agy-1","hookEventName":"PreInvocation","invocationNum":1,"lastUserInput":"  Audit\\n  auth hooks  "}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
 printf '{"conversationId":"agy-1","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
 sleep 30
 """,
@@ -177,6 +177,7 @@ sleep 30
                 for item in status["agentQueue"]["sessions"]
                 if item["provider"] == "antigravity"
             )
+            self.assertEqual(agy_item.get("prompt"), "Audit auth hooks")
             self.assertEqual(
                 status["agentQueue"]["counts"],
                 {"agents": 3, "working": 1, "action": 1, "unread": 1},
