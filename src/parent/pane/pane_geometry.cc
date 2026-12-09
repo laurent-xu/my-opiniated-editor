@@ -124,4 +124,11 @@ PaneGeometry calculate_pane_geometry(PaneLayout const& layout, PaneRegion const 
   return result;
 }
 
+PaneSplitAxis choose_balanced_split_axis(base::TerminalSize const size) noexcept {
+  // Monospace terminal cells are roughly twice as tall as they are wide, so compare cols against
+  // 2 * rows to place the split divider along the shorter visual axis (splitting the wider
+  // dimension in half).
+  return size.cols >= (size.rows * 2) ? PaneSplitAxis::LEFT_TO_RIGHT : PaneSplitAxis::TOP_TO_BOTTOM;
+}
+
 }  // namespace moe::parent

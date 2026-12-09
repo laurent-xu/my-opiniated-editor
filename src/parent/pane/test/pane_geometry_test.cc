@@ -127,4 +127,17 @@ TEST(PaneGeometryTest, RejectsNegativeOuterSize) {
                std::invalid_argument);
 }
 
+TEST(PaneGeometryTest, ChoosesBalancedSplitAxisUsingCellAspectRatio) {
+  EXPECT_EQ(moe::parent::choose_balanced_split_axis({.rows = 40, .cols = 160}),
+            moe::parent::PaneSplitAxis::LEFT_TO_RIGHT);
+  EXPECT_EQ(moe::parent::choose_balanced_split_axis({.rows = 24, .cols = 80}),
+            moe::parent::PaneSplitAxis::LEFT_TO_RIGHT);
+  EXPECT_EQ(moe::parent::choose_balanced_split_axis({.rows = 40, .cols = 80}),
+            moe::parent::PaneSplitAxis::LEFT_TO_RIGHT);
+  EXPECT_EQ(moe::parent::choose_balanced_split_axis({.rows = 45, .cols = 80}),
+            moe::parent::PaneSplitAxis::TOP_TO_BOTTOM);
+  EXPECT_EQ(moe::parent::choose_balanced_split_axis({.rows = 24, .cols = 40}),
+            moe::parent::PaneSplitAxis::TOP_TO_BOTTOM);
+}
+
 }  // namespace

@@ -52,6 +52,7 @@ cc_library(
     srcs = ["pane_geometry.cc"],
     hdrs = ["pane_geometry.h"],
     visibility = [
+        "//src/parent:__pkg__",
         "//src/parent/pane/test:__pkg__",
         "//src/parent/tray:__pkg__",
     ],

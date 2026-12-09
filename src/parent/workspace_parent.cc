@@ -43,6 +43,7 @@
 #include "src/parent/input/event/parent_input_event.h"
 #include "src/parent/input/parent_input_decoder.h"
 #include "src/parent/overlay/path_picker_overlay.h"
+#include "src/parent/pane/pane_geometry.h"
 #include "src/parent/runtime/parent_command_dispatcher.h"
 #include "src/parent/runtime/parent_command_dispatcher_config.h"
 #include "src/parent/runtime/raw_terminal_mode_guard.h"
@@ -496,6 +497,15 @@ bool pane_available_for_resume(TrayManager const& trays, AgentContext const& age
          occupant->state != AgentSessionState::NEEDS_ACTION;
 }
 
+PaneSplitAxis auto_split_axis_for_pane(TrayManager const& trays, std::string_view const tray_key,
+                                       PaneId const pane_id) {
+  std::optional<TerminalSize> const size = trays.pane_size(tray_key, pane_id);
+  if (!size.has_value()) {
+    return PaneSplitAxis::LEFT_TO_RIGHT;
+  }
+  return choose_balanced_split_axis(*size);
+}
+
 FocusOrResumeResult focus_or_resume_session(
     AgentSessionId const& session_id, TrayManager& trays, AgentContext& agent,
     std::optional<base::FileDescriptor> const view_descriptor) {
@@ -571,8 +581,9 @@ FocusOrResumeResult focus_or_resume_session(
 
     if (!pane_available_for_resume(trays, agent, trays.active_id().key(),
                                    trays.active_focused_pane_id(), session_id)) {
-      PaneId const new_pane =
-          trays.split_active_focused_pane(PaneSplitAxis::LEFT_TO_RIGHT, PaneInsertion::AFTER);
+      PaneSplitAxis const axis =
+          auto_split_axis_for_pane(trays, trays.active_id().key(), trays.active_focused_pane_id());
+      PaneId const new_pane = trays.split_active_focused_pane(axis, PaneInsertion::AFTER);
       sources_invalidated = true;
       static_cast<void>(
           wait_for_pane_prompt_ready(trays, trays.active_id(), new_pane, view_descriptor));
@@ -780,12 +791,30 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
   } else if (kind == "launch") {
     std::optional<AgentProvider> const provider = parse_agent_provider_wire_name(action.provider());
     if (provider.has_value()) {
+      agent.runtime.cancel_archive_confirmation();
+      dispatcher.cancel_pending_pane_close();
+      if (agent.overlay != nullptr) {
+        agent.overlay.reset();
+        sources_invalidated = true;
+        redraw = true;
+      }
+      std::string const active_tray_key = trays.active_id().key();
+      PaneId target_pane = trays.active_focused_pane_id();
+      if (trays.pane_has_foreground_process(active_tray_key, target_pane)) {
+        PaneSplitAxis const axis = auto_split_axis_for_pane(trays, active_tray_key, target_pane);
+        target_pane = trays.split_active_focused_pane(axis, PaneInsertion::AFTER);
+        sources_invalidated = true;
+        redraw = true;
+        publish_parent_status(trays, dispatcher, agent, channels.status);
+        static_cast<void>(
+            wait_for_pane_prompt_ready(trays, trays.active_id(), target_pane, channels.view));
+      }
       std::optional<AgentSessionLocation> const loc =
-          resolve_pane_location(trays, trays.active_id().key(), trays.active_focused_pane_id());
+          resolve_pane_location(trays, active_tray_key, target_pane);
       if (loc.has_value()) {
         AgentLaunchPlan const plan = agent.runtime.prepare_launch(
-            *provider, *loc, trays.active_focused_pane_is_prompt_ready(), *agent.event_channel,
-            now);
+            *provider, *loc, trays.pane_is_prompt_ready(active_tray_key, target_pane),
+            *agent.event_channel, now);
         if (plan.session_id.has_value()) {
           if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, plan.command)) {
             agent.runtime.rollback_launch(*plan.session_id);

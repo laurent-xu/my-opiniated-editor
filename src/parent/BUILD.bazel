@@ -20,6 +20,7 @@ cc_library(
         "//src/parent/input/event:parent_input_events",
         "//src/parent/input:parent_input_decoder",
         "//src/parent/overlay:path_picker_overlay",
+        "//src/parent/pane:pane_geometry",
         "//src/parent/runtime:parent_command_dispatcher",
         "//src/parent/runtime:parent_command_dispatcher_contracts",
         "//src/parent/runtime:raw_terminal_mode_guard",

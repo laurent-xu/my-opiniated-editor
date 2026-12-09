@@ -128,13 +128,6 @@ sleep 30
             )
             self.assertEqual(codex_item["reason"], "Approval required")
 
-            # Launching again on the busy Codex pane is refused safely.
-            client.send_agent_action({"action": "launch", "provider": "claude"})
-            client.read_parent_status_where(
-                lambda s: bool(s.get("agentQueue", {}).get("notice")),
-                "busy pane launch refused with notice",
-            )
-
             # Switch to tray 2 and launch Claude (while visibility is false -> becomes Unread B).
             client.send_tray_switch(2)
             client.read_parent_status_until({"trayKey": "anonymous:2"})
@@ -543,6 +536,106 @@ sleep 30
             )
             self.assertEqual(status["agentQueue"]["counts"]["action"], 0)
             self.assertEqual(status["agentQueue"]["counts"]["unread"], 1)
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_launch_on_foreground_process_auto_splits_along_balanced_axis(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"agent-autosplit-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-split.sh",
+            """#!/bin/sh
+printf '{"session_id":"codex-split-1","hook_event_name":"UserPromptSubmit","prompt":"First"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
+""",
+        )
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-split.sh",
+            """#!/bin/sh
+printf '{"conversationId":"agy-split-1","hookEventName":"PreInvocation","lastUserInput":"Second"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
+""",
+        )
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-claude-split.sh",
+            """#!/bin/sh
+printf '{"session_id":"claude-split-1","hook_event_name":"Stop"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+""",
+        )
+
+        process = start_bridge(
+            port,
+            extra_environment={
+                "HOME": str(tmp_dir),
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CLAUDE_COMMAND": fake_claude,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            first_pane = int(initial["paneView"]["focusedPane"])
+
+            # Make pane 1 wide (160x40) and launch Codex there.
+            client.send_pane_resize("anonymous:1", first_pane, 40, 160)
+            status = launch_when_prompt_ready(
+                client,
+                "codex",
+                lambda s: any(
+                    item["provider"] == "codex" and item["state"] == "working"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "codex launches on wide pane 1",
+            )
+            self.assertEqual(int(status["paneView"]["focusedPane"]), first_pane)
+
+            # Launching Antigravity while Codex is running on wide pane 1 auto-splits leftToRight.
+            client.send_agent_action({"action": "launch", "provider": "antigravity"})
+            status = client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "antigravity" and item["state"] == "working"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "antigravity auto-splits wide pane and launches in new pane",
+            )
+            second_pane = int(status["paneView"]["focusedPane"])
+            self.assertNotEqual(second_pane, first_pane)
+            self.assertEqual(status["paneView"]["layout"].get("axis"), "leftToRight")
+
+            # Make pane 2 tall/narrow (60x40) and launch Claude -> auto-splits topToBottom.
+            client.send_pane_resize("anonymous:1", second_pane, 40, 60)
+            time.sleep(0.1)
+            client.send_agent_action({"action": "launch", "provider": "claude"})
+            status = client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "claude" and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude auto-splits tall pane topToBottom and launches",
+            )
+            third_pane = int(status["paneView"]["focusedPane"])
+            self.assertNotIn(third_pane, (first_pane, second_pane))
+            children = status["paneView"]["layout"]["children"]
+            self.assertEqual(children[1]["axis"], "topToBottom")
+
+            # Typing without pressing Enter on an idle shell (no foreground process) still refuses
+            # without creating a 4th pane.
+            client.send_pane_input("anonymous:1", third_pane, b"echo partial")
+            time.sleep(0.1)
+            client.send_agent_action({"action": "launch", "provider": "codex"})
+            refused = client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("notice")
+                == "Pane is busy or shell prompt is not ready",
+                "half-typed shell prompt without foreground process refuses without splitting",
+            )
+            self.assertEqual(int(refused["paneView"]["focusedPane"]), third_pane)
         finally:
             if client is not None:
                 client.close()

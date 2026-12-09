@@ -38,4 +38,6 @@ class PaneGeometry {
 [[nodiscard]] PaneGeometry calculate_pane_geometry(PaneLayout const& layout,
                                                    PaneRegion outer_region);
 
+[[nodiscard]] PaneSplitAxis choose_balanced_split_axis(base::TerminalSize size) noexcept;
+
 }  // namespace moe::parent
