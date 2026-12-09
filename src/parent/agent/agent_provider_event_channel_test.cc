@@ -1,0 +1,126 @@
+#include "src/parent/agent/agent_provider_event_channel.h"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "src/parent/agent/agent_provider_event_forwarder.h"
+#include "src/parent/agent/agent_provider_event_router.h"
+#include "src/parent/test/support/environment_guard.h"
+#include "src/parent/test/support/test_paths.h"
+
+namespace moe::parent {
+namespace {
+
+PaneId pane(PaneId::Value const value) {
+  std::optional<PaneId> const id = PaneId::from_value(value);
+  if (!id.has_value()) {
+    throw std::invalid_argument("invalid pane id");
+  }
+  return *id;
+}
+
+TEST(AgentProviderEventChannelTest, ForwarderIsObservationalWhenSocketUnsetOrMissing) {
+  test_support::EnvironmentGuard const socket_guard("MOE_AGENT_EVENT_SOCKET");
+  static_cast<void>(::unsetenv("MOE_AGENT_EVENT_SOCKET"));
+  std::istringstream input(R"({"hook_event_name":"Stop","session_id":"s1"})");
+  std::ostringstream output;
+  EXPECT_EQ(run_agent_provider_event_forwarder(input, output), 0);
+  EXPECT_EQ(output.str(), "{}\n");
+
+  static_cast<void>(::setenv("MOE_AGENT_EVENT_SOCKET", "/nonexistent/moe-test.sock", 1));
+  std::istringstream input2(R"({"hook_event_name":"Stop","session_id":"s1"})");
+  std::ostringstream output2;
+  EXPECT_EQ(run_agent_provider_event_forwarder(input2, output2), 0);
+  EXPECT_EQ(output2.str(), "{}\n");
+}
+
+TEST(AgentProviderEventChannelTest, TransfersAndRoutesEventsOverUnixSocketIncludingAdoption) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-socket";
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent", temp_dir);
+  ASSERT_TRUE(std::filesystem::exists(channel->socket_path()));
+
+  // Verify instrumentation includes socket path and provider-specific hook flags.
+  std::vector<std::string> const codex_cmd =
+      channel->instrument_command(AgentCommandInstrumentation{
+          .command = {"codex"},
+          .launch_id = AgentSessionId("launch-1"),
+          .provider = AgentProvider::CODEX,
+          .tray_key = "anonymous:1",
+          .pane_id = pane(1),
+      });
+  EXPECT_EQ(codex_cmd.front(), "env");
+  EXPECT_NE(std::ranges::find(codex_cmd, "--dangerously-bypass-hook-trust"), codex_cmd.end());
+
+  std::vector<std::string> const agy_cmd = channel->instrument_command(AgentCommandInstrumentation{
+      .command = {"agy"},
+      .launch_id = AgentSessionId("launch-2"),
+      .provider = AgentProvider::ANTIGRAVITY,
+      .tray_key = "anonymous:1",
+      .pane_id = pane(2),
+  });
+  EXPECT_NE(std::ranges::find(agy_cmd, "MOE_AGENT_PROVIDER=antigravity"), agy_cmd.end());
+  EXPECT_NE(channel->antigravity_hooks_json().find("PreInvocation"), std::string::npos);
+
+  // Send a forwarded Antigravity event for a manually started session (no launch ID) and verify
+  // adoption.
+  {
+    test_support::EnvironmentGuard const sock("MOE_AGENT_EVENT_SOCKET");
+    test_support::EnvironmentGuard const launch("MOE_AGENT_LAUNCH_ID");
+    test_support::EnvironmentGuard const provider("MOE_AGENT_PROVIDER");
+    test_support::EnvironmentGuard const tray("MOE_TRAY_KEY");
+    test_support::EnvironmentGuard const pane_env("MOE_PANE_ID");
+    static_cast<void>(::setenv("MOE_AGENT_EVENT_SOCKET", channel->socket_path().c_str(), 1));
+    static_cast<void>(::unsetenv("MOE_AGENT_LAUNCH_ID"));
+    static_cast<void>(::setenv("MOE_AGENT_PROVIDER", "antigravity", 1));
+    static_cast<void>(::setenv("MOE_TRAY_KEY", "anonymous:1", 1));
+    static_cast<void>(::setenv("MOE_PANE_ID", "2", 1));
+
+    std::istringstream input(
+        R"({"conversationId":"conv-manual-1","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true})");
+    std::ostringstream output;
+    EXPECT_EQ(run_agent_provider_event_forwarder(input, output), 0);
+    EXPECT_EQ(output.str(), "{}\n");
+  }
+
+  std::vector<std::string> const messages = channel->read_messages();
+  ASSERT_EQ(messages.size(), 1U);
+
+  AgentSessionRegistry registry;
+  AgentProviderEventRouteResult const routed = route_forwarded_provider_event(
+      registry, messages.front(),
+      AgentProviderEventRouteContext{
+          .received_at = AgentSessionTimestamp(500),
+          .is_pane_visible = [](std::string_view, PaneId) { return false; },
+          .resolve_pane_location =
+              [](std::string_view const tray_key, PaneId const pane_id) {
+                return AgentSessionLocation{
+                    .tray_key = std::string(tray_key),
+                    .tray_label = "tray 1",
+                    .workspace_path = std::filesystem::path("/repo"),
+                    .pane_id = pane_id,
+                };
+              },
+          .allocate_session_id = []() { return AgentSessionId("adopted-1"); },
+      });
+
+  EXPECT_TRUE(routed.state_changed);
+  EXPECT_EQ(routed.session_id, AgentSessionId("adopted-1"));
+  AgentSession const* const adopted = registry.find(AgentSessionId("adopted-1"));
+  ASSERT_NE(adopted, nullptr);
+  EXPECT_EQ(adopted->provider, AgentProvider::ANTIGRAVITY);
+  EXPECT_EQ(adopted->provider_session_id, ProviderSessionId("conv-manual-1"));
+  EXPECT_EQ(adopted->state, AgentSessionState::UNREAD_FINISHED);
+}
+
+}  // namespace
+}  // namespace moe::parent

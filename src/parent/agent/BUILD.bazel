@@ -144,3 +144,119 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "agent_resume_command",
+    srcs = ["agent_resume_command.cc"],
+    hdrs = ["agent_resume_command.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+    deps = [":agent_session"],
+)
+
+cc_test(
+    name = "agent_resume_command_test",
+    srcs = ["agent_resume_command_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":agent_resume_command",
+        "@googletest//:gtest_main",
+    ],
+)
+
+proto_library(
+    name = "provider_event_wire_proto",
+    srcs = ["provider_event_wire.proto"],
+    deps = ["@protobuf//:struct_proto"],
+)
+
+cc_proto_library(
+    name = "provider_event_wire_cc_proto",
+    deps = [":provider_event_wire_proto"],
+)
+
+cc_library(
+    name = "provider_hook_adapter",
+    srcs = ["provider_hook_adapter.cc"],
+    hdrs = ["provider_hook_adapter.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+    deps = [
+        ":agent_lifecycle_event",
+        ":provider_event_wire_cc_proto",
+        "@protobuf//src/google/protobuf/json",
+    ],
+)
+
+cc_test(
+    name = "provider_hook_adapter_test",
+    srcs = ["provider_hook_adapter_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":provider_hook_adapter",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "agent_provider_event_channel",
+    srcs = ["agent_provider_event_channel.cc"],
+    hdrs = ["agent_provider_event_channel.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+    deps = [
+        ":agent_session",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+    ],
+)
+
+cc_library(
+    name = "agent_provider_event_forwarder",
+    srcs = ["agent_provider_event_forwarder.cc"],
+    hdrs = ["agent_provider_event_forwarder.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":provider_event_wire_cc_proto",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+        "@protobuf//src/google/protobuf/json",
+    ],
+)
+
+cc_library(
+    name = "agent_provider_event_router",
+    srcs = ["agent_provider_event_router.cc"],
+    hdrs = ["agent_provider_event_router.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+    deps = [
+        ":agent_lifecycle_reducer",
+        ":agent_session_registry",
+        ":provider_event_wire_cc_proto",
+        ":provider_hook_adapter",
+        "@protobuf//src/google/protobuf/json",
+    ],
+)
+
+cc_test(
+    name = "agent_provider_event_channel_test",
+    srcs = ["agent_provider_event_channel_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":agent_provider_event_channel",
+        ":agent_provider_event_forwarder",
+        ":agent_provider_event_router",
+        "//src/parent/test/support:environment_guard",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)

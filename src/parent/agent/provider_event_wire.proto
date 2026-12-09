@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+package moe.parent.agent_wire;
+
+import "google/protobuf/struct.proto";
+
+// Unified wire envelope supporting Codex/Claude snake_case hooks,
+// Antigravity (agy) camelCase hooks, and Codex app-server JSON-RPC frames.
+message ProviderHookEnvelope {
+  // Codex / Claude Code fields (snake_case).
+  string session_id = 1;
+  string hook_event_name = 2;
+  google.protobuf.Value error = 3;
+
+  // Antigravity (agy) fields (camelCase -> protojson maps snake_case to camelCase).
+  string conversation_id = 4;
+  string termination_reason = 5;
+  optional bool fully_idle = 6;
+
+  // Codex app-server JSON-RPC fields.
+  string method = 7;
+  google.protobuf.Struct params = 8;
+}
+
+message ForwardedProviderEvent {
+  string launch_id = 1;
+  string provider = 2;
+  string tray_key = 3;
+  uint64 pane_id = 4;
+  string payload = 5;
+}

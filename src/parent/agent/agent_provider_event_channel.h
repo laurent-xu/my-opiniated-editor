@@ -1,0 +1,67 @@
+#pragma once
+
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "src/base/file_descriptor.h"
+#include "src/base/owned_file_descriptor.h"
+#include "src/parent/agent/agent_session.h"
+
+namespace moe::parent {
+
+struct AgentCommandInstrumentation {
+  std::vector<std::string> command;
+  AgentSessionId launch_id;
+  AgentProvider provider;
+  std::string tray_key;
+  PaneId pane_id;
+};
+
+class AgentProviderEventChannel {
+ public:
+  [[nodiscard]] static std::unique_ptr<AgentProviderEventChannel> start(
+      std::filesystem::path event_forwarder_executable,
+      std::optional<std::filesystem::path> const& socket_directory = std::nullopt);
+
+  AgentProviderEventChannel(AgentProviderEventChannel const&) = delete;
+  AgentProviderEventChannel& operator=(AgentProviderEventChannel const&) = delete;
+  ~AgentProviderEventChannel();
+
+  [[nodiscard]] std::filesystem::path const& socket_path() const noexcept {
+    return listener_socket_path;
+  }
+  [[nodiscard]] std::filesystem::path const& forwarder_executable() const noexcept {
+    return event_forwarder_executable;
+  }
+  [[nodiscard]] std::vector<base::FileDescriptor> poll_descriptors() const;
+  [[nodiscard]] std::vector<std::string> read_messages();
+
+  [[nodiscard]] std::vector<std::string> instrument_command(
+      AgentCommandInstrumentation const& request) const;
+
+  [[nodiscard]] std::string antigravity_hooks_json() const;
+
+ private:
+  struct ClientConnection {
+    base::OwnedFileDescriptor descriptor;
+    std::string buffer;
+  };
+
+  AgentProviderEventChannel(base::OwnedFileDescriptor listener_descriptor_value,
+                            std::filesystem::path owned_directory_value,
+                            std::filesystem::path socket_path_value,
+                            std::filesystem::path event_forwarder_executable_value);
+
+  void accept_pending_clients();
+
+  base::OwnedFileDescriptor listener_descriptor;
+  std::filesystem::path owned_directory;
+  std::filesystem::path listener_socket_path;
+  std::filesystem::path event_forwarder_executable;
+  std::vector<ClientConnection> clients;
+};
+
+}  // namespace moe::parent
