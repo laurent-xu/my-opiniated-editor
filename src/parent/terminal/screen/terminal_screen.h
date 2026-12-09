@@ -27,6 +27,7 @@ class TerminalScreen {
 
   void ingest(std::string_view bytes);
   void resize(base::TerminalSize size);
+  [[nodiscard]] bool bracketed_paste_enabled() const noexcept { return bracketed_paste_active; }
   [[nodiscard]] std::string render_snapshot() const;
   [[nodiscard]] std::string render_region_snapshot(TerminalPosition origin) const;
   [[nodiscard]] std::string render_region_snapshot(TerminalPosition origin,
@@ -68,6 +69,7 @@ class TerminalScreen {
   bool alternate_screen_active = false;
   bool reverse_screen_active = false;
   bool cursor_visible = true;
+  bool bracketed_paste_active = false;
   std::deque<std::string> scrollback_lines;
 
   std::unique_ptr<TerminalLineFillTracker> line_fill_tracker;

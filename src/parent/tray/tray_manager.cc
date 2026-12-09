@@ -250,6 +250,42 @@ bool TrayManager::pane_is_prompt_ready(std::string_view const tray_key,
   return target != nullptr && target->is_pane_prompt_ready(pane_id);
 }
 
+bool TrayManager::pane_bracketed_paste_enabled(std::string_view const tray_key,
+                                               PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  return target != nullptr && target->pane_bracketed_paste_enabled(pane_id);
+}
+
+bool TrayManager::paste_text_to_pane(std::string_view const tray_key, PaneId const pane_id,
+                                     std::string_view const text) {
+  if (text.empty()) {
+    return false;
+  }
+  Tray* const target = find_tray(tray_key);
+  if (target == nullptr || !target->has_pane(pane_id)) {
+    return false;
+  }
+  if (!target->pane_bracketed_paste_enabled(pane_id)) {
+    return target->write_input(pane_id, text);
+  }
+  constexpr std::string_view END_BRACKET = "\x1b[201~";
+  std::string payload;
+  payload.reserve(text.size() + 12U);
+  payload.append("\x1b[200~");
+  std::size_t pos = 0U;
+  while (pos < text.size()) {
+    std::size_t const found = text.find(END_BRACKET, pos);
+    if (found == std::string_view::npos) {
+      payload.append(text.substr(pos));
+      break;
+    }
+    payload.append(text.substr(pos, found - pos));
+    pos = found + END_BRACKET.size();
+  }
+  payload.append(END_BRACKET);
+  return target->write_input(pane_id, payload);
+}
+
 bool TrayManager::pane_has_foreground_process(std::string_view const tray_key,
                                               PaneId const pane_id) const {
   Tray const* const target = find_tray(tray_key);

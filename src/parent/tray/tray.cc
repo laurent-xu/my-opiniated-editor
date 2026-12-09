@@ -361,6 +361,11 @@ bool Tray::is_pane_prompt_ready(PaneId const pane_id) const {
   return found != panes.end() && found->second->is_prompt_ready();
 }
 
+bool Tray::pane_bracketed_paste_enabled(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  return found != panes.end() && found->second->bracketed_paste_enabled();
+}
+
 bool Tray::pane_has_foreground_process(PaneId const pane_id) const {
   auto const found = panes.find(pane_id);
   return found != panes.end() && found->second->has_foreground_process();

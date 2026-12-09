@@ -37,4 +37,16 @@ TEST(TerminalScreenTest, RedrawPreservesReverseScreenAndCursorVisibility) {
   EXPECT_LT(hide_cursor, text);
 }
 
+TEST(TerminalScreenTest, TracksBracketedPasteModeAcrossChunks) {
+  moe::parent::TerminalScreen screen(moe::base::TerminalSize{.rows = 3, .cols = 20});
+
+  EXPECT_FALSE(screen.bracketed_paste_enabled());
+  screen.ingest("\x1b[?20");
+  EXPECT_FALSE(screen.bracketed_paste_enabled());
+  screen.ingest("04h");
+  EXPECT_TRUE(screen.bracketed_paste_enabled());
+  screen.ingest("\x1b[?1004;2004l");
+  EXPECT_FALSE(screen.bracketed_paste_enabled());
+}
+
 }  // namespace

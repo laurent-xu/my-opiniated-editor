@@ -170,7 +170,8 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
                                                     AgentSessionLocation const& location,
                                                     bool const pane_prompt_ready,
                                                     AgentProviderEventChannel const& channel,
-                                                    AgentSessionTimestamp const now) {
+                                                    AgentSessionTimestamp const now,
+                                                    std::optional<std::string> initial_prompt) {
   notice.reset();
   if (!pane_prompt_ready) {
     notice = "Pane is busy or shell prompt is not ready";
@@ -193,6 +194,9 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
       .tray_key = location.tray_key,
       .pane_id = location.pane_id,
   });
+  if (initial_prompt.has_value() && !initial_prompt->empty()) {
+    instrumented = attach_agent_initial_prompt(std::move(instrumented), provider, *initial_prompt);
+  }
 
   registry.add(
       AgentSessionRegistration{
@@ -202,6 +206,9 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
           .location = location,
       },
       now);
+  if (initial_prompt.has_value() && !initial_prompt->empty()) {
+    static_cast<void>(registry.update_prompt_snippet(session_id, *initial_prompt));
+  }
   navigator.invalidate();
   persist();
   return {.session_id = session_id, .command = std::move(instrumented), .error = std::nullopt};

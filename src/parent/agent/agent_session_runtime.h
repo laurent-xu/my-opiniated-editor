@@ -63,11 +63,10 @@ class AgentSessionRuntime {
       AgentProviderCommands commands = configured_agent_provider_commands(),
       AgentSessionTimestamp now = current_agent_timestamp());
 
-  [[nodiscard]] AgentLaunchPlan prepare_launch(AgentProvider provider,
-                                               AgentSessionLocation const& location,
-                                               bool pane_prompt_ready,
-                                               AgentProviderEventChannel const& channel,
-                                               AgentSessionTimestamp now);
+  [[nodiscard]] AgentLaunchPlan prepare_launch(
+      AgentProvider provider, AgentSessionLocation const& location, bool pane_prompt_ready,
+      AgentProviderEventChannel const& channel, AgentSessionTimestamp now,
+      std::optional<std::string> initial_prompt = std::nullopt);
   void rollback_launch(AgentSessionId const& id);
 
   [[nodiscard]] AgentProviderEventRouteResult handle_provider_event(

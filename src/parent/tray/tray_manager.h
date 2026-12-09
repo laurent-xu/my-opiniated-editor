@@ -49,6 +49,9 @@ class TrayManager {
   void write_input(std::string_view bytes);
   [[nodiscard]] bool write_pane_input(std::string_view tray_key, PaneId pane_id,
                                       std::string_view bytes);
+  [[nodiscard]] bool paste_text_to_pane(std::string_view tray_key, PaneId pane_id,
+                                        std::string_view text);
+  [[nodiscard]] bool pane_bracketed_paste_enabled(std::string_view tray_key, PaneId pane_id) const;
   [[nodiscard]] std::optional<std::string> read_active_output();
   [[nodiscard]] std::optional<std::string> read_output(TrayId const& id);
   [[nodiscard]] std::optional<std::string> read_output(TrayId const& id, PaneId pane_id);

@@ -99,6 +99,7 @@ TerminalScreen::TerminalScreen(TerminalScreen&& other) noexcept
       alternate_screen_active(other.alternate_screen_active),
       reverse_screen_active(other.reverse_screen_active),
       cursor_visible(other.cursor_visible),
+      bracketed_paste_active(other.bracketed_paste_active),
       scrollback_lines(std::move(other.scrollback_lines)),
       line_fill_tracker(std::move(other.line_fill_tracker)) {
   if (screen != nullptr) {
@@ -117,6 +118,7 @@ TerminalScreen& TerminalScreen::operator=(TerminalScreen&& other) noexcept {
     alternate_screen_active = other.alternate_screen_active;
     reverse_screen_active = other.reverse_screen_active;
     cursor_visible = other.cursor_visible;
+    bracketed_paste_active = other.bracketed_paste_active;
     scrollback_lines = std::move(other.scrollback_lines);
     line_fill_tracker = std::move(other.line_fill_tracker);
     if (screen != nullptr) {
@@ -204,6 +206,23 @@ void TerminalScreen::ingest_complete_input(std::string_view const bytes) {
     }
 
     ControlSequenceIntroducerSequence const sequence = parse_result.sequence;
+    if ((sequence.command == 'h' || sequence.command == 'l') &&
+        sequence.end > sequence.start + 3U && input[sequence.start + 2U] == '?') {
+      std::string_view params =
+          input.substr(sequence.start + 3U, sequence.end - sequence.start - 4U);
+      while (!params.empty()) {
+        std::size_t const semi = params.find(';');
+        std::string_view const token =
+            semi == std::string_view::npos ? params : params.substr(0U, semi);
+        if (token == "2004") {
+          bracketed_paste_active = (sequence.command == 'h');
+        }
+        if (semi == std::string_view::npos) {
+          break;
+        }
+        params.remove_prefix(semi + 1U);
+      }
+    }
     if (!is_erase_sequence(sequence)) {
       scan_start = sequence.end;
       continue;

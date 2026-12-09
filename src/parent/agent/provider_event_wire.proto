@@ -43,4 +43,10 @@ message BrowserAgentAction {
   bool visible = 6;
   string tray_key = 7;
   repeated uint64 panes = 8;
+  bool pick_tray = 9;
+  string target_tray_key = 10;
+  string initial_prompt = 11;
+  string quoted_text = 12;
+  string quoted_source = 13;
+  string quoted_language = 14;
 }

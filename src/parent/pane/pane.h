@@ -33,6 +33,7 @@ class Pane {
   [[nodiscard]] bool has_foreground_process() const noexcept;
   [[nodiscard]] std::optional<base::ProcessId> foreground_process_group() const noexcept;
   [[nodiscard]] bool is_prompt_ready() const noexcept;
+  [[nodiscard]] bool bracketed_paste_enabled() const noexcept;
   [[nodiscard]] std::uint64_t prompt_generation() const noexcept;
   [[nodiscard]] bool launch_command(std::vector<std::string> const& command);
   void interrupt_foreground() const noexcept;

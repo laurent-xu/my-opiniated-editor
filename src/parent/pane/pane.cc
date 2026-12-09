@@ -93,6 +93,10 @@ bool Pane::is_prompt_ready() const noexcept {
   return prompt_tracker.prompt_ready() && !has_foreground_process();
 }
 
+bool Pane::bracketed_paste_enabled() const noexcept {
+  return terminal_screen->bracketed_paste_enabled();
+}
+
 std::uint64_t Pane::prompt_generation() const noexcept {
   return prompt_tracker.prompt_generation();
 }

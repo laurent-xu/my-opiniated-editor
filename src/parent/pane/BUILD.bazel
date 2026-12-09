@@ -13,6 +13,7 @@ cc_library(
     ],
     visibility = [
         "//src/parent/agent:__pkg__",
+        "//src/parent/ipc:__pkg__",
         "//src/parent/pane/test:__pkg__",
         "//src/parent/tray:__pkg__",
         "//src/parent/view:__pkg__",
