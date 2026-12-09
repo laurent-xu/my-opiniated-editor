@@ -135,6 +135,8 @@ std::string browser_client_js() {
          protocol::browser_to_bridge_discriminator::ESCAPE + R"JS(",
     AGENT_ACTION: ")JS" +
          protocol::browser_to_bridge_discriminator::AGENT_ACTION + R"JS(",
+    PANE_FOCUS: ")JS" +
+         protocol::browser_to_bridge_discriminator::PANE_FOCUS + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     TERMINAL_OUTPUT: ")JS" +
@@ -377,6 +379,15 @@ std::string browser_client_js() {
       lastRows: 0,
       lastCols: 0,
     };
+    element.addEventListener("pointerdown", () => {
+      if (activeOverlay !== "none" || paneMode !== "none" ||
+          agentQueue?.pendingArchiveSessionId || activePaneView === null) {
+        return;
+      }
+      if (record.trayKey === activeTrayKey && record.paneId !== activePaneView.focusedPane) {
+        sendPaneFocus(record);
+      }
+    }, true);
     paneTerminals.set(key, record);
     return record;
   }
@@ -420,6 +431,20 @@ std::string browser_client_js() {
     offset += trayBytes.length;
     view.setBigUint64(offset, BigInt(paneId));
     return offset + 8;
+  }
+
+  function sendPaneFocus(record) {
+    if (socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const trayBytes = encoder.encode(record.trayKey);
+    const body = new Uint8Array(1 + 2 + trayBytes.length + 8);
+    body[0] = BrowserToBridgeDiscriminator.PANE_FOCUS.charCodeAt(0);
+    const view = new DataView(body.buffer);
+    if (appendPaneIdentity(view, 1, record.trayKey, record.paneId) === null) {
+      return;
+    }
+    socket.send(body);
   }
 
   function sendPaneResize(record) {

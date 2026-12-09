@@ -11,6 +11,7 @@ namespace moe::bridge::protocol {
 
 using BrowserApplicationMessage =
     std::variant<BrowserTerminalInput, BrowserTerminalResize, parent::PaneViewInput,
-                 parent::PaneViewResize, parent::PaneViewAgentAction, parent::ParentInputCommand>;
+                 parent::PaneViewResize, parent::PaneViewAgentAction, parent::PaneViewFocus,
+                 parent::ParentInputCommand>;
 
 }  // namespace moe::bridge::protocol

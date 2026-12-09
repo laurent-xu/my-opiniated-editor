@@ -98,6 +98,16 @@ class WebSocketClient:
         )
         self.send_binary(payload)
 
+    def send_pane_focus(self, tray_key: str, pane_id: int):
+        tray_bytes = tray_key.encode()
+        payload = (
+            b"C"
+            + struct.pack("!H", len(tray_bytes))
+            + tray_bytes
+            + struct.pack("!Q", pane_id)
+        )
+        self.send_binary(payload)
+
     def send_pane_input(self, tray_key: str, pane_id: int, data: bytes):
         tray_bytes = tray_key.encode()
         payload = (

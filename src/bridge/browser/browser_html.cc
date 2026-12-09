@@ -91,7 +91,7 @@ std::string browser_html() {
           </dl>
           <h2>In the active pane or picker</h2>
           <dl>
-            <dt><kbd>Shift+Arrow</kbd></dt><dd>Focus another pane</dd>
+            <dt><kbd>Shift+Arrow</kbd> / Click</dt><dd>Focus another pane</dd>
             <dt><kbd>Arrow</kbd></dt><dd>Extend selection, choose move target or side, or navigate picker</dd>
             <dt><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></dt><dd>Switch Worktrees sections or Agent Recent / Archive views</dd>
             <dt><kbd>Enter</kbd></dt><dd>Lock target, apply move, or select / resume picker row</dd>

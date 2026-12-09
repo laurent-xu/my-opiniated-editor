@@ -18,6 +18,7 @@ constexpr std::uint8_t INPUT_MESSAGE = 2;
 constexpr std::uint8_t SYNC_REQUEST_MESSAGE = 3;
 constexpr std::uint8_t COMMAND_MESSAGE = 4;
 constexpr std::uint8_t AGENT_ACTION_MESSAGE = 5;
+constexpr std::uint8_t FOCUS_MESSAGE = 6;
 constexpr std::size_t FRAME_HEADER_SIZE = 4;
 constexpr std::size_t IDENTITY_SIZE_WITHOUT_TRAY = 2 + 8;
 constexpr std::size_t RESIZE_PAYLOAD_SIZE = 8;
@@ -128,9 +129,12 @@ std::string frame_body(PaneViewMessage const& message) {
         } else if constexpr (std::is_same_v<Message, PaneViewCommand>) {
           body.push_back(static_cast<char>(COMMAND_MESSAGE));
           body.push_back(encode_parent_input_command(value.command)[1]);
-        } else {
+        } else if constexpr (std::is_same_v<Message, PaneViewAgentAction>) {
           body.push_back(static_cast<char>(AGENT_ACTION_MESSAGE));
           body.append(value.payload);
+        } else {
+          body.push_back(static_cast<char>(FOCUS_MESSAGE));
+          append_identity(body, value.tray_key, value.pane_id);
         }
       },
       message);
@@ -215,6 +219,13 @@ std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer) {
   if (static_cast<unsigned char>(body.front()) == AGENT_ACTION_MESSAGE) {
     return PaneViewAgentAction{.payload = std::string(payload)};
   }
+  if (static_cast<unsigned char>(body.front()) == FOCUS_MESSAGE) {
+    std::optional<PaneViewFocus> const focus = decode_pane_focus_payload(payload);
+    if (!focus.has_value()) {
+      throw std::runtime_error("invalid pane focus payload");
+    }
+    return *focus;
+  }
   throw std::runtime_error("invalid pane view message type");
 }
 
@@ -253,6 +264,17 @@ std::optional<PaneViewResize> decode_pane_resize_payload(std::string_view const 
       .tray_key = identity->tray_key,
       .pane_id = identity->pane_id,
       .size = {.rows = static_cast<int>(rows), .cols = static_cast<int>(cols)},
+  };
+}
+
+std::optional<PaneViewFocus> decode_pane_focus_payload(std::string_view const payload) {
+  std::optional<DecodedIdentity> const identity = decode_identity(payload);
+  if (!identity.has_value() || identity->next_offset != payload.size()) {
+    return std::nullopt;
+  }
+  return PaneViewFocus{
+      .tray_key = identity->tray_key,
+      .pane_id = identity->pane_id,
   };
 }
 

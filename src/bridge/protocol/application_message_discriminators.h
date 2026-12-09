@@ -14,6 +14,7 @@ inline constexpr char PANE_ACTION = '8';
 inline constexpr char PANE_RESIZE = '9';
 inline constexpr char ESCAPE = 'A';
 inline constexpr char AGENT_ACTION = 'B';
+inline constexpr char PANE_FOCUS = 'C';
 
 }  // namespace moe::bridge::protocol::browser_to_bridge_discriminator
 

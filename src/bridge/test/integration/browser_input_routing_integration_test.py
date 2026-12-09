@@ -370,6 +370,58 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
+    def test_pane_focus_message_switches_focused_pane_and_respects_overlays(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+            client.send_pane_action("splitLeftToRight")
+            split = client.read_parent_status_until({"paneMode": "none"})
+            left, right = split["paneView"]["layout"]["children"]
+            self.assertEqual(split["paneView"]["focusedPane"], right["pane"])
+
+            # Clicking the unfocused left pane focuses it and routes terminal input there.
+            client.send_pane_focus("anonymous:1", int(left["pane"]))
+            focused_left = client.read_parent_status_where(
+                lambda s: s.get("paneView", {}).get("focusedPane") == left["pane"],
+                "pane focus switches to left pane",
+            )
+            self.assertEqual(focused_left["paneView"]["focusedPane"], left["pane"])
+            client.send_shell_marker("__moe_clicked_left_pane__")
+            tray_key, pane_id, _ = client.read_pane_output_until(
+                "__moe_clicked_left_pane__"
+            )
+            self.assertEqual(tray_key, "anonymous:1")
+            self.assertEqual(str(pane_id), left["pane"])
+
+            # Focus requests for an inactive tray or while an overlay/selection is active are ignored.
+            client.send_pane_focus("anonymous:2", int(right["pane"]))
+            client.send_pane_action("toggleSelectionOrSwap")
+            selection_status = client.read_parent_status_until(
+                {"paneMode": "selection"}
+            )
+            self.assertEqual(selection_status["paneView"]["focusedPane"], left["pane"])
+            client.send_pane_focus("anonymous:1", int(right["pane"]))
+            client.send_escape()
+            after_escape = client.read_parent_status_until({"paneMode": "none"})
+            self.assertEqual(after_escape["paneView"]["focusedPane"], left["pane"])
+
+            # Once back in normal mode, clicking the right pane focuses it.
+            client.send_pane_focus("anonymous:1", int(right["pane"]))
+            focused_right = client.read_parent_status_where(
+                lambda s: s.get("paneView", {}).get("focusedPane") == right["pane"],
+                "pane focus switches back to right pane",
+            )
+            self.assertEqual(focused_right["paneView"]["focusedPane"], right["pane"])
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()

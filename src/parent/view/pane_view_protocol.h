@@ -42,8 +42,14 @@ struct PaneViewAgentAction {
   std::string payload;
 };
 
-using PaneViewMessage = std::variant<PaneViewOutput, PaneViewInput, PaneViewResize,
-                                     PaneViewSyncRequest, PaneViewCommand, PaneViewAgentAction>;
+struct PaneViewFocus {
+  std::string tray_key;
+  PaneId pane_id;
+};
+
+using PaneViewMessage =
+    std::variant<PaneViewOutput, PaneViewInput, PaneViewResize, PaneViewSyncRequest,
+                 PaneViewCommand, PaneViewAgentAction, PaneViewFocus>;
 
 [[nodiscard]] std::string encode_pane_view_frame(PaneViewMessage const& message);
 [[nodiscard]] std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer);
@@ -51,5 +57,6 @@ using PaneViewMessage = std::variant<PaneViewOutput, PaneViewInput, PaneViewResi
 [[nodiscard]] std::string encode_pane_output_payload(PaneViewOutput const& output);
 [[nodiscard]] std::optional<PaneViewInput> decode_pane_input_payload(std::string_view payload);
 [[nodiscard]] std::optional<PaneViewResize> decode_pane_resize_payload(std::string_view payload);
+[[nodiscard]] std::optional<PaneViewFocus> decode_pane_focus_payload(std::string_view payload);
 
 }  // namespace moe::parent

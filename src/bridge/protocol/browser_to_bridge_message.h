@@ -19,6 +19,7 @@ struct BrowserToBridgeMessage {
     PANE_RESIZE,
     ESCAPE,
     AGENT_ACTION,
+    PANE_FOCUS,
   };
 
   Type type;

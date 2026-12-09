@@ -146,4 +146,25 @@ TEST(PaneViewProtocolTest, RoundTripsAgentActionMessages) {
   EXPECT_TRUE(buffer.empty());
 }
 
+TEST(PaneViewProtocolTest, RoundTripsPaneFocusMessagesAndRejectsTrailingBytes) {
+  std::string buffer = moe::parent::encode_pane_view_frame(
+      moe::parent::PaneViewFocus{.tray_key = "anonymous:1", .pane_id = pane_id(3)});
+  std::optional<moe::parent::PaneViewMessage> const decoded =
+      moe::parent::decode_pane_view_frame(buffer);
+  if (!decoded.has_value()) {
+    FAIL() << "pane view focus was not decoded";
+    return;
+  }
+  auto const& focus = std::get<moe::parent::PaneViewFocus>(decoded.value());
+  EXPECT_EQ(focus.tray_key, "anonymous:1");
+  EXPECT_EQ(focus.pane_id, pane_id(3));
+  EXPECT_TRUE(buffer.empty());
+
+  std::string const valid_payload = moe::parent::encode_pane_output_payload(
+      {.tray_key = "anonymous:1", .pane_id = pane_id(3), .bytes = ""});
+  EXPECT_TRUE(moe::parent::decode_pane_focus_payload(valid_payload).has_value());
+  EXPECT_FALSE(moe::parent::decode_pane_focus_payload(valid_payload + "x").has_value());
+  EXPECT_FALSE(moe::parent::decode_pane_focus_payload("short").has_value());
+}
+
 }  // namespace

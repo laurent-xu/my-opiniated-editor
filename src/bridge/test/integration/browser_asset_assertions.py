@@ -53,6 +53,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     PANE_RESIZE: "9",
     ESCAPE: "A",
     AGENT_ACTION: "B",
+    PANE_FOCUS: "C",
   });"""
     expected_bridge_to_browser_discriminators = """\
   const BridgeToBrowserDiscriminator = Object.freeze({
@@ -74,6 +75,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "sendCommand(BrowserToBridgeDiscriminator.OVERLAY_NAVIGATION, navigation)",
         "sendCommand(BrowserToBridgeDiscriminator.PANE_ACTION, action)",
         "BrowserToBridgeDiscriminator.PANE_RESIZE.charCodeAt(0)",
+        "BrowserToBridgeDiscriminator.PANE_FOCUS.charCodeAt(0)",
+        "sendPaneFocus(record)",
         "if (command === BridgeToBrowserDiscriminator.TERMINAL_OUTPUT)",
         "if (command === BridgeToBrowserDiscriminator.PARENT_STATUS)",
         "if (command === BridgeToBrowserDiscriminator.PANE_OUTPUT)",

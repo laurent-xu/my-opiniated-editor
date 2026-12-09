@@ -89,6 +89,30 @@ TEST(BrowserApplicationMessageParserTest, ParsesPaneViewportResize) {
   EXPECT_EQ(resize->size.cols, 80);
 }
 
+TEST(BrowserApplicationMessageParserTest, ParsesAndValidatesPaneFocus) {
+  std::string message(1, 'C');
+  message.append(moe::parent::encode_pane_output_payload(
+      {.tray_key = "anonymous:1", .pane_id = pane_id(5), .bytes = ""}));
+
+  std::optional<BrowserApplicationMessage> const parsed =
+      moe::bridge::protocol::parse_browser_application_message(message);
+  if (!parsed.has_value()) {
+    FAIL() << "pane focus was not parsed";
+    return;
+  }
+  moe::parent::PaneViewFocus const* const focus =
+      std::get_if<moe::parent::PaneViewFocus>(&parsed.value());
+  ASSERT_NE(focus, nullptr);
+  EXPECT_EQ(focus->tray_key, "anonymous:1");
+  EXPECT_EQ(focus->pane_id, pane_id(5));
+
+  std::string const with_trailing = message + "x";
+  std::array<std::string_view, 3> const invalid_messages{"C", "Cshort", with_trailing};
+  for (std::string_view const invalid : invalid_messages) {
+    expect_parse_error({.message = invalid, .expected_error = "pane focus payload is invalid"});
+  }
+}
+
 TEST(BrowserApplicationMessageParserTest, PreservesEmptyAndBinaryTerminalInput) {
   std::optional<BrowserApplicationMessage> const empty_input =
       moe::bridge::protocol::parse_browser_application_message("0");

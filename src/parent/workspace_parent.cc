@@ -1042,6 +1042,16 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
               trays, command_dispatcher, agent, agent_action->payload, size,
               ParentChannels{.status = status_descriptor, .view = view_descriptor}) ||
           sources_invalidated;
+    } else if (auto const* const focus = std::get_if<PaneViewFocus>(&*message); focus != nullptr) {
+      if (agent.overlay == nullptr && trays.active_worktree_management_overlay() == nullptr &&
+          !command_dispatcher.pane_close_pending() && !trays.active_pane_selection().has_value() &&
+          !trays.active_pane_move_session().has_value() &&
+          !agent.runtime.pending_archive_confirmation().has_value() &&
+          focus->tray_key == trays.active_id().key() &&
+          focus->pane_id != trays.active_focused_pane_id() &&
+          trays.focus_active_pane(focus->pane_id)) {
+        publish_parent_status(trays, command_dispatcher, agent, status_descriptor);
+      }
     }
   }
 }

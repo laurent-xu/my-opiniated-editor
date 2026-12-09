@@ -217,6 +217,14 @@ std::optional<BrowserApplicationMessage> parse_browser_application_message(
     case Type::AGENT_ACTION:
       return BrowserApplicationMessage{
           parent::PaneViewAgentAction{.payload = std::string(decoded->payload)}};
+    case Type::PANE_FOCUS: {
+      std::optional<parent::PaneViewFocus> const focus =
+          parent::decode_pane_focus_payload(decoded->payload);
+      if (!focus.has_value()) {
+        throw std::runtime_error("pane focus payload is invalid");
+      }
+      return BrowserApplicationMessage{*focus};
+    }
   }
   throw std::logic_error("invalid browser-to-bridge message type");
 }
