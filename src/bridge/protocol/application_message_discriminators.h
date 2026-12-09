@@ -15,6 +15,8 @@ inline constexpr char PANE_RESIZE = '9';
 inline constexpr char ESCAPE = 'A';
 inline constexpr char AGENT_ACTION = 'B';
 inline constexpr char PANE_FOCUS = 'C';
+inline constexpr char CLIPBOARD_ACTION = 'D';
+inline constexpr char FILE_SEARCH_ACTION = 'E';
 
 }  // namespace moe::bridge::protocol::browser_to_bridge_discriminator
 
@@ -23,5 +25,7 @@ namespace moe::bridge::protocol::bridge_to_browser_discriminator {
 inline constexpr char TERMINAL_OUTPUT = '0';
 inline constexpr char PARENT_STATUS = '1';
 inline constexpr char PANE_OUTPUT = '2';
+inline constexpr char CLIPBOARD_SYNC = '3';
+inline constexpr char UI_EVENT = '4';
 
 }  // namespace moe::bridge::protocol::bridge_to_browser_discriminator

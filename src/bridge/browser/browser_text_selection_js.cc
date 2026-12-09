@@ -1,0 +1,515 @@
+#include "src/bridge/browser/browser_assets.h"
+
+namespace moe::bridge {
+
+std::string browser_text_selection_js() {
+  return R"JS(
+  function createPaneTextSelectionController({
+    getFocusedPaneRecord,
+    onStatusChange,
+    onExit,
+  }) {
+    const state = {
+      active: false,
+      trayKey: null,
+      paneId: null,
+      shape: "char",
+      cursor: { line: 0, col: 0 },
+      anchor: null,
+      pendingG: false,
+      searching: false,
+      searchInput: "",
+      lastSearch: "",
+      overlayElement: null,
+      scrollCleanup: null,
+    };
+
+    function currentRecord() {
+      if (!state.active) {
+        return null;
+      }
+      const record = getFocusedPaneRecord();
+      if (!record || !record.terminal || record.trayKey !== state.trayKey ||
+          record.paneId !== state.paneId) {
+        exit();
+        return null;
+      }
+      return record;
+    }
+
+    function bufferInfo(terminal) {
+      const buf = terminal.buffer.active;
+      return {
+        buf,
+        length: Math.max(1, buf.length),
+        cols: Math.max(1, terminal.cols),
+        rows: Math.max(1, terminal.rows),
+      };
+    }
+
+    function lineText(buf, lineIndex) {
+      const line = buf.getLine(lineIndex);
+      return line ? line.translateToString(true) : "";
+    }
+
+    function rawLineText(buf, lineIndex) {
+      const line = buf.getLine(lineIndex);
+      return line ? line.translateToString(false) : "";
+    }
+
+    function clampCursor(terminal) {
+      const { length, cols } = bufferInfo(terminal);
+      state.cursor.line = Math.max(0, Math.min(state.cursor.line, length - 1));
+      state.cursor.col = Math.max(0, Math.min(state.cursor.col, cols - 1));
+      if (state.anchor !== null) {
+        state.anchor.line = Math.max(0, Math.min(state.anchor.line, length - 1));
+        state.anchor.col = Math.max(0, Math.min(state.anchor.col, cols - 1));
+      }
+    }
+
+    function ensureCursorVisible(terminal) {
+      const { buf, rows } = bufferInfo(terminal);
+      const top = buf.viewportY;
+      const bottom = top + rows - 1;
+      if (state.cursor.line < top) {
+        terminal.scrollToLine(state.cursor.line);
+      } else if (state.cursor.line > bottom) {
+        terminal.scrollToLine(Math.max(0, state.cursor.line - rows + 1));
+      }
+    }
+
+    function orderedRange() {
+      const a = state.anchor || state.cursor;
+      const b = state.cursor;
+      if (a.line < b.line || (a.line === b.line && a.col <= b.col)) {
+        return { start: a, end: b };
+      }
+      return { start: b, end: a };
+    }
+
+    function extractText() {
+      const record = currentRecord();
+      if (!record) {
+        return "";
+      }
+      const terminal = record.terminal;
+      const { buf, cols } = bufferInfo(terminal);
+      clampCursor(terminal);
+
+      if (state.shape === "line") {
+        const startLine = state.anchor ? Math.min(state.anchor.line, state.cursor.line) : state.cursor.line;
+        const endLine = state.anchor ? Math.max(state.anchor.line, state.cursor.line) : state.cursor.line;
+        const chunks = [];
+        for (let lineIndex = startLine; lineIndex <= endLine; ++lineIndex) {
+          const lineObj = buf.getLine(lineIndex);
+          const text = lineObj ? lineObj.translateToString(true) : "";
+          if (lineIndex > startLine && lineObj && lineObj.isWrapped && chunks.length > 0) {
+            chunks[chunks.length - 1] += text;
+          } else {
+            chunks.push(text);
+          }
+        }
+        return chunks.join("\n");
+      }
+
+      if (state.shape === "block") {
+        const startLine = state.anchor ? Math.min(state.anchor.line, state.cursor.line) : state.cursor.line;
+        const endLine = state.anchor ? Math.max(state.anchor.line, state.cursor.line) : state.cursor.line;
+        const minCol = state.anchor ? Math.min(state.anchor.col, state.cursor.col) : state.cursor.col;
+        const maxCol = state.anchor ? Math.max(state.anchor.col, state.cursor.col) : state.cursor.col;
+        const lines = [];
+        for (let lineIndex = startLine; lineIndex <= endLine; ++lineIndex) {
+          const full = rawLineText(buf, lineIndex);
+          lines.push(full.slice(minCol, maxCol + 1).replace(/\s+$/, ""));
+        }
+        return lines.join("\n");
+      }
+
+      // Characterwise stream selection.
+      const { start, end } = orderedRange();
+      if (start.line === end.line) {
+        return rawLineText(buf, start.line).slice(start.col, end.col + 1).replace(/\s+$/, "");
+      }
+      const chunks = [];
+      for (let lineIndex = start.line; lineIndex <= end.line; ++lineIndex) {
+        const lineObj = buf.getLine(lineIndex);
+        const raw = lineObj ? lineObj.translateToString(false) : "";
+        let piece = "";
+        if (lineIndex === start.line) {
+          piece = raw.slice(start.col);
+        } else if (lineIndex === end.line) {
+          piece = raw.slice(0, Math.min(cols, end.col + 1));
+        } else {
+          piece = raw;
+        }
+        const nextLineObj = lineIndex < end.line ? buf.getLine(lineIndex + 1) : null;
+        const continuesWrapped = Boolean(nextLineObj && nextLineObj.isWrapped);
+        if (!continuesWrapped) {
+          piece = piece.replace(/\s+$/, "");
+        }
+        if (lineIndex > start.line && lineObj && lineObj.isWrapped && chunks.length > 0) {
+          chunks[chunks.length - 1] += piece;
+        } else {
+          chunks.push(piece);
+        }
+      }
+      return chunks.join("\n");
+    }
+
+    function render() {
+      const record = currentRecord();
+      if (!record || !state.overlayElement) {
+        return;
+      }
+      const terminal = record.terminal;
+      const screen = record.element.querySelector(".xterm-screen");
+      if (!screen || terminal.rows <= 0 || terminal.cols <= 0) {
+        return;
+      }
+      const hostRect = record.element.getBoundingClientRect();
+      const screenRect = screen.getBoundingClientRect();
+      const cellWidth = screenRect.width / terminal.cols;
+      const cellHeight = screenRect.height / terminal.rows;
+      const offsetLeft = screenRect.left - hostRect.left;
+      const offsetTop = screenRect.top - hostRect.top;
+
+      state.overlayElement.replaceChildren();
+      const { buf, rows, cols } = bufferInfo(terminal);
+      const viewportY = buf.viewportY;
+      const viewportBottom = viewportY + rows - 1;
+
+      const addBox = (className, rowInView, colStart, colEnd) => {
+        if (rowInView < 0 || rowInView >= rows || colEnd < colStart) {
+          return;
+        }
+        const box = document.createElement("div");
+        box.className = className;
+        box.style.left = `${offsetLeft + colStart * cellWidth}px`;
+        box.style.top = `${offsetTop + rowInView * cellHeight}px`;
+        box.style.width = `${Math.max(1, colEnd - colStart + 1) * cellWidth}px`;
+        box.style.height = `${cellHeight}px`;
+        state.overlayElement.append(box);
+      };
+
+      if (state.anchor !== null) {
+        if (state.shape === "line") {
+          const minL = Math.max(viewportY, Math.min(state.anchor.line, state.cursor.line));
+          const maxL = Math.min(viewportBottom, Math.max(state.anchor.line, state.cursor.line));
+          for (let lineIndex = minL; lineIndex <= maxL; ++lineIndex) {
+            addBox("pane-text-selection-range", lineIndex - viewportY, 0, cols - 1);
+          }
+        } else if (state.shape === "block") {
+          const minL = Math.max(viewportY, Math.min(state.anchor.line, state.cursor.line));
+          const maxL = Math.min(viewportBottom, Math.max(state.anchor.line, state.cursor.line));
+          const minC = Math.min(state.anchor.col, state.cursor.col);
+          const maxC = Math.max(state.anchor.col, state.cursor.col);
+          for (let lineIndex = minL; lineIndex <= maxL; ++lineIndex) {
+            addBox("pane-text-selection-range", lineIndex - viewportY, minC, maxC);
+          }
+        } else {
+          const { start, end } = orderedRange();
+          const minL = Math.max(viewportY, start.line);
+          const maxL = Math.min(viewportBottom, end.line);
+          for (let lineIndex = minL; lineIndex <= maxL; ++lineIndex) {
+            const c0 = lineIndex === start.line ? start.col : 0;
+            const c1 = lineIndex === end.line ? end.col : cols - 1;
+            addBox("pane-text-selection-range", lineIndex - viewportY, c0, c1);
+          }
+        }
+      } else if (state.shape === "line" &&
+                 state.cursor.line >= viewportY && state.cursor.line <= viewportBottom) {
+        addBox("pane-text-selection-line-guide", state.cursor.line - viewportY, 0, cols - 1);
+      }
+
+      if (state.cursor.line >= viewportY && state.cursor.line <= viewportBottom) {
+        addBox("pane-text-selection-cursor", state.cursor.line - viewportY, state.cursor.col, state.cursor.col);
+      }
+    }
+
+    function enter(shape = "char") {
+      const record = getFocusedPaneRecord();
+      if (!record || !record.terminal) {
+        return false;
+      }
+      exit(false);
+      const terminal = record.terminal;
+      const buf = terminal.buffer.active;
+      state.active = true;
+      state.trayKey = record.trayKey;
+      state.paneId = record.paneId;
+      state.shape = shape;
+      state.anchor = null;
+      state.pendingG = false;
+      state.searching = false;
+      state.searchInput = "";
+      state.cursor = {
+        line: buf.baseY + buf.cursorY,
+        col: buf.cursorX,
+      };
+      clampCursor(terminal);
+      ensureCursorVisible(terminal);
+
+      const overlay = document.createElement("div");
+      overlay.className = "pane-text-selection-overlay";
+      record.element.append(overlay);
+      state.overlayElement = overlay;
+      const scrollDisposable = terminal.onScroll(() => render());
+      state.scrollCleanup = () => scrollDisposable.dispose();
+
+      render();
+      onStatusChange();
+      return true;
+    }
+
+    function exit(notify = true) {
+      if (!state.active) {
+        return;
+      }
+      state.active = false;
+      state.anchor = null;
+      state.pendingG = false;
+      state.searching = false;
+      state.searchInput = "";
+      if (state.scrollCleanup) {
+        state.scrollCleanup();
+        state.scrollCleanup = null;
+      }
+      if (state.overlayElement) {
+        state.overlayElement.remove();
+        state.overlayElement = null;
+      }
+      if (notify) {
+        onStatusChange();
+        if (onExit) {
+          onExit();
+        }
+      }
+    }
+
+    function jumpSearch(query, backwards = false) {
+      const record = currentRecord();
+      if (!record || !query) {
+        return false;
+      }
+      const { buf, length } = bufferInfo(record.terminal);
+      const needle = query.toLowerCase();
+      const step = backwards ? -1 : 1;
+      for (let offset = 1; offset <= length; ++offset) {
+        const lineIndex = (state.cursor.line + step * offset + length) % length;
+        const hay = lineText(buf, lineIndex).toLowerCase();
+        const found = hay.indexOf(needle);
+        if (found !== -1) {
+          state.cursor.line = lineIndex;
+          state.cursor.col = found;
+          clampCursor(record.terminal);
+          ensureCursorVisible(record.terminal);
+          render();
+          onStatusChange();
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function moveWord(terminal, direction) {
+      const { buf } = bufferInfo(terminal);
+      const text = lineText(buf, state.cursor.line);
+      if (!text.length) {
+        return;
+      }
+      const isWord = (ch) => /[A-Za-z0-9_]/.test(ch);
+      let col = Math.min(state.cursor.col, Math.max(0, text.length - 1));
+      if (direction === "w") {
+        while (col < text.length && isWord(text[col])) col++;
+        while (col < text.length && !isWord(text[col])) col++;
+        state.cursor.col = Math.min(col, Math.max(0, text.length - 1));
+      } else if (direction === "b") {
+        if (col > 0) col--;
+        while (col > 0 && !isWord(text[col])) col--;
+        while (col > 0 && isWord(text[col - 1])) col--;
+        state.cursor.col = col;
+      } else if (direction === "e") {
+        if (col + 1 < text.length) col++;
+        while (col < text.length && !isWord(text[col])) col++;
+        while (col + 1 < text.length && isWord(text[col + 1])) col++;
+        state.cursor.col = Math.min(col, Math.max(0, text.length - 1));
+      }
+    }
+
+    function handleKey(event) {
+      const record = currentRecord();
+      if (!record) {
+        return false;
+      }
+      const terminal = record.terminal;
+      const { buf, length, rows, cols } = bufferInfo(terminal);
+
+      if (state.searching) {
+        if (event.key === "Enter") {
+          state.searching = false;
+          state.lastSearch = state.searchInput;
+          jumpSearch(state.lastSearch, false);
+          onStatusChange();
+          return true;
+        }
+        if (event.key === "Backspace") {
+          state.searchInput = state.searchInput.slice(0, -1);
+          onStatusChange();
+          return true;
+        }
+        if (event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) {
+          state.searchInput += event.key;
+          onStatusChange();
+          return true;
+        }
+        return true;
+      }
+
+      if (event.ctrlKey && !event.altKey && !event.metaKey) {
+        const lower = (event.key || "").toLowerCase();
+        if (lower === "v") {
+          if (state.anchor === null) {
+            state.anchor = { ...state.cursor };
+          }
+          state.shape = "block";
+          render();
+          onStatusChange();
+          return true;
+        }
+        if (lower === "u") {
+          state.cursor.line = Math.max(0, state.cursor.line - Math.max(1, Math.floor(rows / 2)));
+          ensureCursorVisible(terminal);
+          render();
+          onStatusChange();
+          return true;
+        }
+        if (lower === "d") {
+          state.cursor.line = Math.min(length - 1, state.cursor.line + Math.max(1, Math.floor(rows / 2)));
+          ensureCursorVisible(terminal);
+          render();
+          onStatusChange();
+          return true;
+        }
+        return true;
+      }
+
+      if (event.altKey || event.metaKey) {
+        return true;
+      }
+
+      const key = event.key || "";
+      if (state.pendingG) {
+        state.pendingG = false;
+        if (key === "g") {
+          state.cursor.line = 0;
+          state.cursor.col = 0;
+          ensureCursorVisible(terminal);
+          render();
+          onStatusChange();
+          return true;
+        }
+      }
+
+      if (key === "h" || key === "ArrowLeft") {
+        state.cursor.col = Math.max(0, state.cursor.col - 1);
+      } else if (key === "l" || key === "ArrowRight") {
+        state.cursor.col = Math.min(cols - 1, state.cursor.col + 1);
+      } else if (key === "k" || key === "ArrowUp") {
+        state.cursor.line = Math.max(0, state.cursor.line - 1);
+      } else if (key === "j" || key === "ArrowDown") {
+        state.cursor.line = Math.min(length - 1, state.cursor.line + 1);
+      } else if (key === "PageUp") {
+        state.cursor.line = Math.max(0, state.cursor.line - rows);
+      } else if (key === "PageDown") {
+        state.cursor.line = Math.min(length - 1, state.cursor.line + rows);
+      } else if (key === "0" || key === "Home") {
+        state.cursor.col = 0;
+      } else if (key === "^") {
+        const text = lineText(buf, state.cursor.line);
+        const match = text.search(/\S/);
+        state.cursor.col = match >= 0 ? match : 0;
+      } else if (key === "$" || key === "End") {
+        const text = lineText(buf, state.cursor.line);
+        state.cursor.col = Math.max(0, Math.min(cols - 1, text.length > 0 ? text.length - 1 : 0));
+      } else if (key === "g") {
+        state.pendingG = true;
+        return true;
+      } else if (key === "G") {
+        state.cursor.line = length - 1;
+      } else if (key === "w" || key === "b" || key === "e") {
+        moveWord(terminal, key);
+      } else if (key === " ") {
+        state.anchor = state.anchor === null ? { ...state.cursor } : null;
+      } else if (key === "v") {
+        if (state.anchor === null) {
+          state.anchor = { ...state.cursor };
+        }
+        state.shape = "char";
+      } else if (key === "V") {
+        if (state.anchor === null) {
+          state.anchor = { ...state.cursor };
+        }
+        state.shape = "line";
+      } else if (key === "o") {
+        if (state.anchor !== null) {
+          const prev = state.anchor;
+          state.anchor = { ...state.cursor };
+          state.cursor = prev;
+        }
+      } else if (key === "/") {
+        state.searching = true;
+        state.searchInput = "";
+      } else if (key === "n" && state.lastSearch) {
+        jumpSearch(state.lastSearch, false);
+        return true;
+      } else if (key === "N" && state.lastSearch) {
+        jumpSearch(state.lastSearch, true);
+        return true;
+      } else {
+        return true;
+      }
+
+      clampCursor(terminal);
+      ensureCursorVisible(terminal);
+      render();
+      onStatusChange();
+      return true;
+    }
+
+    function statusText() {
+      if (!state.active) {
+        return null;
+      }
+      if (state.searching) {
+        return `Text Select search: /${state.searchInput} (Enter search; Esc cancel)`;
+      }
+      const modeLabel = state.shape.toUpperCase();
+      const anchorLabel = state.anchor === null
+        ? "Move cursor, Space to anchor"
+        : `${Math.abs(state.cursor.line - state.anchor.line) + 1} line(s) selected`;
+      return `Text Select [${modeLabel} | ${anchorLabel}] | v/V/Ctrl+V shape; Esc+Y copy; Esc+A/G/O quote; Esc exit`;
+    }
+
+    return {
+      isActive: () => state.active,
+      enter,
+      exit,
+      handleKey,
+      extractText,
+      render,
+      statusText,
+      cancelSearch: () => {
+        if (state.searching) {
+          state.searching = false;
+          state.searchInput = "";
+          onStatusChange();
+          return true;
+        }
+        return false;
+      },
+    };
+  }
+)JS";
+}
+
+}  // namespace moe::bridge

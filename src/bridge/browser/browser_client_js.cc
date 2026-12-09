@@ -24,8 +24,31 @@ std::string browser_client_js() {
   const agentOpenPickerButton = document.getElementById("agent-open-picker");
   const agentCloseSidePaneButton = document.getElementById("agent-close-side-pane");
   const agentQueueToggleButton = document.getElementById("agent-queue-toggle");
+  const fileSearchSidePane = document.getElementById("file-search-side-pane");
+  const fileSearchToggleButton = document.getElementById("file-search-toggle");
+  const fileSearchCloseButton = document.getElementById("file-search-close");
+  const fileSearchSummary = document.getElementById("file-search-summary");
+  const fileSearchFolderInput = document.getElementById("file-search-folder");
+  const fileSearchResetFolderButton = document.getElementById("file-search-reset-folder");
+  const fileSearchFileInput = document.getElementById("file-search-file-query");
+  const fileSearchFileRegexButton = document.getElementById("file-search-file-regex");
+  const fileSearchContentInput = document.getElementById("file-search-content-query");
+  const fileSearchContentRegexButton = document.getElementById("file-search-content-regex");
+  const fileSearchOpenButton = document.getElementById("file-search-open-btn");
+  const fileSearchCopyOneButton = document.getElementById("file-search-copy-one-btn");
+  const fileSearchCopyAllButton = document.getElementById("file-search-copy-all-btn");
+  const fileSearchError = document.getElementById("file-search-error");
+  const fileSearchNotice = document.getElementById("file-search-notice");
+  const fileSearchResults = document.getElementById("file-search-results");
   const shortcutHelpButton = document.getElementById("shortcut-help");
   const shortcutReference = document.getElementById("shortcut-reference");
+  const agentPromptComposer = document.getElementById("agent-prompt-composer");
+  const agentComposerTarget = document.getElementById("agent-composer-target");
+  const agentComposerMeta = document.getElementById("agent-composer-meta");
+  const agentPromptInput = document.getElementById("agent-prompt-input");
+  const agentComposerCancel = document.getElementById("agent-composer-cancel");
+  const agentComposerSend = document.getElementById("agent-composer-send");
+  const composerProviderPills = Array.from(document.querySelectorAll(".composer-provider-pill"));
 
   async function awaitTerminalFont() {
     if (!document.fonts || !document.fonts.load) {
@@ -89,6 +112,16 @@ std::string browser_client_js() {
   let paneMode = "none";
   let paneSelectedNodes = 0;
   let agentQueue = null;
+  let clipboardStatus = null;
+  let worktreeLaunchProvider = null;
+  let fileSearchStatus = null;
+  let fileSearchWasOpen = false;
+  let fileSearchItems = [];
+  let fileSearchTotalMatches = 0;
+  let fileSearchTruncated = false;
+  let fileSearchSelectedIndex = 0;
+  let fileSearchDebounceTimer = null;
+  let composerState = { provider: "codex", targetTrayKey: "", targetTrayLabel: "" };
   let sidePaneWasOpen = true;
   let lastReportedVisibilityKey = null;
   let escapeHeld = false;
@@ -98,18 +131,34 @@ std::string browser_client_js() {
   let renderedPaneLayoutKey = null;
   let worktreeOverlayStartRow = null;
   const paneTerminals = new Map();
+)JS" + browser_text_selection_js() +
+         R"JS(
+  function focusedPaneRecord() {
+    if (activePaneView === null) {
+      return null;
+    }
+    return paneTerminals.get(paneTerminalKey(activeTrayKey, activePaneView.focusedPane)) || null;
+  }
+
+  const paneTextSelection = createPaneTextSelectionController({
+    getFocusedPaneRecord: focusedPaneRecord,
+    onStatusChange: () => renderStatus(),
+    onExit: () => focusActiveTerminal(),
+  });
 
   const KeyActionType = Object.freeze({
     PASS_TO_XTERM: "passToXterm",
     CONSUME: "consume",
     SWITCH_TRAY: "switchTray",
-    SWITCH_PREVIOUS_TRAY: "switchPreviousTray",
     SHOW_SHORTCUTS: "showShortcuts",
     TOGGLE_WORKTREE_MANAGER: "toggleWorktreeManager",
     WORKTREE_PICKER_COMMAND: "worktreePickerCommand",
     WORKTREE_OVERLAY_NAVIGATION: "worktreeOverlayNavigation",
     PANE_ACTION: "paneAction",
     AGENT_ACTION: "agentAction",
+    CLIPBOARD_ACTION: "clipboardAction",
+    FILE_SEARCH_ACTION: "fileSearchAction",
+    ENTER_TEXT_SELECTION: "enterTextSelection",
     TERMINAL_INPUT: "terminalInput",
   });
   const BrowserToBridgeDiscriminator = Object.freeze({
@@ -137,6 +186,10 @@ std::string browser_client_js() {
          protocol::browser_to_bridge_discriminator::AGENT_ACTION + R"JS(",
     PANE_FOCUS: ")JS" +
          protocol::browser_to_bridge_discriminator::PANE_FOCUS + R"JS(",
+    CLIPBOARD_ACTION: ")JS" +
+         protocol::browser_to_bridge_discriminator::CLIPBOARD_ACTION + R"JS(",
+    FILE_SEARCH_ACTION: ")JS" +
+         protocol::browser_to_bridge_discriminator::FILE_SEARCH_ACTION + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     TERMINAL_OUTPUT: ")JS" +
@@ -145,6 +198,10 @@ std::string browser_client_js() {
          protocol::bridge_to_browser_discriminator::PARENT_STATUS + R"JS(",
     PANE_OUTPUT: ")JS" +
          protocol::bridge_to_browser_discriminator::PANE_OUTPUT + R"JS(",
+    CLIPBOARD_SYNC: ")JS" +
+         protocol::bridge_to_browser_discriminator::CLIPBOARD_SYNC + R"JS(",
+    UI_EVENT: ")JS" +
+         protocol::bridge_to_browser_discriminator::UI_EVENT + R"JS(",
   });
 
   function formatAgentSummary(counts) {
@@ -160,8 +217,16 @@ std::string browser_client_js() {
     if (counts && counts.agents > 0) {
       parts.push(formatAgentSummary(counts));
     }
-    if (agentQueue?.pendingArchiveSessionId) {
+    if (paneTextSelection.isActive()) {
+      parts.push(paneTextSelection.statusText());
+    } else if (agentQueue?.pendingArchiveSessionId) {
       parts.push("Archive working agent? Y confirm; N or Esc cancel");
+    } else if (activeOverlay === "clipboardPicker") {
+      const view = clipboardStatus?.pickerView || "all";
+      parts.push(
+        `Clipboard (${view})`,
+        "Tab All/Short/Long; Enter paste; Hold Esc + Y promote to top; Hold Esc + A/G/O quote; Esc close",
+      );
     } else if (activeOverlay === "agentPicker") {
       const isArchive = agentQueue?.pickerView === "archive";
       parts.push(
@@ -171,7 +236,11 @@ std::string browser_client_js() {
           : "Tab Archive; Hold Esc + S priority; Hold Esc + Up/Down reorder; Hold Esc + X archive; Esc close",
       );
     } else if (activeOverlay === "worktreeManagement") {
-      parts.push("Worktrees");
+      parts.push(
+        worktreeLaunchProvider
+          ? `Select tray to launch ${worktreeLaunchProvider}`
+          : "Worktrees",
+      );
       if (worktreeControls?.running) {
         parts.push("Git operation in progress");
       } else if (worktreeControls?.confirming) {
@@ -195,10 +264,12 @@ std::string browser_client_js() {
       parts.push("Arrows choose side; Enter apply move; Esc cancel");
     } else if (paneMode === "swapTarget") {
       parts.push("Arrows choose swap target; Enter swap; hold Esc + S move; Esc cancel");
+    } else if (clipboardStatus?.notice) {
+      parts.push(clipboardStatus.notice);
     } else if (agentQueue?.notice) {
       parts.push(agentQueue.notice);
     } else {
-      parts.push("Hold Esc + W Worktrees; Q Queue; V split right; H split below");
+      parts.push("Hold Esc + W Worktrees; Q Queue; C Clipboard; T Select; Y/P Copy/Paste");
     }
     statusElement.textContent = parts.join(" | ");
     statusElement.title = statusElement.textContent;
@@ -848,6 +919,12 @@ std::string browser_client_js() {
     }
     worktreeControls = status.worktreeControls || null;
     agentQueue = status.agentQueue || null;
+    clipboardStatus = status.clipboard || null;
+    worktreeLaunchProvider = typeof status.worktreeLaunchProvider === "string"
+      ? status.worktreeLaunchProvider
+      : null;
+    fileSearchStatus = status.fileSearch || null;
+    renderFileSearchSidePane();
     if (typeof status.trayKey === "string" && status.trayKey.length > 0) {
       activeTrayKey = status.trayKey;
     }
@@ -866,7 +943,13 @@ std::string browser_client_js() {
     if (Number.isInteger(status.paneSelectedNodes) && status.paneSelectedNodes >= 0) {
       paneSelectedNodes = status.paneSelectedNodes;
     }
+    if (activeOverlay !== "none" || paneMode !== "none") {
+      paneTextSelection.exit(false);
+    }
     renderPaneView(status.paneView || null);
+    if (paneTextSelection.isActive()) {
+      requestAnimationFrame(() => paneTextSelection.render());
+    }
     renderWorktreeOverlayBackground();
     renderAgentSidePane();
     renderStatus();
@@ -908,24 +991,380 @@ std::string browser_client_js() {
     sendCommand(BrowserToBridgeDiscriminator.AGENT_ACTION, JSON.stringify(payload));
   }
 
+  function sendClipboardAction(payload) {
+    sendCommand(BrowserToBridgeDiscriminator.CLIPBOARD_ACTION, JSON.stringify(payload));
+  }
+
+  function sendFileSearchAction(payload) {
+    sendCommand(BrowserToBridgeDiscriminator.FILE_SEARCH_ACTION, JSON.stringify(payload));
+  }
+
+  function activeXtermMouseSelection() {
+    if (activeOverlay !== "none" || activePaneView === null) {
+      return "";
+    }
+    const focused = paneTerminals.get(paneTerminalKey(activeTrayKey, activePaneView.focusedPane));
+    if (!focused?.terminal || !focused.terminal.hasSelection()) {
+      return "";
+    }
+    return focused.terminal.getSelection() || "";
+  }
+
+  function clearActiveXtermMouseSelection() {
+    if (activePaneView === null) {
+      return;
+    }
+    const focused = paneTerminals.get(paneTerminalKey(activeTrayKey, activePaneView.focusedPane));
+    if (focused?.terminal) {
+      focused.terminal.clearSelection();
+    }
+  }
+
   function fitAndSendSize() {
     fitAddon.fit();
     sendCommand(
       BrowserToBridgeDiscriminator.RESIZE,
       JSON.stringify({ columns: terminal.cols, rows: terminal.rows }),
     );
-    requestAnimationFrame(fitVisiblePaneTerminals);
+    requestAnimationFrame(() => {
+      fitVisiblePaneTerminals();
+      if (paneTextSelection.isActive()) {
+        paneTextSelection.render();
+      }
+    });
     requestAnimationFrame(renderWorktreeOverlayBackground);
   }
 
+  function focusInFileSearchPane() {
+    const activeElement = document.activeElement;
+    return activeElement !== null && fileSearchSidePane.contains(activeElement);
+  }
+
   function terminalShouldReceiveKey() {
-    if (shortcutReference.open) {
+    if (shortcutReference.open || agentPromptComposer.open) {
       return false;
     }
     const activeElement = document.activeElement;
     return activeElement === document.body || activeElement === surfaceElement ||
       surfaceElement.contains(activeElement);
   }
+
+  function dispatchFileSearchQuery() {
+    if (fileSearchDebounceTimer !== null) {
+      clearTimeout(fileSearchDebounceTimer);
+      fileSearchDebounceTimer = null;
+    }
+    sendFileSearchAction({
+      action: "query",
+      folder: fileSearchFolderInput.value.trim(),
+      fileQuery: fileSearchFileInput.value,
+      fileRegex: fileSearchFileRegexButton.classList.contains("active"),
+      contentQuery: fileSearchContentInput.value,
+      contentRegex: fileSearchContentRegexButton.classList.contains("active"),
+    });
+  }
+
+  function scheduleFileSearchQuery() {
+    if (fileSearchDebounceTimer !== null) {
+      clearTimeout(fileSearchDebounceTimer);
+    }
+    fileSearchDebounceTimer = setTimeout(dispatchFileSearchQuery, 90);
+  }
+
+  function selectedFileSearchItem() {
+    if (fileSearchItems.length === 0) {
+      return null;
+    }
+    const idx = Math.max(0, Math.min(fileSearchSelectedIndex, fileSearchItems.length - 1));
+    return fileSearchItems[idx] || null;
+  }
+
+  function openSelectedSearchFile(forceNewPane = false) {
+    const item = selectedFileSearchItem();
+    if (!item) {
+      return;
+    }
+    sendFileSearchAction({
+      action: "openFile",
+      path: item.absolutePath || item.relativePath,
+      line: item.firstLine || 0,
+      forceNewPane: Boolean(forceNewPane),
+    });
+    focusActiveTerminal();
+  }
+
+  function renderFileSearchResults() {
+    fileSearchResults.replaceChildren();
+    if (fileSearchItems.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "agent-queue-empty";
+      empty.textContent = fileSearchStatus?.searching ? "Searching..." : "No matching files.";
+      fileSearchResults.append(empty);
+      fileSearchSummary.textContent = fileSearchStatus?.searching ? "..." : "0";
+      return;
+    }
+    fileSearchSelectedIndex = Math.max(0, Math.min(fileSearchSelectedIndex, fileSearchItems.length - 1));
+    fileSearchSummary.textContent = fileSearchTruncated
+      ? `${fileSearchItems.length}/${fileSearchTotalMatches}`
+      : `${fileSearchTotalMatches}`;
+    for (let idx = 0; idx < fileSearchItems.length; ++idx) {
+      const item = fileSearchItems[idx];
+      const row = document.createElement("div");
+      row.className = "file-search-item" + (idx === fileSearchSelectedIndex ? " selected" : "");
+      row.setAttribute("role", "listitem");
+      row.addEventListener("click", () => {
+        fileSearchSelectedIndex = idx;
+        renderFileSearchResults();
+      });
+      row.addEventListener("dblclick", () => {
+        fileSearchSelectedIndex = idx;
+        openSelectedSearchFile(false);
+      });
+
+      const top = document.createElement("div");
+      top.className = "file-search-item-top";
+      const pathEl = document.createElement("span");
+      pathEl.className = "file-search-item-path";
+      pathEl.textContent = item.relativePath;
+      pathEl.title = item.absolutePath || item.relativePath;
+      top.append(pathEl);
+      if (item.matchCount > 0) {
+        const badge = document.createElement("span");
+        badge.className = "file-search-item-count";
+        badge.textContent = `${item.matchCount}`;
+        top.append(badge);
+      }
+      row.append(top);
+      if (item.firstSnippet) {
+        const snip = document.createElement("div");
+        snip.className = "file-search-item-snippet";
+        snip.textContent = item.firstLine > 0
+          ? `L${item.firstLine}: ${item.firstSnippet}`
+          : item.firstSnippet;
+        row.append(snip);
+      }
+      fileSearchResults.append(row);
+    }
+    const selectedEl = fileSearchResults.children[fileSearchSelectedIndex];
+    if (selectedEl && selectedEl.scrollIntoView) {
+      selectedEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function renderFileSearchSidePane() {
+    const isOpen = Boolean(fileSearchStatus?.open);
+    workspaceBodyElement.classList.toggle("file-search-side-pane-open", isOpen);
+    fileSearchSidePane.setAttribute("aria-hidden", String(!isOpen));
+    fileSearchToggleButton.setAttribute("aria-expanded", String(isOpen));
+    if (fileSearchStatus) {
+      if (document.activeElement !== fileSearchFolderInput &&
+          typeof fileSearchStatus.folder === "string") {
+        fileSearchFolderInput.value = fileSearchStatus.folder;
+      }
+      if (document.activeElement !== fileSearchFileInput &&
+          typeof fileSearchStatus.fileQuery === "string") {
+        fileSearchFileInput.value = fileSearchStatus.fileQuery;
+      }
+      if (document.activeElement !== fileSearchContentInput &&
+          typeof fileSearchStatus.contentQuery === "string") {
+        fileSearchContentInput.value = fileSearchStatus.contentQuery;
+      }
+      fileSearchFileRegexButton.classList.toggle("active", Boolean(fileSearchStatus.fileRegex));
+      fileSearchFileRegexButton.setAttribute("aria-pressed", String(Boolean(fileSearchStatus.fileRegex)));
+      fileSearchFileInput.placeholder = fileSearchStatus.fileRegex
+        ? "File name (regex)..."
+        : "File name (fuzzy)...";
+      fileSearchContentRegexButton.classList.toggle("active", Boolean(fileSearchStatus.contentRegex));
+      fileSearchContentRegexButton.setAttribute("aria-pressed", String(Boolean(fileSearchStatus.contentRegex)));
+      fileSearchContentInput.placeholder = fileSearchStatus.contentRegex
+        ? "File content (regex)..."
+        : "File content (literal)...";
+      if (fileSearchStatus.error) {
+        fileSearchError.textContent = fileSearchStatus.error;
+        fileSearchError.hidden = false;
+      } else {
+        fileSearchError.hidden = true;
+      }
+      if (fileSearchStatus.notice) {
+        fileSearchNotice.textContent = fileSearchStatus.notice;
+        fileSearchNotice.hidden = false;
+      } else {
+        fileSearchNotice.hidden = true;
+      }
+    }
+    if (isOpen !== fileSearchWasOpen) {
+      fileSearchWasOpen = isOpen;
+      requestAnimationFrame(() => {
+        fitAndSendSize();
+        if (isOpen) {
+          fileSearchFileInput.focus();
+          fileSearchFileInput.select();
+        } else {
+          focusActiveTerminal();
+        }
+      });
+    }
+  }
+
+  fileSearchToggleButton.addEventListener("click", () => {
+    sendFileSearchAction({ action: "toggle" });
+  });
+  fileSearchCloseButton.addEventListener("click", () => {
+    sendFileSearchAction({ action: "toggle" });
+  });
+  fileSearchResetFolderButton.addEventListener("click", () => {
+    sendFileSearchAction({ action: "resetFolder" });
+  });
+  fileSearchFolderInput.addEventListener("input", scheduleFileSearchQuery);
+  fileSearchFileInput.addEventListener("input", scheduleFileSearchQuery);
+  fileSearchContentInput.addEventListener("input", scheduleFileSearchQuery);
+  fileSearchFileRegexButton.addEventListener("click", () => {
+    fileSearchFileRegexButton.classList.toggle("active");
+    dispatchFileSearchQuery();
+  });
+  fileSearchContentRegexButton.addEventListener("click", () => {
+    fileSearchContentRegexButton.classList.toggle("active");
+    dispatchFileSearchQuery();
+  });
+  fileSearchOpenButton.addEventListener("click", () => openSelectedSearchFile(false));
+  fileSearchCopyOneButton.addEventListener("click", () => {
+    const item = selectedFileSearchItem();
+    if (item) {
+      sendFileSearchAction({ action: "copySelectedPath", path: item.relativePath });
+    }
+  });
+  fileSearchCopyAllButton.addEventListener("click", () => {
+    sendFileSearchAction({ action: "copyAllPaths" });
+  });
+
+  fileSearchSidePane.addEventListener("keydown", (event) => {
+    if (escapeHeld) {
+      return;
+    }
+    if ((event.key === "ArrowDown") || (event.ctrlKey && event.key.toLowerCase() === "j")) {
+      event.preventDefault();
+      if (fileSearchItems.length > 0) {
+        fileSearchSelectedIndex = Math.min(fileSearchItems.length - 1, fileSearchSelectedIndex + 1);
+        renderFileSearchResults();
+      }
+      return;
+    }
+    if ((event.key === "ArrowUp") || (event.ctrlKey && event.key.toLowerCase() === "k")) {
+      event.preventDefault();
+      if (fileSearchItems.length > 0) {
+        fileSearchSelectedIndex = Math.max(0, fileSearchSelectedIndex - 1);
+        renderFileSearchResults();
+      }
+      return;
+    }
+    if (event.key === "Enter" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      event.preventDefault();
+      openSelectedSearchFile(event.shiftKey);
+    }
+  });
+
+  function formatQuotedMarkdown(text, language = "", sourceLabel = "") {
+    let maxRun = 2;
+    const matches = String(text || "").match(/`+/g) || [];
+    for (const run of matches) {
+      if (run.length > maxRun) {
+        maxRun = run.length;
+      }
+    }
+    const fence = "`".repeat(maxRun + 1);
+    const header = sourceLabel && sourceLabel.includes(":") ? `${sourceLabel}\n` : "";
+    const body = String(text || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
+    return `${header}${fence}${language || ""}\n${body}\n${fence}\n\n`;
+  }
+
+  function setComposerProvider(provider) {
+    composerState.provider = provider || "codex";
+    for (const pill of composerProviderPills) {
+      pill.classList.toggle("active", pill.dataset.provider === composerState.provider);
+    }
+  }
+
+  function openPromptComposer({ provider, trayKey, trayLabel, text, sourceLabel = "", language = "" }) {
+    composerState = {
+      provider: provider || "codex",
+      targetTrayKey: trayKey || activeTrayKey,
+      targetTrayLabel: trayLabel || activeTrayLabel,
+    };
+    setComposerProvider(composerState.provider);
+    agentComposerTarget.textContent = `in ${composerState.targetTrayLabel}`;
+    agentComposerMeta.textContent = sourceLabel ? `Quoted from ${sourceLabel}` : "";
+    const formatted = formatQuotedMarkdown(text, language, sourceLabel);
+    agentPromptInput.value = formatted;
+    if (!agentPromptComposer.open) {
+      agentPromptComposer.showModal();
+    }
+    requestAnimationFrame(() => {
+      agentPromptInput.focus();
+      agentPromptInput.setSelectionRange(formatted.length, formatted.length);
+      agentPromptInput.scrollTop = agentPromptInput.scrollHeight;
+    });
+  }
+
+  function submitPromptComposer() {
+    const promptText = agentPromptInput.value.trim();
+    if (!promptText) {
+      return;
+    }
+    const payload = {
+      action: "launch",
+      provider: composerState.provider,
+      targetTrayKey: composerState.targetTrayKey,
+      initialPrompt: promptText,
+    };
+    agentPromptComposer.close();
+    sendAgentAction(payload);
+    focusActiveTerminal();
+  }
+
+  for (const pill of composerProviderPills) {
+    pill.addEventListener("click", () => {
+      setComposerProvider(pill.dataset.provider);
+      agentPromptInput.focus();
+    });
+  }
+  agentComposerCancel.addEventListener("click", () => agentPromptComposer.close());
+  agentComposerSend.addEventListener("click", submitPromptComposer);
+  agentPromptComposer.addEventListener("close", focusActiveTerminal);
+  agentPromptComposer.addEventListener("keydown", (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+      event.preventDefault();
+      submitPromptComposer();
+      return;
+    }
+    if (event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (event.key === "1") {
+        event.preventDefault();
+        setComposerProvider("claude");
+      } else if (event.key === "2") {
+        event.preventDefault();
+        setComposerProvider("codex");
+      } else if (event.key === "3") {
+        event.preventDefault();
+        setComposerProvider("antigravity");
+      }
+    }
+  });
+
+  window.addEventListener("moe-ui-event", (event) => {
+    const detail = event.detail;
+    if (!detail) {
+      return;
+    }
+    if (detail.event === "openPromptComposer") {
+      openPromptComposer(detail);
+    } else if (detail.event === "fileSearchResults") {
+      fileSearchItems = Array.isArray(detail.items) ? detail.items : [];
+      fileSearchTotalMatches = Number(detail.totalMatches || fileSearchItems.length);
+      fileSearchTruncated = Boolean(detail.truncated);
+      fileSearchSelectedIndex = 0;
+      renderFileSearchResults();
+    }
+  });
 
   function focusActiveTerminal() {
     if (activeOverlay === "none" && activePaneView !== null) {
@@ -1067,8 +1506,54 @@ std::string browser_client_js() {
       if (lower === "w") {
         return { type: KeyActionType.TOGGLE_WORKTREE_MANAGER };
       }
-      if (lower === "p") {
-        return { type: KeyActionType.SWITCH_PREVIOUS_TRAY };
+      if (lower === "c" && activeOverlay !== "worktreeManagement") {
+        return { type: KeyActionType.CLIPBOARD_ACTION, payload: { action: "togglePicker" } };
+      }
+      if (lower === "t" && activeOverlay === "none") {
+        return { type: KeyActionType.ENTER_TEXT_SELECTION, shape: "char" };
+      }
+      if (lower === "y") {
+        if (focusInFileSearchPane()) {
+          const item = selectedFileSearchItem();
+          if (item) {
+            return {
+              type: KeyActionType.FILE_SEARCH_ACTION,
+              payload: { action: "copySelectedPath", path: item.relativePath },
+            };
+          }
+          return { type: KeyActionType.CONSUME };
+        }
+        if (activeOverlay === "clipboardPicker") {
+          return { type: KeyActionType.CLIPBOARD_ACTION, payload: { action: "promote" } };
+        }
+        if (activeOverlay === "none") {
+          if (paneTextSelection.isActive()) {
+            const text = paneTextSelection.extractText();
+            paneTextSelection.exit();
+            if (text.length > 0) {
+              return {
+                type: KeyActionType.CLIPBOARD_ACTION,
+                payload: { action: "copy", text, source: "paneSelection" },
+              };
+            }
+            return { type: KeyActionType.CONSUME };
+          }
+          const mouseSelection = activeXtermMouseSelection();
+          if (mouseSelection.length > 0) {
+            clearActiveXtermMouseSelection();
+            return {
+              type: KeyActionType.CLIPBOARD_ACTION,
+              payload: { action: "copy", text: mouseSelection, source: "paneSelection" },
+            };
+          }
+          return {
+            type: KeyActionType.CLIPBOARD_ACTION,
+            payload: { action: "copy", source: "paneSelection" },
+          };
+        }
+      }
+      if (lower === "p" && activeOverlay === "none") {
+        return { type: KeyActionType.CLIPBOARD_ACTION, payload: { action: "paste" } };
       }
       if (lower === "q") {
         return { type: KeyActionType.AGENT_ACTION, payload: { action: "toggleSidePane" } };
@@ -1079,23 +1564,95 @@ std::string browser_client_js() {
       if (lower === "j" || event.code === "Space" || event.key === " ") {
         return { type: KeyActionType.AGENT_ACTION, payload: { action: "quickJump" } };
       }
-      if (activeOverlay === "none") {
-        if (lower === "a") {
+      const providerForKey = (k) => {
+        if (k === "a") return "claude";
+        if (k === "o") return "codex";
+        if (k === "g") return "antigravity";
+        return null;
+      };
+      const agentProvider = providerForKey(lower);
+      if (agentProvider !== null) {
+        if (activeOverlay === "clipboardPicker") {
           return {
-            type: KeyActionType.AGENT_ACTION,
-            payload: { action: "launch", provider: "claude" },
+            type: KeyActionType.CLIPBOARD_ACTION,
+            payload: { action: "quoteToAgent", provider: agentProvider, pickTray: false },
           };
         }
-        if (lower === "o") {
+        if (activeOverlay === "none") {
+          if (paneTextSelection.isActive()) {
+            const text = paneTextSelection.extractText();
+            paneTextSelection.exit();
+            if (text.length > 0) {
+              openPromptComposer({
+                provider: agentProvider,
+                trayKey: activeTrayKey,
+                trayLabel: activeTrayLabel,
+                text,
+                sourceLabel: "Pane selection",
+              });
+              return { type: KeyActionType.CONSUME };
+            }
+          }
+          const mouseSelection = activeXtermMouseSelection();
+          if (mouseSelection.length > 0) {
+            clearActiveXtermMouseSelection();
+            openPromptComposer({
+              provider: agentProvider,
+              trayKey: activeTrayKey,
+              trayLabel: activeTrayLabel,
+              text: mouseSelection,
+              sourceLabel: "Pane selection",
+            });
+            return { type: KeyActionType.CONSUME };
+          }
           return {
             type: KeyActionType.AGENT_ACTION,
-            payload: { action: "launch", provider: "codex" },
+            payload: { action: "launch", provider: agentProvider },
           };
         }
-        if (lower === "g") {
+      }
+    }
+    if (event.shiftKey) {
+      const lower = event.key?.toLowerCase();
+      if (lower === "f") {
+        return { type: KeyActionType.FILE_SEARCH_ACTION, payload: { action: "toggle" } };
+      }
+      if (lower === "y" && focusInFileSearchPane()) {
+        return { type: KeyActionType.FILE_SEARCH_ACTION, payload: { action: "copyAllPaths" } };
+      }
+      if (activeOverlay === "none" && lower === "t") {
+        return { type: KeyActionType.ENTER_TEXT_SELECTION, shape: "line" };
+      }
+      const shiftProvider = lower === "a" ? "claude" : lower === "o" ? "codex" : lower === "g" ? "antigravity" : null;
+      if (shiftProvider !== null) {
+        if (activeOverlay === "clipboardPicker") {
+          return {
+            type: KeyActionType.CLIPBOARD_ACTION,
+            payload: { action: "quoteToAgent", provider: shiftProvider, pickTray: true },
+          };
+        }
+        if (activeOverlay === "none") {
+          let quotedText = "";
+          if (paneTextSelection.isActive()) {
+            quotedText = paneTextSelection.extractText();
+            paneTextSelection.exit();
+          } else {
+            quotedText = activeXtermMouseSelection();
+            if (quotedText.length > 0) {
+              clearActiveXtermMouseSelection();
+            }
+          }
           return {
             type: KeyActionType.AGENT_ACTION,
-            payload: { action: "launch", provider: "antigravity" },
+            payload: quotedText.length > 0
+              ? {
+                action: "launch",
+                provider: shiftProvider,
+                pickTray: true,
+                quotedText,
+                quotedSource: "Pane selection",
+              }
+              : { action: "launch", provider: shiftProvider, pickTray: true },
           };
         }
       }
@@ -1130,7 +1687,7 @@ std::string browser_client_js() {
         return { type: KeyActionType.WORKTREE_PICKER_COMMAND, command: "r" };
       }
     }
-    if (activeOverlay === "none") {
+    if (activeOverlay === "none" && !event.shiftKey) {
       const action = heldEscapePaneBindings.get(event.key?.toLowerCase());
       if (action !== undefined) {
         return { type: KeyActionType.PANE_ACTION, action };
@@ -1140,6 +1697,10 @@ std::string browser_client_js() {
   }
 
   function classifyTerminalKey(event) {
+    if (paneTextSelection.isActive()) {
+      paneTextSelection.handleKey(event);
+      return { type: KeyActionType.CONSUME };
+    }
     if (agentQueue?.pendingArchiveSessionId && !event.altKey && !event.ctrlKey && !event.metaKey) {
       if (!event.repeat) {
         const decision = trayActionConfirmationFromKey(event);
@@ -1184,7 +1745,8 @@ std::string browser_client_js() {
       }
     }
     if (isTabKey(event) && !event.altKey && !event.ctrlKey && !event.metaKey) {
-      if (activeOverlay === "worktreeManagement" || activeOverlay === "agentPicker") {
+      if (activeOverlay === "worktreeManagement" || activeOverlay === "agentPicker" ||
+          activeOverlay === "clipboardPicker") {
         return event.repeat
           ? { type: KeyActionType.CONSUME }
           : {
@@ -1208,8 +1770,6 @@ std::string browser_client_js() {
     event.preventDefault();
     if (action.type === KeyActionType.SWITCH_TRAY) {
       sendTraySwitch(action.trayNumber);
-    } else if (action.type === KeyActionType.SWITCH_PREVIOUS_TRAY) {
-      sendCommand(BrowserToBridgeDiscriminator.SWITCH_ANONYMOUS_TRAY, "previous");
     } else if (action.type === KeyActionType.SHOW_SHORTCUTS) {
       showShortcutReference();
     } else if (action.type === KeyActionType.TOGGLE_WORKTREE_MANAGER) {
@@ -1222,6 +1782,12 @@ std::string browser_client_js() {
       sendPaneAction(action.action);
     } else if (action.type === KeyActionType.AGENT_ACTION) {
       sendAgentAction(action.payload);
+    } else if (action.type === KeyActionType.CLIPBOARD_ACTION) {
+      sendClipboardAction(action.payload);
+    } else if (action.type === KeyActionType.FILE_SEARCH_ACTION) {
+      sendFileSearchAction(action.payload);
+    } else if (action.type === KeyActionType.ENTER_TEXT_SELECTION) {
+      paneTextSelection.enter(action.shape);
     } else if (action.type === KeyActionType.TERMINAL_INPUT) {
       sendCommand(BrowserToBridgeDiscriminator.TERMINAL_INPUT, action.data);
     }
@@ -1260,11 +1826,14 @@ std::string browser_client_js() {
         return dispatchKeyAction(event, action);
       }
     }
+    if (focusInFileSearchPane()) {
+      return false;
+    }
     return dispatchKeyAction(event, classifyTerminalKey(event));
   }
 
   document.addEventListener("keydown", (event) => {
-    if (terminalShouldReceiveKey() && handleTerminalKey(event)) {
+    if ((terminalShouldReceiveKey() || focusInFileSearchPane()) && handleTerminalKey(event)) {
       event.stopImmediatePropagation();
     }
   }, true);
@@ -1276,8 +1845,18 @@ std::string browser_client_js() {
     }
     if (isEscapeKey(event) && escapeHeld) {
       escapeHeld = false;
-      if (!escapeUsed && terminalShouldReceiveKey()) {
-        sendCommand(BrowserToBridgeDiscriminator.ESCAPE, "");
+      if (!escapeUsed) {
+        if (focusInFileSearchPane()) {
+          focusActiveTerminal();
+        } else if (terminalShouldReceiveKey()) {
+          if (paneTextSelection.isActive()) {
+            if (!paneTextSelection.cancelSearch()) {
+              paneTextSelection.exit();
+            }
+          } else {
+            sendCommand(BrowserToBridgeDiscriminator.ESCAPE, "");
+          }
+        }
       }
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -1293,7 +1872,7 @@ std::string browser_client_js() {
     reportRenderedPaneVisibility();
   });
   document.addEventListener("focusin", () => {
-    if (!terminalShouldReceiveKey()) {
+    if (!terminalShouldReceiveKey() && !focusInFileSearchPane()) {
       resetHeldEscape();
     }
   });
@@ -1339,6 +1918,52 @@ std::string browser_client_js() {
     }
     if (command === BridgeToBrowserDiscriminator.PANE_OUTPUT) {
       consumePaneOutput(bytes.slice(1));
+      return;
+    }
+    if (command === BridgeToBrowserDiscriminator.CLIPBOARD_SYNC) {
+      try {
+        const sync = JSON.parse(statusDecoder.decode(bytes.slice(1)));
+        window.postMessage(
+          {
+            channel: "moe-clipboard",
+            type: "editorUpdate",
+            entryId: sync.entryId || "",
+            sequence: Number(sync.sequence || 0),
+            hash: sync.sha256Hex || "",
+            source: sync.source || "editor",
+            text: sync.text || "",
+          },
+          window.location.origin,
+        );
+        if (document.hasFocus() && navigator.clipboard && navigator.clipboard.writeText &&
+            typeof sync.text === "string" && sync.text.length > 0) {
+          navigator.clipboard.writeText(sync.text).catch(() => {});
+        }
+      } catch (error) {
+        console.warn("Invalid clipboard sync", error);
+      }
+      return;
+    }
+    if (command === BridgeToBrowserDiscriminator.UI_EVENT) {
+      try {
+        const uiEvent = JSON.parse(statusDecoder.decode(bytes.slice(1)));
+        window.dispatchEvent(new CustomEvent("moe-ui-event", { detail: uiEvent }));
+      } catch (error) {
+        console.warn("Invalid ui event", error);
+      }
+    }
+  });
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window || event.origin !== window.location.origin) {
+      return;
+    }
+    const data = event.data;
+    if (!data || data.channel !== "moe-clipboard" || data.type !== "clientUpdate") {
+      return;
+    }
+    if (typeof data.text === "string" && data.text.length > 0) {
+      sendClipboardAction({ action: "syncFromClient", text: data.text, source: "client" });
     }
   });
 

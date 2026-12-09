@@ -92,6 +92,16 @@ void handle_websocket_payload(ParentPtySession const& session, std::string_view 
     session.write_view(parent::encode_pane_view_frame(*pane_focus));
     return;
   }
+  if (auto const* const clipboard_action =
+          std::get_if<parent::PaneViewClipboardAction>(&*message)) {
+    session.write_view(parent::encode_pane_view_frame(*clipboard_action));
+    return;
+  }
+  if (auto const* const file_search_action =
+          std::get_if<parent::PaneViewFileSearchAction>(&*message)) {
+    session.write_view(parent::encode_pane_view_frame(*file_search_action));
+    return;
+  }
   send_parent_input_command(session, std::get<parent::ParentInputCommand>(*message));
 }
 

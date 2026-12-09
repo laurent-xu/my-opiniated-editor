@@ -10,6 +10,8 @@ struct BridgeToBrowserMessage {
     TERMINAL_OUTPUT,
     PARENT_STATUS,
     PANE_OUTPUT,
+    CLIPBOARD_SYNC,
+    UI_EVENT,
   };
 
   Type type;

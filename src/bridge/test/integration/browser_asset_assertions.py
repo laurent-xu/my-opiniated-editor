@@ -98,12 +98,16 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     ESCAPE: "A",
     AGENT_ACTION: "B",
     PANE_FOCUS: "C",
+    CLIPBOARD_ACTION: "D",
+    FILE_SEARCH_ACTION: "E",
   });"""
     expected_bridge_to_browser_discriminators = """\
   const BridgeToBrowserDiscriminator = Object.freeze({
     TERMINAL_OUTPUT: "0",
     PARENT_STATUS: "1",
     PANE_OUTPUT: "2",
+    CLIPBOARD_SYNC: "3",
+    UI_EVENT: "4",
   });"""
     test_case.assertIn(expected_browser_to_bridge_discriminators, client_js)
     test_case.assertIn(expected_bridge_to_browser_discriminators, client_js)
@@ -214,8 +218,12 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("paneMode = status.paneMode", client_js)
     test_case.assertIn("paneSelectedNodes = status.paneSelectedNodes", client_js)
     test_case.assertIn(
-        "Hold Esc + W Worktrees; Q Queue; V split right; H split below", client_js
+        "Hold Esc + W Worktrees; Q Queue; C Clipboard; T Select; Y/P Copy/Paste",
+        client_js,
     )
+    test_case.assertIn('id="file-search-side-pane"', html)
+    test_case.assertIn('<dialog id="agent-prompt-composer"', html)
+    test_case.assertIn("createPaneTextSelectionController", client_js)
     test_case.assertIn("function renderAgentSidePane()", client_js)
     test_case.assertIn("let sidePaneWasOpen = true", client_js)
     test_case.assertIn('prompt.className = "agent-row-prompt"', client_js)
@@ -226,8 +234,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('payload: { action: "toggleSidePane" }', client_js)
     test_case.assertIn('payload: { action: "togglePicker" }', client_js)
     test_case.assertIn('payload: { action: "quickJump" }', client_js)
+    test_case.assertIn('if (k === "g") return "antigravity";', client_js)
     test_case.assertIn(
-        'payload: { action: "launch", provider: "antigravity" }', client_js
+        'payload: { action: "launch", provider: agentProvider }', client_js
     )
     test_case.assertIn(
         "Hold Esc + S priority; Hold Esc + Up/Down reorder; Hold Esc + X archive",
@@ -284,7 +293,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("event.keyCode === 9", client_js)
     test_case.assertIn("terminalShouldReceiveKey()", client_js)
     test_case.assertIn(
-        "if (terminalShouldReceiveKey() && handleTerminalKey(event))", client_js
+        "if ((terminalShouldReceiveKey() || focusInFileSearchPane()) && handleTerminalKey(event))",
+        client_js,
     )
     test_case.assertIn("event.stopImmediatePropagation()", client_js)
     test_case.assertIn(

@@ -18,6 +18,10 @@ char discriminator_for_bridge_message(BridgeToBrowserMessage::Type const type) {
       return bridge_to_browser_discriminator::PARENT_STATUS;
     case BridgeToBrowserMessage::Type::PANE_OUTPUT:
       return bridge_to_browser_discriminator::PANE_OUTPUT;
+    case BridgeToBrowserMessage::Type::CLIPBOARD_SYNC:
+      return bridge_to_browser_discriminator::CLIPBOARD_SYNC;
+    case BridgeToBrowserMessage::Type::UI_EVENT:
+      return bridge_to_browser_discriminator::UI_EVENT;
   }
   throw std::logic_error("invalid bridge-to-browser message type");
 }
@@ -70,6 +74,12 @@ std::optional<BrowserToBridgeMessage> decode_browser_to_bridge_message(
       break;
     case browser_to_bridge_discriminator::PANE_FOCUS:
       type = BrowserToBridgeMessage::Type::PANE_FOCUS;
+      break;
+    case browser_to_bridge_discriminator::CLIPBOARD_ACTION:
+      type = BrowserToBridgeMessage::Type::CLIPBOARD_ACTION;
+      break;
+    case browser_to_bridge_discriminator::FILE_SEARCH_ACTION:
+      type = BrowserToBridgeMessage::Type::FILE_SEARCH_ACTION;
       break;
     default:
       return std::nullopt;

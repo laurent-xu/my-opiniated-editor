@@ -21,8 +21,44 @@ std::string browser_html() {
     <link rel="stylesheet" href="/style.css">
   </head>
   <body>
-    <main id="workspace">
+    <main id="workspace" data-moe-clipboard-bridge="v1">
       <div id="workspace-body" class="agent-side-pane-open">
+        <aside id="file-search-side-pane" aria-label="File search" aria-hidden="true">
+          <header id="file-search-header">
+            <div id="file-search-title-group">
+              <span id="file-search-title">Files</span>
+              <span id="file-search-summary"></span>
+            </div>
+            <button id="file-search-close" type="button" title="Close File Search (Hold Esc + Shift + F)">&times;</button>
+          </header>
+          <div id="file-search-controls">
+            <div class="file-search-row">
+              <input id="file-search-folder" type="text" placeholder="Search folder (defaults to tray)"
+                spellcheck="false" autocomplete="off">
+              <button id="file-search-reset-folder" type="button" title="Reset to active tray folder">Tray</button>
+            </div>
+            <div class="file-search-row">
+              <input id="file-search-file-query" type="text" placeholder="File name (fuzzy)..."
+                spellcheck="false" autocomplete="off">
+              <button id="file-search-file-regex" type="button" class="regex-toggle"
+                aria-pressed="false" title="Toggle filename Regex mode">.*</button>
+            </div>
+            <div class="file-search-row">
+              <input id="file-search-content-query" type="text" placeholder="File content (literal)..."
+                spellcheck="false" autocomplete="off">
+              <button id="file-search-content-regex" type="button" class="regex-toggle"
+                aria-pressed="false" title="Toggle content Regex mode">.*</button>
+            </div>
+            <div id="file-search-actions">
+              <button id="file-search-open-btn" type="button" title="Open in Neovim (Enter = tab, Shift+Enter = new pane)">Open</button>
+              <button id="file-search-copy-one-btn" type="button" title="Copy selected path (Hold Esc + Y)">Copy Path</button>
+              <button id="file-search-copy-all-btn" type="button" title="Copy all matching paths (Hold Esc + Shift + Y)">Copy All</button>
+            </div>
+          </div>
+          <div id="file-search-error" role="alert" hidden></div>
+          <div id="file-search-notice" role="status" aria-live="polite" hidden></div>
+          <div id="file-search-results" role="list"></div>
+        </aside>
         <div id="surface">
           <div id="pane-root" aria-label="workspace panes"></div>
           <div id="pane-staging" aria-hidden="true"></div>
@@ -59,6 +95,8 @@ std::string browser_html() {
       <footer id="workspace-footer">
         <div id="status" aria-live="polite">connecting</div>
         <div id="footer-actions">
+          <button id="file-search-toggle" type="button" aria-controls="file-search-side-pane"
+            aria-expanded="false" title="Hold Escape + Shift + F">Files</button>
           <button id="agent-queue-toggle" type="button" aria-controls="agent-side-pane"
             aria-expanded="true" title="Hold Escape and press Q">Queue</button>
           <button id="shortcut-help" type="button" aria-haspopup="dialog"
@@ -80,7 +118,10 @@ std::string browser_html() {
               <dl>
                 <dt><kbd>Esc+W</kbd></dt><dd>Toggle Worktrees overlay</dd>
                 <dt><kbd>Esc+1</kbd>&ndash;<kbd>9</kbd></dt><dd>Switch to numbered tray</dd>
-                <dt><kbd>Esc+P</kbd></dt><dd>Switch to previous tray</dd>
+                <dt><kbd>Esc+Y</kbd> / <kbd>Esc+P</kbd></dt><dd>Copy selection / Paste top clipboard entry</dd>
+                <dt><kbd>Esc+T</kbd> / <kbd>Esc+Shift+T</kbd></dt><dd>Pane text selection (charwise / linewise; <kbd>Space</kbd> anchor, <kbd>v</kbd>/<kbd>V</kbd>/<kbd>Ctrl+V</kbd> shape)</dd>
+                <dt><kbd>Esc+C</kbd></dt><dd>Open Clipboard Manager (Tab All/Short/Long, Enter paste, Esc+Y promote)</dd>
+                <dt><kbd>Esc+Shift+F</kbd></dt><dd>Toggle File Search side pane (Enter open in Neovim tab, Shift+Enter new pane, Esc+Y / Esc+Shift+Y copy path / all)</dd>
                 <dt><kbd>Esc+?</kbd></dt><dd>Open keyboard shortcuts</dd>
                 <dt><kbd>Esc</kbd></dt><dd>Cancel mode or confirmation, close overlay, or send Escape</dd>
               </dl>
@@ -123,9 +164,10 @@ std::string browser_html() {
                 <dt><kbd>Esc+Q</kbd></dt><dd>Toggle Agent Queue side pane</dd>
                 <dt><kbd>Esc+F</kbd></dt><dd>Toggle Agent Picker (Recent / Archive)</dd>
                 <dt><kbd>Esc+J</kbd> / <kbd>Esc+Space</kbd></dt><dd>Acknowledge focused Unread or jump to next agent (working last)</dd>
-                <dt><kbd>Esc+O</kbd></dt><dd>Start Codex in focused pane</dd>
-                <dt><kbd>Esc+A</kbd></dt><dd>Start Claude Code in focused pane</dd>
-                <dt><kbd>Esc+G</kbd></dt><dd>Start Antigravity (Agy) in focused pane</dd>
+                <dt><kbd>Esc+O</kbd></dt><dd>Start Codex in focused pane (or quote active selection)</dd>
+                <dt><kbd>Esc+A</kbd></dt><dd>Start Claude Code in focused pane (or quote active selection)</dd>
+                <dt><kbd>Esc+G</kbd></dt><dd>Start Antigravity (Agy) in focused pane (or quote active selection)</dd>
+                <dt><kbd>Esc+Shift+O</kbd>/<kbd>A</kbd>/<kbd>G</kbd></dt><dd>Pick a tray first, then launch or quote into Codex / Claude / Agy</dd>
               </dl>
             </section>
             <section class="shortcut-group" aria-labelledby="shortcuts-agent-picker">
@@ -140,6 +182,29 @@ std::string browser_html() {
               </dl>
             </section>
           </div>
+        </dialog>
+        <dialog id="agent-prompt-composer" aria-label="Compose quoted agent prompt">
+          <header id="agent-composer-header">
+            <div id="agent-composer-title-group">
+              <h2>Ask Agent</h2>
+              <span id="agent-composer-target"></span>
+            </div>
+            <div id="agent-composer-providers" role="radiogroup" aria-label="Agent provider">
+              <button type="button" class="composer-provider-pill" data-provider="claude" title="Alt+1">Claude</button>
+              <button type="button" class="composer-provider-pill" data-provider="codex" title="Alt+2">Codex</button>
+              <button type="button" class="composer-provider-pill" data-provider="antigravity" title="Alt+3">Agy</button>
+            </div>
+          </header>
+          <div id="agent-composer-meta"></div>
+          <textarea id="agent-prompt-input" rows="12" spellcheck="true"
+            placeholder="Type your question or instruction..."></textarea>
+          <footer id="agent-composer-footer">
+            <span id="agent-composer-hint"><kbd>Ctrl+Enter</kbd> send &middot; <kbd>Alt+1/2/3</kbd> provider &middot; <kbd>Esc</kbd> cancel</span>
+            <div id="agent-composer-actions">
+              <button id="agent-composer-cancel" type="button">Cancel</button>
+              <button id="agent-composer-send" type="button">Send to Agent</button>
+            </div>
+          </footer>
         </dialog>
       </footer>
     </main>

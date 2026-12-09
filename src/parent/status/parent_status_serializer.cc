@@ -18,6 +18,8 @@ std::string_view overlay_name(ParentOverlayKind const overlay) {
       return "worktreeManagement";
     case ParentOverlayKind::AGENT_PICKER:
       return "agentPicker";
+    case ParentOverlayKind::CLIPBOARD_PICKER:
+      return "clipboardPicker";
   }
   return "none";
 }
@@ -419,6 +421,56 @@ std::string serialize_parent_status(ParentStatus const& status) {
   if (status.agent_queue.has_value()) {
     output.append(R"(,"agentQueue":)");
     append_agent_queue(output, *status.agent_queue);
+  }
+  if (status.clipboard.has_value()) {
+    ClipboardStatus const& clip = *status.clipboard;
+    output.append(R"(,"clipboard":{"shortCount":)");
+    output.append(std::to_string(clip.short_count));
+    output.append(R"(,"longCount":)");
+    output.append(std::to_string(clip.long_count));
+    output.append(R"(,"longTotalBytes":)");
+    output.append(std::to_string(clip.long_total_bytes));
+    if (clip.picker_view.has_value()) {
+      output.append(R"(,"pickerView":)");
+      append_json_string(output, *clip.picker_view);
+    }
+    if (clip.notice.has_value()) {
+      output.append(R"(,"notice":)");
+      append_json_string(output, *clip.notice);
+    }
+    output.push_back('}');
+  }
+  if (status.worktree_launch_provider.has_value()) {
+    output.append(R"(,"worktreeLaunchProvider":)");
+    append_json_string(output, *status.worktree_launch_provider);
+  }
+  if (status.file_search.has_value()) {
+    FileSearchSidePaneStatus const& fs = *status.file_search;
+    output.append(R"(,"fileSearch":{"open":)");
+    output.append(fs.open ? "true" : "false");
+    output.append(R"(,"folder":)");
+    append_json_string(output, fs.folder);
+    output.append(R"(,"folderOverridden":)");
+    output.append(fs.folder_overridden ? "true" : "false");
+    output.append(R"(,"fileQuery":)");
+    append_json_string(output, fs.file_query);
+    output.append(R"(,"fileRegex":)");
+    output.append(fs.file_regex ? "true" : "false");
+    output.append(R"(,"contentQuery":)");
+    append_json_string(output, fs.content_query);
+    output.append(R"(,"contentRegex":)");
+    output.append(fs.content_regex ? "true" : "false");
+    output.append(R"(,"searching":)");
+    output.append(fs.searching ? "true" : "false");
+    if (fs.error.has_value()) {
+      output.append(R"(,"error":)");
+      append_json_string(output, *fs.error);
+    }
+    if (fs.notice.has_value()) {
+      output.append(R"(,"notice":)");
+      append_json_string(output, *fs.notice);
+    }
+    output.push_back('}');
   }
   output.push_back('}');
   return output;

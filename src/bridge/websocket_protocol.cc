@@ -13,7 +13,7 @@ namespace {
 constexpr std::string_view WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 constexpr std::string_view BASE64_ALPHABET =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-constexpr std::size_t MAX_FRAME_SIZE = static_cast<std::size_t>(1024) * 1024U;
+constexpr std::size_t MAX_FRAME_SIZE = static_cast<std::size_t>(20U) * 1024U * 1024U;
 
 std::uint32_t rotate_left(std::uint32_t const value, int const shift) {
   return (value << shift) | (value >> (32 - shift));

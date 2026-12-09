@@ -53,6 +53,27 @@ struct AgentQueueStatus {
   std::vector<AgentQueueStatusItem> sessions;
 };
 
+struct ClipboardStatus {
+  std::size_t short_count = 0U;
+  std::size_t long_count = 0U;
+  std::size_t long_total_bytes = 0U;
+  std::optional<std::string> picker_view;
+  std::optional<std::string> notice;
+};
+
+struct FileSearchSidePaneStatus {
+  bool open = false;
+  std::string folder;
+  bool folder_overridden = false;
+  std::string file_query;
+  bool file_regex = false;
+  std::string content_query;
+  bool content_regex = false;
+  bool searching = false;
+  std::optional<std::string> error;
+  std::optional<std::string> notice;
+};
+
 struct ParentStatus {
   bool command_mode;
   TrayId active_tray;
@@ -62,6 +83,9 @@ struct ParentStatus {
   ParentPaneMode pane_mode;
   std::size_t pane_selected_nodes;
   std::optional<AgentQueueStatus> agent_queue = std::nullopt;
+  std::optional<ClipboardStatus> clipboard = std::nullopt;
+  std::optional<std::string> worktree_launch_provider = std::nullopt;
+  std::optional<FileSearchSidePaneStatus> file_search = std::nullopt;
 };
 
 }  // namespace moe::parent

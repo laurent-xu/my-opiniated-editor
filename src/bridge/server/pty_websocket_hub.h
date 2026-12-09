@@ -50,6 +50,8 @@ class PtyWebsocketHub {
   void broadcast_terminal_output(std::string const& terminal_output);
   void broadcast_parent_status(std::string status);
   void broadcast_pane_output(std::string const& pane_output);
+  void broadcast_clipboard_sync(std::string const& clipboard_sync);
+  void broadcast_ui_event(std::string const& ui_event);
   void send_to_clients(std::string_view payload);
   [[nodiscard]] bool read_terminal_output();
   [[nodiscard]] bool read_parent_status();

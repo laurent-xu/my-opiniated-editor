@@ -20,6 +20,8 @@ struct BrowserToBridgeMessage {
     ESCAPE,
     AGENT_ACTION,
     PANE_FOCUS,
+    CLIPBOARD_ACTION,
+    FILE_SEARCH_ACTION,
   };
 
   Type type;

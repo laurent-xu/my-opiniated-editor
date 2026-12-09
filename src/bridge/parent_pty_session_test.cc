@@ -2,6 +2,8 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <pwd.h>
+#include <unistd.h>
 
 #include <array>
 #include <chrono>
@@ -135,9 +137,19 @@ TEST(ParentPtySessionTest, StartsParentAndExchangesBytes) {
   EXPECT_NE(::fcntl(session->view_file_descriptor().value(), F_GETFD) & FD_CLOEXEC, 0);
 
   wait_for_shell_command(*session, "__moe_parent_pty_ready__");
+  std::string expected_folder = "/";
+  if (passwd const* const user = ::getpwuid(::getuid());
+      user != nullptr && user->pw_dir != nullptr && user->pw_dir[0] != '\0') {
+    expected_folder = user->pw_dir;
+  } else if (char const* const home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+    expected_folder = home;
+  }
   EXPECT_EQ(
       read_parent_status(*session),
-      R"({"type":"parent.status","commandMode":false,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"none","paneMode":"none","paneSelectedNodes":0,"agentQueue":{"sidePaneOpen":true,"counts":{"agents":0,"working":0,"action":0,"unread":0},"archivedCount":0,"sessions":[]},"paneView":{"focusedPane":"1","maximized":false,"layout":{"id":"1","pane":"1"},"selection":null,"move":null}})");
+      std::string(
+          R"({"type":"parent.status","commandMode":false,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"none","paneMode":"none","paneSelectedNodes":0,"agentQueue":{"sidePaneOpen":true,"counts":{"agents":0,"working":0,"action":0,"unread":0},"archivedCount":0,"sessions":[]},"clipboard":{"shortCount":0,"longCount":0,"longTotalBytes":0},"fileSearch":{"open":false,"folder":")") +
+          expected_folder +
+          R"(","folderOverridden":false,"fileQuery":"","fileRegex":false,"contentQuery":"","contentRegex":false,"searching":false},"paneView":{"focusedPane":"1","maximized":false,"layout":{"id":"1","pane":"1"},"selection":null,"move":null}})");
 }
 
 TEST(ParentPtySessionTest, InvalidSizeReportsBoundsAndActualValues) {

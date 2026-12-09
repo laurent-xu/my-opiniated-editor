@@ -225,6 +225,12 @@ std::optional<BrowserApplicationMessage> parse_browser_application_message(
       }
       return BrowserApplicationMessage{*focus};
     }
+    case Type::CLIPBOARD_ACTION:
+      return BrowserApplicationMessage{
+          parent::PaneViewClipboardAction{.payload = std::string(decoded->payload)}};
+    case Type::FILE_SEARCH_ACTION:
+      return BrowserApplicationMessage{
+          parent::PaneViewFileSearchAction{.payload = std::string(decoded->payload)}};
   }
   throw std::logic_error("invalid browser-to-bridge message type");
 }

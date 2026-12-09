@@ -47,9 +47,26 @@ struct PaneViewFocus {
   PaneId pane_id;
 };
 
+struct PaneViewClipboardAction {
+  std::string payload;
+};
+
+struct PaneViewClipboardSync {
+  std::string payload;
+};
+
+struct PaneViewFileSearchAction {
+  std::string payload;
+};
+
+struct PaneViewUiEvent {
+  std::string payload;
+};
+
 using PaneViewMessage =
     std::variant<PaneViewOutput, PaneViewInput, PaneViewResize, PaneViewSyncRequest,
-                 PaneViewCommand, PaneViewAgentAction, PaneViewFocus>;
+                 PaneViewCommand, PaneViewAgentAction, PaneViewFocus, PaneViewClipboardAction,
+                 PaneViewClipboardSync, PaneViewFileSearchAction, PaneViewUiEvent>;
 
 [[nodiscard]] std::string encode_pane_view_frame(PaneViewMessage const& message);
 [[nodiscard]] std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer);

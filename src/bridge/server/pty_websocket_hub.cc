@@ -163,6 +163,18 @@ void PtyWebsocketHub::broadcast_pane_output(std::string const& pane_output) {
   send_to_clients(payload);
 }
 
+void PtyWebsocketHub::broadcast_clipboard_sync(std::string const& clipboard_sync) {
+  std::string const payload = protocol::encode_bridge_to_browser_message(
+      {.type = protocol::BridgeToBrowserMessage::Type::CLIPBOARD_SYNC, .payload = clipboard_sync});
+  send_to_clients(payload);
+}
+
+void PtyWebsocketHub::broadcast_ui_event(std::string const& ui_event) {
+  std::string const payload = protocol::encode_bridge_to_browser_message(
+      {.type = protocol::BridgeToBrowserMessage::Type::UI_EVENT, .payload = ui_event});
+  send_to_clients(payload);
+}
+
 void PtyWebsocketHub::send_to_clients(std::string_view const payload) {
   std::vector<std::shared_ptr<WebsocketClientConnection>> snapshot;
   {
@@ -242,6 +254,13 @@ bool PtyWebsocketHub::read_pane_view() {
       if (auto const* const output = std::get_if<parent::PaneViewOutput>(&*message);
           output != nullptr) {
         broadcast_pane_output(parent::encode_pane_output_payload(*output));
+      } else if (auto const* const clipboard_sync =
+                     std::get_if<parent::PaneViewClipboardSync>(&*message);
+                 clipboard_sync != nullptr) {
+        broadcast_clipboard_sync(clipboard_sync->payload);
+      } else if (auto const* const ui_event = std::get_if<parent::PaneViewUiEvent>(&*message);
+                 ui_event != nullptr) {
+        broadcast_ui_event(ui_event->payload);
       }
     }
   } catch (std::exception const& error) {
