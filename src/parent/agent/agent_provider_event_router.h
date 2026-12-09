@@ -19,6 +19,7 @@ struct AgentProviderEventRouteContext {
 
 struct AgentProviderEventRouteResult {
   bool state_changed = false;
+  bool activity_updated = false;
   std::optional<AgentSessionId> session_id;
   std::optional<std::string> error;
 };

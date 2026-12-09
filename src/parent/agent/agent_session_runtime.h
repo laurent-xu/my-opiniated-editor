@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -56,6 +57,10 @@ class AgentSessionRuntime {
       std::filesystem::path store_path,
       AgentProviderCommands commands = configured_agent_provider_commands(),
       AgentSessionTimestamp now = current_agent_timestamp());
+  [[nodiscard]] static AgentSessionRuntime load_or_recover(
+      std::filesystem::path store_path,
+      AgentProviderCommands commands = configured_agent_provider_commands(),
+      AgentSessionTimestamp now = current_agent_timestamp());
 
   [[nodiscard]] AgentLaunchPlan prepare_launch(AgentProvider provider,
                                                AgentSessionLocation const& location,
@@ -92,12 +97,20 @@ class AgentSessionRuntime {
   }
 
   [[nodiscard]] std::size_t archive_tray(std::string_view tray_key, AgentSessionTimestamp now);
+  [[nodiscard]] bool reconcile_pane_returned_to_prompt(std::string_view tray_key, PaneId pane_id,
+                                                       AgentSessionTimestamp now);
+  [[nodiscard]] std::size_t reconcile_missing_panes(
+      std::function<bool(std::string_view tray_key)> const& tray_exists,
+      std::function<bool(std::string_view tray_key, PaneId pane_id)> const& pane_exists,
+      AgentSessionTimestamp now);
   [[nodiscard]] std::size_t run_periodic_maintenance(AgentSessionTimestamp now);
 
   [[nodiscard]] AgentResumePlan prepare_resume(AgentSessionId const& id,
                                                AgentSessionLocation const& target_location,
-                                               AgentProviderEventChannel const& channel,
-                                               AgentSessionTimestamp now);
+                                               AgentProviderEventChannel const& channel);
+  [[nodiscard]] bool commit_resume(AgentSessionId const& id,
+                                   AgentSessionLocation const& target_location,
+                                   AgentSessionTimestamp now);
   void mark_resume_failure(AgentSessionId const& id, AgentResumeFailureReason reason,
                            std::string notice_text);
 

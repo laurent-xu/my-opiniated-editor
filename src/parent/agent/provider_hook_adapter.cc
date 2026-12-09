@@ -1,5 +1,8 @@
 #include "src/parent/agent/provider_hook_adapter.h"
 
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -24,17 +27,42 @@ bool parse_envelope(std::string_view const json, agent_wire::ProviderHookEnvelop
   return true;
 }
 
-bool is_auth_error_string(std::string_view const value) {
+std::string lowercase_ascii(std::string_view const value) {
+  std::string lowered;
+  lowered.reserve(value.size());
+  for (unsigned char const character : value) {
+    lowered.push_back(static_cast<char>(std::tolower(character)));
+  }
+  return lowered;
+}
+
+bool is_auth_error_string(std::string_view const raw) {
+  std::string const value = lowercase_ascii(raw);
   return value == "authentication_failed" || value == "oauth_org_not_allowed" ||
-         value == "billing_error" || value.find("auth") != std::string_view::npos ||
-         value.find("unauthenticated") != std::string_view::npos;
+         value == "billing_error" || value.find("authentication") != std::string::npos ||
+         value.find("unauthenticated") != std::string::npos ||
+         value.find("unauthorized") != std::string::npos ||
+         value.find("oauth") != std::string::npos || value.find("api_key") != std::string::npos ||
+         value.find("api key") != std::string::npos;
 }
 
 bool is_authentication_error(google::protobuf::Value const& error) {
-  if (error.kind_case() != google::protobuf::Value::kStringValue) {
-    return false;
+  if (error.kind_case() == google::protobuf::Value::kStringValue) {
+    return is_auth_error_string(error.string_value());
   }
-  return is_auth_error_string(error.string_value());
+  if (error.kind_case() == google::protobuf::Value::kStructValue) {
+    constexpr std::array<char const*, 5> AUTH_KEYS = {"code", "type", "reason", "message", "error"};
+    auto const& fields = error.struct_value().fields();
+    for (char const* const key : AUTH_KEYS) {
+      auto const iterator = fields.find(key);
+      if (iterator != fields.end() &&
+          iterator->second.kind_case() == google::protobuf::Value::kStringValue &&
+          is_auth_error_string(iterator->second.string_value())) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 bool has_non_empty_error(google::protobuf::Value const& error) {
@@ -287,7 +315,9 @@ ProviderHookParseResult parse_provider_hook_payload(ProviderHookParseContext con
   }
   if (hook == "SessionEnd") {
     return {.provider_session_id = std::move(provider_session_id),
-            .event = AgentSessionEnded{.session_id = context.session_id, .at = context.received_at},
+            .event = AgentSessionEnded{.session_id = context.session_id,
+                                       .pane_visible = context.pane_visible,
+                                       .at = context.received_at},
             .error = std::nullopt};
   }
   if (hook == "SessionStart") {

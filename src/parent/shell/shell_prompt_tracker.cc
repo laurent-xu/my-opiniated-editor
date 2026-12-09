@@ -19,7 +19,84 @@ std::size_t matching_suffix_size(std::string_view const bytes, std::string_view 
   return 0U;
 }
 
+bool is_ascii_digit(char const character) noexcept { return character >= '0' && character <= '9'; }
+
+// Returns the consumed length of a single terminal query/focus response starting at bytes[0],
+// or 0 if bytes does not start with a recognized non-user terminal response sequence.
+std::size_t consume_terminal_response(std::string_view const bytes) noexcept {
+  if (bytes.size() < 3U || bytes[0] != '\x1b') {
+    return 0U;
+  }
+  if (bytes[1] == '[') {
+    // Focus in/out reports: ESC [ I / ESC [ O
+    if (bytes[2] == 'I' || bytes[2] == 'O') {
+      return 3U;
+    }
+    // Primary/Secondary Device Attributes replies: ESC [ ? ... c or ESC [ > ... c
+    if (bytes[2] == '?' || bytes[2] == '>') {
+      std::size_t index = 3U;
+      while (index < bytes.size() && (is_ascii_digit(bytes[index]) || bytes[index] == ';')) {
+        ++index;
+      }
+      if (index > 3U && index < bytes.size() && bytes[index] == 'c') {
+        return index + 1U;
+      }
+      return 0U;
+    }
+    // Cursor Position Report: ESC [ <row> ; <col> R
+    std::size_t index = 2U;
+    std::size_t const row_start = index;
+    while (index < bytes.size() && is_ascii_digit(bytes[index])) {
+      ++index;
+    }
+    if (index > row_start && index < bytes.size() && bytes[index] == ';') {
+      ++index;
+      std::size_t const col_start = index;
+      while (index < bytes.size() && is_ascii_digit(bytes[index])) {
+        ++index;
+      }
+      if (index > col_start && index < bytes.size() && bytes[index] == 'R') {
+        return index + 1U;
+      }
+    }
+    return 0U;
+  }
+  // OSC 10/11/12 color query responses: ESC ] 1[012] ; ... (BEL | ESC \)
+  if (bytes[1] == ']' && bytes.size() >= 6U && bytes[2] == '1' &&
+      (bytes[3] == '0' || bytes[3] == '1' || bytes[3] == '2') && bytes[4] == ';') {
+    for (std::size_t index = 5U; index < bytes.size(); ++index) {
+      if (bytes[index] == '\x07') {
+        return index + 1U;
+      }
+      if (bytes[index] == '\x1b' && index + 1U < bytes.size() && bytes[index + 1U] == '\\') {
+        return index + 2U;
+      }
+    }
+  }
+  return 0U;
+}
+
+bool is_terminal_response_only(std::string_view bytes) noexcept {
+  if (bytes.empty()) {
+    return true;
+  }
+  while (!bytes.empty()) {
+    std::size_t const consumed = consume_terminal_response(bytes);
+    if (consumed == 0U) {
+      return false;
+    }
+    bytes.remove_prefix(consumed);
+  }
+  return true;
+}
+
 }  // namespace
+
+void ShellPromptTracker::note_input(std::string_view const bytes) noexcept {
+  if (!is_terminal_response_only(bytes)) {
+    ready = false;
+  }
+}
 
 std::string ShellPromptTracker::filter_output(std::string_view const bytes) {
   std::string buffered = std::move(pending_sequence_prefix);

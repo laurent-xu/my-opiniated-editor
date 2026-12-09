@@ -338,6 +338,143 @@ printf '{"session_id":"claude-inst-2","hook_event_name":"Stop"}' | "$MOE_AGENT_H
             stop_bridge(process_one)
             stop_bridge(process_two)
 
+    def test_disconnect_clears_visibility_and_crashed_agent_reconciles(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"agent-disconnect-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        trigger_file = tmp_dir / "finish.trigger"
+
+        # Fake Claude reports SessionStart, waits for trigger_file, then emits Stop.
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-claude-gated.sh",
+            f"""#!/bin/sh
+printf '{{"session_id":"claude-disc-1","hook_event_name":"SessionStart"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+while [ ! -f "{trigger_file}" ]; do
+  sleep 0.05
+done
+printf '{{"session_id":"claude-disc-1","hook_event_name":"Stop"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+""",
+        )
+
+        # Fake Antigravity emits SessionStart then crashes without Stop/SessionEnd.
+        fake_agy_crash = write_executable_script(
+            tmp_dir / "fake-agy-crash.sh",
+            """#!/bin/sh
+printf '{"conversationId":"agy-crash-1","hookEventName":"SessionStart"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+exit 1
+""",
+        )
+
+        # Fake Codex exits immediately before emitting any hook (simulating missing binary).
+        fake_codex_fail = write_executable_script(
+            tmp_dir / "fake-codex-fail.sh",
+            """#!/bin/sh
+exit 127
+""",
+        )
+
+        process = start_bridge(
+            port,
+            extra_environment={
+                "HOME": str(tmp_dir),
+                "MOE_CLAUDE_COMMAND": fake_claude,
+                "MOE_AGY_COMMAND": fake_agy_crash,
+                "MOE_CODEX_COMMAND": fake_codex_fail,
+            },
+        )
+        client = None
+        reconnected = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane_id = int(initial["paneView"]["focusedPane"])
+
+            # Report tray 1 pane visible BEFORE launching Claude.
+            client.send_agent_action(
+                {
+                    "action": "visibility",
+                    "visible": True,
+                    "trayKey": "anonymous:1",
+                    "panes": [pane_id],
+                }
+            )
+            launch_when_prompt_ready(
+                client,
+                "claude",
+                lambda s: any(
+                    item["provider"] == "claude"
+                    and item["state"] == "working"
+                    and item["resumable"] is True
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude starts working and binds session id",
+            )
+
+            # Disconnect the only browser client; bridge must notify parent that no browser is visible.
+            client.close()
+            client = None
+            time.sleep(0.25)
+
+            # Complete the turn while disconnected -> must become Unread (B), not Idle (D).
+            trigger_file.write_text("go\n", encoding="utf-8")
+
+            reconnected = WebSocketClient(port)
+            status = reconnected.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "claude" and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "completion while disconnected becomes Unread (B)",
+            )
+            self.assertEqual(status["agentQueue"]["counts"]["unread"], 1)
+
+            # Split right and launch crashing Antigravity -> must reconcile to Interrupted (A).
+            reconnected.send_pane_action("splitLeftToRight")
+            split_status = reconnected.read_parent_status_where(
+                lambda s: int(s.get("paneView", {}).get("focusedPane", "0")) != pane_id,
+                "split right creates second pane",
+            )
+            second_pane = int(split_status["paneView"]["focusedPane"])
+            status = launch_when_prompt_ready(
+                reconnected,
+                "antigravity",
+                lambda s: any(
+                    item["provider"] == "antigravity"
+                    and item["state"] == "action"
+                    and item.get("reason") == "Interrupted - resume required"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "crashed agent reconciles to Interrupted",
+            )
+            self.assertEqual(status["agentQueue"]["counts"]["action"], 1)
+
+            # Split right and launch immediately-failing Codex -> unidentified launch is discarded.
+            reconnected.send_pane_action("splitLeftToRight")
+            reconnected.read_parent_status_where(
+                lambda s: int(s.get("paneView", {}).get("focusedPane", "0"))
+                not in (pane_id, second_pane),
+                "split right creates third pane",
+            )
+            status = launch_when_prompt_ready(
+                reconnected,
+                "codex",
+                lambda s: s.get("agentQueue", {}).get("notice")
+                == "Codex exited before starting a session"
+                and not any(
+                    item["provider"] == "codex"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "failed unidentified launch is discarded with notice",
+            )
+            self.assertEqual(status["agentQueue"]["counts"]["working"], 0)
+        finally:
+            if reconnected is not None:
+                reconnected.close()
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()

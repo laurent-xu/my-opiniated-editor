@@ -249,6 +249,18 @@ bool TrayManager::pane_is_prompt_ready(std::string_view const tray_key,
   return target != nullptr && target->is_pane_prompt_ready(pane_id);
 }
 
+bool TrayManager::pane_has_foreground_process(std::string_view const tray_key,
+                                              PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  return target != nullptr && target->pane_has_foreground_process(pane_id);
+}
+
+std::uint64_t TrayManager::pane_prompt_generation(std::string_view const tray_key,
+                                                  PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  return target != nullptr ? target->pane_prompt_generation(pane_id) : 0U;
+}
+
 bool TrayManager::has_pane(std::string_view const tray_key, PaneId const pane_id) const {
   Tray const* const target = find_tray(tray_key);
   return target != nullptr && target->has_pane(pane_id);

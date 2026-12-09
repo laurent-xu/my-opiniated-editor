@@ -33,7 +33,14 @@ struct EventVisitor {
   }
 
   bool operator()(AgentInputResolved const& event) const {
-    return registry.input_resolved(event.session_id, event.at);
+    if (registry.input_resolved(event.session_id, event.at)) {
+      return true;
+    }
+    AgentSession const* const session = registry.find(event.session_id);
+    if (session != nullptr && session->state == AgentSessionState::WORKING) {
+      return registry.record_activity(event.session_id, event.at);
+    }
+    return false;
   }
 
   bool operator()(AgentTurnCompleted const& event) const {
@@ -56,7 +63,7 @@ struct EventVisitor {
       return false;
     }
     if (session->state == AgentSessionState::WORKING) {
-      return registry.turn_completed(event.session_id, /*pane_visible=*/false, event.at);
+      return registry.turn_completed(event.session_id, event.pane_visible, event.at);
     }
     return registry.record_activity(event.session_id, event.at);
   }

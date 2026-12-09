@@ -42,6 +42,27 @@ TEST(ProviderHookAdapterTest, NormalizesCodexAndClaudeCodeHooks) {
   ASSERT_TRUE(std::holds_alternative<AgentInputRequired>(require_event(auth_fail)));
   EXPECT_EQ(std::get<AgentInputRequired>(require_event(auth_fail)).reason,
             AgentNeedsActionReason::AUTHENTICATION);
+
+  ProviderHookParseResult const struct_auth_fail = parse_provider_hook_payload(
+      context,
+      R"({"session_id":"claude-1","hook_event_name":"StopFailure","error":{"code":"UNAUTHENTICATED","message":"Token expired"}})");
+  ASSERT_TRUE(std::holds_alternative<AgentInputRequired>(require_event(struct_auth_fail)));
+  EXPECT_EQ(std::get<AgentInputRequired>(require_event(struct_auth_fail)).reason,
+            AgentNeedsActionReason::AUTHENTICATION);
+
+  ProviderHookParseResult const non_auth_fail = parse_provider_hook_payload(
+      context,
+      R"({"session_id":"claude-1","hook_event_name":"StopFailure","error":"author mismatch"})");
+  ASSERT_TRUE(std::holds_alternative<AgentInputRequired>(require_event(non_auth_fail)));
+  EXPECT_EQ(std::get<AgentInputRequired>(require_event(non_auth_fail)).reason,
+            AgentNeedsActionReason::RECOVERABLE_FAILURE);
+
+  ProviderHookParseContext visible_context = context;
+  visible_context.pane_visible = true;
+  ProviderHookParseResult const ended = parse_provider_hook_payload(
+      visible_context, R"({"session_id":"claude-1","hook_event_name":"SessionEnd"})");
+  ASSERT_TRUE(std::holds_alternative<AgentSessionEnded>(require_event(ended)));
+  EXPECT_TRUE(std::get<AgentSessionEnded>(require_event(ended)).pane_visible);
 }
 
 TEST(ProviderHookAdapterTest, NormalizesAntigravityCamelCaseHooks) {

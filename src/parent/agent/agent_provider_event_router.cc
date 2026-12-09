@@ -33,6 +33,7 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
           google::protobuf::json::JsonStringToMessage(raw_message, &envelope, options);
       !status.ok()) {
     return {.state_changed = false,
+            .activity_updated = false,
             .session_id = std::nullopt,
             .error = "invalid forwarded provider event: " + std::string(status.message())};
   }
@@ -42,26 +43,35 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
   std::optional<ProviderSessionId> const extracted_provider_id =
       extract_provider_session_id(provider, envelope.payload());
 
+  bool matched_by_launch_id = false;
   AgentSession const* target = nullptr;
   if (is_valid_agent_identifier(envelope.launch_id())) {
     target = registry.find(AgentSessionId(envelope.launch_id()));
+    matched_by_launch_id = target != nullptr;
   }
   if (target == nullptr && extracted_provider_id.has_value()) {
     target = registry.find(provider, *extracted_provider_id);
   }
 
   bool state_changed = false;
+  bool activity_updated = false;
   if (target == nullptr) {
     // Best-effort adoption for manually started agents when tray & pane identity are available.
     std::optional<PaneId> const pane_id = PaneId::from_value(envelope.pane_id());
     if (!pane_id.has_value() || envelope.tray_key().empty() || !extracted_provider_id.has_value() ||
         !context.resolve_pane_location || !context.allocate_session_id) {
-      return {.state_changed = false, .session_id = std::nullopt, .error = std::nullopt};
+      return {.state_changed = false,
+              .activity_updated = false,
+              .session_id = std::nullopt,
+              .error = std::nullopt};
     }
     std::optional<AgentSessionLocation> const location =
         context.resolve_pane_location(envelope.tray_key(), *pane_id);
     if (!location.has_value()) {
-      return {.state_changed = false, .session_id = std::nullopt, .error = std::nullopt};
+      return {.state_changed = false,
+              .activity_updated = false,
+              .session_id = std::nullopt,
+              .error = std::nullopt};
     }
     AgentSessionId const adopted_id = context.allocate_session_id();
     registry.add(
@@ -77,13 +87,51 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
   }
 
   if (target == nullptr) {
-    return {.state_changed = state_changed, .session_id = std::nullopt, .error = std::nullopt};
+    return {.state_changed = state_changed,
+            .activity_updated = activity_updated,
+            .session_id = std::nullopt,
+            .error = std::nullopt};
   }
 
   AgentSessionId const session_id = target->id;
+  // Ignore lifecycle transitions from provider subagents that inherited MOE_AGENT_LAUNCH_ID
+  // under a different provider conversation/session ID; only record activity on the parent session.
+  if (matched_by_launch_id && target->provider_session_id.has_value() &&
+      extracted_provider_id.has_value() && *extracted_provider_id != *target->provider_session_id) {
+    activity_updated = registry.record_activity(session_id, context.received_at);
+    return {.state_changed = false,
+            .activity_updated = activity_updated,
+            .session_id = session_id,
+            .error = std::nullopt};
+  }
+
+  AgentSessionState const before_state = target->state;
+  std::optional<AgentNeedsActionReason> const before_reason = target->needs_action_reason;
+  AgentSessionTimestamp const before_activity = target->last_activity_at;
+
   if (extracted_provider_id.has_value()) {
     state_changed =
         registry.attach_provider_session_id(session_id, *extracted_provider_id) || state_changed;
+  }
+
+  // If a known session was manually resumed in a different live pane, relocate it there.
+  if (!matched_by_launch_id && context.resolve_pane_location && !envelope.tray_key().empty()) {
+    if (std::optional<PaneId> const live_pane = PaneId::from_value(envelope.pane_id());
+        live_pane.has_value()) {
+      if (std::optional<AgentSessionLocation> const live_location =
+              context.resolve_pane_location(envelope.tray_key(), *live_pane);
+          live_location.has_value()) {
+        state_changed = registry.relocate(session_id, *live_location) || state_changed;
+      }
+    }
+  }
+
+  target = registry.find(session_id);
+  if (target == nullptr) {
+    return {.state_changed = state_changed,
+            .activity_updated = activity_updated,
+            .session_id = std::nullopt,
+            .error = std::nullopt};
   }
 
   bool const pane_visible =
@@ -99,12 +147,27 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
       envelope.payload());
 
   if (parsed.error.has_value()) {
-    return {.state_changed = state_changed, .session_id = session_id, .error = parsed.error};
+    return {.state_changed = state_changed,
+            .activity_updated = activity_updated,
+            .session_id = session_id,
+            .error = parsed.error};
   }
   if (parsed.event.has_value()) {
-    state_changed = apply_agent_lifecycle_event(registry, *parsed.event) || state_changed;
+    static_cast<void>(apply_agent_lifecycle_event(registry, *parsed.event));
   }
-  return {.state_changed = state_changed, .session_id = session_id, .error = std::nullopt};
+
+  if (AgentSession const* const after = registry.find(session_id); after != nullptr) {
+    if (after->state != before_state || after->needs_action_reason != before_reason) {
+      state_changed = true;
+    }
+    if (after->last_activity_at != before_activity) {
+      activity_updated = true;
+    }
+  }
+  return {.state_changed = state_changed,
+          .activity_updated = activity_updated,
+          .session_id = session_id,
+          .error = std::nullopt};
 }
 
 }  // namespace moe::parent

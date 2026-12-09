@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,6 +32,7 @@ class Pane {
   [[nodiscard]] std::optional<std::string> read_output();
   [[nodiscard]] bool has_foreground_process() const noexcept;
   [[nodiscard]] bool is_prompt_ready() const noexcept;
+  [[nodiscard]] std::uint64_t prompt_generation() const noexcept;
   [[nodiscard]] bool launch_command(std::vector<std::string> const& command);
   void interrupt_foreground() const noexcept;
   [[nodiscard]] std::string redraw_output() const;

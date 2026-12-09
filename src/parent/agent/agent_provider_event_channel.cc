@@ -22,7 +22,8 @@
 namespace moe::parent {
 namespace {
 
-constexpr std::size_t MAX_BUFFERED_CLIENT_BYTES = std::size_t{256} * std::size_t{1024};
+constexpr std::size_t MAX_BUFFERED_CLIENT_BYTES =
+    std::size_t{2} * std::size_t{1024} * std::size_t{1024};
 constexpr std::size_t MAX_CONCURRENT_CLIENTS = 64U;
 constexpr mode_t SOCKET_DIR_MODE = 0700;
 constexpr mode_t SOCKET_FILE_MODE = 0600;
@@ -274,7 +275,9 @@ AgentProviderEventChannel::~AgentProviderEventChannel() {
 std::vector<base::FileDescriptor> AgentProviderEventChannel::poll_descriptors() const {
   std::vector<base::FileDescriptor> descriptors;
   descriptors.reserve(1U + clients.size());
-  descriptors.push_back(listener_descriptor.get());
+  if (clients.size() < MAX_CONCURRENT_CLIENTS) {
+    descriptors.push_back(listener_descriptor.get());
+  }
   for (ClientConnection const& client : clients) {
     descriptors.push_back(client.descriptor.get());
   }
@@ -374,7 +377,12 @@ std::vector<std::string> AgentProviderEventChannel::instrument_command(
 }
 
 std::string AgentProviderEventChannel::antigravity_hooks_json() const {
-  std::string const command = hook_command(event_forwarder_executable);
+  std::string const command =
+      "if [ -n \"${MOE_AGENT_EVENT_SOCKET:-}\" ]; then "
+      "if [ -x \"${MOE_AGENT_HOOK_FORWARDER:-}\" ]; then "
+      "exec \"$MOE_AGENT_HOOK_FORWARDER\" --forward-agent-hook-event; "
+      "else exec " +
+      hook_command(event_forwarder_executable) + "; fi; else printf '{}\\n'; fi";
   std::string json(R"({"moe-agent-queue":{)");
   for (std::size_t index = 0U; index < ANTIGRAVITY_FLAT_HOOK_EVENTS.size(); ++index) {
     if (index > 0U) {

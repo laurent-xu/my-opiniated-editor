@@ -5,7 +5,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
+#include <functional>
+#include <iostream>
 #include <optional>
 #include <span>
 #include <string>
@@ -93,6 +96,25 @@ AgentSessionRuntime AgentSessionRuntime::load(std::filesystem::path store_path,
     runtime.persist();
   }
   return runtime;
+}
+
+AgentSessionRuntime AgentSessionRuntime::load_or_recover(std::filesystem::path store_path,
+                                                         AgentProviderCommands commands,
+                                                         AgentSessionTimestamp const now) {
+  try {
+    return load(store_path, commands, now);
+  } catch (std::exception const& error) {
+    std::cerr << "workspace_parent: failed to load agent session registry (" << store_path.string()
+              << "): " << error.what() << "; starting with an empty queue\n";
+    std::error_code rename_error;
+    std::filesystem::path backup = store_path;
+    backup += ".corrupt";
+    std::filesystem::rename(store_path, backup, rename_error);
+    AgentSessionRuntime recovered(AgentSessionRegistryStore(std::move(store_path)),
+                                  AgentSessionRegistry{}, std::move(commands), 1U);
+    recovered.set_status_notice("Recovered from unreadable agent queue state");
+    return recovered;
+  }
 }
 
 AgentSessionRuntime::AgentSessionRuntime(AgentSessionRegistryStore store_value,
@@ -305,6 +327,84 @@ std::size_t AgentSessionRuntime::archive_tray(std::string_view const tray_key,
   return archived;
 }
 
+bool AgentSessionRuntime::reconcile_pane_returned_to_prompt(std::string_view const tray_key,
+                                                            PaneId const pane_id,
+                                                            AgentSessionTimestamp const now) {
+  AgentSession const* const active = registry.find_active_for_pane(tray_key, pane_id);
+  if (active == nullptr) {
+    return false;
+  }
+  bool const was_live_turn =
+      active->state == AgentSessionState::WORKING ||
+      (active->state == AgentSessionState::NEEDS_ACTION &&
+       (active->needs_action_reason == AgentNeedsActionReason::PERMISSION ||
+        active->needs_action_reason == AgentNeedsActionReason::STRUCTURED_INPUT));
+  if (!was_live_turn) {
+    return false;
+  }
+
+  AgentSessionId const session_id = active->id;
+  if (pending_archive_id == session_id) {
+    pending_archive_id.reset();
+  }
+  if (!active->provider_session_id.has_value()) {
+    std::string const provider_name(agent_provider_display_name(active->provider));
+    if (registry.discard_unidentified_launch(session_id)) {
+      notice = provider_name + " exited before starting a session";
+      navigator.invalidate();
+      persist();
+      return true;
+    }
+    return false;
+  }
+  if (registry.input_required(session_id, AgentNeedsActionReason::INTERRUPTED, now)) {
+    navigator.invalidate();
+    persist();
+    return true;
+  }
+  return false;
+}
+
+std::size_t AgentSessionRuntime::reconcile_missing_panes(
+    std::function<bool(std::string_view tray_key)> const& tray_exists,
+    std::function<bool(std::string_view tray_key, PaneId pane_id)> const& pane_exists,
+    AgentSessionTimestamp const now) {
+  std::size_t reconciled = 0U;
+  std::vector<AgentSession> const snapshot_sessions = registry.snapshot().sessions;
+  for (AgentSession const& session : snapshot_sessions) {
+    if (session.state == AgentSessionState::ARCHIVED) {
+      continue;
+    }
+    if (!tray_exists(session.location.tray_key) ||
+        pane_exists(session.location.tray_key, session.location.pane_id)) {
+      continue;
+    }
+    bool const was_live_turn =
+        session.state == AgentSessionState::WORKING ||
+        (session.state == AgentSessionState::NEEDS_ACTION &&
+         (session.needs_action_reason == AgentNeedsActionReason::PERMISSION ||
+          session.needs_action_reason == AgentNeedsActionReason::STRUCTURED_INPUT));
+    if (!was_live_turn) {
+      continue;
+    }
+    if (pending_archive_id == session.id) {
+      pending_archive_id.reset();
+    }
+    if (!session.provider_session_id.has_value()) {
+      if (registry.discard_unidentified_launch(session.id)) {
+        ++reconciled;
+      }
+    } else if (registry.input_required(session.id, AgentNeedsActionReason::INTERRUPTED, now)) {
+      ++reconciled;
+    }
+  }
+  if (reconciled > 0U) {
+    navigator.invalidate();
+    persist();
+  }
+  return reconciled;
+}
+
 std::size_t AgentSessionRuntime::run_periodic_maintenance(AgentSessionTimestamp const now) {
   std::size_t const expired = registry.archive_idle_sessions(AgentIdleExpiry{
       .cutoff = AgentSessionTimestamp(now.milliseconds_since_epoch() - AGENT_IDLE_EXPIRY_MS),
@@ -323,8 +423,7 @@ std::size_t AgentSessionRuntime::run_periodic_maintenance(AgentSessionTimestamp 
 
 AgentResumePlan AgentSessionRuntime::prepare_resume(AgentSessionId const& id,
                                                     AgentSessionLocation const& target_location,
-                                                    AgentProviderEventChannel const& channel,
-                                                    AgentSessionTimestamp const now) {
+                                                    AgentProviderEventChannel const& channel) {
   notice.reset();
   AgentSession const* const session = registry.find(id);
   if (session == nullptr) {
@@ -361,14 +460,23 @@ AgentResumePlan AgentSessionRuntime::prepare_resume(AgentSessionId const& id,
       .tray_key = target_location.tray_key,
       .pane_id = target_location.pane_id,
   });
-  static_cast<void>(registry.relocate(id, target_location));
-  static_cast<void>(registry.resume(id, now));
-  navigator.invalidate();
-  persist();
   return {.session_id = id,
           .preferred_location = target_location,
           .command = std::move(instrumented),
           .error = std::nullopt};
+}
+
+bool AgentSessionRuntime::commit_resume(AgentSessionId const& id,
+                                        AgentSessionLocation const& target_location,
+                                        AgentSessionTimestamp const now) {
+  if (registry.find(id) == nullptr) {
+    return false;
+  }
+  bool changed = registry.relocate(id, target_location);
+  changed = registry.resume(id, now) || changed;
+  navigator.invalidate();
+  persist();
+  return changed;
 }
 
 void AgentSessionRuntime::mark_resume_failure(AgentSessionId const& id,

@@ -108,9 +108,34 @@ void PtyWebsocketHub::request_parent_sync() {
   }
 }
 
+void PtyWebsocketHub::notify_no_clients_visible() {
+  std::scoped_lock const input_lock(parent_input_mutex);
+  {
+    std::scoped_lock const state_lock(state_mutex);
+    if (!clients.empty()) {
+      return;
+    }
+  }
+  try {
+    session.write_view(parent::encode_pane_view_frame(parent::PaneViewAgentAction{
+        .payload = R"({"action":"visibility","visible":false,"trayKey":"","panes":[]})",
+    }));
+  } catch (std::exception const&) {
+    return;
+  }
+}
+
 void PtyWebsocketHub::remove_client(std::shared_ptr<WebsocketClientConnection> const& client) {
-  std::scoped_lock const lock(state_mutex);
-  std::erase(clients, client);
+  bool became_empty = false;
+  {
+    std::scoped_lock const lock(state_mutex);
+    std::size_t const before = clients.size();
+    std::erase(clients, client);
+    became_empty = before > 0U && clients.empty();
+  }
+  if (became_empty) {
+    notify_no_clients_visible();
+  }
 }
 
 void PtyWebsocketHub::broadcast_terminal_output(std::string const& terminal_output) {
@@ -150,11 +175,17 @@ void PtyWebsocketHub::send_to_clients(std::string_view const payload) {
       failed.push_back(client);
     }
   }
+  bool became_empty = false;
   if (!failed.empty()) {
     std::scoped_lock const lock(state_mutex);
+    std::size_t const before = clients.size();
     for (std::shared_ptr<WebsocketClientConnection> const& dead : failed) {
       std::erase(clients, dead);
     }
+    became_empty = before > 0U && clients.empty();
+  }
+  if (became_empty) {
+    notify_no_clients_visible();
   }
 }
 

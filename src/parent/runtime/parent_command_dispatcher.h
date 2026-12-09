@@ -22,6 +22,7 @@ class ParentCommandDispatcher {
 
   [[nodiscard]] bool command_mode() const noexcept;
   [[nodiscard]] bool pane_close_pending() const;
+  void cancel_pending_pane_close() noexcept { pending_pane_close.reset(); }
   [[nodiscard]] ParentCommandDispatchEffects dispatch(ParentInputCommand const& command,
                                                       base::TerminalSize size);
 

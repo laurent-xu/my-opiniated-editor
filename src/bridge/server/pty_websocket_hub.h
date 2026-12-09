@@ -46,6 +46,7 @@ class PtyWebsocketHub {
   void add_client(std::shared_ptr<WebsocketClientConnection> const& client);
   void remove_client(std::shared_ptr<WebsocketClientConnection> const& client);
   void request_parent_sync();
+  void notify_no_clients_visible();
   void broadcast_terminal_output(std::string const& terminal_output);
   void broadcast_parent_status(std::string status);
   void broadcast_pane_output(std::string const& pane_output);

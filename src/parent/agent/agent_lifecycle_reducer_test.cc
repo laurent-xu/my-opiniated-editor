@@ -73,5 +73,36 @@ TEST(AgentLifecycleReducerTest, DrivesFullNormalizedLifecycleAcrossEvents) {
   EXPECT_EQ(registry.find(id)->needs_action_reason, AgentNeedsActionReason::RECOVERABLE_FAILURE);
 }
 
+TEST(AgentLifecycleReducerTest, SessionEndedRespectsVisibilityAndInputResolvedUpdatesWorkingAge) {
+  AgentSessionRegistry registry;
+  AgentSessionId const id("s-vis");
+  registry.add(
+      AgentSessionRegistration{
+          .id = id,
+          .provider = AgentProvider::CLAUDE_CODE,
+          .provider_session_id = ProviderSessionId("cl-vis"),
+          .location =
+              AgentSessionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "tray 1",
+                  .workspace_path = std::filesystem::path("/repo"),
+                  .pane_id = pane(1),
+              },
+      },
+      AgentSessionTimestamp(10));
+
+  // PostToolUse (AgentInputResolved) while already WORKING refreshes last_activity_at.
+  EXPECT_TRUE(apply_agent_lifecycle_event(
+      registry, AgentInputResolved{.session_id = id, .at = AgentSessionTimestamp(50)}));
+  EXPECT_EQ(registry.find(id)->state, AgentSessionState::WORKING);
+  EXPECT_EQ(registry.find(id)->last_activity_at, AgentSessionTimestamp(50));
+
+  // SessionEnd while pane is visible enters SEEN_IDLE directly instead of UNREAD_FINISHED.
+  EXPECT_TRUE(apply_agent_lifecycle_event(
+      registry,
+      AgentSessionEnded{.session_id = id, .pane_visible = true, .at = AgentSessionTimestamp(80)}));
+  EXPECT_EQ(registry.find(id)->state, AgentSessionState::SEEN_IDLE);
+}
+
 }  // namespace
 }  // namespace moe::parent

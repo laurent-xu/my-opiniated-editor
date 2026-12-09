@@ -23,7 +23,14 @@ TEST(ShellPromptTrackerTest, StripsPromptMarkerAcrossSplitChunksAndTracksReadine
   EXPECT_TRUE(tracker.prompt_ready());
   EXPECT_EQ(tracker.prompt_generation(), 1U);
 
-  tracker.note_input();
+  tracker.note_input("\x1b[I");
+  tracker.note_input("\x1b[O");
+  tracker.note_input("\x1b[12;4R");
+  tracker.note_input("\x1b[?62;22c");
+  tracker.note_input("\x1b]11;rgb:0b0b/0d0d/0e0e\x07");
+  EXPECT_TRUE(tracker.prompt_ready());
+
+  tracker.note_input("a");
   EXPECT_FALSE(tracker.prompt_ready());
 }
 

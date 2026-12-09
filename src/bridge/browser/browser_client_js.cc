@@ -161,10 +161,12 @@ std::string browser_client_js() {
     if (agentQueue?.pendingArchiveSessionId) {
       parts.push("Archive working agent? Y confirm; N or Esc cancel");
     } else if (activeOverlay === "agentPicker") {
-      const viewLabel = agentQueue?.pickerView === "archive" ? "Archive" : "Recent";
+      const isArchive = agentQueue?.pickerView === "archive";
       parts.push(
-        `Agents (${viewLabel})`,
-        "Tab switch view; Hold Esc + S priority; Hold Esc + Up/Down reorder; Hold Esc + X archive; Esc close",
+        `Agents (${isArchive ? "Archive" : "Recent"})`,
+        isArchive
+          ? "Tab Recent; Enter resume; Esc close"
+          : "Tab Archive; Hold Esc + S priority; Hold Esc + Up/Down reorder; Hold Esc + X archive; Esc close",
       );
     } else if (activeOverlay === "worktreeManagement") {
       parts.push("Worktrees");
@@ -1064,7 +1066,8 @@ std::string browser_client_js() {
         }
       }
     }
-    if (activeOverlay === "agentPicker" && !agentQueue?.pendingArchiveSessionId) {
+    if (activeOverlay === "agentPicker" && !agentQueue?.pendingArchiveSessionId &&
+        agentQueue?.pickerView !== "archive") {
       const lower = event.key?.toLowerCase();
       if (lower === "s") {
         return { type: KeyActionType.AGENT_ACTION, payload: { action: "togglePriority" } };

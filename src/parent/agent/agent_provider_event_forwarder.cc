@@ -24,7 +24,7 @@
 namespace moe::parent {
 namespace {
 
-constexpr std::size_t MAX_STDIN_PAYLOAD_BYTES = std::size_t{256} * std::size_t{1024};
+constexpr std::size_t MAX_STDIN_PAYLOAD_BYTES = std::size_t{512} * std::size_t{1024};
 
 std::string_view env_or_empty(char const* const name) {
   char const* const value = std::getenv(name);

@@ -14,6 +14,7 @@ class ShellPromptTracker {
   [[nodiscard]] std::uint64_t prompt_generation() const noexcept { return generation; }
 
   void note_input() noexcept { ready = false; }
+  void note_input(std::string_view bytes) noexcept;
   [[nodiscard]] std::string filter_output(std::string_view bytes);
 
  private:

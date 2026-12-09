@@ -299,9 +299,13 @@ void write_active_surface_input(TrayManager& trays, AgentContext& agent,
     overlay->write_input(bytes);
     return;
   }
+  std::string const tray_key = trays.active_id().key();
+  PaneId const pane_id = trays.active_focused_pane_id();
+  bool const had_foreground = trays.pane_has_foreground_process(tray_key, pane_id);
   trays.write_input(bytes);
-  agent.runtime.record_pane_activity(trays.active_id().key(), trays.active_focused_pane_id(),
-                                     current_agent_timestamp());
+  if (had_foreground) {
+    agent.runtime.record_pane_activity(tray_key, pane_id, current_agent_timestamp());
+  }
 }
 
 void redraw_active_surface(TrayManager const& trays, AgentContext const& agent,
@@ -337,17 +341,36 @@ std::filesystem::path current_parent_executable() {
   return executable;
 }
 
-bool archive_destroyed_trays(TrayManager& trays, AgentContext& agent) {
-  std::vector<std::string> const destroyed = trays.take_destroyed_tray_keys();
-  if (destroyed.empty()) {
-    return false;
-  }
+bool reconcile_closed_or_missing_panes(TrayManager& trays, AgentContext& agent) {
   AgentSessionTimestamp const now = current_agent_timestamp();
-  bool any_archived = false;
+  bool changed = false;
+  std::vector<std::string> const destroyed = trays.take_destroyed_tray_keys();
   for (std::string const& tray_key : destroyed) {
-    any_archived = agent.runtime.archive_tray(tray_key, now) > 0U || any_archived;
+    changed = agent.runtime.archive_tray(tray_key, now) > 0U || changed;
   }
-  return any_archived;
+  std::size_t const reconciled_missing = agent.runtime.reconcile_missing_panes(
+      [&trays](std::string_view const tray_key) {
+        return trays.tray_snapshot(tray_key).has_value();
+      },
+      [&trays](std::string_view const tray_key, PaneId const pane_id) {
+        return trays.has_pane(tray_key, pane_id);
+      },
+      now);
+  return changed || reconciled_missing > 0U;
+}
+
+std::optional<TrayNumber> parse_anonymous_tray_number(std::string_view const tray_key) {
+  constexpr std::string_view PREFIX = "anonymous:";
+  if (!tray_key.starts_with(PREFIX)) {
+    return std::nullopt;
+  }
+  std::string_view const suffix = tray_key.substr(PREFIX.size());
+  int value = 0;
+  auto const [ptr, ec] = std::from_chars(suffix.data(), suffix.data() + suffix.size(), value);
+  if (ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
+    return std::nullopt;
+  }
+  return TrayNumber::from_int(value);
 }
 
 bool is_pane_currently_visible(TrayManager const& trays, AgentContext const& agent,
@@ -425,12 +448,53 @@ bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneI
   return trays.pane_is_prompt_ready(tray_id.key(), pane_id);
 }
 
-bool focus_or_resume_session(AgentSessionId const& session_id, TrayManager& trays,
-                             AgentContext& agent,
-                             std::optional<base::FileDescriptor> const view_descriptor) {
+bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent) {
+  bool any_state_changed = false;
+  AgentSessionTimestamp const event_now = current_agent_timestamp();
+  for (std::string const& message : agent.event_channel->read_messages()) {
+    AgentProviderEventRouteResult const routed = agent.runtime.handle_provider_event(
+        message, AgentProviderEventRouteContext{
+                     .received_at = event_now,
+                     .is_pane_visible =
+                         [&trays, &agent](std::string_view const tray_key, PaneId const pane_id) {
+                           return is_pane_currently_visible(trays, agent, tray_key, pane_id);
+                         },
+                     .resolve_pane_location =
+                         [&trays](std::string_view const tray_key, PaneId const pane_id) {
+                           return resolve_pane_location(trays, tray_key, pane_id);
+                         },
+                     .allocate_session_id = {},
+                 });
+    any_state_changed = routed.state_changed || any_state_changed;
+  }
+  return any_state_changed;
+}
+
+struct FocusOrResumeResult {
+  bool changed = false;
+  bool sources_invalidated = false;
+};
+
+bool pane_available_for_resume(TrayManager const& trays, AgentContext const& agent,
+                               std::string_view const tray_key, PaneId const pane_id,
+                               AgentSessionId const& resuming_id) {
+  if (!trays.pane_is_prompt_ready(tray_key, pane_id)) {
+    return false;
+  }
+  AgentSession const* const occupant = agent.runtime.find_active_for_pane(tray_key, pane_id);
+  if (occupant == nullptr || occupant->id == resuming_id) {
+    return true;
+  }
+  return occupant->state != AgentSessionState::WORKING &&
+         occupant->state != AgentSessionState::NEEDS_ACTION;
+}
+
+FocusOrResumeResult focus_or_resume_session(
+    AgentSessionId const& session_id, TrayManager& trays, AgentContext& agent,
+    std::optional<base::FileDescriptor> const view_descriptor) {
   AgentSession const* const existing = agent.runtime.find(session_id);
   if (existing == nullptr) {
-    return false;
+    return {};
   }
   AgentSession const session = *existing;
   bool const needs_resume = session.state == AgentSessionState::ARCHIVED ||
@@ -439,24 +503,36 @@ bool focus_or_resume_session(AgentSessionId const& session_id, TrayManager& tray
                             !trays.has_pane(session.location.tray_key, session.location.pane_id);
 
   if (!needs_resume) {
-    return trays.focus_tray_pane(session.location.tray_key, session.location.pane_id);
+    return {.changed = trays.focus_tray_pane(session.location.tray_key, session.location.pane_id),
+            .sources_invalidated = false};
   }
 
-  AgentSessionTimestamp const now = current_agent_timestamp();
+  // Validate resumability before switching trays or creating panes so a doomed resume never
+  // leaves behind orphan panes.
+  if (!session.provider_session_id.has_value()) {
+    agent.runtime.mark_resume_failure(session_id,
+                                      AgentResumeFailureReason::PROVIDER_HISTORY_UNAVAILABLE,
+                                      "Resume unavailable: provider session ID missing");
+    return {.changed = true, .sources_invalidated = false};
+  }
   if (!session.location.workspace_path.empty()) {
     std::error_code error;
     if (!std::filesystem::exists(session.location.workspace_path, error)) {
       agent.runtime.mark_resume_failure(session_id, AgentResumeFailureReason::WORKSPACE_UNAVAILABLE,
                                         "Resume unavailable: workspace directory no longer exists");
-      return true;
+      return {.changed = true, .sources_invalidated = false};
     }
   }
 
-  // Choose destination pane: prefer original tray/pane if prompt-ready, otherwise create/select
-  // one.
+  AgentSessionTimestamp const now = current_agent_timestamp();
+  bool sources_invalidated = false;
+
+  // Choose destination pane: prefer original tray/pane if available, otherwise select or recreate
+  // the tray and split a fresh pane if the focused pane is unavailable.
   std::optional<AgentSessionLocation> target;
   if (trays.has_pane(session.location.tray_key, session.location.pane_id) &&
-      trays.pane_is_prompt_ready(session.location.tray_key, session.location.pane_id)) {
+      pane_available_for_resume(trays, agent, session.location.tray_key, session.location.pane_id,
+                                session_id)) {
     static_cast<void>(trays.focus_tray_pane(session.location.tray_key, session.location.pane_id));
     target = resolve_pane_location(trays, session.location.tray_key, session.location.pane_id);
   } else {
@@ -472,17 +548,25 @@ bool focus_or_resume_session(AgentSessionId const& session_id, TrayManager& tray
                !session.location.workspace_path.empty()) {
       try {
         static_cast<void>(trays.switch_to_worktree(session.location.workspace_path));
+        sources_invalidated = true;
       } catch (std::exception const& error) {
         agent.runtime.mark_resume_failure(session_id,
                                           AgentResumeFailureReason::WORKSPACE_UNAVAILABLE,
                                           "Resume unavailable: " + std::string(error.what()));
-        return true;
+        return {.changed = true, .sources_invalidated = false};
       }
+    } else if (std::optional<TrayNumber> const number =
+                   parse_anonymous_tray_number(session.location.tray_key);
+               number.has_value()) {
+      static_cast<void>(trays.switch_to(*number));
+      sources_invalidated = true;
     }
 
-    if (!trays.active_focused_pane_is_prompt_ready()) {
+    if (!pane_available_for_resume(trays, agent, trays.active_id().key(),
+                                   trays.active_focused_pane_id(), session_id)) {
       PaneId const new_pane =
           trays.split_active_focused_pane(PaneSplitAxis::LEFT_TO_RIGHT, PaneInsertion::AFTER);
+      sources_invalidated = true;
       static_cast<void>(
           wait_for_pane_prompt_ready(trays, trays.active_id(), new_pane, view_descriptor));
     }
@@ -492,19 +576,21 @@ bool focus_or_resume_session(AgentSessionId const& session_id, TrayManager& tray
   if (!target.has_value()) {
     agent.runtime.mark_resume_failure(session_id, AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED,
                                       "Resume failed: unable to locate destination pane");
-    return true;
+    return {.changed = true, .sources_invalidated = sources_invalidated};
   }
 
   AgentResumePlan const plan =
-      agent.runtime.prepare_resume(session_id, *target, *agent.event_channel, now);
+      agent.runtime.prepare_resume(session_id, *target, *agent.event_channel);
   if (plan.error.has_value()) {
-    return true;
+    return {.changed = true, .sources_invalidated = sources_invalidated};
   }
   if (!trays.launch_command_in_pane(target->tray_key, target->pane_id, plan.command)) {
     agent.runtime.mark_resume_failure(session_id, AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED,
                                       "Resume failed: destination pane is busy");
+    return {.changed = true, .sources_invalidated = sources_invalidated};
   }
-  return true;
+  static_cast<void>(agent.runtime.commit_resume(session_id, *target, now));
+  return {.changed = true, .sources_invalidated = sources_invalidated};
 }
 
 void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const& command_dispatcher,
@@ -540,19 +626,22 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
                              bool const browser_pane_view, bool& status_published) {
   if (agent.overlay != nullptr) {
     if (std::holds_alternative<EscapeCommand>(command)) {
+      bool closed_overlay = false;
       if (agent.runtime.pending_archive_confirmation().has_value()) {
         agent.runtime.cancel_archive_confirmation();
       } else {
         agent.overlay.reset();
+        closed_overlay = true;
       }
       publish_parent_status(trays, command_dispatcher, agent, status_descriptor);
       status_published = true;
       redraw_active_surface(trays, agent, browser_pane_view);
-      return false;
+      return closed_overlay;
     }
     if (auto const* const nav = std::get_if<NavigateOverlayCommand>(&command); nav != nullptr) {
       if (nav->navigation == OverlayNavigation::TAB ||
           nav->navigation == OverlayNavigation::BACKTAB) {
+        agent.runtime.cancel_archive_confirmation();
         AgentPickerView const next_view = agent.overlay->view() == AgentPickerView::RECENT
                                               ? AgentPickerView::ARCHIVE
                                               : AgentPickerView::RECENT;
@@ -561,7 +650,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
         publish_parent_status(trays, command_dispatcher, agent, status_descriptor);
         status_published = true;
         redraw_active_surface(trays, agent, browser_pane_view);
-        return false;
+        return true;
       }
       switch (nav->navigation) {
         case OverlayNavigation::UP:
@@ -586,6 +675,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
       return false;
     }
     if (std::holds_alternative<ToggleWorktreeOverlayCommand>(command)) {
+      agent.runtime.cancel_archive_confirmation();
       agent.overlay.reset();
     } else {
       return false;
@@ -598,9 +688,15 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
     return false;
   }
 
+  if (std::holds_alternative<SwitchAnonymousTrayCommand>(command) ||
+      std::holds_alternative<SwitchPreviousTrayCommand>(command) ||
+      std::holds_alternative<ToggleWorktreeOverlayCommand>(command)) {
+    agent.runtime.cancel_archive_confirmation();
+  }
+
   ParentCommandDispatchEffects const effects = command_dispatcher.dispatch(command, size);
-  bool const archived = archive_destroyed_trays(trays, agent);
-  if (effects.publish_status || archived) {
+  bool const reconciled = reconcile_closed_or_missing_panes(trays, agent);
+  if (effects.publish_status || reconciled) {
     publish_parent_status(trays, command_dispatcher, agent, status_descriptor);
     status_published = true;
   }
@@ -615,7 +711,7 @@ struct ParentChannels {
   std::optional<base::FileDescriptor> view;
 };
 
-bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
+bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                  AgentContext& agent, std::string_view const payload,
                                  TerminalSize const size, ParentChannels const channels) {
   agent_wire::BrowserAgentAction action;
@@ -629,6 +725,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher con
   std::string_view const kind = action.action();
   bool publish = false;
   bool redraw = false;
+  bool sources_invalidated = false;
 
   auto resolve_target_session_id = [&]() -> std::optional<AgentSessionId> {
     if (is_valid_agent_identifier(action.session_id())) {
@@ -644,6 +741,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher con
     static_cast<void>(agent.runtime.toggle_side_pane());
     publish = true;
   } else if (kind == "togglePicker") {
+    agent.runtime.cancel_archive_confirmation();
+    dispatcher.cancel_pending_pane_close();
     if (agent.overlay != nullptr) {
       agent.overlay.reset();
     } else {
@@ -654,14 +753,20 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher con
     }
     publish = true;
     redraw = true;
+    sources_invalidated = true;
   } else if (kind == "quickJump") {
+    agent.runtime.cancel_archive_confirmation();
+    dispatcher.cancel_pending_pane_close();
     if (agent.overlay != nullptr) {
       agent.overlay.reset();
+      sources_invalidated = true;
     }
     std::optional<AgentSession> const target =
         agent.runtime.quick_jump(trays.active_id().key(), trays.active_focused_pane_id());
     if (target.has_value()) {
-      static_cast<void>(focus_or_resume_session(target->id, trays, agent, channels.view));
+      FocusOrResumeResult const focused =
+          focus_or_resume_session(target->id, trays, agent, channels.view);
+      sources_invalidated = focused.sources_invalidated || sources_invalidated;
       redraw = true;
     }
     publish = true;
@@ -685,8 +790,14 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher con
     }
   } else if (kind == "focus") {
     if (std::optional<AgentSessionId> const id = resolve_target_session_id(); id.has_value()) {
-      agent.overlay.reset();
-      static_cast<void>(focus_or_resume_session(*id, trays, agent, channels.view));
+      agent.runtime.cancel_archive_confirmation();
+      dispatcher.cancel_pending_pane_close();
+      if (agent.overlay != nullptr) {
+        agent.overlay.reset();
+        sources_invalidated = true;
+      }
+      FocusOrResumeResult const focused = focus_or_resume_session(*id, trays, agent, channels.view);
+      sources_invalidated = focused.sources_invalidated || sources_invalidated;
       publish = true;
       redraw = true;
     }
@@ -696,6 +807,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher con
         reload_agent_overlay_if_open(agent, id);
         publish = true;
         redraw = agent.overlay != nullptr;
+        sources_invalidated = agent.overlay != nullptr;
       }
     }
   } else if (kind == "movePriority") {
@@ -706,6 +818,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher con
         reload_agent_overlay_if_open(agent, id);
         publish = true;
         redraw = agent.overlay != nullptr;
+        sources_invalidated = agent.overlay != nullptr;
       }
     }
   } else if (kind == "archive") {
@@ -714,6 +827,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher con
       if (outcome == AgentArchiveOutcome::ARCHIVED) {
         reload_agent_overlay_if_open(agent);
         redraw = agent.overlay != nullptr;
+        sources_invalidated = agent.overlay != nullptr;
       }
       publish = outcome != AgentArchiveOutcome::NOT_FOUND;
     }
@@ -727,6 +841,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher con
     if (resolved.archived) {
       reload_agent_overlay_if_open(agent);
       redraw = agent.overlay != nullptr;
+      sources_invalidated = agent.overlay != nullptr;
     }
     publish = true;
   } else if (kind == "visibility") {
@@ -754,7 +869,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher con
   if (redraw) {
     redraw_active_surface(trays, agent, true);
   }
-  return false;
+  return sources_invalidated;
 }
 
 bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view const bytes,
@@ -810,20 +925,24 @@ bool forward_parent_input_to_active_tray(
       command_dispatcher, agent, size, status_descriptor, browser_pane_view);
 }
 
-void draw_tray_output(TrayManager& trays, AgentContext& agent, TrayPaneOutputSource const& source,
+bool draw_tray_output(TrayManager& trays, AgentContext& agent, TrayPaneOutputSource const& source,
                       std::optional<base::FileDescriptor> const view_descriptor) {
+  std::string const tray_key = source.tray_id.key();
+  std::uint64_t const before_generation = trays.pane_prompt_generation(tray_key, source.pane_id);
   std::optional<std::string> const output = trays.read_output(source.tray_id, source.pane_id);
   if (!output.has_value()) {
-    return;
+    return false;
   }
-  if (!output->empty()) {
-    agent.runtime.record_pane_activity(source.tray_id.key(), source.pane_id,
-                                       current_agent_timestamp());
+  std::uint64_t const after_generation = trays.pane_prompt_generation(tray_key, source.pane_id);
+  bool const returned_to_prompt =
+      after_generation > before_generation && trays.pane_is_prompt_ready(tray_key, source.pane_id);
+  if (!output->empty() && trays.pane_has_foreground_process(tray_key, source.pane_id)) {
+    agent.runtime.record_pane_activity(tray_key, source.pane_id, current_agent_timestamp());
   }
   if (view_descriptor.has_value()) {
     if (!output->empty()) {
       write_all(*view_descriptor, encode_pane_view_frame(PaneViewOutput{
-                                      .tray_key = source.tray_id.key(),
+                                      .tray_key = tray_key,
                                       .pane_id = source.pane_id,
                                       .bytes = output.value(),
                                   }));
@@ -833,10 +952,10 @@ void draw_tray_output(TrayManager& trays, AgentContext& agent, TrayPaneOutputSou
       write_all(PARENT_OUTPUT_DESCRIPTOR,
                 trays.active_worktree_management_overlay_redraw_output(true));
     }
-    return;
+    return returned_to_prompt;
   }
   if (agent.overlay != nullptr) {
-    return;
+    return returned_to_prompt;
   }
   if (source.tray_id == trays.active_id() &&
       trays.active_worktree_management_overlay() == nullptr) {
@@ -848,6 +967,7 @@ void draw_tray_output(TrayManager& trays, AgentContext& agent, TrayPaneOutputSou
   } else if (trays.active_worktree_management_overlay_previews(source.tray_id)) {
     write_all(PARENT_OUTPUT_DESCRIPTOR, trays.active_worktree_management_overlay_redraw_output());
   }
+  return returned_to_prompt;
 }
 
 void send_pane_snapshot(TrayManager const& trays, base::FileDescriptor const view_descriptor,
@@ -888,7 +1008,9 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
         send_pane_snapshot(trays, view_descriptor, resize->tray_key, resize->pane_id);
       }
     } else if (auto const* const input = std::get_if<PaneViewInput>(&*message); input != nullptr) {
-      if (trays.write_pane_input(input->tray_key, input->pane_id, input->bytes)) {
+      bool const had_foreground =
+          trays.pane_has_foreground_process(input->tray_key, input->pane_id);
+      if (trays.write_pane_input(input->tray_key, input->pane_id, input->bytes) && had_foreground) {
         agent.runtime.record_pane_activity(input->tray_key, input->pane_id,
                                            current_agent_timestamp());
       }
@@ -971,8 +1093,9 @@ int run_workspace_parent() {
   AgentSessionTimestamp const start_now = current_agent_timestamp();
   AgentContext agent{
       .event_channel = std::move(event_channel),
-      .runtime = AgentSessionRuntime::load(AgentSessionRegistryStore::default_path(),
-                                           configured_agent_provider_commands(), start_now),
+      .runtime =
+          AgentSessionRuntime::load_or_recover(AgentSessionRegistryStore::default_path(),
+                                               configured_agent_provider_commands(), start_now),
       .overlay = nullptr,
       .fzf_executable = fzf_executable,
       .browser_document_visible = false,
@@ -1005,7 +1128,7 @@ int run_workspace_parent() {
 
   while (stop_requested == 0) {
     if (trays->destroy_exited_trays()) {
-      static_cast<void>(archive_destroyed_trays(*trays, agent));
+      static_cast<void>(reconcile_closed_or_missing_panes(*trays, agent));
       publish_parent_status(*trays, command_dispatcher, agent, parent_status_descriptor);
       redraw_active_surface(*trays, agent, browser_pane_view);
     }
@@ -1015,8 +1138,11 @@ int run_workspace_parent() {
             agent.last_maintenance_at.milliseconds_since_epoch() >=
         MAINTENANCE_INTERVAL_MS) {
       agent.last_maintenance_at = loop_now;
-      if (agent.runtime.run_periodic_maintenance(loop_now) > 0U) {
+      std::size_t const maintained = agent.runtime.run_periodic_maintenance(loop_now);
+      if (maintained > 0U) {
         reload_agent_overlay_if_open(agent);
+      }
+      if (maintained > 0U || !agent.runtime.ordered_active_sessions().empty()) {
         publish_parent_status(*trays, command_dispatcher, agent, parent_status_descriptor);
       }
     }
@@ -1083,26 +1209,7 @@ int run_workspace_parent() {
       }
     }
     if (agent_event_ready) {
-      bool any_state_changed = false;
-      AgentSessionTimestamp const event_now = current_agent_timestamp();
-      for (std::string const& message : agent.event_channel->read_messages()) {
-        AgentProviderEventRouteResult const routed = agent.runtime.handle_provider_event(
-            message,
-            AgentProviderEventRouteContext{
-                .received_at = event_now,
-                .is_pane_visible =
-                    [&trays, &agent](std::string_view const tray_key, PaneId const pane_id) {
-                      return is_pane_currently_visible(*trays, agent, tray_key, pane_id);
-                    },
-                .resolve_pane_location =
-                    [&trays](std::string_view const tray_key, PaneId const pane_id) {
-                      return resolve_pane_location(*trays, tray_key, pane_id);
-                    },
-                .allocate_session_id = {},
-            });
-        any_state_changed = routed.state_changed || any_state_changed;
-      }
-      if (any_state_changed) {
+      if (drain_agent_provider_events(*trays, agent)) {
         reload_agent_overlay_if_open(agent);
         publish_parent_status(*trays, command_dispatcher, agent, parent_status_descriptor);
         if (agent.overlay != nullptr) {
@@ -1130,26 +1237,32 @@ int run_workspace_parent() {
       }
     }
 
-    if (agent.overlay != nullptr && agent_overlay_index.has_value()) {
-      pollfd const& descriptor = descriptors[*agent_overlay_index];
-      bool changed = false;
-      if ((descriptor.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-        changed = agent.overlay->read_process_output();
-      }
-      changed = agent.overlay->refresh_process_state() || changed;
-      if (agent.overlay->finished()) {
-        std::optional<AgentSessionId> const selected = agent.overlay->selected_session_id();
-        agent.overlay.reset();
-        if (selected.has_value()) {
-          static_cast<void>(
-              focus_or_resume_session(*selected, *trays, agent, parent_view_descriptor));
+    if (agent.overlay != nullptr && agent_overlay_index.has_value() &&
+        agent_overlay_fd.has_value()) {
+      std::optional<base::FileDescriptor> const current_overlay_fd =
+          agent.overlay->process_file_descriptor();
+      if (current_overlay_fd.has_value() &&
+          current_overlay_fd->value() == agent_overlay_fd->value()) {
+        pollfd const& descriptor = descriptors[*agent_overlay_index];
+        bool changed = false;
+        if ((descriptor.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+          changed = agent.overlay->read_process_output();
         }
-        publish_parent_status(*trays, command_dispatcher, agent, parent_status_descriptor);
-        redraw_active_surface(*trays, agent, browser_pane_view);
-        continue;
-      }
-      if (changed) {
-        write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
+        changed = agent.overlay->refresh_process_state() || changed;
+        if (agent.overlay->finished()) {
+          std::optional<AgentSessionId> const selected = agent.overlay->selected_session_id();
+          agent.overlay.reset();
+          if (selected.has_value()) {
+            static_cast<void>(
+                focus_or_resume_session(*selected, *trays, agent, parent_view_descriptor));
+          }
+          publish_parent_status(*trays, command_dispatcher, agent, parent_status_descriptor);
+          redraw_active_surface(*trays, agent, browser_pane_view);
+          continue;
+        }
+        if (changed) {
+          write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
+        }
       }
     }
 
@@ -1201,10 +1314,32 @@ int run_workspace_parent() {
       }
     }
 
+    std::vector<std::pair<std::string, PaneId>> panes_returned_to_prompt;
     for (std::size_t index = 0; index < output_sources.size(); ++index) {
       pollfd const& descriptor = descriptors[tray_descriptor_start + index];
       if ((descriptor.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-        draw_tray_output(*trays, agent, output_sources[index], parent_view_descriptor);
+        if (draw_tray_output(*trays, agent, output_sources[index], parent_view_descriptor)) {
+          panes_returned_to_prompt.emplace_back(output_sources[index].tray_id.key(),
+                                                output_sources[index].pane_id);
+        }
+      }
+    }
+    if (!panes_returned_to_prompt.empty()) {
+      // Drain any hook events emitted right before the foreground process exited so clean
+      // Stop/SessionEnd completions take precedence over unexpected-exit reconciliation.
+      bool any_changed = drain_agent_provider_events(*trays, agent);
+      AgentSessionTimestamp const reconcile_now = current_agent_timestamp();
+      for (auto const& [tray_key, pane_id] : panes_returned_to_prompt) {
+        any_changed =
+            agent.runtime.reconcile_pane_returned_to_prompt(tray_key, pane_id, reconcile_now) ||
+            any_changed;
+      }
+      if (any_changed) {
+        reload_agent_overlay_if_open(agent);
+        publish_parent_status(*trays, command_dispatcher, agent, parent_status_descriptor);
+        if (agent.overlay != nullptr) {
+          redraw_active_surface(*trays, agent, browser_pane_view);
+        }
       }
     }
   }

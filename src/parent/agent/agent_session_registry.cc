@@ -157,10 +157,7 @@ AgentSession const* AgentSessionRegistry::find_active_for_pane(std::string_view 
 bool AgentSessionRegistry::attach_provider_session_id(
     AgentSessionId const& id, ProviderSessionId const& provider_session_id) {
   AgentSession* const session = mutable_session(id);
-  if (session == nullptr) {
-    return false;
-  }
-  if (session->provider_session_id == provider_session_id) {
+  if (session == nullptr || session->provider_session_id.has_value()) {
     return false;
   }
   AgentSession const* const existing = find(session->provider, provider_session_id);

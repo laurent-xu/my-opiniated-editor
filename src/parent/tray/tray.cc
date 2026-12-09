@@ -361,6 +361,16 @@ bool Tray::is_pane_prompt_ready(PaneId const pane_id) const {
   return found != panes.end() && found->second->is_prompt_ready();
 }
 
+bool Tray::pane_has_foreground_process(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  return found != panes.end() && found->second->has_foreground_process();
+}
+
+std::uint64_t Tray::pane_prompt_generation(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  return found != panes.end() ? found->second->prompt_generation() : 0U;
+}
+
 bool Tray::launch_command_in_pane(PaneId const pane_id, std::vector<std::string> const& command) {
   auto const found = panes.find(pane_id);
   if (found == panes.end()) {

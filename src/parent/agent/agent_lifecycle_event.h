@@ -44,6 +44,7 @@ struct AgentTurnCompleted {
 
 struct AgentSessionEnded {
   AgentSessionId session_id;
+  bool pane_visible = false;
   AgentSessionTimestamp at;
 };
 

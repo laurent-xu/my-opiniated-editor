@@ -4,6 +4,7 @@
 
 #include <array>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -87,8 +88,8 @@ TEST(AgentSessionRuntimeTest, RefusesBusyPaneAndPersistsRestartReconciliation) {
   EXPECT_EQ(after_restart->needs_action_reason, AgentNeedsActionReason::INTERRUPTED);
 
   // Resume without provider session ID records PROVIDER_HISTORY_UNAVAILABLE.
-  AgentResumePlan const missing_history = reloaded.prepare_resume(
-      launched_id, location("anonymous:1", 1, temp_dir), *channel, AgentSessionTimestamp(5100));
+  AgentResumePlan const missing_history =
+      reloaded.prepare_resume(launched_id, location("anonymous:1", 1, temp_dir), *channel);
   EXPECT_TRUE(missing_history.error.has_value());
   EXPECT_EQ(reloaded.find(launched_id)->resume_failure_reason,
             AgentResumeFailureReason::PROVIDER_HISTORY_UNAVAILABLE);
@@ -130,17 +131,76 @@ TEST(AgentSessionRuntimeTest, HandlesVisibilityArchiveAndResumeEndToEnd) {
   EXPECT_EQ(runtime.report_visible_panes("anonymous:1", visible, AgentSessionTimestamp(1300)), 1U);
   EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::SEEN_IDLE);
 
-  // Idle session archives immediately without confirmation, then resumes into D.
+  // Idle session archives immediately without confirmation, then resumes into D only on commit.
   EXPECT_EQ(runtime.request_archive(session_id, AgentSessionTimestamp(1400)),
             AgentArchiveOutcome::ARCHIVED);
   EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::ARCHIVED);
 
-  AgentResumePlan const resumed = runtime.prepare_resume(
-      session_id, location("anonymous:1", 2, temp_dir), *channel, AgentSessionTimestamp(1500));
+  AgentSessionLocation const resume_target = location("anonymous:1", 2, temp_dir);
+  AgentResumePlan const resumed = runtime.prepare_resume(session_id, resume_target, *channel);
   EXPECT_FALSE(resumed.error.has_value());
   EXPECT_FALSE(resumed.command.empty());
+  // Before commit_resume, failed launch preserves ARCHIVED state cleanly.
+  EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::ARCHIVED);
+
+  EXPECT_TRUE(runtime.commit_resume(session_id, resume_target, AgentSessionTimestamp(1500)));
   EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::SEEN_IDLE);
   EXPECT_EQ(runtime.find(session_id)->location.pane_id, pane(2));
+}
+
+TEST(AgentSessionRuntimeTest, ReconcilesExitedAndMissingPanesAndRecoversCorruptStore) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-reconcile";
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent");
+
+  AgentSessionRuntime runtime =
+      AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+
+  // Unidentified launch that returns immediately to shell prompt is discarded with a notice.
+  AgentLaunchPlan const failed_start =
+      runtime.prepare_launch(AgentProvider::CLAUDE_CODE, location("anonymous:1", 1, temp_dir),
+                             /*pane_prompt_ready=*/true, *channel, AgentSessionTimestamp(1100));
+  AgentSessionId const failed_id = require_session_id(failed_start.session_id);
+  EXPECT_TRUE(runtime.reconcile_pane_returned_to_prompt("anonymous:1", pane(1),
+                                                        AgentSessionTimestamp(1150)));
+  EXPECT_EQ(runtime.find(failed_id), nullptr);
+  ASSERT_TRUE(runtime.status_notice().has_value());
+
+  // Identified working launch whose process crashes back to shell prompt becomes INTERRUPTED.
+  AgentLaunchPlan const crashed =
+      runtime.prepare_launch(AgentProvider::CODEX, location("anonymous:1", 2, temp_dir),
+                             /*pane_prompt_ready=*/true, *channel, AgentSessionTimestamp(1200));
+  AgentSessionId const crashed_id = require_session_id(crashed.session_id);
+  std::string const started =
+      R"({"launchId":")" + crashed_id.value() +
+      R"(","provider":"codex","payload":"{\"session_id\":\"cx-1\",\"hook_event_name\":\"SessionStart\"}"})";
+  static_cast<void>(runtime.handle_provider_event(
+      started, AgentProviderEventRouteContext{
+                   .received_at = AgentSessionTimestamp(1210),
+                   .is_pane_visible = [](std::string_view, PaneId) { return false; },
+                   .resolve_pane_location = {},
+                   .allocate_session_id = {},
+               }));
+  EXPECT_TRUE(runtime.reconcile_pane_returned_to_prompt("anonymous:1", pane(2),
+                                                        AgentSessionTimestamp(1250)));
+  ASSERT_NE(runtime.find(crashed_id), nullptr);
+  EXPECT_EQ(runtime.find(crashed_id)->state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_EQ(runtime.find(crashed_id)->needs_action_reason, AgentNeedsActionReason::INTERRUPTED);
+
+  // Corrupted store recovers cleanly on startup instead of throwing.
+  std::filesystem::path const corrupt_path = temp_dir / "corrupt_sessions.pb";
+  {
+    std::ofstream out(corrupt_path, std::ios::binary);
+    out << "not-a-valid-protobuf";
+  }
+  AgentSessionRuntime const recovered = AgentSessionRuntime::load_or_recover(
+      corrupt_path, AgentProviderCommands{}, AgentSessionTimestamp(2000));
+  EXPECT_TRUE(recovered.ordered_active_sessions().empty());
+  EXPECT_TRUE(recovered.status_notice().has_value());
+  EXPECT_TRUE(std::filesystem::exists(corrupt_path.string() + ".corrupt"));
 }
 
 }  // namespace

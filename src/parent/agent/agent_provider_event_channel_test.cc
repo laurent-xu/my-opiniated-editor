@@ -122,5 +122,81 @@ TEST(AgentProviderEventChannelTest, TransfersAndRoutesEventsOverUnixSocketInclud
   EXPECT_EQ(adopted->state, AgentSessionState::UNREAD_FINISHED);
 }
 
+TEST(AgentProviderEventChannelTest, IgnoresSubagentLifecycleTransitionsAndSeparatesActivity) {
+  AgentSessionRegistry registry;
+  registry.add(
+      AgentSessionRegistration{
+          .id = AgentSessionId("launch-top"),
+          .provider = AgentProvider::ANTIGRAVITY,
+          .provider_session_id = std::nullopt,
+          .location =
+              AgentSessionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "tray 1",
+                  .workspace_path = std::filesystem::path("/repo"),
+                  .pane_id = pane(1),
+              },
+      },
+      AgentSessionTimestamp(100));
+
+  AgentProviderEventRouteContext ctx{
+      .received_at = AgentSessionTimestamp(200),
+      .is_pane_visible = [](std::string_view, PaneId) { return false; },
+      .resolve_pane_location =
+          [](std::string_view const tray_key, PaneId const pane_id) {
+            return AgentSessionLocation{
+                .tray_key = std::string(tray_key),
+                .tray_label = "tray 2",
+                .workspace_path = std::filesystem::path("/repo"),
+                .pane_id = pane_id,
+            };
+          },
+      .allocate_session_id = []() { return AgentSessionId("unused"); },
+  };
+
+  // First event binds top-level conversation ID.
+  AgentProviderEventRouteResult const bind = route_forwarded_provider_event(
+      registry,
+      R"({"launchId":"launch-top","provider":"antigravity","payload":"{\"conversationId\":\"conv-top\",\"hookEventName\":\"SessionStart\"}"})",
+      ctx);
+  EXPECT_TRUE(bind.state_changed);
+  EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->provider_session_id,
+            ProviderSessionId("conv-top"));
+
+  // Activity-only PostInvocation keeps state_changed=false while updating last_activity_at.
+  ctx.received_at = AgentSessionTimestamp(250);
+  AgentProviderEventRouteResult const activity = route_forwarded_provider_event(
+      registry,
+      R"({"launchId":"launch-top","provider":"antigravity","payload":"{\"conversationId\":\"conv-top\",\"hookEventName\":\"PostInvocation\"}"})",
+      ctx);
+  EXPECT_FALSE(activity.state_changed);
+  EXPECT_TRUE(activity.activity_updated);
+  EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->last_activity_at,
+            AgentSessionTimestamp(250));
+
+  // Subagent Stop inheriting MOE_AGENT_LAUNCH_ID must NOT overwrite provider_session_id or end
+  // top-level WORKING state.
+  ctx.received_at = AgentSessionTimestamp(300);
+  AgentProviderEventRouteResult const subagent = route_forwarded_provider_event(
+      registry,
+      R"({"launchId":"launch-top","provider":"antigravity","payload":"{\"conversationId\":\"conv-subagent\",\"hookEventName\":\"Stop\",\"terminationReason\":\"NO_TOOL_CALL\",\"fullyIdle\":true}"})",
+      ctx);
+  EXPECT_FALSE(subagent.state_changed);
+  EXPECT_TRUE(subagent.activity_updated);
+  EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->provider_session_id,
+            ProviderSessionId("conv-top"));
+  EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->state, AgentSessionState::WORKING);
+
+  // Manual resume of conv-top in a different pane relocates the session there.
+  ctx.received_at = AgentSessionTimestamp(400);
+  AgentProviderEventRouteResult const relocated = route_forwarded_provider_event(
+      registry,
+      R"({"provider":"antigravity","trayKey":"anonymous:2","paneId":7,"payload":"{\"conversationId\":\"conv-top\",\"hookEventName\":\"PreInvocation\"}"})",
+      ctx);
+  EXPECT_TRUE(relocated.state_changed);
+  EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->location.tray_key, "anonymous:2");
+  EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->location.pane_id, pane(7));
+}
+
 }  // namespace
 }  // namespace moe::parent

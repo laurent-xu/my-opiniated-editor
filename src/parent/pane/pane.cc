@@ -52,7 +52,7 @@ Pane::~Pane() = default;
 
 void Pane::write_input(std::string_view const bytes) {
   if (!bytes.empty()) {
-    prompt_tracker.note_input();
+    prompt_tracker.note_input(bytes);
   }
   content->write(bytes);
 }
@@ -89,6 +89,10 @@ bool Pane::is_prompt_ready() const noexcept {
   return prompt_tracker.prompt_ready() && !has_foreground_process();
 }
 
+std::uint64_t Pane::prompt_generation() const noexcept {
+  return prompt_tracker.prompt_generation();
+}
+
 bool Pane::launch_command(std::vector<std::string> const& command) {
   if (command.empty() || !is_prompt_ready()) {
     return false;
@@ -101,7 +105,8 @@ bool Pane::launch_command(std::vector<std::string> const& command) {
     line.append(shell_quote_argument(command[index]));
   }
   line.push_back('\n');
-  write_input(line);
+  prompt_tracker.note_input();
+  content->write(line);
   return true;
 }
 

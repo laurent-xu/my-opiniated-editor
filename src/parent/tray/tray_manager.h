@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -88,6 +89,9 @@ class TrayManager {
   [[nodiscard]] bool launch_command_in_pane(std::string_view tray_key, PaneId pane_id,
                                             std::vector<std::string> const& command);
   [[nodiscard]] bool pane_is_prompt_ready(std::string_view tray_key, PaneId pane_id) const;
+  [[nodiscard]] bool pane_has_foreground_process(std::string_view tray_key, PaneId pane_id) const;
+  [[nodiscard]] std::uint64_t pane_prompt_generation(std::string_view tray_key,
+                                                     PaneId pane_id) const;
   [[nodiscard]] bool has_pane(std::string_view tray_key, PaneId pane_id) const;
   void interrupt_pane(std::string_view tray_key, PaneId pane_id) const;
   [[nodiscard]] bool focus_tray_pane(std::string_view tray_key, PaneId pane_id);

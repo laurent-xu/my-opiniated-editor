@@ -29,15 +29,30 @@ std::string shell_basename(std::filesystem::path const& shell_path) {
   return shell_path.filename().string();
 }
 
+bool is_user_owned_directory(std::filesystem::path const& path) {
+  struct stat info{};
+  return ::lstat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::getuid();
+}
+
 std::optional<std::filesystem::path> ensure_shell_integration_dir() {
-  std::error_code error;
-  std::filesystem::path const base = std::filesystem::temp_directory_path(error);
-  if (error != std::error_code{}) {
-    return std::nullopt;
+  std::filesystem::path base;
+  if (char const* const runtime_dir = std::getenv("XDG_RUNTIME_DIR"); has_value(runtime_dir)) {
+    std::filesystem::path const candidate(runtime_dir);
+    if (is_user_owned_directory(candidate)) {
+      base = candidate;
+    }
+  }
+  if (base.empty()) {
+    std::error_code error;
+    base = std::filesystem::temp_directory_path(error);
+    if (error != std::error_code{}) {
+      return std::nullopt;
+    }
   }
   std::filesystem::path dir = base / ("moe-shell-" + std::to_string(::getuid()));
+  std::error_code error;
   std::filesystem::create_directories(dir, error);
-  if (error != std::error_code{}) {
+  if (error != std::error_code{} || !is_user_owned_directory(dir)) {
     return std::nullopt;
   }
   static_cast<void>(::chmod(dir.c_str(), INTEGRATION_DIR_MODE));
@@ -120,7 +135,13 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
       constexpr std::string_view BASHRC_CONTENT =
           "if [ -f \"$HOME/.bashrc\" ]; then source \"$HOME/.bashrc\"; fi\n"
           "_moe_prompt_ready() { printf '\\033]7337;moe-prompt-ready\\007'; }\n"
-          "PROMPT_COMMAND=\"_moe_prompt_ready${PROMPT_COMMAND:+; $PROMPT_COMMAND}\"\n";
+          "if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n"
+          "  PROMPT_COMMAND=(_moe_prompt_ready \"${PROMPT_COMMAND[@]}\")\n"
+          "elif [ -n \"${PROMPT_COMMAND:-}\" ]; then\n"
+          "  PROMPT_COMMAND=\"_moe_prompt_ready; ${PROMPT_COMMAND#;}\"\n"
+          "else\n"
+          "  PROMPT_COMMAND=\"_moe_prompt_ready\"\n"
+          "fi\n";
       if (write_integration_file(rcfile, BASHRC_CONTENT)) {
         return {shell_path.string(), "--rcfile", rcfile.string(), "-i"};
       }
@@ -133,8 +154,15 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
       std::filesystem::path const zdotdir = *dir / "zsh";
       std::error_code error;
       std::filesystem::create_directories(zdotdir, error);
-      if (error == std::error_code{}) {
+      if (error == std::error_code{} && is_user_owned_directory(zdotdir)) {
         static_cast<void>(::chmod(zdotdir.c_str(), INTEGRATION_DIR_MODE));
+        constexpr std::string_view ZSHENV_CONTENT =
+            "if [ -n \"${MOE_ORIG_ZDOTDIR:-}\" ]; then\n"
+            "  if [ -f \"$MOE_ORIG_ZDOTDIR/.zshenv\" ]; then source \"$MOE_ORIG_ZDOTDIR/.zshenv\"; "
+            "fi\n"
+            "elif [ -f \"$HOME/.zshenv\" ]; then\n"
+            "  source \"$HOME/.zshenv\"\n"
+            "fi\n";
         constexpr std::string_view ZSHRC_CONTENT =
             "if [ -n \"${MOE_ORIG_ZDOTDIR:-}\" ]; then\n"
             "  export ZDOTDIR=\"$MOE_ORIG_ZDOTDIR\"\n"
@@ -147,7 +175,8 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
             "autoload -Uz add-zsh-hook 2>/dev/null || true\n"
             "_moe_prompt_ready() { printf '\\033]7337;moe-prompt-ready\\007'; }\n"
             "precmd_functions+=(_moe_prompt_ready)\n";
-        if (write_integration_file(zdotdir / ".zshrc", ZSHRC_CONTENT)) {
+        if (write_integration_file(zdotdir / ".zshenv", ZSHENV_CONTENT) &&
+            write_integration_file(zdotdir / ".zshrc", ZSHRC_CONTENT)) {
           char const* const orig_zdotdir = std::getenv("ZDOTDIR");
           std::vector<std::string> cmd{"env"};
           if (has_value(orig_zdotdir)) {
