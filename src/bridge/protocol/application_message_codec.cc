@@ -65,6 +65,9 @@ std::optional<BrowserToBridgeMessage> decode_browser_to_bridge_message(
     case browser_to_bridge_discriminator::ESCAPE:
       type = BrowserToBridgeMessage::Type::ESCAPE;
       break;
+    case browser_to_bridge_discriminator::AGENT_ACTION:
+      type = BrowserToBridgeMessage::Type::AGENT_ACTION;
+      break;
     default:
       return std::nullopt;
   }

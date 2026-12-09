@@ -10,6 +10,7 @@ cc_library(
     visibility = ["//src/parent:__pkg__"],
     deps = [
         ":parent_overlay_kind",
+        "//src/parent/agent:agent_session",
         "//src/parent/tray:tray_identity",
     ],
 )

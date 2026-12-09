@@ -225,4 +225,48 @@ TEST(ParentStatusTest, MapsMovePreviewSourceAndTargetNodesIntoRenderedLayout) {
       << serialized;
 }
 
+TEST(ParentStatusTest, SerializesAgentQueueSidePaneAndSessions) {
+  moe::parent::ParentStatus const status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::AGENT_PICKER,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .agent_queue =
+          moe::parent::AgentQueueStatus{
+              .side_pane_open = true,
+              .counts = {.agents = 2U, .working = 1U, .action = 1U, .unread = 0U},
+              .archived_count = 3U,
+              .notice = std::nullopt,
+              .pending_archive_session_id = std::nullopt,
+              .picker_view = "recent",
+              .sessions =
+                  {
+                      moe::parent::AgentQueueStatusItem{
+                          .id = "agent-1",
+                          .provider = moe::parent::AgentProvider::ANTIGRAVITY,
+                          .state = moe::parent::AgentSessionState::NEEDS_ACTION,
+                          .needs_action_reason = moe::parent::AgentNeedsActionReason::PERMISSION,
+                          .priority_rank = 1U,
+                          .tray_key = "anonymous:1",
+                          .tray_label = "tray 1",
+                          .pane_id = pane_id(2),
+                          .age_label = "4m",
+                          .resumable = true,
+                      },
+                  },
+          },
+  };
+
+  std::string const serialized = moe::parent::serialize_parent_status(status);
+  EXPECT_NE(serialized.find(R"("overlay":"agentPicker")"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("sidePaneOpen":true)"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("counts":{"agents":2,"working":1,"action":1,"unread":0})"),
+            std::string::npos);
+  EXPECT_NE(serialized.find(R"("archivedCount":3)"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("provider":"antigravity","providerLabel":"Agy")"),
+            std::string::npos);
+  EXPECT_NE(serialized.find(R"("priorityRank":1)"), std::string::npos);
+}
+
 }  // namespace

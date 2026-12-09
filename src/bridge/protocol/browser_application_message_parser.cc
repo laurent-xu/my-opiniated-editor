@@ -214,6 +214,9 @@ std::optional<BrowserApplicationMessage> parse_browser_application_message(
       }
       return BrowserApplicationMessage{*resize};
     }
+    case Type::AGENT_ACTION:
+      return BrowserApplicationMessage{
+          parent::PaneViewAgentAction{.payload = std::string(decoded->payload)}};
   }
   throw std::logic_error("invalid browser-to-bridge message type");
 }

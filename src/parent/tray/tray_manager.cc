@@ -228,6 +228,62 @@ PaneLayout const& TrayManager::active_pane_layout() const { return active_tray()
 
 PaneId TrayManager::active_focused_pane_id() const { return active_tray().focused_pane_id(); }
 
+std::vector<PaneId> TrayManager::active_visible_pane_ids() const {
+  return active_tray().visible_pane_ids();
+}
+
+bool TrayManager::active_focused_pane_is_prompt_ready() const {
+  Tray const& current = active_tray();
+  return current.is_pane_prompt_ready(current.focused_pane_id());
+}
+
+bool TrayManager::launch_command_in_pane(std::string_view const tray_key, PaneId const pane_id,
+                                         std::vector<std::string> const& command) {
+  Tray* const target = find_tray(tray_key);
+  return target != nullptr && target->launch_command_in_pane(pane_id, command);
+}
+
+bool TrayManager::pane_is_prompt_ready(std::string_view const tray_key,
+                                       PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  return target != nullptr && target->is_pane_prompt_ready(pane_id);
+}
+
+bool TrayManager::has_pane(std::string_view const tray_key, PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  return target != nullptr && target->has_pane(pane_id);
+}
+
+void TrayManager::interrupt_pane(std::string_view const tray_key, PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  if (target != nullptr) {
+    target->interrupt_pane(pane_id);
+  }
+}
+
+bool TrayManager::focus_tray_pane(std::string_view const tray_key, PaneId const pane_id) {
+  Tray* const target = find_tray(tray_key);
+  if (target == nullptr || !target->has_pane(pane_id)) {
+    return false;
+  }
+  activate_tray(*target);
+  return target->focus_pane(pane_id);
+}
+
+std::optional<TraySnapshot> TrayManager::tray_snapshot(std::string_view const tray_key) const {
+  Tray const* const target = find_tray(tray_key);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return target->snapshot();
+}
+
+std::vector<std::string> TrayManager::take_destroyed_tray_keys() {
+  std::vector<std::string> keys = std::move(destroyed_tray_keys);
+  destroyed_tray_keys.clear();
+  return keys;
+}
+
 TraySnapshot TrayManager::switch_to(TrayNumber const number) {
   Tray& tray = ensure_tray(number);
   activate_tray(tray);
@@ -262,6 +318,7 @@ bool TrayManager::destroy_tray(TrayId const& id) {
   if (!destroyed) {
     return false;
   }
+  destroyed_tray_keys.push_back(id.key());
   if (previous_tray_id == id) {
     previous_tray_id.reset();
   }
@@ -504,6 +561,7 @@ Tray& TrayManager::ensure_tray(TrayNumber const number) {
                            .working_directory = config.working_directory,
                            .initial_size = current_size,
                            .estimate_layout_sizes = config.estimate_layout_sizes,
+                           .shell_environment = config.shell_environment,
                        },
                        [this] { return allocate_pane_id(); });
   }
@@ -521,6 +579,7 @@ Tray& TrayManager::ensure_worktree_tray(std::filesystem::path const& root) {
                                            .working_directory = root,
                                            .initial_size = current_size,
                                            .estimate_layout_sizes = config.estimate_layout_sizes,
+                                           .shell_environment = config.shell_environment,
                                        },
                                        [this] { return allocate_pane_id(); }))
             .first;

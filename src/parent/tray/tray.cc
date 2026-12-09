@@ -184,12 +184,28 @@ base::TerminalSize pty_size(PaneRegion const& region) {
   };
 }
 
+PaneConfig pane_config_for(PaneConfig const& base, TrayId const& tray_id, PaneId const pane_id) {
+  PaneConfig config = base;
+  if (base.shell_environment.has_value() && !base.shell_environment->empty() &&
+      !base.command.empty()) {
+    std::vector<std::string> wrapped;
+    wrapped.reserve(3U + base.shell_environment->size() + base.command.size());
+    wrapped.emplace_back("env");
+    wrapped.push_back("MOE_TRAY_KEY=" + tray_id.key());
+    wrapped.push_back("MOE_PANE_ID=" + std::to_string(pane_id.value()));
+    wrapped.insert(wrapped.end(), base.shell_environment->begin(), base.shell_environment->end());
+    wrapped.insert(wrapped.end(), base.command.begin(), base.command.end());
+    config.command = std::move(wrapped);
+  }
+  return config;
+}
+
 }  // namespace
 
 std::unique_ptr<Tray> Tray::start(TrayId id, TrayConfig const& config,
                                   PaneIdAllocator pane_id_allocator) {
   PaneId const initial_pane_id = pane_id_allocator ? pane_id_allocator() : required_pane_id(1);
-  std::unique_ptr<Pane> initial_pane = Pane::start(config);
+  std::unique_ptr<Pane> initial_pane = Pane::start(pane_config_for(config, id, initial_pane_id));
   return std::unique_ptr<Tray>(new Tray(std::move(id), config, initial_pane_id,
                                         std::move(initial_pane), std::move(pane_id_allocator)));
 }
@@ -338,11 +354,46 @@ std::vector<TrayPaneOutputSource> Tray::output_sources() const {
   return sources;
 }
 
+bool Tray::has_pane(PaneId const pane_id) const { return panes.contains(pane_id); }
+
+bool Tray::is_pane_prompt_ready(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  return found != panes.end() && found->second->is_prompt_ready();
+}
+
+bool Tray::launch_command_in_pane(PaneId const pane_id, std::vector<std::string> const& command) {
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return false;
+  }
+  return found->second->launch_command(command);
+}
+
+void Tray::interrupt_pane(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  if (found != panes.end()) {
+    found->second->interrupt_foreground();
+  }
+}
+
+std::vector<PaneId> Tray::visible_pane_ids() const {
+  if (pane_maximized) {
+    return {focused_pane};
+  }
+  std::vector<PaneId> visible;
+  std::vector<PaneNodeId> const leaves = pane_layout.leaf_nodes();
+  visible.reserve(leaves.size());
+  for (PaneNodeId const node_id : leaves) {
+    visible.push_back(pane_layout.node(node_id).pane_id());
+  }
+  return visible;
+}
+
 PaneId Tray::focused_pane_id() const { return focused_pane; }
 
 PaneId Tray::split_focused_pane(PaneSplitAxis const axis, PaneInsertion const insertion) {
   PaneId const new_pane_id = allocate_pane_id();
-  PaneConfig config = pane_config;
+  PaneConfig config = pane_config_for(pane_config, tray_id, new_pane_id);
   config.initial_size = current_size;
   std::unique_ptr<Pane> new_pane = Pane::start(config);
   PaneNodeId const focused_node = required_pane_node(pane_layout.find_pane(focused_pane));

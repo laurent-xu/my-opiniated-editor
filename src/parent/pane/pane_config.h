@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,6 +14,7 @@ struct PaneConfig {
   std::filesystem::path working_directory;
   base::TerminalSize initial_size;
   bool estimate_layout_sizes{true};
+  std::optional<std::vector<std::string>> shell_environment = std::nullopt;
 };
 
 }  // namespace moe::parent

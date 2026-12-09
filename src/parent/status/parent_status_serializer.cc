@@ -16,6 +16,8 @@ std::string_view overlay_name(ParentOverlayKind const overlay) {
       return "none";
     case ParentOverlayKind::WORKTREE_MANAGEMENT:
       return "worktreeManagement";
+    case ParentOverlayKind::AGENT_PICKER:
+      return "agentPicker";
   }
   return "none";
 }
@@ -297,6 +299,86 @@ void append_pane_preview(std::string& output, ParentPanePreview const& preview) 
   output.push_back('}');
 }
 
+std::string_view agent_state_wire_name(AgentSessionState const state) {
+  switch (state) {
+    case AgentSessionState::NEEDS_ACTION:
+      return "action";
+    case AgentSessionState::UNREAD_FINISHED:
+      return "unread";
+    case AgentSessionState::WORKING:
+      return "working";
+    case AgentSessionState::SEEN_IDLE:
+      return "idle";
+    case AgentSessionState::ARCHIVED:
+      return "archived";
+  }
+  return "idle";
+}
+
+void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
+  output.append(R"({"sidePaneOpen":)");
+  output.append(queue.side_pane_open ? "true" : "false");
+  output.append(R"(,"counts":{"agents":)");
+  output.append(std::to_string(queue.counts.agents));
+  output.append(R"(,"working":)");
+  output.append(std::to_string(queue.counts.working));
+  output.append(R"(,"action":)");
+  output.append(std::to_string(queue.counts.action));
+  output.append(R"(,"unread":)");
+  output.append(std::to_string(queue.counts.unread));
+  output.append(R"(},"archivedCount":)");
+  output.append(std::to_string(queue.archived_count));
+  if (queue.notice.has_value()) {
+    output.append(R"(,"notice":)");
+    append_json_string(output, *queue.notice);
+  }
+  if (queue.pending_archive_session_id.has_value()) {
+    output.append(R"(,"pendingArchiveSessionId":)");
+    append_json_string(output, *queue.pending_archive_session_id);
+  }
+  if (queue.picker_view.has_value()) {
+    output.append(R"(,"pickerView":)");
+    append_json_string(output, *queue.picker_view);
+  }
+  output.append(R"(,"sessions":[)");
+  for (std::size_t index = 0U; index < queue.sessions.size(); ++index) {
+    if (index > 0U) {
+      output.push_back(',');
+    }
+    AgentQueueStatusItem const& item = queue.sessions[index];
+    output.append(R"({"id":)");
+    append_json_string(output, item.id);
+    output.append(R"(,"provider":)");
+    append_json_string(output, agent_provider_wire_name(item.provider));
+    output.append(R"(,"providerLabel":)");
+    append_json_string(output, agent_provider_display_name(item.provider));
+    output.append(R"(,"state":)");
+    append_json_string(output, agent_state_wire_name(item.state));
+    output.append(R"(,"stateLabel":)");
+    append_json_string(output, agent_state_label(item.state));
+    if (item.needs_action_reason.has_value()) {
+      output.append(R"(,"reason":)");
+      append_json_string(output, agent_needs_action_reason_label(*item.needs_action_reason));
+    }
+    if (item.priority_rank.has_value()) {
+      output.append(R"(,"priorityRank":)");
+      output.append(std::to_string(*item.priority_rank));
+    }
+    output.append(R"(,"trayKey":)");
+    append_json_string(output, item.tray_key);
+    output.append(R"(,"trayLabel":)");
+    append_json_string(output, item.tray_label);
+    output.append(R"(,"paneId":)");
+    append_pane_id(output, item.pane_id);
+    output.append(R"(,"age":)");
+    append_json_string(output, item.age_label);
+    output.append(R"(,"resumable":)");
+    output.append(item.resumable ? "true" : "false");
+    output.push_back('}');
+  }
+  output.append("]}");
+}
+
 }  // namespace
 
 std::string serialize_parent_status(ParentStatus const& status) {
@@ -330,6 +412,10 @@ std::string serialize_parent_status(ParentStatus const& status) {
   append_json_string(output, pane_mode_name(status.pane_mode));
   output.append(R"(,"paneSelectedNodes":)");
   output.append(std::to_string(status.pane_selected_nodes));
+  if (status.agent_queue.has_value()) {
+    output.append(R"(,"agentQueue":)");
+    append_agent_queue(output, *status.agent_queue);
+  }
   output.push_back('}');
   return output;
 }

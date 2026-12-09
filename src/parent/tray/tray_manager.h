@@ -83,6 +83,16 @@ class TrayManager {
   [[nodiscard]] std::optional<PaneSelection> const& active_pane_selection() const;
   [[nodiscard]] PaneLayout const& active_pane_layout() const;
   [[nodiscard]] PaneId active_focused_pane_id() const;
+  [[nodiscard]] std::vector<PaneId> active_visible_pane_ids() const;
+  [[nodiscard]] bool active_focused_pane_is_prompt_ready() const;
+  [[nodiscard]] bool launch_command_in_pane(std::string_view tray_key, PaneId pane_id,
+                                            std::vector<std::string> const& command);
+  [[nodiscard]] bool pane_is_prompt_ready(std::string_view tray_key, PaneId pane_id) const;
+  [[nodiscard]] bool has_pane(std::string_view tray_key, PaneId pane_id) const;
+  void interrupt_pane(std::string_view tray_key, PaneId pane_id) const;
+  [[nodiscard]] bool focus_tray_pane(std::string_view tray_key, PaneId pane_id);
+  [[nodiscard]] std::optional<TraySnapshot> tray_snapshot(std::string_view tray_key) const;
+  [[nodiscard]] std::vector<std::string> take_destroyed_tray_keys();
   [[nodiscard]] TraySnapshot switch_to(TrayNumber number);
   [[nodiscard]] TraySnapshot switch_to_worktree(std::filesystem::path const& path);
   [[nodiscard]] bool switch_to_previous();
@@ -133,6 +143,7 @@ class TrayManager {
   PaneId::Value next_pane_value{1};
   std::array<std::unique_ptr<Tray>, TrayNumber::MAX_VALUE> anonymous_trays;
   std::map<std::filesystem::path, std::unique_ptr<Tray>> worktree_trays;
+  std::vector<std::string> destroyed_tray_keys;
 };
 
 }  // namespace moe::parent

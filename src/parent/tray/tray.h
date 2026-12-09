@@ -59,6 +59,12 @@ class Tray {
   [[nodiscard]] TrayExitUpdate reap_exited_panes();
   [[nodiscard]] base::FileDescriptor file_descriptor() const;
   [[nodiscard]] std::vector<TrayPaneOutputSource> output_sources() const;
+  [[nodiscard]] bool has_pane(PaneId pane_id) const;
+  [[nodiscard]] bool is_pane_prompt_ready(PaneId pane_id) const;
+  [[nodiscard]] bool launch_command_in_pane(PaneId pane_id,
+                                            std::vector<std::string> const& command);
+  void interrupt_pane(PaneId pane_id) const;
+  [[nodiscard]] std::vector<PaneId> visible_pane_ids() const;
   [[nodiscard]] PaneId focused_pane_id() const;
   [[nodiscard]] PaneId split_focused_pane(PaneSplitAxis axis, PaneInsertion insertion);
   [[nodiscard]] bool focus_pane(PaneId pane_id);

@@ -38,8 +38,12 @@ struct PaneViewCommand {
   ParentInputCommand command;
 };
 
+struct PaneViewAgentAction {
+  std::string payload;
+};
+
 using PaneViewMessage = std::variant<PaneViewOutput, PaneViewInput, PaneViewResize,
-                                     PaneViewSyncRequest, PaneViewCommand>;
+                                     PaneViewSyncRequest, PaneViewCommand, PaneViewAgentAction>;
 
 [[nodiscard]] std::string encode_pane_view_frame(PaneViewMessage const& message);
 [[nodiscard]] std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer);

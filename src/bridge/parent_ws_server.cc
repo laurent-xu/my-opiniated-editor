@@ -84,6 +84,10 @@ void handle_websocket_payload(ParentPtySession const& session, std::string_view 
     session.write_view(parent::encode_pane_view_frame(*pane_resize));
     return;
   }
+  if (auto const* const agent_action = std::get_if<parent::PaneViewAgentAction>(&*message)) {
+    session.write_view(parent::encode_pane_view_frame(*agent_action));
+    return;
+  }
   send_parent_input_command(session, std::get<parent::ParentInputCommand>(*message));
 }
 

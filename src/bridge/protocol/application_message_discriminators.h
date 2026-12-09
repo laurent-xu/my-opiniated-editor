@@ -13,6 +13,7 @@ inline constexpr char OVERLAY_NAVIGATION = '7';
 inline constexpr char PANE_ACTION = '8';
 inline constexpr char PANE_RESIZE = '9';
 inline constexpr char ESCAPE = 'A';
+inline constexpr char AGENT_ACTION = 'B';
 
 }  // namespace moe::bridge::protocol::browser_to_bridge_discriminator
 

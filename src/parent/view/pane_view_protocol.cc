@@ -17,6 +17,7 @@ constexpr std::uint8_t RESIZE_MESSAGE = 1;
 constexpr std::uint8_t INPUT_MESSAGE = 2;
 constexpr std::uint8_t SYNC_REQUEST_MESSAGE = 3;
 constexpr std::uint8_t COMMAND_MESSAGE = 4;
+constexpr std::uint8_t AGENT_ACTION_MESSAGE = 5;
 constexpr std::size_t FRAME_HEADER_SIZE = 4;
 constexpr std::size_t IDENTITY_SIZE_WITHOUT_TRAY = 2 + 8;
 constexpr std::size_t RESIZE_PAYLOAD_SIZE = 8;
@@ -124,9 +125,12 @@ std::string frame_body(PaneViewMessage const& message) {
           if (value.tray_key.has_value()) {
             append_identity(body, *value.tray_key, *value.pane_id);
           }
-        } else {
+        } else if constexpr (std::is_same_v<Message, PaneViewCommand>) {
           body.push_back(static_cast<char>(COMMAND_MESSAGE));
           body.push_back(encode_parent_input_command(value.command)[1]);
+        } else {
+          body.push_back(static_cast<char>(AGENT_ACTION_MESSAGE));
+          body.append(value.payload);
         }
       },
       message);
@@ -207,6 +211,9 @@ std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer) {
       throw std::runtime_error("invalid pane view command byte");
     }
     return PaneViewCommand{.command = *command};
+  }
+  if (static_cast<unsigned char>(body.front()) == AGENT_ACTION_MESSAGE) {
+    return PaneViewAgentAction{.payload = std::string(payload)};
   }
   throw std::runtime_error("invalid pane view message type");
 }

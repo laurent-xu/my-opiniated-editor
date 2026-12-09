@@ -132,4 +132,18 @@ TEST(PaneViewProtocolTest, RoundTripsParentInputCommands) {
   EXPECT_TRUE(buffer.empty());
 }
 
+TEST(PaneViewProtocolTest, RoundTripsAgentActionMessages) {
+  std::string buffer = moe::parent::encode_pane_view_frame(
+      moe::parent::PaneViewAgentAction{.payload = R"({"action":"toggleSidePane"})"});
+  std::optional<moe::parent::PaneViewMessage> const decoded =
+      moe::parent::decode_pane_view_frame(buffer);
+  if (!decoded.has_value()) {
+    FAIL() << "pane view agent action was not decoded";
+    return;
+  }
+  auto const& action = std::get<moe::parent::PaneViewAgentAction>(decoded.value());
+  EXPECT_EQ(action.payload, R"({"action":"toggleSidePane"})");
+  EXPECT_TRUE(buffer.empty());
+}
+
 }  // namespace

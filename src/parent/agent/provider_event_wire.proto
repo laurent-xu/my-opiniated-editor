@@ -29,3 +29,14 @@ message ForwardedProviderEvent {
   uint64 pane_id = 4;
   string payload = 5;
 }
+
+message BrowserAgentAction {
+  string action = 1;
+  string provider = 2;
+  string session_id = 3;
+  string direction = 4;
+  bool confirmed = 5;
+  bool visible = 6;
+  string tray_key = 7;
+  repeated uint64 panes = 8;
+}

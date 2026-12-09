@@ -5,6 +5,16 @@ cc_library(
     deps = [
         "//src/base:file_descriptor",
         "//src/base:terminal_size",
+        "//src/parent/agent:agent_provider_event_channel",
+        "//src/parent/agent:agent_provider_event_forwarder",
+        "//src/parent/agent:agent_provider_event_router",
+        "//src/parent/agent:agent_session",
+        "//src/parent/agent:agent_session_id",
+        "//src/parent/agent:agent_session_overlay",
+        "//src/parent/agent:agent_session_picker_model",
+        "//src/parent/agent:agent_session_registry_store",
+        "//src/parent/agent:agent_session_runtime",
+        "//src/parent/agent:provider_event_wire_cc_proto",
         "//src/parent/input/command:parent_input_commands",
         "//src/parent/input/event:parent_input_events",
         "//src/parent/input:parent_input_decoder",
@@ -23,6 +33,7 @@ cc_library(
         "//src/parent/worktree/registration:worktree_repository_registrar",
         "//src/parent/worktree:worktree_helper_commands",
         "//src/parent/worktree/registry:worktree_registry_store",
+        "@protobuf//src/google/protobuf/json",
     ],
 )
 
