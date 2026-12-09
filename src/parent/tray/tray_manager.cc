@@ -67,6 +67,7 @@ TrayManager::TrayManager(TrayConfig tray_config)
     throw std::invalid_argument("tray manager command must not be empty");
   }
   static_cast<void>(ensure_tray(active_tray_id.anonymous_number()));
+  record_tray_access(active_tray_id);
 }
 
 TrayManager::~TrayManager() = default;
@@ -347,6 +348,7 @@ bool TrayManager::destroy_tray(TrayId const& id) {
   if (!destroyed) {
     return false;
   }
+  std::erase(recent_tray_ids, id);
   destroyed_tray_keys.push_back(id.key());
   if (previous_tray_id == id) {
     previous_tray_id.reset();
@@ -399,13 +401,12 @@ TraySnapshot TrayManager::active_snapshot() const { return active_tray().snapsho
 
 std::vector<TraySnapshot> TrayManager::tray_snapshots() const {
   std::vector<TraySnapshot> snapshots;
-  for (std::unique_ptr<Tray> const& tray : anonymous_trays) {
-    if (tray != nullptr) {
-      snapshots.push_back(tray->snapshot());
+  snapshots.reserve(recent_tray_ids.size());
+  for (TrayId const& id : recent_tray_ids) {
+    Tray const* const existing = find_tray(id);
+    if (existing != nullptr) {
+      snapshots.push_back(existing->snapshot());
     }
-  }
-  for (auto const& entry : worktree_trays) {
-    snapshots.push_back(entry.second->snapshot());
   }
   return snapshots;
 }
@@ -639,9 +640,18 @@ void TrayManager::refresh_active_overlay_session_trays() {
   }
 }
 
+void TrayManager::record_tray_access(TrayId const& id) {
+  if (!recent_tray_ids.empty() && recent_tray_ids.front() == id) {
+    return;
+  }
+  std::erase(recent_tray_ids, id);
+  recent_tray_ids.insert(recent_tray_ids.begin(), id);
+}
+
 void TrayManager::activate_anonymous_tray_one() {
   active_tray_id = TrayId::anonymous(TrayNumber::one());
   Tray& tray = ensure_tray(TrayNumber::one());
+  record_tray_access(tray.id());
   tray.resize(current_size);
 }
 
@@ -650,6 +660,7 @@ void TrayManager::activate_tray(Tray& tray) {
     previous_tray_id = active_tray_id;
     active_tray_id = tray.id();
   }
+  record_tray_access(tray.id());
   tray.resize(current_size);
   refresh_active_overlay_session_trays();
 }

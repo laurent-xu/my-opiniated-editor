@@ -41,13 +41,58 @@ TEST(TrayManagerTest, SwitchingCreatesLazyAnonymousTrayAndPreservesActiveTray) {
 
   std::vector<moe::parent::TraySnapshot> const snapshots = manager->tray_snapshots();
   ASSERT_EQ(snapshots.size(), 2);
-  EXPECT_EQ(snapshots[0].id.key(), "anonymous:1");
-  EXPECT_EQ(snapshots[1].id.key(), "anonymous:2");
+  EXPECT_EQ(snapshots[0].id.key(), "anonymous:2");
+  EXPECT_EQ(snapshots[1].id.key(), "anonymous:1");
 
   moe::parent::TraySnapshot const tray_one_again =
       manager->switch_to(moe::parent::TrayNumber::one());
   EXPECT_EQ(tray_one_again.child_pid.value(), tray_one.child_pid.value());
   EXPECT_EQ(manager->active_snapshot().id.key(), "anonymous:1");
+
+  std::vector<moe::parent::TraySnapshot> const reordered = manager->tray_snapshots();
+  ASSERT_EQ(reordered.size(), 2);
+  EXPECT_EQ(reordered[0].id.key(), "anonymous:1");
+  EXPECT_EQ(reordered[1].id.key(), "anonymous:2");
+}
+
+TEST(TrayManagerTest, TraySnapshotsOrderTraysFromMostToLeastRecentlyAccessed) {
+  std::unique_ptr<moe::parent::TrayManager> manager = start_manager();
+  moe::parent::TrayId const tray_one = manager->active_id();
+  moe::parent::PaneId const tray_one_pane = manager->active_focused_pane_id();
+  std::filesystem::path const first_worktree = create_fake_worktree("recent-first");
+  std::filesystem::path const second_worktree = create_fake_worktree("recent-second");
+
+  moe::parent::TrayId const worktree_one = manager->switch_to_worktree(first_worktree).id;
+  moe::parent::TrayId const tray_two = manager->switch_to(required_tray_number(2)).id;
+  moe::parent::TrayId const worktree_two = manager->switch_to_worktree(second_worktree).id;
+
+  auto const snapshot_ids = [&manager] {
+    std::vector<moe::parent::TrayId> ids;
+    for (moe::parent::TraySnapshot const& snapshot : manager->tray_snapshots()) {
+      ids.push_back(snapshot.id);
+    }
+    return ids;
+  };
+
+  EXPECT_EQ(snapshot_ids(),
+            (std::vector<moe::parent::TrayId>{worktree_two, tray_two, worktree_one, tray_one}));
+
+  ASSERT_TRUE(manager->switch_to_previous());
+  EXPECT_EQ(snapshot_ids(),
+            (std::vector<moe::parent::TrayId>{tray_two, worktree_two, worktree_one, tray_one}));
+
+  ASSERT_TRUE(manager->focus_tray_pane(tray_one.key(), tray_one_pane));
+  EXPECT_EQ(snapshot_ids(),
+            (std::vector<moe::parent::TrayId>{tray_one, tray_two, worktree_two, worktree_one}));
+
+  ASSERT_TRUE(manager->destroy_tray(worktree_two));
+  EXPECT_EQ(snapshot_ids(), (std::vector<moe::parent::TrayId>{tray_one, tray_two, worktree_one}));
+
+  static_cast<void>(manager->switch_to_worktree(first_worktree));
+  EXPECT_EQ(snapshot_ids(), (std::vector<moe::parent::TrayId>{worktree_one, tray_one, tray_two}));
+
+  ASSERT_TRUE(manager->destroy_tray(worktree_one));
+  EXPECT_EQ(snapshot_ids(), (std::vector<moe::parent::TrayId>{tray_one, tray_two}));
 }
 
 TEST(TrayManagerTest, SwitchingBackPreservesShellState) {

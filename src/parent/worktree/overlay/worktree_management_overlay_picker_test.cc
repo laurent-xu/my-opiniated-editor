@@ -10,11 +10,13 @@
 
 #include "gtest/gtest.h"
 #include "src/base/file_descriptor.h"
+#include "src/base/process_id.h"
 #include "src/base/terminal_size.h"
 #include "src/parent/overlay/overlay_footer.h"
 #include "src/parent/test/support/environment_guard.h"
 #include "src/parent/test/support/test_paths.h"
 #include "src/parent/tray/tray_id.h"
+#include "src/parent/tray/tray_id_kind.h"
 #include "src/parent/tray/tray_number.h"
 #include "src/parent/tray/tray_preview_request.h"
 #include "src/parent/tray/tray_snapshot.h"
@@ -334,6 +336,126 @@ TEST(WorktreeManagementOverlayTest, WorktreePickerDefaultsToActiveWorktreeTray) 
     static_cast<void>(::poll(&pause, 0, 10));
   }
   EXPECT_TRUE(selected);
+}
+
+TEST(WorktreeManagementOverlayTest, WorktreePickerOrdersTraysFromMostToLeastRecentlyAccessed) {
+  moe::parent::test_support::EnvironmentGuard const list_guard("MOE_FAKE_GIT_WORKTREE_LIST");
+  moe::parent::test_support::EnvironmentGuard const candidates_guard("MOE_FAKE_FZF_CANDIDATES_LOG");
+  std::filesystem::path const root =
+      required_environment_path("TEST_TMPDIR") / "worktree-mru-order";
+  std::filesystem::path const repository = root / "repository";
+  std::filesystem::path const first_worktree = repository / "first";
+  std::filesystem::path const second_worktree = repository / "second";
+  std::filesystem::path const third_worktree = repository / "third";
+  std::filesystem::path const candidates_log = root / "fzf-candidates.log";
+  std::filesystem::create_directories(repository / ".bare");
+  std::filesystem::create_directories(first_worktree / ".git");
+  std::filesystem::create_directories(second_worktree / ".git");
+  std::filesystem::create_directories(third_worktree / ".git");
+  std::filesystem::remove(candidates_log);
+  std::filesystem::path const canonical_repo = std::filesystem::weakly_canonical(repository);
+  std::filesystem::path const canonical_first = std::filesystem::weakly_canonical(first_worktree);
+  std::filesystem::path const canonical_second = std::filesystem::weakly_canonical(second_worktree);
+  std::filesystem::path const canonical_third = std::filesystem::weakly_canonical(third_worktree);
+  std::filesystem::path const registry_path = root / "state" / "worktrees.pb";
+
+  moe::parent::persistence::WorktreeRegistry registry =
+      moe::parent::WorktreeRegistryStore::empty_registry();
+  moe::parent::persistence::Repository* const entry = registry.add_repositories();
+  entry->set_root_path(canonical_repo.string());
+  entry->add_worktrees()->set_path(canonical_first.string());
+  entry->add_worktrees()->set_path(canonical_second.string());
+  entry->add_worktrees()->set_path(canonical_third.string());
+  moe::parent::WorktreeRegistryStore(registry_path).save(registry);
+
+  std::string const porcelain =
+      "worktree " + (canonical_repo / ".bare").string() + "\nHEAD 111\nbare\n\nworktree " +
+      canonical_first.string() + "\nHEAD 222\nbranch refs/heads/first\n\nworktree " +
+      canonical_second.string() + "\nHEAD 333\nbranch refs/heads/second\n\nworktree " +
+      canonical_third.string() + "\nHEAD 444\nbranch refs/heads/third\n\n";
+  ASSERT_EQ(::setenv("MOE_FAKE_GIT_WORKTREE_LIST", porcelain.c_str(), 1), 0);
+  ASSERT_EQ(::setenv("MOE_FAKE_FZF_CANDIDATES_LOG", candidates_log.c_str(), 1), 0);
+
+  std::optional<moe::parent::TrayNumber> const tray_two_number =
+      moe::parent::TrayNumber::from_int(2);
+  if (!tray_two_number.has_value()) {
+    ADD_FAILURE() << "tray number 2 must be valid";
+    return;
+  }
+  moe::parent::TrayId const tray_one =
+      moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one());
+  moe::parent::TrayId const tray_two = moe::parent::TrayId::anonymous(tray_two_number.value());
+  moe::parent::TrayId const worktree_two = moe::parent::TrayId::worktree(canonical_second);
+
+  auto const make_snapshot = [&root](moe::parent::TrayId const& id) {
+    return moe::parent::TraySnapshot{
+        .id = id,
+        .label = id.label(),
+        .working_directory =
+            id.kind() == moe::parent::TrayIdKind::WORKTREE ? id.worktree_root() : root,
+        .child_pid = moe::base::ProcessId{},
+    };
+  };
+
+  std::vector<moe::parent::TraySnapshot> const initial_trays{
+      make_snapshot(worktree_two),
+      make_snapshot(tray_two),
+      make_snapshot(tray_one),
+  };
+  std::unique_ptr<moe::parent::WorktreeManagementOverlay> overlay =
+      moe::parent::WorktreeManagementOverlay::start(
+          "/unused/workspace_parent", registry_path, canonical_second,
+          runfile_path("test/fixtures/fake_git").string(),
+          runfile_path("test/fixtures/fake_fzf").string(), worktree_two, initial_trays,
+          {.rows = 24, .cols = 100});
+
+  auto const wait_for_logged_lines = [&candidates_log, &overlay](std::size_t const expected_count) {
+    std::vector<std::string> lines;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+      std::optional<moe::base::FileDescriptor> const descriptor =
+          overlay->process_file_descriptor();
+      if (descriptor.has_value()) {
+        pollfd readable{.fd = descriptor->value(), .events = POLLIN, .revents = 0};
+        if (::poll(&readable, 1, 50) == 1 && (readable.revents & POLLIN) != 0) {
+          static_cast<void>(overlay->read_process_output());
+        }
+      }
+      lines.clear();
+      std::ifstream input(candidates_log);
+      std::string line;
+      while (std::getline(input, line)) {
+        lines.push_back(line);
+      }
+      if (lines.size() >= expected_count) {
+        break;
+      }
+    }
+    return lines;
+  };
+
+  std::vector<std::string> const first_log = wait_for_logged_lines(1U);
+  ASSERT_EQ(first_log.size(), 1U);
+  std::string const expected_first = R"([")" + canonical_second.string() +
+                                     R"(", "Esc+2  /anonymous/2", "Esc+1  /anonymous/1", ")" +
+                                     canonical_first.string() + R"(", ")" +
+                                     canonical_third.string() + R"("])";
+  EXPECT_EQ(first_log[0], expected_first);
+
+  std::vector<moe::parent::TraySnapshot> const updated_trays{
+      make_snapshot(tray_one),
+      make_snapshot(moe::parent::TrayId::worktree(canonical_third)),
+      make_snapshot(worktree_two),
+      make_snapshot(tray_two),
+  };
+  overlay->update_session_trays(updated_trays);
+
+  std::vector<std::string> const second_log = wait_for_logged_lines(2U);
+  ASSERT_EQ(second_log.size(), 2U);
+  std::string const expected_second = R"(["Esc+1  /anonymous/1", ")" + canonical_third.string() +
+                                      R"(", ")" + canonical_second.string() +
+                                      R"(", "Esc+2  /anonymous/2", ")" + canonical_first.string() +
+                                      R"("])";
+  EXPECT_EQ(second_log[1], expected_second);
 }
 
 }  // namespace

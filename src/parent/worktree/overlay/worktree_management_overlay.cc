@@ -396,9 +396,7 @@ void WorktreeManagementOverlay::update_session_trays(
   std::vector<TrayId> next_ids;
   next_ids.reserve(session_trays.size());
   for (TraySnapshot const& snapshot : session_trays) {
-    if (snapshot.id.kind() == TrayIdKind::ANONYMOUS) {
-      next_ids.push_back(snapshot.id);
-    }
+    next_ids.push_back(snapshot.id);
   }
   if (next_ids == session_tray_ids) {
     return;
@@ -486,28 +484,64 @@ void WorktreeManagementOverlay::start_switch_worktree_picker() {
         WorktreeCandidateFinder(git_executable).find_available(registry_path);
     std::set<std::filesystem::path> const available_paths(available.begin(), available.end());
     persistence::WorktreeRegistry const registry = WorktreeRegistryStore(registry_path).load();
-    std::vector<std::filesystem::path> candidates;
-    switch_candidate_tray_ids.clear();
-    switch_candidate_available.clear();
+
+    struct SwitchCandidate {
+      std::filesystem::path label;
+      TrayId tray_id;
+      bool available;
+      std::size_t access_rank;
+    };
+
+    auto const access_rank_for = [this](TrayId const& tray_id) -> std::size_t {
+      auto const position = std::ranges::find(session_tray_ids, tray_id);
+      if (position == session_tray_ids.end()) {
+        return session_tray_ids.size();
+      }
+      return static_cast<std::size_t>(std::distance(session_tray_ids.begin(), position));
+    };
+
+    std::vector<SwitchCandidate> switch_candidates;
     for (persistence::Repository const& repository : registry.repositories()) {
       for (persistence::Worktree const& worktree : repository.worktrees()) {
         std::filesystem::path const path(worktree.path());
         bool const is_available = available_paths.contains(path);
-        candidates.emplace_back(is_available ? path.string() : path.string() + " [unavailable]");
-        switch_candidate_tray_ids.push_back(TrayId::worktree(path));
-        switch_candidate_available.push_back(is_available);
+        TrayId tray_id = TrayId::worktree(path);
+        std::size_t const rank = access_rank_for(tray_id);
+        switch_candidates.push_back(SwitchCandidate{
+            .label = is_available ? path.string() : path.string() + " [unavailable]",
+            .tray_id = std::move(tray_id),
+            .available = is_available,
+            .access_rank = rank,
+        });
       }
     }
-    for (TrayId const& tray_id : session_tray_ids) {
+    for (std::size_t index = 0; index < session_tray_ids.size(); ++index) {
+      TrayId const& tray_id = session_tray_ids[index];
       if (tray_id.kind() != TrayIdKind::ANONYMOUS) {
         continue;
       }
       std::string const number = std::to_string(tray_id.anonymous_number().value());
       std::string label("Esc+");
       label.append(number).append("  /anonymous/").append(number);
-      candidates.emplace_back(std::move(label));
-      switch_candidate_tray_ids.push_back(tray_id);
-      switch_candidate_available.push_back(true);
+      switch_candidates.push_back(SwitchCandidate{
+          .label = std::move(label),
+          .tray_id = tray_id,
+          .available = true,
+          .access_rank = index,
+      });
+    }
+    std::ranges::stable_sort(switch_candidates, {}, &SwitchCandidate::access_rank);
+
+    std::vector<std::filesystem::path> candidates;
+    candidates.reserve(switch_candidates.size());
+    switch_candidate_tray_ids.clear();
+    switch_candidate_tray_ids.reserve(switch_candidates.size());
+    switch_candidate_available.clear();
+    switch_candidate_available.reserve(switch_candidates.size());
+    for (SwitchCandidate& candidate : switch_candidates) {
+      candidates.push_back(std::move(candidate.label));
+      switch_candidate_tray_ids.push_back(std::move(candidate.tray_id));
+      switch_candidate_available.push_back(candidate.available);
     }
     if (candidates.empty()) {
       workflow_state.error_message(Mode::SWITCH_WORKTREE) = "No available tracked worktrees";

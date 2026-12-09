@@ -364,11 +364,13 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         with open(
             environment["MOE_FAKE_FZF_CANDIDATES_LOG"], encoding="utf-8"
         ) as candidate_log:
-            candidates = json.loads(candidate_log.readline())
+            candidates = [
+                json.loads(line) for line in candidate_log.read().splitlines() if line
+            ]
         self.assertEqual(
-            candidates, [feature_worktree, main_worktree, "Esc+1  /anonymous/1"]
+            candidates[-1], ["Esc+1  /anonymous/1", feature_worktree, main_worktree]
         )
-        os.write(master_fd, b"\x1b[A\r")
+        os.write(master_fd, b"\x1b[B\x1b[B\r")
         read_until(master_fd, "\x1b[H\x1b[2J")
         os.write(master_fd, b"pwd\n")
         selected_pwd = read_until(master_fd, main_worktree)
@@ -381,6 +383,15 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         worktree_picker = read_until(master_fd, "Worktree> ")
         self.assertIn("repository/main", worktree_picker)
         self.assertIn("export MOE_WORKTREE_TRAY_MARKER=reused", worktree_picker)
+        with open(
+            environment["MOE_FAKE_FZF_CANDIDATES_LOG"], encoding="utf-8"
+        ) as candidate_log:
+            candidates = [
+                json.loads(line) for line in candidate_log.read().splitlines() if line
+            ]
+        self.assertEqual(
+            candidates[-1], [main_worktree, "Esc+1  /anonymous/1", feature_worktree]
+        )
         os.write(master_fd, b"\x18w")
         read_until(master_fd, "\x1b[H\x1b[2J")
 
@@ -391,7 +402,16 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         initial_preview = read_until(master_fd, "Preview: /anonymous/1")
         self.assertIn("Preview: /anonymous/1", initial_preview)
         read_until(master_fd, "Worktree> ")
-        os.write(master_fd, b"\x1b[A")
+        with open(
+            environment["MOE_FAKE_FZF_CANDIDATES_LOG"], encoding="utf-8"
+        ) as candidate_log:
+            candidates = [
+                json.loads(line) for line in candidate_log.read().splitlines() if line
+            ]
+        self.assertEqual(
+            candidates[-1], ["Esc+1  /anonymous/1", main_worktree, feature_worktree]
+        )
+        os.write(master_fd, b"\x1b[B")
         focused_preview = read_until(
             master_fd, "export MOE_WORKTREE_TRAY_MARKER=reused"
         )

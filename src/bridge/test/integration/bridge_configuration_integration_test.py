@@ -67,7 +67,7 @@ class BridgeConfigurationIntegrationTest(unittest.TestCase):
                 {"commandMode": False, "overlay": "worktreeManagement"}
             )
             first_client.read_terminal_output_until("Esc+1  /anonymous/1")
-            first_client.send_worktree_overlay_navigation("up")
+            first_client.send_worktree_overlay_navigation("down")
             worktree_suffix = f"{repository.name}/topic"
             first_output = first_client.read_terminal_output_until(worktree_suffix)
             self.assertIn(worktree_suffix, first_output)

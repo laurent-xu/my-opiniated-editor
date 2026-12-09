@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import sys
@@ -99,7 +100,7 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
             first_client.read_terminal_output_until("Worktree> ")
             first_client.toggle_command_mode()
             first_client.read_parent_status_until({"commandMode": True})
-            first_client.send_worktree_overlay_navigation("up")
+            first_client.send_worktree_overlay_navigation("down")
             first_client.send_worktree_overlay_navigation("enter")
 
             expected = {
@@ -203,7 +204,7 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
             )
             initial_picker = client.read_terminal_output_until("Esc+2  /anonymous/2")
             self.assertIn("Preview: /anonymous/2", initial_picker)
-            client.send_worktree_overlay_navigation("up")
+            client.send_worktree_overlay_navigation("down")
             client.read_terminal_output_until("Preview: /anonymous/1")
             client.toggle_command_mode()
             client.read_parent_status_until({"commandMode": True})
@@ -237,6 +238,101 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
                     "trayKey": "anonymous:1",
                     "overlay": "none",
                 }
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_worktree_picker_orders_trays_from_most_to_least_recently_accessed(self):
+        port = free_loopback_port()
+        repository = Path(os.environ["TEST_TMPDIR"]) / f"mru-repository-{port}"
+        first_worktree = repository / "alpha"
+        second_worktree = repository / "beta"
+        (repository / ".bare").mkdir(parents=True)
+        (repository / ".git").write_text("gitdir: ./.bare\n", encoding="utf-8")
+        first_worktree.mkdir()
+        (first_worktree / ".git").touch()
+        second_worktree.mkdir()
+        (second_worktree / ".git").touch()
+        repository = repository.resolve()
+        first_worktree = first_worktree.resolve()
+        second_worktree = second_worktree.resolve()
+        candidates_log = repository / "fzf-candidates.log"
+
+        porcelain = (
+            f"worktree {repository / '.bare'}\n"
+            "HEAD 111\n"
+            "bare\n\n"
+            f"worktree {first_worktree}\n"
+            "HEAD 222\n"
+            "branch refs/heads/alpha\n\n"
+            f"worktree {second_worktree}\n"
+            "HEAD 333\n"
+            "branch refs/heads/beta\n\n"
+        )
+        register_worktree_repository(port, repository, porcelain)
+        process = start_bridge(
+            port,
+            extra_environment={
+                "MOE_GIT_EXECUTABLE": runfile_path("test/fixtures/fake_git"),
+                "MOE_FAKE_GIT_WORKTREE_LIST": porcelain,
+                "MOE_FAKE_FZF_CANDIDATES_LOG": str(candidates_log),
+            },
+        )
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            client.open_worktree_manager()
+            client.read_parent_status_until(
+                {"commandMode": False, "overlay": "worktreeManagement"}
+            )
+            client.read_terminal_output_until("Worktree> ")
+            # Initial order: active anonymous:1, then unaccessed alpha, beta.
+            client.send_worktree_overlay_navigation("down")
+            client.send_worktree_overlay_navigation("down")
+            client.send_worktree_overlay_navigation("enter")
+            client.read_parent_status_until(
+                {"trayKey": f"worktree:{second_worktree}", "overlay": "none"}
+            )
+
+            client.send_tray_switch(2)
+            client.read_parent_status_until({"trayKey": "anonymous:2"})
+
+            client.send_tray_switch(1)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            client.open_worktree_manager()
+            client.read_parent_status_until(
+                {"commandMode": False, "overlay": "worktreeManagement"}
+            )
+            client.read_terminal_output_until("Worktree> ")
+
+            logged = [
+                json.loads(line)
+                for line in candidates_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                logged[0],
+                [
+                    "Esc+1  /anonymous/1",
+                    str(first_worktree),
+                    str(second_worktree),
+                ],
+            )
+            self.assertEqual(
+                logged[-1],
+                [
+                    "Esc+1  /anonymous/1",
+                    "Esc+2  /anonymous/2",
+                    str(second_worktree),
+                    str(first_worktree),
+                ],
             )
         finally:
             if client is not None:

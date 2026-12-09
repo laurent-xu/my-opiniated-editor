@@ -73,21 +73,27 @@ def main() -> int:
                 return 130
             received.extend(chunk)
             pending.extend(chunk)
-            if b"\x1b[B" in pending and candidates:
-                selected_index = min(selected_index + 1, len(candidates) - 1)
-                arrow_index = pending.index(b"\x1b[B")
-                del pending[arrow_index : arrow_index + 3]
-                os.write(tty_descriptor, focus_notification(selected_index))
-            if b"\x1b[A" in pending and candidates:
-                selected_index = max(selected_index - 1, 0)
-                arrow_index = pending.index(b"\x1b[A")
-                del pending[arrow_index : arrow_index + 3]
-                os.write(tty_descriptor, focus_notification(selected_index))
-            if b"\r" in pending or b"\n" in pending:
-                if candidates:
-                    sys.stdout.buffer.write(f"{selected_index}\0".encode())
-                    sys.stdout.buffer.flush()
-                return 0
+            while pending:
+                if pending.startswith(b"\x1b[B"):
+                    del pending[:3]
+                    if candidates:
+                        selected_index = min(selected_index + 1, len(candidates) - 1)
+                        os.write(tty_descriptor, focus_notification(selected_index))
+                    continue
+                if pending.startswith(b"\x1b[A"):
+                    del pending[:3]
+                    if candidates:
+                        selected_index = max(selected_index - 1, 0)
+                        os.write(tty_descriptor, focus_notification(selected_index))
+                    continue
+                if pending[0] in (ord("\r"), ord("\n")):
+                    if candidates:
+                        sys.stdout.buffer.write(f"{selected_index}\0".encode())
+                        sys.stdout.buffer.flush()
+                    return 0
+                if pending in (b"\x1b", b"\x1b["):
+                    break
+                del pending[:1]
     finally:
         write_json_log("MOE_FAKE_FZF_INPUT_LOG", received.hex())
         termios.tcsetattr(tty_descriptor, termios.TCSANOW, original_attributes)

@@ -141,6 +141,7 @@ class TrayManager {
   [[nodiscard]] Tray const& worktree_tray(std::filesystem::path const& root) const;
   [[nodiscard]] Tray& mutable_worktree_tray(std::filesystem::path const& root);
   void refresh_active_overlay_session_trays();
+  void record_tray_access(TrayId const& id);
   void activate_anonymous_tray_one();
   void activate_tray(Tray& tray);
   [[nodiscard]] PaneId allocate_pane_id();
@@ -153,6 +154,7 @@ class TrayManager {
   PaneId::Value next_pane_value{1};
   std::array<std::unique_ptr<Tray>, TrayNumber::MAX_VALUE> anonymous_trays;
   std::map<std::filesystem::path, std::unique_ptr<Tray>> worktree_trays;
+  std::vector<TrayId> recent_tray_ids;
   std::vector<std::string> destroyed_tray_keys;
 };
 
