@@ -260,3 +260,78 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "agent_session_runtime",
+    srcs = ["agent_session_runtime.cc"],
+    hdrs = ["agent_session_runtime.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+        "//src/parent/status:__pkg__",
+    ],
+    deps = [
+        ":agent_provider_event_channel",
+        ":agent_provider_event_router",
+        ":agent_resume_command",
+        ":agent_session",
+        ":agent_session_navigator",
+        ":agent_session_registry",
+        ":agent_session_registry_store",
+    ],
+)
+
+cc_test(
+    name = "agent_session_runtime_test",
+    srcs = ["agent_session_runtime_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":agent_session_runtime",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "agent_session_picker_model",
+    srcs = ["agent_session_picker_model.cc"],
+    hdrs = ["agent_session_picker_model.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+    deps = [
+        ":agent_session",
+        ":agent_session_runtime",
+    ],
+)
+
+cc_library(
+    name = "agent_session_overlay",
+    srcs = ["agent_session_overlay.cc"],
+    hdrs = ["agent_session_overlay.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+    deps = [
+        ":agent_session_id",
+        ":agent_session_picker_model",
+        "//src/base:file_descriptor",
+        "//src/base:terminal_size",
+        "//src/parent/overlay:overlay_core",
+        "//src/parent/overlay:path_picker_overlay",
+    ],
+)
+
+cc_test(
+    name = "agent_session_overlay_test",
+    srcs = ["agent_session_overlay_test.cc"],
+    data = ["//test/fixtures:fake_fzf"],
+    tags = ["integration"],
+    deps = [
+        ":agent_session_overlay",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)

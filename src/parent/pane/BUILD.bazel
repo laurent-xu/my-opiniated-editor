@@ -170,6 +170,7 @@ cc_library(
         "//src/base:file_descriptor",
         "//src/base:process_id",
         "//src/base:terminal_size",
+        "//src/parent/shell:shell_prompt_tracker",
         "//src/parent/terminal:content_pty_session",
         "//src/parent/terminal/screen:terminal_position",
         "//src/parent/terminal/screen:terminal_screen",

@@ -4,11 +4,13 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "src/base/file_descriptor.h"
 #include "src/base/process_id.h"
 #include "src/base/terminal_size.h"
 #include "src/parent/pane/pane_config.h"
+#include "src/parent/shell/shell_prompt_tracker.h"
 #include "src/parent/terminal/screen/terminal_position.h"
 #include "src/process/process_exit_status.h"
 
@@ -25,8 +27,12 @@ class Pane {
   Pane& operator=(Pane const&) = delete;
   ~Pane();
 
-  void write_input(std::string_view bytes) const;
+  void write_input(std::string_view bytes);
   [[nodiscard]] std::optional<std::string> read_output();
+  [[nodiscard]] bool has_foreground_process() const noexcept;
+  [[nodiscard]] bool is_prompt_ready() const noexcept;
+  [[nodiscard]] bool launch_command(std::vector<std::string> const& command);
+  void interrupt_foreground() const noexcept;
   [[nodiscard]] std::string redraw_output() const;
   [[nodiscard]] std::string redraw_output_at(TerminalPosition origin) const;
   [[nodiscard]] std::string preview_output(TerminalPosition origin,
@@ -42,6 +48,7 @@ class Pane {
 
   std::unique_ptr<ContentPtySession> content;
   std::unique_ptr<TerminalScreen> terminal_screen;
+  ShellPromptTracker prompt_tracker;
   base::TerminalSize current_size;
 };
 

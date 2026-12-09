@@ -1,12 +1,37 @@
 #include "src/parent/pane/pane.h"
 
+#include <unistd.h>
+
+#include <csignal>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "src/parent/terminal/content_pty_session.h"
 #include "src/parent/terminal/screen/terminal_screen.h"
 
 namespace moe::parent {
+namespace {
+
+std::string shell_quote_argument(std::string_view const argument) {
+  std::string quoted("'");
+  for (char const character : argument) {
+    if (character == '\0') {
+      throw std::invalid_argument("pane launch command contains NUL byte");
+    }
+    if (character == '\'') {
+      quoted.append("'\\''");
+    } else {
+      quoted.push_back(character);
+    }
+  }
+  quoted.push_back('\'');
+  return quoted;
+}
+
+}  // namespace
 
 std::unique_ptr<Pane> Pane::start(PaneConfig const& config) {
   std::unique_ptr<ContentPtySession> content =
@@ -25,14 +50,71 @@ Pane::Pane(std::unique_ptr<ContentPtySession> content_pty, base::TerminalSize co
 
 Pane::~Pane() = default;
 
-void Pane::write_input(std::string_view const bytes) const { content->write(bytes); }
+void Pane::write_input(std::string_view const bytes) {
+  if (!bytes.empty()) {
+    prompt_tracker.note_input();
+  }
+  content->write(bytes);
+}
 
 std::optional<std::string> Pane::read_output() {
   std::optional<std::string> output = content->read_available();
-  if (output.has_value()) {
-    terminal_screen->ingest(*output);
+  if (!output.has_value()) {
+    return std::nullopt;
   }
-  return output;
+  std::string visible = prompt_tracker.filter_output(*output);
+  if (!visible.empty()) {
+    terminal_screen->ingest(visible);
+  }
+  return visible;
+}
+
+bool Pane::has_foreground_process() const noexcept {
+  base::FileDescriptor const fd = content->file_descriptor();
+  if (!fd.is_valid()) {
+    return false;
+  }
+  pid_t const foreground_pgid = ::tcgetpgrp(fd.value());
+  if (foreground_pgid <= 0) {
+    return false;
+  }
+  pid_t const shell_pgid = ::getpgid(content->child_pid().value());
+  if (shell_pgid <= 0) {
+    return false;
+  }
+  return foreground_pgid != shell_pgid;
+}
+
+bool Pane::is_prompt_ready() const noexcept {
+  return prompt_tracker.prompt_ready() && !has_foreground_process();
+}
+
+bool Pane::launch_command(std::vector<std::string> const& command) {
+  if (command.empty() || !is_prompt_ready()) {
+    return false;
+  }
+  std::string line(" ");
+  for (std::size_t index = 0U; index < command.size(); ++index) {
+    if (index > 0U) {
+      line.push_back(' ');
+    }
+    line.append(shell_quote_argument(command[index]));
+  }
+  line.push_back('\n');
+  write_input(line);
+  return true;
+}
+
+void Pane::interrupt_foreground() const noexcept {
+  base::FileDescriptor const fd = content->file_descriptor();
+  if (!fd.is_valid()) {
+    return;
+  }
+  pid_t const foreground_pgid = ::tcgetpgrp(fd.value());
+  pid_t const shell_pgid = ::getpgid(content->child_pid().value());
+  if (foreground_pgid > 0 && shell_pgid > 0 && foreground_pgid != shell_pgid) {
+    static_cast<void>(::kill(-foreground_pgid, SIGINT));
+  }
 }
 
 std::string Pane::redraw_output() const { return terminal_screen->render_snapshot(); }

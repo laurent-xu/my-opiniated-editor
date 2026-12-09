@@ -1,0 +1,133 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "src/parent/agent/agent_provider_event_channel.h"
+#include "src/parent/agent/agent_provider_event_router.h"
+#include "src/parent/agent/agent_resume_command.h"
+#include "src/parent/agent/agent_session.h"
+#include "src/parent/agent/agent_session_navigator.h"
+#include "src/parent/agent/agent_session_registry.h"
+#include "src/parent/agent/agent_session_registry_store.h"
+
+namespace moe::parent {
+
+inline constexpr std::int64_t AGENT_IDLE_EXPIRY_MS =
+    std::int64_t{14} * std::int64_t{24} * std::int64_t{60} * std::int64_t{60} * std::int64_t{1000};
+inline constexpr std::int64_t AGENT_STALE_WORKING_MS =
+    std::int64_t{6} * std::int64_t{60} * std::int64_t{60} * std::int64_t{1000};
+
+[[nodiscard]] AgentProviderCommands configured_agent_provider_commands();
+[[nodiscard]] AgentSessionTimestamp current_agent_timestamp();
+
+struct AgentLaunchPlan {
+  std::optional<AgentSessionId> session_id;
+  std::vector<std::string> command;
+  std::optional<std::string> error;
+};
+
+enum class AgentArchiveOutcome : std::uint8_t {
+  NOT_FOUND,
+  ARCHIVED,
+  NEEDS_CONFIRMATION,
+};
+
+struct AgentArchiveResolution {
+  bool archived = false;
+  std::optional<AgentSessionLocation> location_to_interrupt;
+};
+
+struct AgentResumePlan {
+  std::optional<AgentSessionId> session_id;
+  std::optional<AgentSessionLocation> preferred_location;
+  std::vector<std::string> command;
+  std::optional<std::string> error;
+};
+
+class AgentSessionRuntime {
+ public:
+  [[nodiscard]] static AgentSessionRuntime load(
+      std::filesystem::path store_path,
+      AgentProviderCommands commands = configured_agent_provider_commands(),
+      AgentSessionTimestamp now = current_agent_timestamp());
+
+  [[nodiscard]] AgentLaunchPlan prepare_launch(AgentProvider provider,
+                                               AgentSessionLocation const& location,
+                                               bool pane_prompt_ready,
+                                               AgentProviderEventChannel const& channel,
+                                               AgentSessionTimestamp now);
+  void rollback_launch(AgentSessionId const& id);
+
+  [[nodiscard]] AgentProviderEventRouteResult handle_provider_event(
+      std::string_view raw_message, AgentProviderEventRouteContext const& context);
+
+  [[nodiscard]] std::size_t report_visible_panes(std::string_view tray_key,
+                                                 std::span<PaneId const> pane_ids,
+                                                 AgentSessionTimestamp now);
+  void record_pane_activity(std::string_view tray_key, PaneId pane_id, AgentSessionTimestamp now);
+
+  [[nodiscard]] std::optional<AgentSession> quick_jump(std::string_view current_tray_key,
+                                                       PaneId current_pane_id);
+
+  bool toggle_side_pane() noexcept;
+  void set_side_pane_open(bool open) noexcept;
+  [[nodiscard]] bool side_pane_open() const noexcept { return side_pane_visible; }
+
+  [[nodiscard]] bool toggle_priority(AgentSessionId const& id);
+  [[nodiscard]] bool move_priority(AgentSessionId const& id, AgentPriorityDirection direction);
+
+  [[nodiscard]] AgentArchiveOutcome request_archive(AgentSessionId const& id,
+                                                    AgentSessionTimestamp now);
+  [[nodiscard]] AgentArchiveResolution resolve_archive_confirmation(bool confirmed,
+                                                                    AgentSessionTimestamp now);
+  void cancel_archive_confirmation() noexcept;
+  [[nodiscard]] std::optional<AgentSessionId> const& pending_archive_confirmation() const noexcept {
+    return pending_archive_id;
+  }
+
+  [[nodiscard]] std::size_t archive_tray(std::string_view tray_key, AgentSessionTimestamp now);
+  [[nodiscard]] std::size_t run_periodic_maintenance(AgentSessionTimestamp now);
+
+  [[nodiscard]] AgentResumePlan prepare_resume(AgentSessionId const& id,
+                                               AgentSessionLocation const& target_location,
+                                               AgentProviderEventChannel const& channel,
+                                               AgentSessionTimestamp now);
+  void mark_resume_failure(AgentSessionId const& id, AgentResumeFailureReason reason,
+                           std::string notice_text);
+
+  [[nodiscard]] AgentSession const* find(AgentSessionId const& id) const;
+  [[nodiscard]] AgentSession const* find_active_for_pane(std::string_view tray_key,
+                                                         PaneId pane_id) const;
+  [[nodiscard]] std::vector<AgentSession const*> ordered_active_sessions() const;
+  [[nodiscard]] std::vector<AgentSession const*> ordered_archived_sessions() const;
+  [[nodiscard]] std::optional<std::size_t> priority_rank(AgentSessionId const& id) const;
+  [[nodiscard]] AgentAttentionCounts attention_counts() const;
+
+  [[nodiscard]] std::optional<std::string> const& status_notice() const noexcept { return notice; }
+  void set_status_notice(std::string text);
+  void clear_status_notice() noexcept;
+
+ private:
+  AgentSessionRuntime(AgentSessionRegistryStore store_value, AgentSessionRegistry registry_value,
+                      AgentProviderCommands commands_value, std::uint64_t next_sequence_value);
+
+  [[nodiscard]] AgentSessionId allocate_session_id();
+  void persist();
+
+  AgentSessionRegistryStore store;
+  AgentSessionRegistry registry;
+  AgentSessionNavigator navigator;
+  AgentProviderCommands provider_commands;
+  std::uint64_t next_session_sequence = 1U;
+  bool side_pane_visible = false;
+  std::optional<AgentSessionId> pending_archive_id;
+  std::optional<std::string> notice;
+};
+
+}  // namespace moe::parent

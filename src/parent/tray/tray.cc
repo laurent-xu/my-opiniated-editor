@@ -212,11 +212,11 @@ Tray::Tray(TrayId id, PaneConfig config, PaneId const initial_pane_id,
 
 Tray::~Tray() = default;
 
-void Tray::write_input(std::string_view const bytes) const {
-  pane(focused_pane).write_input(bytes);
+void Tray::write_input(std::string_view const bytes) {
+  mutable_pane(focused_pane).write_input(bytes);
 }
 
-bool Tray::write_input(PaneId const pane_id, std::string_view const bytes) const {
+bool Tray::write_input(PaneId const pane_id, std::string_view const bytes) {
   auto const found = panes.find(pane_id);
   if (found == panes.end()) {
     return false;

@@ -1,0 +1,412 @@
+#include "src/parent/agent/agent_session_runtime.h"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+namespace moe::parent {
+namespace {
+
+std::vector<std::string> parse_command_override(char const* const env_name,
+                                                std::vector<std::string> fallback) {
+  char const* const raw = std::getenv(env_name);
+  if (raw == nullptr || raw[0] == '\0') {
+    return fallback;
+  }
+  std::vector<std::string> parts;
+  std::string_view remaining(raw);
+  while (!remaining.empty()) {
+    while (!remaining.empty() && remaining.front() == ' ') {
+      remaining.remove_prefix(1U);
+    }
+    if (remaining.empty()) {
+      break;
+    }
+    std::size_t const space = remaining.find(' ');
+    if (space == std::string_view::npos) {
+      parts.emplace_back(remaining);
+      break;
+    }
+    parts.emplace_back(remaining.substr(0U, space));
+    remaining.remove_prefix(space + 1U);
+  }
+  return parts.empty() ? std::move(fallback) : std::move(parts);
+}
+
+std::uint64_t next_sequence_from_registry(AgentSessionRegistry const& registry) {
+  std::uint64_t highest = 0U;
+  constexpr std::string_view PREFIX = "agent-";
+  for (AgentSession const& session : registry.snapshot().sessions) {
+    std::string_view const id = session.id.value();
+    if (!id.starts_with(PREFIX)) {
+      continue;
+    }
+    std::string_view const suffix = id.substr(PREFIX.size());
+    std::uint64_t value = 0U;
+    auto const [ptr, ec] = std::from_chars(suffix.data(), suffix.data() + suffix.size(), value);
+    if (ec == std::errc{} && ptr == suffix.data() + suffix.size()) {
+      highest = std::max(highest, value);
+    }
+  }
+  return highest + 1U;
+}
+
+}  // namespace
+
+AgentProviderCommands configured_agent_provider_commands() {
+  return AgentProviderCommands{
+      .codex = parse_command_override("MOE_CODEX_COMMAND", {"codex"}),
+      .claude_code = parse_command_override("MOE_CLAUDE_COMMAND", {"claude"}),
+      .antigravity = parse_command_override("MOE_AGY_COMMAND", {"agy"}),
+  };
+}
+
+AgentSessionTimestamp current_agent_timestamp() {
+  auto const now = std::chrono::system_clock::now().time_since_epoch();
+  auto const ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
+  return AgentSessionTimestamp(ms);
+}
+
+AgentSessionRuntime AgentSessionRuntime::load(std::filesystem::path store_path,
+                                              AgentProviderCommands commands,
+                                              AgentSessionTimestamp const now) {
+  AgentSessionRegistryStore store(std::move(store_path));
+  AgentSessionRegistry registry = store.load();
+  std::size_t const reconciled = registry.reconcile_after_restart(now);
+  std::size_t const expired = registry.archive_idle_sessions(AgentIdleExpiry{
+      .cutoff = AgentSessionTimestamp(now.milliseconds_since_epoch() - AGENT_IDLE_EXPIRY_MS),
+      .archived_at = now,
+  });
+  std::uint64_t const next_seq = next_sequence_from_registry(registry);
+  AgentSessionRuntime runtime(std::move(store), std::move(registry), std::move(commands), next_seq);
+  if (reconciled > 0U || expired > 0U) {
+    runtime.persist();
+  }
+  return runtime;
+}
+
+AgentSessionRuntime::AgentSessionRuntime(AgentSessionRegistryStore store_value,
+                                         AgentSessionRegistry registry_value,
+                                         AgentProviderCommands commands_value,
+                                         std::uint64_t const next_sequence_value)
+    : store(std::move(store_value)),
+      registry(std::move(registry_value)),
+      provider_commands(std::move(commands_value)),
+      next_session_sequence(next_sequence_value) {}
+
+AgentSessionId AgentSessionRuntime::allocate_session_id() {
+  return AgentSessionId("agent-" + std::to_string(next_session_sequence++));
+}
+
+void AgentSessionRuntime::persist() { store.save(registry); }
+
+AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider,
+                                                    AgentSessionLocation const& location,
+                                                    bool const pane_prompt_ready,
+                                                    AgentProviderEventChannel const& channel,
+                                                    AgentSessionTimestamp const now) {
+  notice.reset();
+  if (!pane_prompt_ready) {
+    notice = "Pane is busy or shell prompt is not ready";
+    return {.session_id = std::nullopt, .command = {}, .error = notice};
+  }
+  if (AgentSession const* const existing =
+          registry.find_active_for_pane(location.tray_key, location.pane_id);
+      existing != nullptr && (existing->state == AgentSessionState::WORKING ||
+                              existing->state == AgentSessionState::NEEDS_ACTION)) {
+    notice = "Pane already has an active agent session";
+    return {.session_id = std::nullopt, .command = {}, .error = notice};
+  }
+
+  AgentSessionId const session_id = allocate_session_id();
+  std::vector<std::string> const base_command = agent_launch_command(provider, provider_commands);
+  std::vector<std::string> instrumented = channel.instrument_command(AgentCommandInstrumentation{
+      .command = base_command,
+      .launch_id = session_id,
+      .provider = provider,
+      .tray_key = location.tray_key,
+      .pane_id = location.pane_id,
+  });
+
+  registry.add(
+      AgentSessionRegistration{
+          .id = session_id,
+          .provider = provider,
+          .provider_session_id = std::nullopt,
+          .location = location,
+      },
+      now);
+  navigator.invalidate();
+  persist();
+  return {.session_id = session_id, .command = std::move(instrumented), .error = std::nullopt};
+}
+
+void AgentSessionRuntime::rollback_launch(AgentSessionId const& id) {
+  if (registry.discard_unidentified_launch(id)) {
+    navigator.invalidate();
+    persist();
+  }
+}
+
+AgentProviderEventRouteResult AgentSessionRuntime::handle_provider_event(
+    std::string_view const raw_message, AgentProviderEventRouteContext const& context) {
+  AgentProviderEventRouteContext enriched = context;
+  if (!enriched.allocate_session_id) {
+    enriched.allocate_session_id = [this]() { return allocate_session_id(); };
+  }
+  AgentProviderEventRouteResult const result =
+      route_forwarded_provider_event(registry, raw_message, enriched);
+  if (result.state_changed) {
+    navigator.invalidate();
+    persist();
+  }
+  return result;
+}
+
+std::size_t AgentSessionRuntime::report_visible_panes(std::string_view const tray_key,
+                                                      std::span<PaneId const> const pane_ids,
+                                                      AgentSessionTimestamp const now) {
+  std::size_t const acknowledged = registry.mark_visible_panes(tray_key, pane_ids, now);
+  if (acknowledged > 0U) {
+    // Deliberately do NOT invalidate the quick-jump cycle on B -> D seen acknowledgements.
+    persist();
+  }
+  return acknowledged;
+}
+
+void AgentSessionRuntime::record_pane_activity(std::string_view const tray_key,
+                                               PaneId const pane_id,
+                                               AgentSessionTimestamp const now) {
+  AgentSession const* const active = registry.find_active_for_pane(tray_key, pane_id);
+  if (active == nullptr) {
+    return;
+  }
+  static_cast<void>(registry.record_activity(active->id, now));
+}
+
+std::optional<AgentSession> AgentSessionRuntime::quick_jump(std::string_view const current_tray_key,
+                                                            PaneId const current_pane_id) {
+  notice.reset();
+  std::optional<AgentSessionId> current_id;
+  if (AgentSession const* const current =
+          registry.find_active_for_pane(current_tray_key, current_pane_id);
+      current != nullptr) {
+    current_id = current->id;
+  }
+  std::optional<AgentSessionId> const target_id = navigator.next(registry, current_id);
+  if (!target_id.has_value()) {
+    notice = "No other eligible agent session";
+    return std::nullopt;
+  }
+  AgentSession const* const target = registry.find(*target_id);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return *target;
+}
+
+bool AgentSessionRuntime::toggle_side_pane() noexcept {
+  side_pane_visible = !side_pane_visible;
+  return side_pane_visible;
+}
+
+void AgentSessionRuntime::set_side_pane_open(bool const open) noexcept { side_pane_visible = open; }
+
+bool AgentSessionRuntime::toggle_priority(AgentSessionId const& id) {
+  notice.reset();
+  if (!registry.toggle_priority(id)) {
+    return false;
+  }
+  navigator.invalidate();
+  persist();
+  return true;
+}
+
+bool AgentSessionRuntime::move_priority(AgentSessionId const& id,
+                                        AgentPriorityDirection const direction) {
+  notice.reset();
+  if (!registry.move_priority(id, direction)) {
+    return false;
+  }
+  navigator.invalidate();
+  persist();
+  return true;
+}
+
+AgentArchiveOutcome AgentSessionRuntime::request_archive(AgentSessionId const& id,
+                                                         AgentSessionTimestamp const now) {
+  notice.reset();
+  AgentSession const* const session = registry.find(id);
+  if (session == nullptr || session->state == AgentSessionState::ARCHIVED) {
+    return AgentArchiveOutcome::NOT_FOUND;
+  }
+  if (session->state == AgentSessionState::WORKING) {
+    pending_archive_id = id;
+    return AgentArchiveOutcome::NEEDS_CONFIRMATION;
+  }
+  pending_archive_id.reset();
+  if (registry.archive(id, AgentArchiveReason::EXPLICIT, now)) {
+    navigator.invalidate();
+    persist();
+    return AgentArchiveOutcome::ARCHIVED;
+  }
+  return AgentArchiveOutcome::NOT_FOUND;
+}
+
+AgentArchiveResolution AgentSessionRuntime::resolve_archive_confirmation(
+    bool const confirmed, AgentSessionTimestamp const now) {
+  if (!pending_archive_id.has_value()) {
+    return {};
+  }
+  AgentSessionId const target_id = *pending_archive_id;
+  pending_archive_id.reset();
+  if (!confirmed) {
+    return {};
+  }
+  std::optional<AgentSessionLocation> interrupt_location;
+  if (AgentSession const* const session = registry.find(target_id); session != nullptr) {
+    if (session->state == AgentSessionState::WORKING) {
+      interrupt_location = session->location;
+    }
+  }
+  if (!registry.archive(target_id, AgentArchiveReason::EXPLICIT, now)) {
+    return {};
+  }
+  navigator.invalidate();
+  persist();
+  return {.archived = true, .location_to_interrupt = std::move(interrupt_location)};
+}
+
+void AgentSessionRuntime::cancel_archive_confirmation() noexcept { pending_archive_id.reset(); }
+
+std::size_t AgentSessionRuntime::archive_tray(std::string_view const tray_key,
+                                              AgentSessionTimestamp const now) {
+  std::size_t const archived = registry.archive_tray_sessions(tray_key, now);
+  if (archived > 0U) {
+    if (pending_archive_id.has_value()) {
+      AgentSession const* const pending = registry.find(*pending_archive_id);
+      if (pending == nullptr || pending->state == AgentSessionState::ARCHIVED) {
+        pending_archive_id.reset();
+      }
+    }
+    navigator.invalidate();
+    persist();
+  }
+  return archived;
+}
+
+std::size_t AgentSessionRuntime::run_periodic_maintenance(AgentSessionTimestamp const now) {
+  std::size_t const expired = registry.archive_idle_sessions(AgentIdleExpiry{
+      .cutoff = AgentSessionTimestamp(now.milliseconds_since_epoch() - AGENT_IDLE_EXPIRY_MS),
+      .archived_at = now,
+  });
+  std::size_t const stale = registry.mark_stale_working_sessions(AgentStaleWorkingCheck{
+      .cutoff = AgentSessionTimestamp(now.milliseconds_since_epoch() - AGENT_STALE_WORKING_MS),
+      .detected_at = now,
+  });
+  if (expired > 0U || stale > 0U) {
+    navigator.invalidate();
+    persist();
+  }
+  return expired + stale;
+}
+
+AgentResumePlan AgentSessionRuntime::prepare_resume(AgentSessionId const& id,
+                                                    AgentSessionLocation const& target_location,
+                                                    AgentProviderEventChannel const& channel,
+                                                    AgentSessionTimestamp const now) {
+  notice.reset();
+  AgentSession const* const session = registry.find(id);
+  if (session == nullptr) {
+    notice = "Agent session not found";
+    return {.session_id = std::nullopt,
+            .preferred_location = std::nullopt,
+            .command = {},
+            .error = notice};
+  }
+  std::optional<std::vector<std::string>> const base_command =
+      agent_resume_command(*session, provider_commands);
+  if (!base_command.has_value()) {
+    mark_resume_failure(id, AgentResumeFailureReason::PROVIDER_HISTORY_UNAVAILABLE,
+                        "Resume unavailable: provider session ID missing");
+    return {
+        .session_id = id, .preferred_location = session->location, .command = {}, .error = notice};
+  }
+  if (!target_location.workspace_path.empty()) {
+    std::error_code error;
+    if (!std::filesystem::exists(target_location.workspace_path, error)) {
+      mark_resume_failure(id, AgentResumeFailureReason::WORKSPACE_UNAVAILABLE,
+                          "Resume unavailable: workspace directory no longer exists");
+      return {.session_id = id,
+              .preferred_location = session->location,
+              .command = {},
+              .error = notice};
+    }
+  }
+
+  std::vector<std::string> instrumented = channel.instrument_command(AgentCommandInstrumentation{
+      .command = *base_command,
+      .launch_id = session->id,
+      .provider = session->provider,
+      .tray_key = target_location.tray_key,
+      .pane_id = target_location.pane_id,
+  });
+  static_cast<void>(registry.relocate(id, target_location));
+  static_cast<void>(registry.resume(id, now));
+  navigator.invalidate();
+  persist();
+  return {.session_id = id,
+          .preferred_location = target_location,
+          .command = std::move(instrumented),
+          .error = std::nullopt};
+}
+
+void AgentSessionRuntime::mark_resume_failure(AgentSessionId const& id,
+                                              AgentResumeFailureReason const reason,
+                                              std::string notice_text) {
+  notice = std::move(notice_text);
+  if (registry.mark_resume_failure(id, reason)) {
+    persist();
+  }
+}
+
+AgentSession const* AgentSessionRuntime::find(AgentSessionId const& id) const {
+  return registry.find(id);
+}
+
+AgentSession const* AgentSessionRuntime::find_active_for_pane(std::string_view const tray_key,
+                                                              PaneId const pane_id) const {
+  return registry.find_active_for_pane(tray_key, pane_id);
+}
+
+std::vector<AgentSession const*> AgentSessionRuntime::ordered_active_sessions() const {
+  return registry.ordered_active_sessions();
+}
+
+std::vector<AgentSession const*> AgentSessionRuntime::ordered_archived_sessions() const {
+  return registry.ordered_archived_sessions();
+}
+
+std::optional<std::size_t> AgentSessionRuntime::priority_rank(AgentSessionId const& id) const {
+  return registry.priority_rank(id);
+}
+
+AgentAttentionCounts AgentSessionRuntime::attention_counts() const {
+  return registry.attention_counts();
+}
+
+void AgentSessionRuntime::set_status_notice(std::string text) { notice = std::move(text); }
+
+void AgentSessionRuntime::clear_status_notice() noexcept { notice.reset(); }
+
+}  // namespace moe::parent

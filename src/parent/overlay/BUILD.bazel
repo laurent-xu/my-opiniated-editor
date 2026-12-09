@@ -3,6 +3,7 @@ cc_library(
     hdrs = ["overlay.h"],
     visibility = [
         "//src/parent:__pkg__",
+        "//src/parent/agent:__pkg__",
         "//src/parent/worktree/overlay:__pkg__",
     ],
     deps = [
@@ -44,6 +45,7 @@ cc_library(
     hdrs = ["path_picker_overlay.h"],
     visibility = [
         "//src/parent:__pkg__",
+        "//src/parent/agent:__pkg__",
         "//src/parent/worktree/overlay:__pkg__",
     ],
     deps = [
