@@ -52,6 +52,7 @@ class WorkspaceIpcChannel {
 
   [[nodiscard]] bool has_editor_in_pane(std::string_view tray_key, PaneId pane_id) const;
   [[nodiscard]] std::optional<PaneId> find_editor_pane_in_tray(std::string_view tray_key) const;
+  [[nodiscard]] std::vector<PaneId> editor_panes_in_tray(std::string_view tray_key) const;
 
   [[nodiscard]] std::optional<EditorVisualSelection> request_visual_selection(
       std::string_view tray_key, PaneId pane_id, int timeout_ms = 200);

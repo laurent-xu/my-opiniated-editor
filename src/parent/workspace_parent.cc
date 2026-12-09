@@ -1513,13 +1513,19 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
         std::optional<PaneId> editor_pane;
         if (clipboard.ipc->has_editor_in_pane(active_tray_key, focused_pane)) {
           editor_pane = focused_pane;
-        } else if (std::optional<PaneId> const sibling =
-                       clipboard.ipc->find_editor_pane_in_tray(active_tray_key);
-                   sibling.has_value() && trays.has_pane(active_tray_key, *sibling)) {
-          static_cast<void>(trays.focus_active_pane(*sibling));
-          editor_pane = *sibling;
+        } else {
+          for (PaneId const candidate : clipboard.ipc->editor_panes_in_tray(active_tray_key)) {
+            if (trays.has_pane(active_tray_key, candidate)) {
+              editor_pane = candidate;
+              break;
+            }
+          }
         }
         if (editor_pane.has_value()) {
+          if (*editor_pane != focused_pane) {
+            static_cast<void>(trays.focus_active_pane(*editor_pane));
+            redraw = true;
+          }
           EditorOpenTabResult const tab_result = clipboard.ipc->request_open_tab(
               active_tray_key, *editor_pane, target_path.string(), line);
           if (tab_result.ok) {

@@ -6,6 +6,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -339,12 +340,24 @@ bool WorkspaceIpcChannel::has_editor_in_pane(std::string_view const tray_key,
 
 std::optional<PaneId> WorkspaceIpcChannel::find_editor_pane_in_tray(
     std::string_view const tray_key) const {
+  std::vector<PaneId> const panes = editor_panes_in_tray(tray_key);
+  if (panes.empty()) {
+    return std::nullopt;
+  }
+  return panes.front();
+}
+
+std::vector<PaneId> WorkspaceIpcChannel::editor_panes_in_tray(
+    std::string_view const tray_key) const {
+  std::vector<PaneId> result;
   for (ClientConnection const& client : std::ranges::reverse_view(clients)) {
     if (client.is_editor && client.tray_key == tray_key && client.pane_id.has_value()) {
-      return client.pane_id;
+      if (std::ranges::find(result, *client.pane_id) == result.end()) {
+        result.push_back(*client.pane_id);
+      }
     }
   }
-  return std::nullopt;
+  return result;
 }
 
 std::optional<std::string> WorkspaceIpcChannel::send_editor_rpc(ClientConnection& client,

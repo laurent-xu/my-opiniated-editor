@@ -77,7 +77,9 @@ TEST(WorkspaceIpcChannelTest, HandlesClipboardCopyPasteAndEditorRpc) {
   }
   ASSERT_TRUE(channel->has_editor_in_pane("anonymous:1", pane));
   EXPECT_EQ(channel->find_editor_pane_in_tray("anonymous:1"), pane);
+  EXPECT_EQ(channel->editor_panes_in_tray("anonymous:1"), std::vector<PaneId>{pane});
   EXPECT_FALSE(channel->find_editor_pane_in_tray("anonymous:2").has_value());
+  EXPECT_TRUE(channel->editor_panes_in_tray("anonymous:2").empty());
 
   std::thread fake_editor([editor_fd]() {
     auto read_and_reply = [&](std::string const& reply_json) {
