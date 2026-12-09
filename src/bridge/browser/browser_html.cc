@@ -168,6 +168,7 @@ std::string browser_html() {
                 <dt><kbd>Esc+A</kbd></dt><dd>Start Claude Code in focused pane (or quote active selection)</dd>
                 <dt><kbd>Esc+G</kbd></dt><dd>Start Antigravity (Agy) in focused pane (or quote active selection)</dd>
                 <dt><kbd>Esc+Shift+O</kbd>/<kbd>A</kbd>/<kbd>G</kbd></dt><dd>Pick a tray first, then launch or quote into Codex / Claude / Agy</dd>
+                <dt><kbd>Esc+I</kbd></dt><dd>Pick an existing agent session and quote active selection or clipboard entry into it</dd>
               </dl>
             </section>
             <section class="shortcut-group" aria-labelledby="shortcuts-agent-picker">
@@ -202,6 +203,7 @@ std::string browser_html() {
             <span id="agent-composer-hint"><kbd>Ctrl+Enter</kbd> send &middot; <kbd>Alt+1/2/3</kbd> provider &middot; <kbd>Esc</kbd> cancel</span>
             <div id="agent-composer-actions">
               <button id="agent-composer-cancel" type="button">Cancel</button>
+              <button id="agent-composer-paste-only" type="button" hidden>Paste Only</button>
               <button id="agent-composer-send" type="button">Send to Agent</button>
             </div>
           </footer>

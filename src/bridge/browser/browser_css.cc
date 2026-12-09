@@ -958,6 +958,7 @@ body {
 }
 
 #agent-composer-cancel,
+#agent-composer-paste-only,
 #agent-composer-send {
   background: #18201e;
   border: 1px solid #35443e;

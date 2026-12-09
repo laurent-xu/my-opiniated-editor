@@ -133,6 +133,13 @@ struct PendingTrayAgentLaunch {
   std::optional<QuotedPromptContext> quoted;
 };
 
+struct PendingDelayedWrite {
+  std::string tray_key;
+  PaneId pane_id;
+  std::string bytes;
+  std::chrono::steady_clock::time_point send_at;
+};
+
 struct AgentContext {
   std::unique_ptr<AgentProviderEventChannel> event_channel;
   AgentSessionRuntime runtime;
@@ -143,8 +150,10 @@ struct AgentContext {
   std::vector<PaneId> visible_panes;
   std::map<std::pair<std::string, PaneId>, OscProgramStatusParser> pane_status_parsers;
   std::vector<PendingProcessKill> pending_kills;
+  std::vector<PendingDelayedWrite> pending_delayed_writes;
   AgentSessionTimestamp last_maintenance_at;
   std::optional<PendingTrayAgentLaunch> pending_tray_launch;
+  std::optional<QuotedPromptContext> pending_existing_session_quote;
 };
 
 std::string shell_quote_single(std::string_view const value) {
@@ -312,6 +321,9 @@ AgentQueueStatus build_agent_queue_status(AgentContext const& agent) {
               ? std::nullopt
               : std::optional<std::string>(
                     agent.overlay->view() == AgentPickerView::RECENT ? "recent" : "archive"),
+      .picker_mode = (agent.overlay != nullptr && agent.pending_existing_session_quote.has_value())
+                         ? std::optional<std::string>("sendQuote")
+                         : std::nullopt,
       .sessions = {},
   };
 
@@ -403,12 +415,37 @@ void send_ui_event(std::optional<base::FileDescriptor> const view_descriptor,
 void send_open_prompt_composer_event(std::optional<base::FileDescriptor> const view_descriptor,
                                      AgentProvider const provider, TrayId const& tray_id,
                                      QuotedPromptContext const& quoted) {
-  std::string json = R"({"event":"openPromptComposer","provider":)";
+  std::string json = R"({"event":"openPromptComposer","mode":"newAgent","provider":)";
   append_json_escaped(json, agent_provider_wire_name(provider));
   json.append(R"(,"trayKey":)");
   append_json_escaped(json, tray_id.key());
   json.append(R"(,"trayLabel":)");
   append_json_escaped(json, tray_id.label());
+  json.append(R"(,"text":)");
+  append_json_escaped(json, quoted.text);
+  json.append(R"(,"sourceLabel":)");
+  append_json_escaped(json, quoted.source_label);
+  json.append(R"(,"language":)");
+  append_json_escaped(json, quoted.language);
+  json.push_back('}');
+  send_ui_event(view_descriptor, json);
+}
+
+void send_open_existing_session_composer_event(
+    std::optional<base::FileDescriptor> const view_descriptor, AgentSession const& session,
+    QuotedPromptContext const& quoted) {
+  std::string json = R"({"event":"openPromptComposer","mode":"existingSession","sessionId":)";
+  append_json_escaped(json, session.id.value());
+  json.append(R"(,"provider":)");
+  append_json_escaped(json, agent_provider_wire_name(session.provider));
+  json.append(R"(,"providerLabel":)");
+  append_json_escaped(json, agent_provider_display_name(session.provider));
+  json.append(R"(,"trayKey":)");
+  append_json_escaped(json, session.location.tray_key);
+  json.append(R"(,"trayLabel":)");
+  append_json_escaped(json, session.location.tray_label);
+  json.append(R"(,"paneId":)");
+  append_json_escaped(json, std::to_string(session.location.pane_id.value()));
   json.append(R"(,"text":)");
   append_json_escaped(json, quoted.text);
   json.append(R"(,"sourceLabel":)");
@@ -1083,6 +1120,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
         agent.runtime.cancel_archive_confirmation();
       } else {
         agent.overlay.reset();
+        agent.pending_existing_session_quote.reset();
         closed_overlay = true;
       }
       publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
@@ -1229,6 +1267,41 @@ void process_pending_kills(TrayManager const& trays, AgentContext& agent) {
     remaining.push_back(std::move(pending));
   }
   agent.pending_kills = std::move(remaining);
+}
+
+void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent) {
+  if (agent.pending_delayed_writes.empty()) {
+    return;
+  }
+  auto const now = std::chrono::steady_clock::now();
+  std::vector<PendingDelayedWrite> remaining;
+  remaining.reserve(agent.pending_delayed_writes.size());
+  for (PendingDelayedWrite& pending : agent.pending_delayed_writes) {
+    if (now < pending.send_at) {
+      remaining.push_back(std::move(pending));
+      continue;
+    }
+    if (trays.write_pane_input(pending.tray_key, pending.pane_id, pending.bytes)) {
+      agent.runtime.record_pane_activity(pending.tray_key, pending.pane_id,
+                                         current_agent_timestamp());
+    }
+  }
+  agent.pending_delayed_writes = std::move(remaining);
+}
+
+void open_agent_picker_for_quote(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                 AgentContext& agent, ClipboardContext& clipboard,
+                                 QuotedPromptContext quoted, TerminalSize const size) {
+  agent.runtime.cancel_archive_confirmation();
+  dispatcher.cancel_pending_pane_close();
+  clipboard.overlay.reset();
+  trays.clear_active_worktree_management_overlay();
+  agent.pending_tray_launch.reset();
+  agent.pending_existing_session_quote = std::move(quoted);
+  agent.overlay = AgentSessionOverlay::start(
+      agent.fzf_executable, AgentPickerView::RECENT,
+      build_agent_picker_rows(agent.runtime, AgentPickerView::RECENT, current_agent_timestamp()),
+      size, std::nullopt, std::string("Send Quote to Agent"));
 }
 
 struct ParentChannels {
@@ -1476,6 +1549,28 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
         sources_invalidated = true;
       }
     }
+  } else if (kind == "quoteToExisting") {
+    std::optional<ClipboardEntryId> target_id;
+    if (!action.entry_id().empty()) {
+      target_id = ClipboardEntryId(action.entry_id());
+    } else if (clipboard.overlay != nullptr) {
+      target_id = clipboard.overlay->highlighted_entry_id();
+    }
+    if (target_id.has_value()) {
+      if (std::optional<ClipboardEntry> const item = clipboard.manager.entry(*target_id);
+          item.has_value()) {
+        QuotedPromptContext quoted{
+            .text = item->text,
+            .source_label =
+                "Clipboard (" + format_clipboard_byte_size(item->metadata.byte_size) + ")",
+            .language = {},
+        };
+        open_agent_picker_for_quote(trays, dispatcher, agent, clipboard, std::move(quoted), size);
+        publish = true;
+        redraw = true;
+        sources_invalidated = true;
+      }
+    }
   }
 
   if (publish) {
@@ -1691,6 +1786,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
   } else if (kind == "togglePicker") {
     agent.runtime.cancel_archive_confirmation();
     dispatcher.cancel_pending_pane_close();
+    agent.pending_existing_session_quote.reset();
     if (agent.overlay != nullptr) {
       agent.overlay.reset();
     } else {
@@ -1703,6 +1799,76 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     publish = true;
     redraw = true;
     sources_invalidated = true;
+  } else if (kind == "quoteToExisting") {
+    std::optional<QuotedPromptContext> resolved_quoted;
+    if (!action.quoted_text().empty()) {
+      resolved_quoted = QuotedPromptContext{
+          .text = action.quoted_text(),
+          .source_label = action.quoted_source().empty() ? "Selection" : action.quoted_source(),
+          .language = action.quoted_language(),
+      };
+    } else if (clipboard.ipc != nullptr) {
+      if (std::optional<EditorVisualSelection> const sel = clipboard.ipc->request_visual_selection(
+              trays.active_id().key(), trays.active_focused_pane_id());
+          sel.has_value() && !sel->text.empty()) {
+        std::string label = sel->file;
+        if (!label.empty() && sel->start_line > 0) {
+          label += ":" + std::to_string(sel->start_line);
+          if (sel->end_line > sel->start_line) {
+            label += "-" + std::to_string(sel->end_line);
+          }
+        }
+        resolved_quoted = QuotedPromptContext{
+            .text = sel->text,
+            .source_label = label.empty() ? "Editor selection" : std::move(label),
+            .language = sel->filetype,
+        };
+      }
+    }
+    if (resolved_quoted.has_value()) {
+      open_agent_picker_for_quote(trays, dispatcher, agent, clipboard, std::move(*resolved_quoted),
+                                  size);
+      publish = true;
+      redraw = true;
+      sources_invalidated = true;
+    } else {
+      agent.runtime.set_status_notice("Select text or highlight a clipboard entry before Esc+I");
+      publish = true;
+    }
+  } else if (kind == "injectPrompt") {
+    if (std::optional<AgentSessionId> const id = resolve_target_session_id();
+        id.has_value() && !action.initial_prompt().empty()) {
+      if (AgentSession const* const existing = agent.runtime.find(*id); existing != nullptr) {
+        AgentSession const session = *existing;
+        if (trays.has_pane(session.location.tray_key, session.location.pane_id)) {
+          static_cast<void>(
+              trays.focus_tray_pane(session.location.tray_key, session.location.pane_id));
+          if (trays.paste_text_to_pane(session.location.tray_key, session.location.pane_id,
+                                       action.initial_prompt())) {
+            agent.runtime.record_pane_activity(session.location.tray_key, session.location.pane_id,
+                                               now);
+            if (action.submit()) {
+              agent.pending_delayed_writes.push_back(PendingDelayedWrite{
+                  .tray_key = session.location.tray_key,
+                  .pane_id = session.location.pane_id,
+                  .bytes = "\r",
+                  .send_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(60),
+              });
+            }
+            agent.runtime.set_status_notice(
+                std::string(action.submit() ? "Sent quote to " : "Pasted quote into ") +
+                std::string(agent_provider_display_name(session.provider)));
+          } else {
+            agent.runtime.set_status_notice("Unable to paste into target agent pane");
+          }
+          publish = true;
+          redraw = true;
+        } else {
+          agent.runtime.set_status_notice("Target agent pane is no longer open");
+          publish = true;
+        }
+      }
+    }
   } else if (kind == "quickJump") {
     agent.runtime.cancel_archive_confirmation();
     dispatcher.cancel_pending_pane_close();
@@ -2196,8 +2362,10 @@ int run_workspace_parent() {
       .visible_panes = {},
       .pane_status_parsers = {},
       .pending_kills = {},
+      .pending_delayed_writes = {},
       .last_maintenance_at = start_now,
       .pending_tray_launch = std::nullopt,
+      .pending_existing_session_quote = std::nullopt,
   };
   std::unique_ptr<WorkspaceIpcChannel> ipc_channel = WorkspaceIpcChannel::start();
   std::optional<EditorIntegrationPaths> const editor_scripts = ensure_editor_integration_scripts();
@@ -2241,6 +2409,7 @@ int run_workspace_parent() {
 
   while (stop_requested == 0) {
     process_pending_kills(*trays, agent);
+    process_pending_delayed_writes(*trays, agent);
 
     if (trays->destroy_exited_trays()) {
       static_cast<void>(reconcile_closed_or_missing_panes(*trays, agent));
@@ -2324,8 +2493,9 @@ int run_workspace_parent() {
       descriptors.push_back(readable_descriptor(source.file_descriptor));
     }
 
-    int const result = poll(descriptors.data(), static_cast<nfds_t>(descriptors.size()),
-                            POLL_TIMEOUT_MILLISECONDS);
+    int const poll_timeout = agent.pending_delayed_writes.empty() ? POLL_TIMEOUT_MILLISECONDS : 20;
+    int const result =
+        poll(descriptors.data(), static_cast<nfds_t>(descriptors.size()), poll_timeout);
     if (result < 0) {
       if (errno == EINTR) {
         continue;
@@ -2493,10 +2663,20 @@ int run_workspace_parent() {
         changed = agent.overlay->refresh_process_state() || changed;
         if (agent.overlay->finished()) {
           std::optional<AgentSessionId> const selected = agent.overlay->selected_session_id();
+          std::optional<QuotedPromptContext> pending_quote =
+              std::move(agent.pending_existing_session_quote);
+          agent.pending_existing_session_quote.reset();
           agent.overlay.reset();
           if (selected.has_value()) {
             static_cast<void>(
                 focus_or_resume_session(*selected, *trays, agent, parent_view_descriptor));
+            if (pending_quote.has_value()) {
+              if (AgentSession const* const target = agent.runtime.find(*selected);
+                  target != nullptr) {
+                send_open_existing_session_composer_event(parent_view_descriptor, *target,
+                                                          *pending_quote);
+              }
+            }
           }
           publish_parent_status(*trays, command_dispatcher, agent, clipboard,
                                 parent_status_descriptor);

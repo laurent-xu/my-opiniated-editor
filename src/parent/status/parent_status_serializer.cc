@@ -342,6 +342,10 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
     output.append(R"(,"pickerView":)");
     append_json_string(output, *queue.picker_view);
   }
+  if (queue.picker_mode.has_value()) {
+    output.append(R"(,"pickerMode":)");
+    append_json_string(output, *queue.picker_mode);
+  }
   output.append(R"(,"sessions":[)");
   for (std::size_t index = 0U; index < queue.sessions.size(); ++index) {
     if (index > 0U) {

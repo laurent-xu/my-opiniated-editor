@@ -43,10 +43,13 @@ std::string browser_client_js() {
   const shortcutHelpButton = document.getElementById("shortcut-help");
   const shortcutReference = document.getElementById("shortcut-reference");
   const agentPromptComposer = document.getElementById("agent-prompt-composer");
+  const agentComposerProviders = document.getElementById("agent-composer-providers");
   const agentComposerTarget = document.getElementById("agent-composer-target");
   const agentComposerMeta = document.getElementById("agent-composer-meta");
+  const agentComposerHint = document.getElementById("agent-composer-hint");
   const agentPromptInput = document.getElementById("agent-prompt-input");
   const agentComposerCancel = document.getElementById("agent-composer-cancel");
+  const agentComposerPasteOnly = document.getElementById("agent-composer-paste-only");
   const agentComposerSend = document.getElementById("agent-composer-send");
   const composerProviderPills = Array.from(document.querySelectorAll(".composer-provider-pill"));
 
@@ -225,15 +228,18 @@ std::string browser_client_js() {
       const view = clipboardStatus?.pickerView || "all";
       parts.push(
         `Clipboard (${view})`,
-        "Tab All/Short/Long; Enter paste; Hold Esc + Y promote to top; Hold Esc + A/G/O quote; Esc close",
+        "Tab All/Short/Long; Enter paste; Hold Esc + Y promote to top; Hold Esc + A/G/O/I quote; Esc close",
       );
     } else if (activeOverlay === "agentPicker") {
       const isArchive = agentQueue?.pickerView === "archive";
+      const isSendQuote = agentQueue?.pickerMode === "sendQuote";
       parts.push(
-        `Agents (${isArchive ? "Archive" : "Recent"})`,
-        isArchive
-          ? "Tab Recent; Enter resume; Esc close"
-          : "Tab Archive; Hold Esc + S priority; Hold Esc + Up/Down reorder; Hold Esc + X archive; Esc close",
+        `${isSendQuote ? "Send Quote to Agent" : "Agents"} (${isArchive ? "Archive" : "Recent"})`,
+        isSendQuote
+          ? "Enter send quote to session; Tab Recent/Archive; Esc cancel"
+          : (isArchive
+              ? "Tab Recent; Enter resume; Esc close"
+              : "Tab Archive; Hold Esc + S priority; Hold Esc + Up/Down reorder; Hold Esc + X archive; Esc close"),
       );
     } else if (activeOverlay === "worktreeManagement") {
       parts.push(
@@ -1284,14 +1290,37 @@ std::string browser_client_js() {
     }
   }
 
-  function openPromptComposer({ provider, trayKey, trayLabel, text, sourceLabel = "", language = "" }) {
+  function openPromptComposer({
+    mode = "newAgent",
+    sessionId = "",
+    provider,
+    providerLabel = "",
+    trayKey,
+    trayLabel,
+    paneId = "",
+    text,
+    sourceLabel = "",
+    language = "",
+  }) {
     composerState = {
+      mode: mode === "existingSession" ? "existingSession" : "newAgent",
+      sessionId: sessionId || "",
       provider: provider || "codex",
       targetTrayKey: trayKey || activeTrayKey,
       targetTrayLabel: trayLabel || activeTrayLabel,
+      paneId: paneId || "",
     };
+    const isExisting = composerState.mode === "existingSession";
     setComposerProvider(composerState.provider);
-    agentComposerTarget.textContent = `in ${composerState.targetTrayLabel}`;
+    agentComposerProviders.hidden = isExisting;
+    agentComposerPasteOnly.hidden = !isExisting;
+    agentComposerSend.textContent = isExisting ? "Send to Session" : "Send to Agent";
+    agentComposerTarget.textContent = isExisting
+      ? `to existing ${providerLabel || composerState.provider} (${composerState.targetTrayLabel}${composerState.paneId ? ` · pane ${composerState.paneId}` : ""})`
+      : `in ${composerState.targetTrayLabel}`;
+    agentComposerHint.innerHTML = isExisting
+      ? "<kbd>Ctrl+Enter</kbd> paste &amp; send &middot; <kbd>Ctrl+Shift+Enter</kbd> paste only &middot; <kbd>Esc</kbd> cancel"
+      : "<kbd>Ctrl+Enter</kbd> send &middot; <kbd>Alt+1/2/3</kbd> provider &middot; <kbd>Esc</kbd> cancel";
     agentComposerMeta.textContent = sourceLabel ? `Quoted from ${sourceLabel}` : "";
     const formatted = formatQuotedMarkdown(text, language, sourceLabel);
     agentPromptInput.value = formatted;
@@ -1305,17 +1334,24 @@ std::string browser_client_js() {
     });
   }
 
-  function submitPromptComposer() {
+  function submitPromptComposer(submit = true) {
     const promptText = agentPromptInput.value.trim();
     if (!promptText) {
       return;
     }
-    const payload = {
-      action: "launch",
-      provider: composerState.provider,
-      targetTrayKey: composerState.targetTrayKey,
-      initialPrompt: promptText,
-    };
+    const payload = composerState.mode === "existingSession"
+      ? {
+          action: "injectPrompt",
+          sessionId: composerState.sessionId,
+          initialPrompt: promptText,
+          submit: Boolean(submit),
+        }
+      : {
+          action: "launch",
+          provider: composerState.provider,
+          targetTrayKey: composerState.targetTrayKey,
+          initialPrompt: promptText,
+        };
     agentPromptComposer.close();
     sendAgentAction(payload);
     focusActiveTerminal();
@@ -1328,15 +1364,16 @@ std::string browser_client_js() {
     });
   }
   agentComposerCancel.addEventListener("click", () => agentPromptComposer.close());
-  agentComposerSend.addEventListener("click", submitPromptComposer);
+  agentComposerPasteOnly.addEventListener("click", () => submitPromptComposer(false));
+  agentComposerSend.addEventListener("click", () => submitPromptComposer(true));
   agentPromptComposer.addEventListener("close", focusActiveTerminal);
   agentPromptComposer.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
-      submitPromptComposer();
+      submitPromptComposer(!(composerState.mode === "existingSession" && event.shiftKey));
       return;
     }
-    if (event.altKey && !event.ctrlKey && !event.metaKey) {
+    if (composerState.mode !== "existingSession" && event.altKey && !event.ctrlKey && !event.metaKey) {
       if (event.key === "1") {
         event.preventDefault();
         setComposerProvider("claude");
@@ -1563,6 +1600,46 @@ std::string browser_client_js() {
       }
       if (lower === "j" || event.code === "Space" || event.key === " ") {
         return { type: KeyActionType.AGENT_ACTION, payload: { action: "quickJump" } };
+      }
+      if (lower === "i") {
+        if (activeOverlay === "clipboardPicker") {
+          return {
+            type: KeyActionType.CLIPBOARD_ACTION,
+            payload: { action: "quoteToExisting" },
+          };
+        }
+        if (activeOverlay === "none") {
+          if (paneTextSelection.isActive()) {
+            const text = paneTextSelection.extractText();
+            paneTextSelection.exit();
+            if (text.length > 0) {
+              return {
+                type: KeyActionType.AGENT_ACTION,
+                payload: {
+                  action: "quoteToExisting",
+                  quotedText: text,
+                  quotedSource: "Pane selection",
+                },
+              };
+            }
+          }
+          const mouseSelection = activeXtermMouseSelection();
+          if (mouseSelection.length > 0) {
+            clearActiveXtermMouseSelection();
+            return {
+              type: KeyActionType.AGENT_ACTION,
+              payload: {
+                action: "quoteToExisting",
+                quotedText: mouseSelection,
+                quotedSource: "Pane selection",
+              },
+            };
+          }
+          return {
+            type: KeyActionType.AGENT_ACTION,
+            payload: { action: "quoteToExisting" },
+          };
+        }
       }
       const providerForKey = (k) => {
         if (k === "a") return "claude";

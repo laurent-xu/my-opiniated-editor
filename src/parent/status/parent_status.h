@@ -49,7 +49,8 @@ struct AgentQueueStatus {
   std::size_t archived_count = 0U;
   std::optional<std::string> notice;
   std::optional<std::string> pending_archive_session_id;
-  std::optional<std::string> picker_view;
+  std::optional<std::string> picker_view = std::nullopt;
+  std::optional<std::string> picker_mode = std::nullopt;
   std::vector<AgentQueueStatusItem> sessions;
 };
 

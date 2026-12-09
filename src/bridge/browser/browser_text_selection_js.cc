@@ -487,7 +487,7 @@ std::string browser_text_selection_js() {
       const anchorLabel = state.anchor === null
         ? "Move cursor, Space to anchor"
         : `${Math.abs(state.cursor.line - state.anchor.line) + 1} line(s) selected`;
-      return `Text Select [${modeLabel} | ${anchorLabel}] | v/V/Ctrl+V shape; Esc+Y copy; Esc+A/G/O quote; Esc exit`;
+      return `Text Select [${modeLabel} | ${anchorLabel}] | v/V/Ctrl+V shape; Esc+Y copy; Esc+A/G/O/I quote; Esc exit`;
     }
 
     return {

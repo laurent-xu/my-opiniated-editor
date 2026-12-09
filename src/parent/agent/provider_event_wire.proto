@@ -49,4 +49,5 @@ message BrowserAgentAction {
   string quoted_text = 12;
   string quoted_source = 13;
   string quoted_language = 14;
+  bool submit = 15;
 }
