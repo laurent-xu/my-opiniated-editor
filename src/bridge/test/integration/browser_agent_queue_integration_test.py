@@ -344,11 +344,12 @@ printf '{"session_id":"claude-inst-2","hook_event_name":"Stop"}' | "$MOE_AGENT_H
         tmp_dir.mkdir(parents=True, exist_ok=True)
         trigger_file = tmp_dir / "finish.trigger"
 
-        # Fake Claude reports SessionStart, waits for trigger_file, then emits Stop.
+        # Fake Claude reports SessionStart + UserPromptSubmit, waits for trigger_file, then emits Stop.
         fake_claude = write_executable_script(
             tmp_dir / "fake-claude-gated.sh",
             f"""#!/bin/sh
 printf '{{"session_id":"claude-disc-1","hook_event_name":"SessionStart"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+printf '{{"session_id":"claude-disc-1","hook_event_name":"UserPromptSubmit"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
 while [ ! -f "{trigger_file}" ]; do
   sleep 0.05
 done
@@ -356,11 +357,11 @@ printf '{{"session_id":"claude-disc-1","hook_event_name":"Stop"}}' | "$MOE_AGENT
 """,
         )
 
-        # Fake Antigravity emits SessionStart then crashes without Stop/SessionEnd.
+        # Fake Antigravity emits PreInvocation (enters Working) then crashes without Stop/SessionEnd.
         fake_agy_crash = write_executable_script(
             tmp_dir / "fake-agy-crash.sh",
             """#!/bin/sh
-printf '{"conversationId":"agy-crash-1","hookEventName":"SessionStart"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+printf '{"conversationId":"agy-crash-1","hookEventName":"PreInvocation"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
 exit 1
 """,
         )

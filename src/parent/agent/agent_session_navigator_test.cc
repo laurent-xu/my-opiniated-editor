@@ -42,6 +42,7 @@ TEST(AgentSessionNavigatorTest, VisitsEligibleSessionsWithoutBouncingOnUnreadToS
   add_session(registry, "c1", 3, AgentSessionTimestamp(30));
   add_session(registry, "d1", 4, AgentSessionTimestamp(40));
 
+  EXPECT_TRUE(registry.turn_started(AgentSessionId("c1"), AgentSessionTimestamp(35)));
   EXPECT_TRUE(registry.input_required(AgentSessionId("a1"), AgentNeedsActionReason::PERMISSION,
                                       AgentSessionTimestamp(50)));
   EXPECT_TRUE(registry.turn_completed(AgentSessionId("b1"), false, AgentSessionTimestamp(60)));
@@ -69,6 +70,7 @@ TEST(AgentSessionNavigatorTest, ReturnsNulloptWhenOnlyCurrentOrWorkingSessionsEx
   AgentSessionRegistry registry;
   add_session(registry, "c1", 1, AgentSessionTimestamp(10));
   add_session(registry, "d1", 2, AgentSessionTimestamp(20));
+  EXPECT_TRUE(registry.turn_started(AgentSessionId("c1"), AgentSessionTimestamp(25)));
   EXPECT_TRUE(registry.turn_completed(AgentSessionId("d1"), true, AgentSessionTimestamp(30)));
 
   AgentSessionNavigator navigator;

@@ -28,11 +28,9 @@ constexpr std::size_t MAX_CONCURRENT_CLIENTS = 64U;
 constexpr mode_t SOCKET_DIR_MODE = 0700;
 constexpr mode_t SOCKET_FILE_MODE = 0600;
 
-constexpr std::array<std::string_view, 12> CODEX_HOOK_EVENTS = {
-    "SessionStart", "UserPromptSubmit",   "PermissionRequest",
-    "Elicitation",  "ElicitationResult",  "PermissionDenied",
-    "PostToolUse",  "PostToolUseFailure", "Stop",
-    "StopFailure",  "SessionEnd",         "Interrupt",
+constexpr std::array<std::string_view, 7> CODEX_HOOK_EVENTS = {
+    "SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse",
+    "Stop",         "Interrupt",        "SessionEnd",
 };
 
 constexpr std::array<std::string_view, 11> CLAUDE_HOOK_EVENTS = {

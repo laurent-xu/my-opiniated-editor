@@ -111,7 +111,7 @@ void AgentSessionRegistry::add(AgentSessionRegistration const& registration,
       .provider = registration.provider,
       .provider_session_id = registration.provider_session_id,
       .location = registration.location,
-      .state = AgentSessionState::WORKING,
+      .state = AgentSessionState::SEEN_IDLE,
       .needs_action_reason = std::nullopt,
       .archive_reason = std::nullopt,
       .resume_failure_reason = std::nullopt,
@@ -369,12 +369,22 @@ std::size_t AgentSessionRegistry::archive_idle_sessions(AgentIdleExpiry const& e
 
 std::size_t AgentSessionRegistry::reconcile_after_restart(AgentSessionTimestamp const now) {
   std::size_t reconciled = 0U;
+  std::vector<AgentSessionId> unidentified_idle;
   for (auto& [id, session] : sessions) {
+    if (session.state == AgentSessionState::SEEN_IDLE && !session.provider_session_id.has_value()) {
+      unidentified_idle.push_back(id);
+      continue;
+    }
     if (session.state == AgentSessionState::WORKING ||
         (session.state == AgentSessionState::NEEDS_ACTION &&
          session.needs_action_reason != AgentNeedsActionReason::INTERRUPTED)) {
       enter_active_state(session, AgentSessionState::NEEDS_ACTION, now, /*update_activity=*/false);
       session.needs_action_reason = AgentNeedsActionReason::INTERRUPTED;
+      ++reconciled;
+    }
+  }
+  for (AgentSessionId const& id : unidentified_idle) {
+    if (discard_unidentified_launch(id)) {
       ++reconciled;
     }
   }

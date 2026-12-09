@@ -334,6 +334,20 @@ bool AgentSessionRuntime::reconcile_pane_returned_to_prompt(std::string_view con
   if (active == nullptr) {
     return false;
   }
+  AgentSessionId const session_id = active->id;
+  if (!active->provider_session_id.has_value()) {
+    if (pending_archive_id == session_id) {
+      pending_archive_id.reset();
+    }
+    std::string const provider_name(agent_provider_display_name(active->provider));
+    if (registry.discard_unidentified_launch(session_id)) {
+      notice = provider_name + " exited before starting a session";
+      navigator.invalidate();
+      persist();
+      return true;
+    }
+    return false;
+  }
   bool const was_live_turn =
       active->state == AgentSessionState::WORKING ||
       (active->state == AgentSessionState::NEEDS_ACTION &&
@@ -343,19 +357,8 @@ bool AgentSessionRuntime::reconcile_pane_returned_to_prompt(std::string_view con
     return false;
   }
 
-  AgentSessionId const session_id = active->id;
   if (pending_archive_id == session_id) {
     pending_archive_id.reset();
-  }
-  if (!active->provider_session_id.has_value()) {
-    std::string const provider_name(agent_provider_display_name(active->provider));
-    if (registry.discard_unidentified_launch(session_id)) {
-      notice = provider_name + " exited before starting a session";
-      navigator.invalidate();
-      persist();
-      return true;
-    }
-    return false;
   }
   if (registry.input_required(session_id, AgentNeedsActionReason::INTERRUPTED, now)) {
     navigator.invalidate();
@@ -379,6 +382,15 @@ std::size_t AgentSessionRuntime::reconcile_missing_panes(
         pane_exists(session.location.tray_key, session.location.pane_id)) {
       continue;
     }
+    if (!session.provider_session_id.has_value()) {
+      if (pending_archive_id == session.id) {
+        pending_archive_id.reset();
+      }
+      if (registry.discard_unidentified_launch(session.id)) {
+        ++reconciled;
+      }
+      continue;
+    }
     bool const was_live_turn =
         session.state == AgentSessionState::WORKING ||
         (session.state == AgentSessionState::NEEDS_ACTION &&
@@ -390,11 +402,7 @@ std::size_t AgentSessionRuntime::reconcile_missing_panes(
     if (pending_archive_id == session.id) {
       pending_archive_id.reset();
     }
-    if (!session.provider_session_id.has_value()) {
-      if (registry.discard_unidentified_launch(session.id)) {
-        ++reconciled;
-      }
-    } else if (registry.input_required(session.id, AgentNeedsActionReason::INTERRUPTED, now)) {
+    if (registry.input_required(session.id, AgentNeedsActionReason::INTERRUPTED, now)) {
       ++reconciled;
     }
   }

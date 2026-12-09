@@ -62,6 +62,8 @@ TEST(AgentSessionRegistryTest, OrdersCategoriesWithPriorityFifoAndSeenStack) {
   registry.add(make_registration("d2", AgentProvider::CODEX, "tray:2", 7),
                AgentSessionTimestamp(70));
 
+  EXPECT_EQ(registry.find(AgentSessionId("c1"))->state, AgentSessionState::SEEN_IDLE);
+  EXPECT_TRUE(registry.turn_started(AgentSessionId("c1"), AgentSessionTimestamp(50)));
   EXPECT_TRUE(registry.input_required(AgentSessionId("a1"), AgentNeedsActionReason::PERMISSION,
                                       AgentSessionTimestamp(100)));
   EXPECT_TRUE(registry.input_required(AgentSessionId("a2"), AgentNeedsActionReason::AUTHENTICATION,
@@ -137,6 +139,7 @@ TEST(AgentSessionRegistryTest, IdleExpiryAndTrayRemovalAndRestartReconciliation)
   registry.add(make_registration("d_fresh", AgentProvider::CLAUDE_CODE, "tray:2", 5),
                AgentSessionTimestamp(10));
 
+  EXPECT_TRUE(registry.turn_started(AgentSessionId("c"), AgentSessionTimestamp(15)));
   EXPECT_TRUE(registry.input_required(AgentSessionId("a"), AgentNeedsActionReason::PERMISSION,
                                       AgentSessionTimestamp(20)));
   EXPECT_TRUE(registry.turn_completed(AgentSessionId("b"), false, AgentSessionTimestamp(20)));

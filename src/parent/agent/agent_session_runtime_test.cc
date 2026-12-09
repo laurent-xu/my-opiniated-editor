@@ -64,12 +64,28 @@ TEST(AgentSessionRuntimeTest, RefusesBusyPaneAndPersistsRestartReconciliation) {
   EXPECT_FALSE(refused.session_id.has_value());
   EXPECT_TRUE(refused.error.has_value());
 
-  // Prompt-ready pane succeeds.
+  // Prompt-ready pane succeeds and starts in SEEN_IDLE until a turn begins.
   AgentLaunchPlan const launched =
       runtime.prepare_launch(AgentProvider::ANTIGRAVITY, location("anonymous:1", 1, temp_dir),
                              /*pane_prompt_ready=*/true, *channel, AgentSessionTimestamp(1200));
   AgentSessionId const launched_id = require_session_id(launched.session_id);
   EXPECT_FALSE(launched.command.empty());
+  ASSERT_NE(runtime.find(launched_id), nullptr);
+  EXPECT_EQ(runtime.find(launched_id)->state, AgentSessionState::SEEN_IDLE);
+
+  // Starting a turn transitions the session into WORKING.
+  std::string const turn_start =
+      R"({"launchId":")" + launched_id.value() +
+      R"(","provider":"antigravity","payload":"{\"hookEventName\":\"PreInvocation\"}"})";
+  AgentProviderEventRouteResult const started_turn = runtime.handle_provider_event(
+      turn_start, AgentProviderEventRouteContext{
+                      .received_at = AgentSessionTimestamp(1250),
+                      .is_pane_visible = [](std::string_view, PaneId) { return false; },
+                      .resolve_pane_location = {},
+                      .allocate_session_id = {},
+                  });
+  EXPECT_TRUE(started_turn.state_changed);
+  EXPECT_EQ(runtime.find(launched_id)->state, AgentSessionState::WORKING);
 
   // Working archive requires confirmation.
   EXPECT_EQ(runtime.request_archive(launched_id, AgentSessionTimestamp(1300)),
@@ -176,7 +192,7 @@ TEST(AgentSessionRuntimeTest, ReconcilesExitedAndMissingPanesAndRecoversCorruptS
   AgentSessionId const crashed_id = require_session_id(crashed.session_id);
   std::string const started =
       R"({"launchId":")" + crashed_id.value() +
-      R"(","provider":"codex","payload":"{\"session_id\":\"cx-1\",\"hook_event_name\":\"SessionStart\"}"})";
+      R"(","provider":"codex","payload":"{\"session_id\":\"cx-1\",\"hook_event_name\":\"UserPromptSubmit\"}"})";
   static_cast<void>(runtime.handle_provider_event(
       started, AgentProviderEventRouteContext{
                    .received_at = AgentSessionTimestamp(1210),

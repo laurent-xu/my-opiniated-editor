@@ -88,7 +88,8 @@ lifecycle event.
 ### State Transitions
 
 ```text
-start or send input                            -> C Working
+launch interactive agent                       -> D Seen idle
+send input / turn starts                       -> C Working
 C + provider requests required input           -> A Needs action
 A + required input is resolved                 -> C Working
 C + successful completion while not visible    -> B Unread finished

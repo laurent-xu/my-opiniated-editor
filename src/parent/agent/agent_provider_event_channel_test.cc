@@ -60,6 +60,11 @@ TEST(AgentProviderEventChannelTest, TransfersAndRoutesEventsOverUnixSocketInclud
       });
   EXPECT_EQ(codex_cmd.front(), "env");
   EXPECT_NE(std::ranges::find(codex_cmd, "--dangerously-bypass-hook-trust"), codex_cmd.end());
+  EXPECT_TRUE(std::ranges::any_of(
+      codex_cmd, [](std::string_view const arg) { return arg.starts_with("hooks.Stop="); }));
+  EXPECT_FALSE(std::ranges::any_of(codex_cmd, [](std::string_view const arg) {
+    return arg.starts_with("hooks.StopFailure=") || arg.starts_with("hooks.Elicitation=");
+  }));
 
   std::vector<std::string> const agy_cmd = channel->instrument_command(AgentCommandInstrumentation{
       .command = {"agy"},
@@ -154,14 +159,15 @@ TEST(AgentProviderEventChannelTest, IgnoresSubagentLifecycleTransitionsAndSepara
       .allocate_session_id = []() { return AgentSessionId("unused"); },
   };
 
-  // First event binds top-level conversation ID.
+  // First event binds top-level conversation ID and starts a working turn.
   AgentProviderEventRouteResult const bind = route_forwarded_provider_event(
       registry,
-      R"({"launchId":"launch-top","provider":"antigravity","payload":"{\"conversationId\":\"conv-top\",\"hookEventName\":\"SessionStart\"}"})",
+      R"({"launchId":"launch-top","provider":"antigravity","payload":"{\"conversationId\":\"conv-top\",\"hookEventName\":\"PreInvocation\"}"})",
       ctx);
   EXPECT_TRUE(bind.state_changed);
   EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->provider_session_id,
             ProviderSessionId("conv-top"));
+  EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->state, AgentSessionState::WORKING);
 
   // Activity-only PostInvocation keeps state_changed=false while updating last_activity_at.
   ctx.received_at = AgentSessionTimestamp(250);

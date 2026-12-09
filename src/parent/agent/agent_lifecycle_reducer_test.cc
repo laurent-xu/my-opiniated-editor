@@ -37,6 +37,10 @@ TEST(AgentLifecycleReducerTest, DrivesFullNormalizedLifecycleAcrossEvents) {
                         },
                     .at = AgentSessionTimestamp(10),
                 }));
+  EXPECT_EQ(registry.find(id)->state, AgentSessionState::SEEN_IDLE);
+
+  EXPECT_TRUE(apply_agent_lifecycle_event(
+      registry, AgentTurnStarted{.session_id = id, .at = AgentSessionTimestamp(15)}));
   EXPECT_EQ(registry.find(id)->state, AgentSessionState::WORKING);
 
   EXPECT_TRUE(
@@ -90,6 +94,8 @@ TEST(AgentLifecycleReducerTest, SessionEndedRespectsVisibilityAndInputResolvedUp
               },
       },
       AgentSessionTimestamp(10));
+
+  EXPECT_TRUE(registry.turn_started(id, AgentSessionTimestamp(20)));
 
   // PostToolUse (AgentInputResolved) while already WORKING refreshes last_activity_at.
   EXPECT_TRUE(apply_agent_lifecycle_event(
