@@ -1,0 +1,90 @@
+(() => {
+  const workspace = document.getElementById("workspace");
+  if (!workspace || workspace.dataset.moeClipboardBridge !== "v1") {
+    return;
+  }
+
+  let port = null;
+  let reconnectTimer = null;
+
+  function connect() {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    try {
+      port = chrome.runtime.connect({ name: "moe-clipboard-tab" });
+    } catch (_error) {
+      reconnectTimer = setTimeout(connect, 2000);
+      return;
+    }
+
+    port.onMessage.addListener((message) => {
+      if (!message || message.type !== "CLIENT_CLIPBOARD_UPDATE") {
+        return;
+      }
+      if (typeof message.text !== "string" || message.text.length === 0) {
+        return;
+      }
+      window.postMessage(
+        {
+          channel: "moe-clipboard",
+          type: "clientUpdate",
+          text: message.text,
+          hash: message.hash || "",
+        },
+        window.location.origin,
+      );
+    });
+
+    port.onDisconnect.addListener(() => {
+      port = null;
+      reconnectTimer = setTimeout(connect, 1500);
+    });
+
+    port.postMessage({
+      type: "TAB_HELLO",
+      origin: window.location.origin,
+      focused: document.hasFocus(),
+    });
+  }
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window || event.origin !== window.location.origin) {
+      return;
+    }
+    const data = event.data;
+    if (!data || data.channel !== "moe-clipboard" || data.type !== "editorUpdate") {
+      return;
+    }
+    if (port && typeof data.text === "string" && data.text.length > 0) {
+      port.postMessage({
+        type: "EDITOR_CLIPBOARD_UPDATE",
+        text: data.text,
+        hash: data.hash || "",
+        sequence: Number(data.sequence || 0),
+        source: data.source || "editor",
+      });
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    if (port) {
+      port.postMessage({ type: "TAB_FOCUS" });
+    }
+  });
+
+  document.addEventListener("copy", () => {
+    if (port) {
+      port.postMessage({ type: "CLIENT_COPY_HINT" });
+    }
+  });
+
+  document.addEventListener("cut", () => {
+    if (port) {
+      port.postMessage({ type: "CLIENT_COPY_HINT" });
+    }
+  });
+
+  connect();
+})();

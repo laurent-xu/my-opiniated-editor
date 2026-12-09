@@ -1,0 +1,14 @@
+py_test(
+    name = "extension_test",
+    srcs = ["extension_test.py"],
+    data = [
+        "background.js",
+        "content.js",
+        "manifest.json",
+        "offscreen.html",
+        "offscreen.js",
+        "popup.html",
+        "popup.js",
+    ],
+    tags = ["unit"],
+)

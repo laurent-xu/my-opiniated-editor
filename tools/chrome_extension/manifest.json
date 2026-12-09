@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "my-opiniated-editor Clipboard Sync",
+  "version": "0.1.0",
+  "description": "Two-way clipboard sync between Chrome and my-opiniated-editor over the active editor tab.",
+  "permissions": [
+    "clipboardRead",
+    "clipboardWrite",
+    "offscreen",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "my-opiniated-editor Clipboard Sync",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.ts.net/*",
+        "https://localhost/*",
+        "http://127.0.0.1/*",
+        "http://localhost/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

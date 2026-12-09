@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Clipboard Sync</title>
+    <style>
+      body {
+        background: #0f1314;
+        color: #d9e2df;
+        font-family: system-ui, sans-serif;
+        font-size: 13px;
+        margin: 0;
+        padding: 12px;
+        width: 260px;
+      }
+      h1 {
+        font-size: 14px;
+        margin: 0 0 8px;
+      }
+      .meta {
+        color: #8fa39c;
+        font-size: 12px;
+        margin: 4px 0 10px;
+      }
+      button {
+        background: #234239;
+        border: 1px solid #5ea38c;
+        border-radius: 4px;
+        color: #eef7f4;
+        cursor: pointer;
+        font: inherit;
+        font-weight: 600;
+        padding: 6px 10px;
+        width: 100%;
+      }
+      button.paused {
+        background: #421d21;
+        border-color: #a34750;
+      }
+      label {
+        align-items: center;
+        display: flex;
+        gap: 8px;
+        margin-top: 10px;
+      }
+      .warn {
+        color: #d9ba7b;
+        font-size: 11px;
+        margin-top: 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Editor Clipboard Sync</h1>
+    <div id="status" class="meta">Loading...</div>
+    <div id="last-sync" class="meta"></div>
+    <button id="toggle-pause" type="button">Pause Sync</button>
+    <label>
+      <input id="focus-only" type="checkbox">
+      Sync client clipboard only on editor focus
+    </label>
+    <p class="warn">Tip: Pause before copying passwords from a password manager.</p>
+    <script src="popup.js"></script>
+  </body>
+</html>
