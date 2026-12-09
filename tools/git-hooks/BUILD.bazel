@@ -3,6 +3,7 @@ sh_test(
     srcs = ["pre_commit_test.sh"],
     data = [
         "commit_files.sh",
+        "install.sh",
         "pre-commit",
         "//tools/git:commit",
         "//tools/git:commit_mode.sh",

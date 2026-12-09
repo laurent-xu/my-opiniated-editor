@@ -10,10 +10,12 @@ Required tools on NixOS:
 nix shell nixpkgs#bazelisk nixpkgs#clang-tools
 ```
 
-Install the local hook:
+Install the local hook (delegates to the current worktree's tracked
+`tools/git-hooks/pre-commit` without touching other hooks such as
+`commit-msg`):
 
 ```bash
-install -m 755 tools/git-hooks/pre-commit .git/hooks/pre-commit
+tools/git-hooks/install.sh
 ```
 
 ## Commands

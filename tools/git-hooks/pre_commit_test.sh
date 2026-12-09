@@ -5,6 +5,7 @@ readonly RUNFILES_ROOT="$TEST_SRCDIR/$TEST_WORKSPACE"
 readonly COMMIT_WRAPPER="$RUNFILES_ROOT/tools/git/commit"
 readonly COMMIT_MODE="$RUNFILES_ROOT/tools/git/commit_mode.sh"
 readonly COMMIT_FILES="$RUNFILES_ROOT/tools/git-hooks/commit_files.sh"
+readonly INSTALL_HOOK="$RUNFILES_ROOT/tools/git-hooks/install.sh"
 readonly PRE_COMMIT="$RUNFILES_ROOT/tools/git-hooks/pre-commit"
 
 temp_root="$(mktemp -d)"
@@ -266,9 +267,41 @@ EOF
     "clang-format is required for this repo's pre-commit hook."
 }
 
+test_install_script_delegates_to_tracked_pre_commit_and_preserves_other_hooks() {
+  local repository="$temp_root/install-delegates"
+  local log_file="$repository/hook.log"
+
+  initialize_repository "$repository"
+  mkdir -p "$repository/tools/git-hooks"
+  cp "$PRE_COMMIT" "$repository/tools/git-hooks/pre-commit"
+  chmod +x "$repository/tools/git-hooks/pre-commit"
+  printf '#!/usr/bin/env bash\nprintf "commit-msg\\n" >>"$HOOK_TEST_LOG"\n' \
+    >"$repository/.git/hooks/commit-msg"
+  chmod +x "$repository/.git/hooks/commit-msg"
+
+  (
+    cd "$repository"
+    "$INSTALL_HOOK"
+  )
+
+  # Replace tracked pre-commit with a marker script after installation to verify
+  # the installed shim delegates dynamically rather than running a stale copy.
+  printf '#!/usr/bin/env bash\nprintf "delegated-pre-commit\\n" >>"$HOOK_TEST_LOG"\n' \
+    >"$repository/tools/git-hooks/pre-commit"
+  chmod +x "$repository/tools/git-hooks/pre-commit"
+
+  printf 'int delegated;\n' >"$repository/src/delegated.cc"
+  git -C "$repository" add src/delegated.cc
+  run_repository_commit "$repository" "$log_file" -q -m "delegated"
+
+  assert_log_contains "$log_file" "delegated-pre-commit"
+  assert_log_contains "$log_file" "commit-msg"
+}
+
 test_normal_commit_selects_only_index_diff
 test_amend_selects_complete_proposed_commit
 test_root_amend_uses_empty_base_tree
 test_python_only_commit_skips_cpp_setup
 test_clang_tidy_output_does_not_invoke_cat_from_path
 test_missing_tool_message_does_not_invoke_cat_from_path
+test_install_script_delegates_to_tracked_pre_commit_and_preserves_other_hooks
