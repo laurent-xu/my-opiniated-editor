@@ -19,7 +19,10 @@ cc_library(
     hdrs = ["test_paths.h"],
     visibility = [
         "//src/parent/agent:__pkg__",
+        "//src/parent/clipboard:__pkg__",
+        "//src/parent/ipc:__pkg__",
         "//src/parent/runtime:__pkg__",
+        "//src/parent/search:__pkg__",
         "//src/parent/worktree:__pkg__",
         "//src/parent/worktree/overlay:__pkg__",
         "//src/parent/worktree/provision:__pkg__",

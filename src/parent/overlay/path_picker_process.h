@@ -19,7 +19,8 @@ class PathPickerProcess {
   [[nodiscard]] static std::unique_ptr<PathPickerProcess> start(std::string fzf_executable,
                                                                 std::string prompt,
                                                                 base::TerminalSize size,
-                                                                std::size_t initial_index = 0);
+                                                                std::size_t initial_index = 0,
+                                                                std::string preview_command = {});
 
   PathPickerProcess(PathPickerProcess const&) = delete;
   PathPickerProcess& operator=(PathPickerProcess const&) = delete;

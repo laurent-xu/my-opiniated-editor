@@ -1,0 +1,110 @@
+cc_library(
+    name = "clipboard_types",
+    hdrs = ["clipboard_types.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/ipc:__pkg__",
+        "//src/parent/runtime:__pkg__",
+        "//src/parent/status:__pkg__",
+    ],
+)
+
+proto_library(
+    name = "clipboard_store_proto",
+    srcs = ["clipboard_store.proto"],
+)
+
+cc_proto_library(
+    name = "clipboard_store_cc_proto",
+    deps = [":clipboard_store_proto"],
+)
+
+proto_library(
+    name = "clipboard_wire_proto",
+    srcs = ["clipboard_wire.proto"],
+)
+
+cc_proto_library(
+    name = "clipboard_wire_cc_proto",
+    visibility = ["//src/parent:__pkg__"],
+    deps = [":clipboard_wire_proto"],
+)
+
+cc_library(
+    name = "clipboard_store",
+    srcs = ["clipboard_store.cc"],
+    hdrs = ["clipboard_store.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":clipboard_store_cc_proto",
+        ":clipboard_types",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+    ],
+)
+
+cc_test(
+    name = "clipboard_store_test",
+    srcs = ["clipboard_store_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":clipboard_store",
+        "//src/base:sha256",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "clipboard_manager",
+    srcs = ["clipboard_manager.cc"],
+    hdrs = ["clipboard_manager.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/ipc:__pkg__",
+    ],
+    deps = [
+        ":clipboard_store",
+        ":clipboard_types",
+        "//src/base:sha256",
+    ],
+)
+
+cc_test(
+    name = "clipboard_manager_test",
+    srcs = ["clipboard_manager_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":clipboard_manager",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "clipboard_overlay",
+    srcs = ["clipboard_overlay.cc"],
+    hdrs = ["clipboard_overlay.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":clipboard_manager",
+        ":clipboard_types",
+        "//src/base:file_descriptor",
+        "//src/base:terminal_size",
+        "//src/parent/overlay:overlay_core",
+        "//src/parent/overlay:path_picker_overlay",
+    ],
+)
+
+cc_test(
+    name = "clipboard_overlay_test",
+    srcs = ["clipboard_overlay_test.cc"],
+    data = ["//test/fixtures:fake_fzf"],
+    tags = ["integration"],
+    deps = [
+        ":clipboard_manager",
+        ":clipboard_overlay",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)

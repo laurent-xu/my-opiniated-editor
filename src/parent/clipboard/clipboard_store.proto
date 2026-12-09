@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+package moe.parent.persistence;
+
+enum ClipboardTierProto {
+  CLIPBOARD_TIER_UNSPECIFIED = 0;
+  CLIPBOARD_TIER_SHORT = 1;
+  CLIPBOARD_TIER_LONG = 2;
+}
+
+enum ClipboardSourceProto {
+  CLIPBOARD_SOURCE_UNSPECIFIED = 0;
+  CLIPBOARD_SOURCE_PANE_SELECTION = 1;
+  CLIPBOARD_SOURCE_EDITOR = 2;
+  CLIPBOARD_SOURCE_CLIENT_EXTENSION = 3;
+  CLIPBOARD_SOURCE_FILE_SEARCH = 4;
+  CLIPBOARD_SOURCE_PROMOTE = 5;
+}
+
+message ClipboardEntryRecord {
+  string id = 1;
+  uint64 sequence = 2;
+  ClipboardTierProto tier = 3;
+  ClipboardSourceProto source = 4;
+  int64 updated_at_ms = 5;
+  uint64 byte_size = 6;
+  string sha256_hex = 7;
+  string preview_line = 8;
+  // Populated for SHORT entries; empty for LONG entries (stored in blobs/<sha256>.bin).
+  bytes inline_text = 9;
+}
+
+message ClipboardIndexRecord {
+  uint32 format_version = 1;
+  uint64 next_sequence = 2;
+  uint64 next_entry_id = 3;
+  repeated ClipboardEntryRecord short_entries = 4;
+  repeated ClipboardEntryRecord long_entries = 5;
+}

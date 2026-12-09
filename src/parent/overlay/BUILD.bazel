@@ -4,6 +4,7 @@ cc_library(
     visibility = [
         "//src/parent:__pkg__",
         "//src/parent/agent:__pkg__",
+        "//src/parent/clipboard:__pkg__",
         "//src/parent/worktree/overlay:__pkg__",
     ],
     deps = [
@@ -46,6 +47,7 @@ cc_library(
     visibility = [
         "//src/parent:__pkg__",
         "//src/parent/agent:__pkg__",
+        "//src/parent/clipboard:__pkg__",
         "//src/parent/worktree/overlay:__pkg__",
     ],
     deps = [
