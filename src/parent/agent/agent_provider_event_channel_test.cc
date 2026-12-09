@@ -49,7 +49,7 @@ TEST(AgentProviderEventChannelTest, TransfersAndRoutesEventsOverUnixSocketInclud
       AgentProviderEventChannel::start("/usr/bin/workspace_parent", temp_dir);
   ASSERT_TRUE(std::filesystem::exists(channel->socket_path()));
 
-  // Verify instrumentation includes socket path and provider-specific hook flags.
+  // Verify instrumentation includes socket path, forwarder path, and provider-specific hook flags.
   std::vector<std::string> const codex_cmd =
       channel->instrument_command(AgentCommandInstrumentation{
           .command = {"codex"},
@@ -59,12 +59,49 @@ TEST(AgentProviderEventChannelTest, TransfersAndRoutesEventsOverUnixSocketInclud
           .pane_id = pane(1),
       });
   EXPECT_EQ(codex_cmd.front(), "env");
+  EXPECT_NE(std::ranges::find(codex_cmd, "MOE_AGENT_HOOK_FORWARDER=/usr/bin/workspace_parent"),
+            codex_cmd.end());
   EXPECT_NE(std::ranges::find(codex_cmd, "--dangerously-bypass-hook-trust"), codex_cmd.end());
   EXPECT_TRUE(std::ranges::any_of(
       codex_cmd, [](std::string_view const arg) { return arg.starts_with("hooks.Stop="); }));
   EXPECT_FALSE(std::ranges::any_of(codex_cmd, [](std::string_view const arg) {
     return arg.starts_with("hooks.StopFailure=") || arg.starts_with("hooks.Elicitation=");
   }));
+  EXPECT_NE(channel->codex_hooks_json().find("\"PermissionRequest\""), std::string::npos);
+  EXPECT_NE(channel->codex_hooks_json().find("MOE_AGENT_HOOK_FORWARDER"), std::string::npos);
+
+  // External Codex hooks mode omits --dangerously-bypass-hook-trust and inline -c hooks.* flags.
+  {
+    test_support::EnvironmentGuard const external_guard("MOE_CODEX_USE_EXTERNAL_HOOKS");
+    static_cast<void>(::unsetenv("MOE_CODEX_USE_EXTERNAL_HOOKS"));
+    EXPECT_EQ(configured_codex_hook_injection_mode(), CodexHookInjectionMode::INLINE_CONFIG);
+
+    static_cast<void>(::setenv("MOE_CODEX_USE_EXTERNAL_HOOKS", "1", 1));
+    EXPECT_EQ(configured_codex_hook_injection_mode(), CodexHookInjectionMode::EXTERNAL_HOOKS);
+    std::unique_ptr<AgentProviderEventChannel> const external_channel =
+        AgentProviderEventChannel::start("/usr/bin/workspace_parent", temp_dir);
+    std::vector<std::string> const external_codex_cmd =
+        external_channel->instrument_command(AgentCommandInstrumentation{
+            .command = {"codex", "resume", "cx-1"},
+            .launch_id = AgentSessionId("launch-ext"),
+            .provider = AgentProvider::CODEX,
+            .tray_key = "anonymous:1",
+            .pane_id = pane(1),
+        });
+    EXPECT_EQ(external_codex_cmd.front(), "env");
+    EXPECT_NE(
+        std::ranges::find(external_codex_cmd, "MOE_AGENT_HOOK_FORWARDER=/usr/bin/workspace_parent"),
+        external_codex_cmd.end());
+    EXPECT_EQ(std::ranges::find(external_codex_cmd, "--dangerously-bypass-hook-trust"),
+              external_codex_cmd.end());
+    EXPECT_FALSE(std::ranges::any_of(external_codex_cmd, [](std::string_view const arg) {
+      return arg == "-c" || arg.starts_with("hooks.");
+    }));
+    ASSERT_GE(external_codex_cmd.size(), 3U);
+    EXPECT_EQ(external_codex_cmd[external_codex_cmd.size() - 3U], "codex");
+    EXPECT_EQ(external_codex_cmd[external_codex_cmd.size() - 2U], "resume");
+    EXPECT_EQ(external_codex_cmd[external_codex_cmd.size() - 1U], "cx-1");
+  }
 
   std::vector<std::string> const agy_cmd = channel->instrument_command(AgentCommandInstrumentation{
       .command = {"agy"},

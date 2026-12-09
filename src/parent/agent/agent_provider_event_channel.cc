@@ -140,13 +140,21 @@ std::string hook_command(std::filesystem::path const& event_forwarder_executable
   return shell_quote(event_forwarder_executable.string()) + " --forward-agent-hook-event";
 }
 
+std::string guarded_hook_command(std::filesystem::path const& event_forwarder_executable) {
+  return "if [ -n \"${MOE_AGENT_EVENT_SOCKET:-}\" ]; then "
+         "if [ -x \"${MOE_AGENT_HOOK_FORWARDER:-}\" ]; then "
+         "exec \"$MOE_AGENT_HOOK_FORWARDER\" --forward-agent-hook-event; "
+         "else exec " +
+         hook_command(event_forwarder_executable) + "; fi; else printf '{}\\n'; fi";
+}
+
 std::string codex_hook_config(std::string_view const event, std::string_view const command) {
   return "hooks." + std::string(event) +
          "=[{hooks=[{type=\"command\",command=" + json_string(command) + ",timeout=3}]}]";
 }
 
-std::string claude_hook_config(std::span<std::string_view const> const events,
-                               std::string_view const command) {
+std::string grouped_hook_config_json(std::span<std::string_view const> const events,
+                                     std::string_view const command) {
   std::string config("{\"hooks\":{");
   for (std::size_t index = 0U; index < events.size(); ++index) {
     if (index > 0U) {
@@ -163,20 +171,23 @@ std::string claude_hook_config(std::span<std::string_view const> const events,
 
 std::vector<std::string> instrument_provider_command(
     std::vector<std::string> const& command, AgentProvider const provider,
-    std::filesystem::path const& event_forwarder_executable) {
+    std::filesystem::path const& event_forwarder_executable,
+    CodexHookInjectionMode const codex_hook_mode) {
   std::string const forward_command = hook_command(event_forwarder_executable);
   std::vector<std::string> result{command.front()};
   switch (provider) {
     case AgentProvider::CODEX:
-      result.emplace_back("--dangerously-bypass-hook-trust");
-      for (std::string_view const event : CODEX_HOOK_EVENTS) {
-        result.emplace_back("-c");
-        result.push_back(codex_hook_config(event, forward_command));
+      if (codex_hook_mode == CodexHookInjectionMode::INLINE_CONFIG) {
+        result.emplace_back("--dangerously-bypass-hook-trust");
+        for (std::string_view const event : CODEX_HOOK_EVENTS) {
+          result.emplace_back("-c");
+          result.push_back(codex_hook_config(event, forward_command));
+        }
       }
       break;
     case AgentProvider::CLAUDE_CODE:
       result.emplace_back("--settings");
-      result.push_back(claude_hook_config(CLAUDE_HOOK_EVENTS, forward_command));
+      result.push_back(grouped_hook_config_json(CLAUDE_HOOK_EVENTS, forward_command));
       break;
     case AgentProvider::ANTIGRAVITY:
       // Antigravity loads hooks from hooks.json (workspace .agents/hooks.json or
@@ -189,9 +200,23 @@ std::vector<std::string> instrument_provider_command(
 
 }  // namespace
 
+CodexHookInjectionMode configured_codex_hook_injection_mode() {
+  char const* const raw = std::getenv("MOE_CODEX_USE_EXTERNAL_HOOKS");
+  if (raw == nullptr || raw[0] == '\0') {
+    return CodexHookInjectionMode::INLINE_CONFIG;
+  }
+  std::string_view const value(raw);
+  if (value == "1" || value == "true" || value == "TRUE" || value == "yes" || value == "YES" ||
+      value == "on" || value == "ON") {
+    return CodexHookInjectionMode::EXTERNAL_HOOKS;
+  }
+  return CodexHookInjectionMode::INLINE_CONFIG;
+}
+
 std::unique_ptr<AgentProviderEventChannel> AgentProviderEventChannel::start(
     std::filesystem::path event_forwarder_executable,
-    std::optional<std::filesystem::path> const& socket_directory) {
+    std::optional<std::filesystem::path> const& socket_directory,
+    CodexHookInjectionMode const codex_hook_mode) {
   if (event_forwarder_executable.empty()) {
     throw std::invalid_argument("agent event forwarder executable must not be empty");
   }
@@ -250,18 +275,21 @@ std::unique_ptr<AgentProviderEventChannel> AgentProviderEventChannel::start(
                             "listen on agent event unix socket");
   }
 
-  return std::unique_ptr<AgentProviderEventChannel>(new AgentProviderEventChannel(
-      std::move(listener), owned_dir, sock_path, std::move(event_forwarder_executable)));
+  return std::unique_ptr<AgentProviderEventChannel>(
+      new AgentProviderEventChannel(std::move(listener), owned_dir, sock_path,
+                                    std::move(event_forwarder_executable), codex_hook_mode));
 }
 
 AgentProviderEventChannel::AgentProviderEventChannel(
     base::OwnedFileDescriptor listener_descriptor_value,
     std::filesystem::path owned_directory_value, std::filesystem::path socket_path_value,
-    std::filesystem::path event_forwarder_executable_value)
+    std::filesystem::path event_forwarder_executable_value,
+    CodexHookInjectionMode const codex_hook_mode_value)
     : listener_descriptor(std::move(listener_descriptor_value)),
       owned_directory(std::move(owned_directory_value)),
       listener_socket_path(std::move(socket_path_value)),
-      event_forwarder_executable(std::move(event_forwarder_executable_value)) {}
+      event_forwarder_executable(std::move(event_forwarder_executable_value)),
+      codex_hook_mode(codex_hook_mode_value) {}
 
 AgentProviderEventChannel::~AgentProviderEventChannel() {
   clients.clear();
@@ -363,24 +391,25 @@ std::vector<std::string> AgentProviderEventChannel::instrument_command(
   std::vector<std::string> instrumented{
       "env",
       "MOE_AGENT_EVENT_SOCKET=" + listener_socket_path.string(),
+      "MOE_AGENT_HOOK_FORWARDER=" + event_forwarder_executable.string(),
       "MOE_AGENT_LAUNCH_ID=" + request.launch_id.value(),
       "MOE_AGENT_PROVIDER=" + std::string(agent_provider_wire_name(request.provider)),
       "MOE_TRAY_KEY=" + request.tray_key,
       "MOE_PANE_ID=" + std::to_string(request.pane_id.value()),
   };
-  std::vector<std::string> const provider_command =
-      instrument_provider_command(request.command, request.provider, event_forwarder_executable);
+  std::vector<std::string> const provider_command = instrument_provider_command(
+      request.command, request.provider, event_forwarder_executable, codex_hook_mode);
   instrumented.insert(instrumented.end(), provider_command.begin(), provider_command.end());
   return instrumented;
 }
 
+std::string AgentProviderEventChannel::codex_hooks_json() const {
+  return grouped_hook_config_json(CODEX_HOOK_EVENTS,
+                                  guarded_hook_command(event_forwarder_executable));
+}
+
 std::string AgentProviderEventChannel::antigravity_hooks_json() const {
-  std::string const command =
-      "if [ -n \"${MOE_AGENT_EVENT_SOCKET:-}\" ]; then "
-      "if [ -x \"${MOE_AGENT_HOOK_FORWARDER:-}\" ]; then "
-      "exec \"$MOE_AGENT_HOOK_FORWARDER\" --forward-agent-hook-event; "
-      "else exec " +
-      hook_command(event_forwarder_executable) + "; fi; else printf '{}\\n'; fi";
+  std::string const command = guarded_hook_command(event_forwarder_executable);
   std::string json(R"({"moe-agent-queue":{)");
   for (std::size_t index = 0U; index < ANTIGRAVITY_FLAT_HOOK_EVENTS.size(); ++index) {
     if (index > 0U) {

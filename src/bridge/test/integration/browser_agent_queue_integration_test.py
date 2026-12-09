@@ -275,6 +275,11 @@ sleep 30
         fake_codex = write_executable_script(
             tmp_dir / "fake-codex-multi.sh",
             """#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--dangerously-bypass-hook-trust" ] || [ "$arg" = "-c" ]; then
+    exit 42
+  fi
+done
 printf '{"session_id":"codex-inst-1","hook_event_name":"PermissionRequest"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
 sleep 30
 """,
@@ -288,7 +293,11 @@ printf '{"session_id":"claude-inst-2","hook_event_name":"Stop"}' | "$MOE_AGENT_H
 
         process_one = start_bridge(
             port_one,
-            extra_environment={"HOME": str(tmp_dir), "MOE_CODEX_COMMAND": fake_codex},
+            extra_environment={
+                "HOME": str(tmp_dir),
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_CODEX_USE_EXTERNAL_HOOKS": "1",
+            },
         )
         process_two = start_bridge(
             port_two,

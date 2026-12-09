@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -11,6 +12,13 @@
 #include "src/parent/agent/agent_session.h"
 
 namespace moe::parent {
+
+enum class CodexHookInjectionMode : std::uint8_t {
+  INLINE_CONFIG,
+  EXTERNAL_HOOKS,
+};
+
+[[nodiscard]] CodexHookInjectionMode configured_codex_hook_injection_mode();
 
 struct AgentCommandInstrumentation {
   std::vector<std::string> command;
@@ -24,7 +32,8 @@ class AgentProviderEventChannel {
  public:
   [[nodiscard]] static std::unique_ptr<AgentProviderEventChannel> start(
       std::filesystem::path event_forwarder_executable,
-      std::optional<std::filesystem::path> const& socket_directory = std::nullopt);
+      std::optional<std::filesystem::path> const& socket_directory = std::nullopt,
+      CodexHookInjectionMode codex_hook_mode = configured_codex_hook_injection_mode());
 
   AgentProviderEventChannel(AgentProviderEventChannel const&) = delete;
   AgentProviderEventChannel& operator=(AgentProviderEventChannel const&) = delete;
@@ -36,12 +45,16 @@ class AgentProviderEventChannel {
   [[nodiscard]] std::filesystem::path const& forwarder_executable() const noexcept {
     return event_forwarder_executable;
   }
+  [[nodiscard]] CodexHookInjectionMode codex_hook_injection_mode() const noexcept {
+    return codex_hook_mode;
+  }
   [[nodiscard]] std::vector<base::FileDescriptor> poll_descriptors() const;
   [[nodiscard]] std::vector<std::string> read_messages();
 
   [[nodiscard]] std::vector<std::string> instrument_command(
       AgentCommandInstrumentation const& request) const;
 
+  [[nodiscard]] std::string codex_hooks_json() const;
   [[nodiscard]] std::string antigravity_hooks_json() const;
 
  private:
@@ -53,7 +66,8 @@ class AgentProviderEventChannel {
   AgentProviderEventChannel(base::OwnedFileDescriptor listener_descriptor_value,
                             std::filesystem::path owned_directory_value,
                             std::filesystem::path socket_path_value,
-                            std::filesystem::path event_forwarder_executable_value);
+                            std::filesystem::path event_forwarder_executable_value,
+                            CodexHookInjectionMode codex_hook_mode_value);
 
   void accept_pending_clients();
 
@@ -61,6 +75,7 @@ class AgentProviderEventChannel {
   std::filesystem::path owned_directory;
   std::filesystem::path listener_socket_path;
   std::filesystem::path event_forwarder_executable;
+  CodexHookInjectionMode codex_hook_mode = CodexHookInjectionMode::INLINE_CONFIG;
   std::vector<ClientConnection> clients;
 };
 
