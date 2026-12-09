@@ -30,6 +30,46 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertNotIn('id="pane-preview-root"', html)
     test_case.assertIn('id="shortcut-help"', html)
     test_case.assertIn('<dialog id="shortcut-reference"', html)
+    test_case.assertIn('id="shortcut-reference-grid"', html)
+    expected_shortcut_headings = (
+        ">Trays &amp; General</h3>",
+        ">Worktrees Overlay</h3>",
+        ">Panes &amp; Splits</h3>",
+        ">Pane Selection &amp; Move</h3>",
+        ">Agents</h3>",
+        ">Agent Picker</h3>",
+    )
+    for heading in expected_shortcut_headings:
+        test_case.assertIn(heading, html)
+    expected_shortcut_entries = (
+        "<kbd>Esc+W</kbd>",
+        "<kbd>Esc+1</kbd>&ndash;<kbd>9</kbd>",
+        "<kbd>Esc+P</kbd>",
+        "<kbd>Esc+?</kbd>",
+        "<kbd>Esc+C</kbd> / <kbd>Esc+D</kbd>",
+        "<kbd>Y</kbd> / <kbd>N</kbd> / <kbd>Enter</kbd>",
+        "<kbd>Shift+Arrow</kbd> / Click",
+        "<kbd>Esc+V</kbd> / <kbd>Esc+H</kbd>",
+        "<kbd>Esc+Z</kbd>",
+        "<kbd>Esc+=</kbd> / <kbd>+</kbd> / <kbd>-</kbd>",
+        "<kbd>Esc+E</kbd>",
+        "<kbd>Esc+R</kbd>",
+        "<kbd>Esc+X</kbd>",
+        "<kbd>Esc+S</kbd>",
+        "<kbd>Esc+M</kbd>",
+        "<kbd>Esc+[</kbd> / <kbd>Esc+]</kbd>",
+        "<kbd>Esc+Q</kbd>",
+        "<kbd>Esc+F</kbd>",
+        "<kbd>Esc+J</kbd> / <kbd>Esc+Space</kbd>",
+        "<kbd>Esc+O</kbd>",
+        "<kbd>Esc+A</kbd>",
+        "<kbd>Esc+G</kbd>",
+        "<kbd>Esc+Up</kbd> / <kbd>Esc+Down</kbd>",
+        "archiving a working agent",
+        "confirms closing last pane",
+    )
+    for entry in expected_shortcut_entries:
+        test_case.assertIn(entry, html)
     test_case.assertIn("@xterm/xterm@6.0.0/css/xterm.css", html)
     test_case.assertIn("@xterm/xterm@6.0.0/lib/xterm.js", html)
     test_case.assertIn("@xterm/addon-fit@0.11.0/lib/addon-fit.js", html)
@@ -259,6 +299,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("#workspace-body.agent-side-pane-open", css)
     test_case.assertIn("#agent-side-pane", css)
     test_case.assertIn(".agent-row-prompt", css)
+    test_case.assertIn("#shortcut-reference-grid", css)
+    test_case.assertIn(".shortcut-group", css)
+    test_case.assertIn("#shortcut-reference kbd", css)
     test_case.assertNotIn("#pane-preview-root", css)
     test_case.assertIn("#surface.pane-overlay-background-active #pane-root", css)
     test_case.assertIn("#worktree-overlay-background", css)

@@ -536,43 +536,101 @@ body {
 #shortcut-reference {
   background: #111617;
   border: 1px solid #35443e;
+  border-radius: 6px;
   box-sizing: border-box;
   color: #d9e2df;
-  font-size: 13px;
-  line-height: 1.4;
-  max-height: calc(100dvh - 40px);
+  font-size: 12px;
+  line-height: 1.45;
+  max-height: calc(100dvh - 36px);
   overflow: auto;
-  padding: 14px;
-  border-radius: 6px;
-  width: min(480px, calc(100vw - 12px));
+  padding: 14px 16px;
+  width: min(820px, calc(100vw - 24px));
 }
 
 #shortcut-reference::backdrop {
   background: rgba(0, 0, 0, 0.55);
 }
 
-#shortcut-reference form {
-  float: right;
+#shortcut-reference-header {
+  align-items: flex-start;
+  border-bottom: 1px solid #232c29;
+  display: flex;
+  gap: 12px;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+}
+
+#shortcut-reference-title-group {
+  min-width: 0;
 }
 
 #shortcut-reference h2 {
-  font-size: 13px;
-  margin: 0 0 6px;
+  color: #e6efec;
+  font-size: 14px;
+  margin: 0;
+}
+
+#shortcut-reference-hint {
+  color: #8fa39c;
+  font-size: 12px;
+  margin: 4px 0 0;
+}
+
+#shortcut-reference-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (max-width: 680px) {
+  #shortcut-reference-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.shortcut-group {
+  background: #141a1b;
+  border: 1px solid #242e2b;
+  border-radius: 5px;
+  padding: 10px 12px;
+}
+
+.shortcut-group h3 {
+  border-bottom: 1px solid #232c29;
+  color: #e6efec;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  margin: 0 0 8px;
+  padding-bottom: 5px;
+  text-transform: uppercase;
 }
 
 #shortcut-reference dl {
+  align-items: baseline;
   display: grid;
-  gap: 4px 12px;
-  grid-template-columns: max-content 1fr;
-  margin: 0 0 10px;
+  gap: 6px 12px;
+  grid-template-columns: max-content minmax(0, 1fr);
+  margin: 0;
 }
 
-#shortcut-reference dl:last-child {
-  margin-bottom: 0;
+#shortcut-reference dt {
+  white-space: nowrap;
 }
 
 #shortcut-reference dd {
+  color: #c5d1cd;
   margin: 0;
+}
+
+#shortcut-reference kbd {
+  background: #18201e;
+  border: 1px solid #35443e;
+  border-radius: 3px;
+  color: #e6efec;
+  font: inherit;
+  font-size: 11px;
+  padding: 1px 5px;
 }
 )CSS";
 }
