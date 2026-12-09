@@ -1,0 +1,49 @@
+proto_library(
+    name = "workspace_ipc_wire_proto",
+    srcs = ["workspace_ipc_wire.proto"],
+)
+
+cc_proto_library(
+    name = "workspace_ipc_wire_cc_proto",
+    deps = [":workspace_ipc_wire_proto"],
+)
+
+cc_library(
+    name = "workspace_ipc_channel",
+    srcs = ["workspace_ipc_channel.cc"],
+    hdrs = ["workspace_ipc_channel.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":workspace_ipc_wire_cc_proto",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+        "//src/parent/pane:pane_identity",
+        "@protobuf//src/google/protobuf/json",
+    ],
+)
+
+cc_library(
+    name = "workspace_ipc_client",
+    srcs = ["workspace_ipc_client.cc"],
+    hdrs = ["workspace_ipc_client.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":workspace_ipc_wire_cc_proto",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+        "@protobuf//src/google/protobuf/json",
+    ],
+)
+
+cc_test(
+    name = "workspace_ipc_channel_test",
+    srcs = ["workspace_ipc_channel_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":workspace_ipc_channel",
+        ":workspace_ipc_wire_cc_proto",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+        "@protobuf//src/google/protobuf/json",
+    ],
+)

@@ -1,0 +1,460 @@
+#include "src/parent/ipc/workspace_ipc_channel.h"
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <ranges>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "google/protobuf/json/json.h"
+#include "src/parent/ipc/workspace_ipc_wire.pb.h"
+
+namespace moe::parent {
+namespace {
+
+constexpr std::size_t MAX_CLIENT_BUFFER_BYTES = static_cast<std::size_t>(20U) * 1024U * 1024U;
+constexpr std::size_t MAX_CONCURRENT_CLIENTS = 128U;
+constexpr mode_t SOCKET_DIR_MODE = 0700;
+constexpr mode_t SOCKET_FILE_MODE = 0600;
+constexpr std::string_view SOCKET_DIR_PREFIX = "moe-ipc-XXXXXX";
+constexpr std::string_view SOCKET_FILENAME = "w.sock";
+
+[[noreturn]] void throw_errno(std::string const& operation) {
+  int const error = errno;
+  throw std::system_error(error, std::generic_category(), operation);
+}
+
+bool fits_unix_socket_path(std::filesystem::path const& base_directory) {
+  std::filesystem::path const probe = base_directory / SOCKET_DIR_PREFIX / SOCKET_FILENAME;
+  return probe.string().size() < sizeof(sockaddr_un{}.sun_path);
+}
+
+std::filesystem::path choose_socket_base_directory(
+    std::optional<std::filesystem::path> const& explicit_directory) {
+  if (explicit_directory.has_value() && fits_unix_socket_path(*explicit_directory)) {
+    return *explicit_directory;
+  }
+  if (char const* const runtime_dir = std::getenv("XDG_RUNTIME_DIR");
+      runtime_dir != nullptr && runtime_dir[0] != '\0') {
+    std::filesystem::path candidate(runtime_dir);
+    if (fits_unix_socket_path(candidate)) {
+      return candidate;
+    }
+  }
+  std::error_code error;
+  std::filesystem::path temp_dir = std::filesystem::temp_directory_path(error);
+  if (error == std::error_code{} && fits_unix_socket_path(temp_dir)) {
+    return temp_dir;
+  }
+  return {"/tmp"};
+}
+
+bool write_all_nonblocking(int const fd, std::string_view bytes, int const timeout_ms) {
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (!bytes.empty()) {
+    ssize_t const written = ::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+    if (written > 0) {
+      bytes.remove_prefix(static_cast<std::size_t>(written));
+      continue;
+    }
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
+    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      auto const remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+      if (remaining.count() <= 0) {
+        return false;
+      }
+      pollfd pfd{.fd = fd, .events = POLLOUT, .revents = 0};
+      if (::poll(&pfd, 1, static_cast<int>(remaining.count())) <= 0) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+std::string serialize_envelope_line(ipc_wire::IpcEnvelope const& envelope) {
+  std::string json;
+  google::protobuf::json::PrintOptions options;
+  options.always_print_fields_with_no_presence = false;
+  if (!google::protobuf::json::MessageToJsonString(envelope, &json, options).ok()) {
+    return "{}\n";
+  }
+  json.push_back('\n');
+  return json;
+}
+
+bool parse_envelope(std::string_view const line, ipc_wire::IpcEnvelope& out) {
+  google::protobuf::json::ParseOptions options;
+  options.ignore_unknown_fields = true;
+  return google::protobuf::json::JsonStringToMessage(line, &out, options).ok();
+}
+
+}  // namespace
+
+std::unique_ptr<WorkspaceIpcChannel> WorkspaceIpcChannel::start(
+    std::optional<std::filesystem::path> const& socket_directory) {
+  std::filesystem::path const base_directory = choose_socket_base_directory(socket_directory);
+  std::filesystem::create_directories(base_directory);
+  std::string dir_template = (base_directory / SOCKET_DIR_PREFIX).string();
+  if (::mkdtemp(dir_template.data()) == nullptr) {
+    throw_errno("create workspace ipc socket directory");
+  }
+  std::filesystem::path const owned_dir(dir_template);
+  if (::chmod(owned_dir.c_str(), SOCKET_DIR_MODE) != 0) {
+    int const saved = errno;
+    std::error_code remove_error;
+    std::filesystem::remove_all(owned_dir, remove_error);
+    throw std::system_error(saved, std::generic_category(), "chmod workspace ipc directory");
+  }
+
+  std::filesystem::path const sock_path = owned_dir / SOCKET_FILENAME;
+  sockaddr_un address{};
+  if (sock_path.string().size() >= sizeof(address.sun_path)) {
+    std::error_code remove_error;
+    std::filesystem::remove_all(owned_dir, remove_error);
+    throw std::runtime_error("workspace ipc socket path too long: " + sock_path.string());
+  }
+
+  int const fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    int const saved = errno;
+    std::error_code remove_error;
+    std::filesystem::remove_all(owned_dir, remove_error);
+    throw std::system_error(saved, std::generic_category(), "create workspace ipc socket");
+  }
+  base::OwnedFileDescriptor listener{base::FileDescriptor(fd)};
+
+  address.sun_family = AF_UNIX;
+  std::strncpy(address.sun_path, sock_path.c_str(), sizeof(address.sun_path) - 1U);
+  if (::bind(listener.get().value(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    int const saved = errno;
+    std::error_code remove_error;
+    std::filesystem::remove_all(owned_dir, remove_error);
+    throw std::system_error(saved, std::generic_category(), "bind workspace ipc socket");
+  }
+  if (::chmod(sock_path.c_str(), SOCKET_FILE_MODE) != 0) {
+    int const saved = errno;
+    std::error_code remove_error;
+    std::filesystem::remove_all(owned_dir, remove_error);
+    throw std::system_error(saved, std::generic_category(), "chmod workspace ipc socket");
+  }
+  if (::listen(listener.get().value(), 32) != 0) {
+    int const saved = errno;
+    std::error_code remove_error;
+    std::filesystem::remove_all(owned_dir, remove_error);
+    throw std::system_error(saved, std::generic_category(), "listen on workspace ipc socket");
+  }
+
+  return std::unique_ptr<WorkspaceIpcChannel>(
+      new WorkspaceIpcChannel(std::move(listener), owned_dir, sock_path));
+}
+
+WorkspaceIpcChannel::WorkspaceIpcChannel(base::OwnedFileDescriptor listener_descriptor_value,
+                                         std::filesystem::path owned_directory_value,
+                                         std::filesystem::path socket_path_value)
+    : listener_descriptor(std::move(listener_descriptor_value)),
+      owned_directory(std::move(owned_directory_value)),
+      listener_socket_path(std::move(socket_path_value)) {}
+
+WorkspaceIpcChannel::~WorkspaceIpcChannel() {
+  clients.clear();
+  listener_descriptor = base::OwnedFileDescriptor{};
+  std::error_code remove_error;
+  std::filesystem::remove_all(owned_directory, remove_error);
+}
+
+std::vector<base::FileDescriptor> WorkspaceIpcChannel::poll_descriptors() const {
+  std::vector<base::FileDescriptor> descriptors;
+  descriptors.reserve(1U + clients.size());
+  if (clients.size() < MAX_CONCURRENT_CLIENTS) {
+    descriptors.push_back(listener_descriptor.get());
+  }
+  for (ClientConnection const& client : clients) {
+    descriptors.push_back(client.descriptor.get());
+  }
+  return descriptors;
+}
+
+void WorkspaceIpcChannel::accept_pending_clients() {
+  while (clients.size() < MAX_CONCURRENT_CLIENTS) {
+    int const client_fd = ::accept4(listener_descriptor.get().value(), nullptr, nullptr,
+                                    SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (client_fd < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        break;
+      }
+      break;
+    }
+    clients.push_back(ClientConnection{
+        .descriptor = base::OwnedFileDescriptor(base::FileDescriptor(client_fd)),
+        .read_buffer = {},
+        .is_editor = false,
+        .editor_kind = {},
+        .tray_key = {},
+        .pane_id = std::nullopt,
+        .pid = 0,
+    });
+  }
+}
+
+void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callbacks) {
+  accept_pending_clients();
+
+  std::array<char, 8192> chunk{};
+  std::vector<ClientConnection> remaining;
+  remaining.reserve(clients.size());
+
+  for (ClientConnection& client : clients) {
+    bool keep = true;
+    while (true) {
+      ssize_t const count = ::read(client.descriptor.get().value(), chunk.data(), chunk.size());
+      if (count > 0) {
+        client.read_buffer.append(chunk.data(), static_cast<std::size_t>(count));
+        if (client.read_buffer.size() > MAX_CLIENT_BUFFER_BYTES) {
+          keep = false;
+          break;
+        }
+        continue;
+      }
+      if (count == 0) {
+        keep = false;
+        break;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        break;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      keep = false;
+      break;
+    }
+
+    std::size_t newline = client.read_buffer.find('\n');
+    while (newline != std::string::npos) {
+      std::string const line = client.read_buffer.substr(0U, newline);
+      client.read_buffer.erase(0U, newline + 1U);
+      newline = client.read_buffer.find('\n');
+      if (line.empty()) {
+        continue;
+      }
+      ipc_wire::IpcEnvelope msg;
+      if (!parse_envelope(line, msg)) {
+        continue;
+      }
+      std::string_view const op = msg.op();
+      if (op == "clipboard_copy") {
+        bool const ok =
+            callbacks.on_clipboard_copy && callbacks.on_clipboard_copy(msg.text(), msg.source());
+        ipc_wire::IpcEnvelope reply;
+        reply.set_op("reply");
+        reply.set_req_id(msg.req_id());
+        reply.set_ok(ok);
+        static_cast<void>(write_all_nonblocking(client.descriptor.get().value(),
+                                                serialize_envelope_line(reply), 200));
+        keep = false;
+        break;
+      }
+      if (op == "clipboard_paste") {
+        std::optional<std::string> const text =
+            callbacks.on_clipboard_paste ? callbacks.on_clipboard_paste() : std::nullopt;
+        ipc_wire::IpcEnvelope reply;
+        reply.set_op("reply");
+        reply.set_req_id(msg.req_id());
+        reply.set_ok(text.has_value());
+        if (text.has_value()) {
+          reply.set_text(*text);
+        }
+        static_cast<void>(write_all_nonblocking(client.descriptor.get().value(),
+                                                serialize_envelope_line(reply), 500));
+        keep = false;
+        break;
+      }
+      if (op == "register_editor") {
+        std::optional<PaneId> const pane = PaneId::from_value(msg.pane_id());
+        if (pane.has_value() && !msg.tray_key().empty()) {
+          client.is_editor = true;
+          client.editor_kind = msg.editor().empty() ? "nvim" : msg.editor();
+          client.tray_key = msg.tray_key();
+          client.pane_id = *pane;
+          client.pid = msg.pid();
+        }
+      }
+    }
+
+    if (keep) {
+      remaining.push_back(std::move(client));
+    }
+  }
+
+  clients = std::move(remaining);
+}
+
+WorkspaceIpcChannel::ClientConnection* WorkspaceIpcChannel::find_editor_connection(
+    std::string_view const tray_key, PaneId const pane_id) {
+  // Search newest-first so the innermost/latest editor on the pane wins.
+  for (ClientConnection& client : std::ranges::reverse_view(clients)) {
+    if (client.is_editor && client.tray_key == tray_key && client.pane_id == pane_id) {
+      return &client;
+    }
+  }
+  return nullptr;
+}
+
+WorkspaceIpcChannel::ClientConnection const* WorkspaceIpcChannel::find_editor_connection(
+    std::string_view const tray_key, PaneId const pane_id) const {
+  for (ClientConnection const& client : std::ranges::reverse_view(clients)) {
+    if (client.is_editor && client.tray_key == tray_key && client.pane_id == pane_id) {
+      return &client;
+    }
+  }
+  return nullptr;
+}
+
+bool WorkspaceIpcChannel::has_editor_in_pane(std::string_view const tray_key,
+                                             PaneId const pane_id) const {
+  return find_editor_connection(tray_key, pane_id) != nullptr;
+}
+
+std::optional<PaneId> WorkspaceIpcChannel::find_editor_pane_in_tray(
+    std::string_view const tray_key) const {
+  for (ClientConnection const& client : std::ranges::reverse_view(clients)) {
+    if (client.is_editor && client.tray_key == tray_key && client.pane_id.has_value()) {
+      return client.pane_id;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> WorkspaceIpcChannel::send_editor_rpc(ClientConnection& client,
+                                                                EditorRpcRequest const request) {
+  int const fd = client.descriptor.get().value();
+  int const timeout_ms = static_cast<int>(request.timeout.count());
+  if (!write_all_nonblocking(fd, request.request_line, timeout_ms)) {
+    return std::nullopt;
+  }
+
+  auto const deadline = std::chrono::steady_clock::now() + request.timeout;
+  std::array<char, 4096> chunk{};
+  while (true) {
+    std::size_t newline = client.read_buffer.find('\n');
+    while (newline != std::string::npos) {
+      std::string line = client.read_buffer.substr(0U, newline);
+      client.read_buffer.erase(0U, newline + 1U);
+      newline = client.read_buffer.find('\n');
+      ipc_wire::IpcEnvelope reply;
+      if (parse_envelope(line, reply) && reply.req_id() == request.req_id) {
+        return line;
+      }
+    }
+
+    auto const remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+    if (remaining.count() <= 0) {
+      return std::nullopt;
+    }
+    pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
+    int const ready = ::poll(&pfd, 1, static_cast<int>(remaining.count()));
+    if (ready <= 0) {
+      if (ready < 0 && errno == EINTR) {
+        continue;
+      }
+      return std::nullopt;
+    }
+    ssize_t const count = ::read(fd, chunk.data(), chunk.size());
+    if (count > 0) {
+      client.read_buffer.append(chunk.data(), static_cast<std::size_t>(count));
+      if (client.read_buffer.size() > MAX_CLIENT_BUFFER_BYTES) {
+        return std::nullopt;
+      }
+    } else if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+      return std::nullopt;
+    }
+  }
+}
+
+std::optional<EditorVisualSelection> WorkspaceIpcChannel::request_visual_selection(
+    std::string_view const tray_key, PaneId const pane_id, int const timeout_ms) {
+  ClientConnection* const client = find_editor_connection(tray_key, pane_id);
+  if (client == nullptr) {
+    return std::nullopt;
+  }
+  std::uint64_t const req_id = next_request_id++;
+  ipc_wire::IpcEnvelope req;
+  req.set_op("get_visual_selection");
+  req.set_req_id(req_id);
+  std::string const request_line = serialize_envelope_line(req);
+  std::optional<std::string> const raw =
+      send_editor_rpc(*client, EditorRpcRequest{.request_line = request_line,
+                                                .req_id = req_id,
+                                                .timeout = std::chrono::milliseconds(timeout_ms)});
+  if (!raw.has_value()) {
+    return std::nullopt;
+  }
+  ipc_wire::IpcEnvelope reply;
+  if (!parse_envelope(*raw, reply) || !reply.active() || reply.text().empty()) {
+    return std::nullopt;
+  }
+  return EditorVisualSelection{
+      .text = reply.text(),
+      .file = reply.file(),
+      .start_line = reply.start_line(),
+      .end_line = reply.end_line(),
+      .filetype = reply.filetype(),
+  };
+}
+
+EditorOpenTabResult WorkspaceIpcChannel::request_open_tab(std::string_view const tray_key,
+                                                          PaneId const pane_id,
+                                                          std::string_view const abs_path,
+                                                          std::optional<int> const line,
+                                                          int const timeout_ms) {
+  ClientConnection* const client = find_editor_connection(tray_key, pane_id);
+  if (client == nullptr) {
+    return {.ok = false, .error = "No connected editor in pane"};
+  }
+  std::uint64_t const req_id = next_request_id++;
+  ipc_wire::IpcEnvelope req;
+  req.set_op("open_tab");
+  req.set_req_id(req_id);
+  req.set_path(std::string(abs_path));
+  if (line.has_value() && *line > 0) {
+    req.set_line(*line);
+  }
+  std::string const request_line = serialize_envelope_line(req);
+  std::optional<std::string> const raw =
+      send_editor_rpc(*client, EditorRpcRequest{.request_line = request_line,
+                                                .req_id = req_id,
+                                                .timeout = std::chrono::milliseconds(timeout_ms)});
+  if (!raw.has_value()) {
+    return {.ok = false, .error = "Editor did not respond in time"};
+  }
+  ipc_wire::IpcEnvelope reply;
+  if (!parse_envelope(*raw, reply)) {
+    return {.ok = false, .error = "Invalid editor reply"};
+  }
+  return {.ok = reply.ok(), .error = reply.error()};
+}
+
+}  // namespace moe::parent

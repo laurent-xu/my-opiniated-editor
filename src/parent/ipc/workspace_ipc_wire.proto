@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package moe.parent.ipc_wire;
+
+message IpcEnvelope {
+  // "clipboard_copy", "clipboard_paste", "register_editor", "get_visual_selection",
+  // "open_tab", "reply"
+  string op = 1;
+  uint64 req_id = 2;
+  bool ok = 3;
+  string error = 4;
+  string text = 5;
+  string source = 6;
+  string editor = 7;
+  string tray_key = 8;
+  uint64 pane_id = 9;
+  int32 pid = 10;
+  bool active = 11;
+  string file = 12;
+  int32 start_line = 13;
+  int32 end_line = 14;
+  string filetype = 15;
+  string path = 16;
+  int32 line = 17;
+}

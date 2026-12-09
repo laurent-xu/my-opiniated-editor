@@ -88,7 +88,278 @@ bool write_integration_file(std::filesystem::path const& path, std::string_view 
   return true;
 }
 
+constexpr std::string_view MOE_NVIM_LUA_CONTENT = R"LUA(
+if vim.g.moe_nvim_integration_loaded then
+  return
+end
+vim.g.moe_nvim_integration_loaded = true
+
+local sock = vim.env.MOE_WORKSPACE_SOCKET
+local helper = vim.env.MOE_WORKSPACE_HELPER
+if not sock or sock == "" or not helper or helper == "" then
+  return
+end
+
+local function moe_copy(lines, regtype)
+  local text = table.concat(lines, "\n")
+  if regtype == "V" and not text:match("\n$") then
+    text = text .. "\n"
+  end
+  if #text > 0 then
+    vim.fn.system({ helper, "--clipboard-copy" }, text)
+  end
+end
+
+local function moe_paste()
+  local raw = vim.fn.system({ helper, "--clipboard-paste" })
+  if not raw or #raw == 0 then
+    return { { "" }, "v" }
+  end
+  local regtype = "v"
+  if raw:sub(-1) == "\n" then
+    regtype = "V"
+    raw = raw:sub(1, -2)
+  end
+  return { vim.split(raw, "\n", { plain = true }), regtype }
+end
+
+vim.g.clipboard = {
+  name = "moe",
+  copy = { ["+"] = moe_copy, ["*"] = moe_copy },
+  paste = { ["+"] = moe_paste, ["*"] = moe_paste },
+  cache_enabled = 0,
+}
+vim.opt.clipboard = "unnamedplus"
+
+vim.api.nvim_create_autocmd("VimEnter", {
+  callback = function()
+    vim.opt.clipboard = "unnamedplus"
+    local buf = ""
+    local job_id = 0
+
+    local function reply(tbl)
+      if job_id > 0 then
+        local ok, encoded = pcall(vim.json.encode, tbl)
+        if ok then
+          vim.fn.chansend(job_id, encoded .. "\n")
+        end
+      end
+    end
+
+    local function handle_request(req)
+      if req.op == "get_visual_selection" then
+        local mode_info = vim.api.nvim_get_mode()
+        local mode = mode_info.mode or ""
+        if mode ~= "v" and mode ~= "V" and mode ~= "\22" then
+          reply({ op = "reply", reqId = req.reqId, active = false })
+          return
+        end
+        local p1 = vim.fn.getpos("v")
+        local p2 = vim.fn.getpos(".")
+        local lines = {}
+        if vim.fn.exists("*getregion") == 1 then
+          lines = vim.fn.getregion(p1, p2, { type = mode })
+        else
+          local s = math.min(p1[2], p2[2])
+          local e = math.max(p1[2], p2[2])
+          lines = vim.api.nvim_buf_get_lines(0, s - 1, e, false)
+        end
+        local start_line = math.min(p1[2], p2[2])
+        local end_line = math.max(p1[2], p2[2])
+        reply({
+          op = "reply",
+          reqId = req.reqId,
+          active = #lines > 0,
+          text = table.concat(lines, "\n"),
+          file = vim.fn.expand("%:p"),
+          startLine = start_line,
+          endLine = end_line,
+          filetype = vim.bo.filetype or "",
+        })
+      elseif req.op == "open_tab" then
+        local mode_info = vim.api.nvim_get_mode()
+        if mode_info.blocking then
+          reply({
+            op = "reply",
+            reqId = req.reqId,
+            ok = false,
+            error = "Neovim is waiting on an interactive prompt",
+          })
+          return
+        end
+        vim.schedule(function()
+          local cur = vim.api.nvim_get_mode()
+          if cur.blocking then
+            reply({
+              op = "reply",
+              reqId = req.reqId,
+              ok = false,
+              error = "Neovim is waiting on an interactive prompt",
+            })
+            return
+          end
+          if cur.mode ~= "n" then
+            pcall(vim.cmd, "stopinsert")
+            local esc = vim.api.nvim_replace_termcodes("<C-\\><C-n>", true, false, true)
+            vim.api.nvim_feedkeys(esc, "nx", false)
+          end
+          local ok, err = pcall(vim.cmd, "tabedit " .. vim.fn.fnameescape(req.path or ""))
+          if not ok then
+            reply({ op = "reply", reqId = req.reqId, ok = false, error = tostring(err) })
+            return
+          end
+          local line = tonumber(req.line or 0)
+          if line and line > 0 then
+            local max_line = math.max(1, vim.api.nvim_buf_line_count(0))
+            local target = math.min(line, max_line)
+            pcall(vim.api.nvim_win_set_cursor, 0, { target, 0 })
+            pcall(vim.cmd, "normal! zz")
+          end
+          reply({ op = "reply", reqId = req.reqId, ok = true })
+        end)
+      end
+    end
+
+    job_id = vim.fn.jobstart({ helper, "--editor-bridge" }, {
+      env = { MOE_EDITOR_KIND = "nvim" },
+      on_stdout = function(_, data)
+        if not data then
+          return
+        end
+        for i, chunk in ipairs(data) do
+          if i > 1 then
+            local line = buf
+            buf = ""
+            if #line > 0 then
+              local ok, req = pcall(vim.json.decode, line)
+              if ok and type(req) == "table" then
+                handle_request(req)
+              end
+            end
+          end
+          buf = buf .. chunk
+        end
+      end,
+    })
+  end,
+})
+)LUA";
+
+constexpr std::string_view MOE_VIM_SCRIPT_CONTENT = R"VIM(
+if exists('g:moe_vim_integration_loaded')
+  finish
+endif
+let g:moe_vim_integration_loaded = 1
+
+if empty($MOE_WORKSPACE_SOCKET) || empty($MOE_WORKSPACE_HELPER)
+  finish
+endif
+
+function! s:MoeClipAvailable() abort
+  return 'moe'
+endfunction
+
+function! s:MoeClipCopy(regtype, lines) abort
+  let l:text = join(a:lines, "\n")
+  if a:regtype ==# 'V' && l:text !~# "\n$"
+    let l:text .= "\n"
+  endif
+  if !empty(l:text)
+    call system([$MOE_WORKSPACE_HELPER, '--clipboard-copy'], l:text)
+  endif
+endfunction
+
+function! s:MoeClipPaste() abort
+  let l:raw = system([$MOE_WORKSPACE_HELPER, '--clipboard-paste'])
+  if empty(l:raw)
+    return ['v', ['']]
+  endif
+  let l:regtype = 'v'
+  if l:raw =~# "\n$"
+    let l:regtype = 'V'
+    let l:raw = strpart(l:raw, 0, strlen(l:raw) - 1)
+  endif
+  return [l:regtype, split(l:raw, "\n", 1)]
+endfunction
+
+if has('clipboard_provider')
+  let v:clipproviders['moe'] = {
+        \ 'available': function('s:MoeClipAvailable'),
+        \ 'copy': { '+': function('s:MoeClipCopy'), '*': function('s:MoeClipCopy') },
+        \ 'paste': { '+': function('s:MoeClipPaste'), '*': function('s:MoeClipPaste') },
+        \ }
+  set clipmethod^=moe
+  set clipboard=unnamedplus
+endif
+
+function! s:MoeBridgeCallback(channel, msg) abort
+  try
+    let l:req = json_decode(a:msg)
+  catch
+    return
+  endtry
+  if type(l:req) != v:t_dict
+    return
+  endif
+  let l:op = get(l:req, 'op', '')
+  let l:req_id = get(l:req, 'reqId', 0)
+  if l:op ==# 'get_visual_selection'
+    let l:m = mode()
+    if l:m !=# 'v' && l:m !=# 'V' && l:m !=# "\<C-v>"
+      call ch_sendraw(a:channel, json_encode({'op': 'reply', 'reqId': l:req_id, 'active': v:false}) . "\n")
+      return
+    endif
+    let l:p1 = getpos('v')
+    let l:p2 = getpos('.')
+    let l:lines = exists('*getregion') ? getregion(l:p1, l:p2, {'type': l:m}) : getline(min([l:p1[1], l:p2[1]]), max([l:p1[1], l:p2[1]]))
+    call ch_sendraw(a:channel, json_encode({
+          \ 'op': 'reply',
+          \ 'reqId': l:req_id,
+          \ 'active': !empty(l:lines),
+          \ 'text': join(l:lines, "\n"),
+          \ 'file': expand('%:p'),
+          \ 'startLine': min([l:p1[1], l:p2[1]]),
+          \ 'endLine': max([l:p1[1], l:p2[1]]),
+          \ 'filetype': &filetype,
+          \ }) . "\n")
+  elseif l:op ==# 'open_tab'
+    try
+      execute 'tabedit ' . fnameescape(get(l:req, 'path', ''))
+      let l:line = str2nr(get(l:req, 'line', 0))
+      if l:line > 0
+        call cursor(l:line, 1)
+      endif
+      call ch_sendraw(a:channel, json_encode({'op': 'reply', 'reqId': l:req_id, 'ok': v:true}) . "\n")
+    catch
+      call ch_sendraw(a:channel, json_encode({'op': 'reply', 'reqId': l:req_id, 'ok': v:false, 'error': v:exception}) . "\n")
+    endtry
+  endif
+endfunction
+
+augroup MoeWorkspaceBridge
+  autocmd!
+  autocmd VimEnter * if has('job') && has('channel') |
+        \ let s:moe_bridge_job = job_start([$MOE_WORKSPACE_HELPER, '--editor-bridge'],
+        \   {'env': {'MOE_EDITOR_KIND': 'vim'}, 'mode': 'nl', 'out_cb': function('s:MoeBridgeCallback')}) |
+        \ endif
+augroup END
+)VIM";
+
 }  // namespace
+
+std::optional<EditorIntegrationPaths> ensure_editor_integration_scripts() {
+  std::optional<std::filesystem::path> const dir = ensure_shell_integration_dir();
+  if (!dir.has_value()) {
+    return std::nullopt;
+  }
+  std::filesystem::path const nvim_path = *dir / "moe_nvim.lua";
+  std::filesystem::path const vim_path = *dir / "moe_vim.vim";
+  if (!write_integration_file(nvim_path, MOE_NVIM_LUA_CONTENT) ||
+      !write_integration_file(vim_path, MOE_VIM_SCRIPT_CONTENT)) {
+    return std::nullopt;
+  }
+  return EditorIntegrationPaths{.nvim_script = nvim_path, .vim_script = vim_path};
+}
 
 std::filesystem::path configured_home_directory() {
   passwd const* const user = getpwuid(getuid());
@@ -125,7 +396,7 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
         shell_path.string(),
         "-i",
         "-C",
-        R"(function __moe_prompt_ready --on-event fish_prompt; printf '\033]7337;moe-prompt-ready\007'; end)",
+        R"(function __moe_prompt_ready --on-event fish_prompt; printf '\033]7337;moe-prompt-ready\007'; end; function nvim --wraps nvim; if set -q MOE_WORKSPACE_SOCKET; and set -q MOE_NVIM_INTEGRATION; and test -r "$MOE_NVIM_INTEGRATION"; command nvim --cmd "silent! luafile $MOE_NVIM_INTEGRATION" $argv; else; command nvim $argv; end; end; function vim --wraps vim; if set -q MOE_WORKSPACE_SOCKET; and set -q MOE_VIM_INTEGRATION; and test -r "$MOE_VIM_INTEGRATION"; command vim --cmd "silent! source $MOE_VIM_INTEGRATION" $argv; else; command vim $argv; end; end)",
     };
   }
   if (name == "bash") {
@@ -135,6 +406,21 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
       constexpr std::string_view BASHRC_CONTENT =
           "if [ -f \"$HOME/.bashrc\" ]; then source \"$HOME/.bashrc\"; fi\n"
           "_moe_prompt_ready() { printf '\\033]7337;moe-prompt-ready\\007'; }\n"
+          "nvim() {\n"
+          "  if [ -n \"${MOE_WORKSPACE_SOCKET:-}\" ] && [ -r \"${MOE_NVIM_INTEGRATION:-}\" ]; "
+          "then\n"
+          "    command nvim --cmd \"silent! luafile $MOE_NVIM_INTEGRATION\" \"$@\"\n"
+          "  else\n"
+          "    command nvim \"$@\"\n"
+          "  fi\n"
+          "}\n"
+          "vim() {\n"
+          "  if [ -n \"${MOE_WORKSPACE_SOCKET:-}\" ] && [ -r \"${MOE_VIM_INTEGRATION:-}\" ]; then\n"
+          "    command vim --cmd \"silent! source $MOE_VIM_INTEGRATION\" \"$@\"\n"
+          "  else\n"
+          "    command vim \"$@\"\n"
+          "  fi\n"
+          "}\n"
           "if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n"
           "  PROMPT_COMMAND=(_moe_prompt_ready \"${PROMPT_COMMAND[@]}\")\n"
           "elif [ -n \"${PROMPT_COMMAND:-}\" ]; then\n"
@@ -174,6 +460,22 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
             "fi\n"
             "autoload -Uz add-zsh-hook 2>/dev/null || true\n"
             "_moe_prompt_ready() { printf '\\033]7337;moe-prompt-ready\\007'; }\n"
+            "nvim() {\n"
+            "  if [ -n \"${MOE_WORKSPACE_SOCKET:-}\" ] && [ -r \"${MOE_NVIM_INTEGRATION:-}\" ]; "
+            "then\n"
+            "    command nvim --cmd \"silent! luafile $MOE_NVIM_INTEGRATION\" \"$@\"\n"
+            "  else\n"
+            "    command nvim \"$@\"\n"
+            "  fi\n"
+            "}\n"
+            "vim() {\n"
+            "  if [ -n \"${MOE_WORKSPACE_SOCKET:-}\" ] && [ -r \"${MOE_VIM_INTEGRATION:-}\" ]; "
+            "then\n"
+            "    command vim --cmd \"silent! source $MOE_VIM_INTEGRATION\" \"$@\"\n"
+            "  else\n"
+            "    command vim \"$@\"\n"
+            "  fi\n"
+            "}\n"
             "precmd_functions+=(_moe_prompt_ready)\n";
         if (write_integration_file(zdotdir / ".zshenv", ZSHENV_CONTENT) &&
             write_integration_file(zdotdir / ".zshrc", ZSHRC_CONTENT)) {

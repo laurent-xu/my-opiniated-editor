@@ -44,4 +44,15 @@ TEST(ShellConfigurationTest, TerminalTypePreservesUsefulValue) {
   EXPECT_EQ(moe::parent::terminal_type_for_child("xterm-kitty"), "xterm-kitty");
 }
 
+TEST(ShellConfigurationTest, MaterializesNeovimAndVimIntegrationScripts) {
+  std::optional<moe::parent::EditorIntegrationPaths> const paths =
+      moe::parent::ensure_editor_integration_scripts();
+  if (!paths.has_value()) {
+    FAIL() << "expected editor integration scripts";
+    return;
+  }
+  EXPECT_TRUE(std::filesystem::exists(paths->nvim_script));
+  EXPECT_TRUE(std::filesystem::exists(paths->vim_script));
+}
+
 }  // namespace

@@ -1,0 +1,98 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "src/base/file_descriptor.h"
+#include "src/base/owned_file_descriptor.h"
+#include "src/parent/pane/pane_id.h"
+
+namespace moe::parent {
+
+struct EditorVisualSelection {
+  std::string text;
+  std::string file;
+  int start_line = 0;
+  int end_line = 0;
+  std::string filetype;
+};
+
+struct EditorOpenTabResult {
+  bool ok = false;
+  std::string error;
+};
+
+struct WorkspaceIpcCallbacks {
+  std::function<bool(std::string_view text, std::string_view source)> on_clipboard_copy;
+  std::function<std::optional<std::string>()> on_clipboard_paste;
+};
+
+class WorkspaceIpcChannel {
+ public:
+  [[nodiscard]] static std::unique_ptr<WorkspaceIpcChannel> start(
+      std::optional<std::filesystem::path> const& socket_directory = std::nullopt);
+
+  WorkspaceIpcChannel(WorkspaceIpcChannel const&) = delete;
+  WorkspaceIpcChannel& operator=(WorkspaceIpcChannel const&) = delete;
+  ~WorkspaceIpcChannel();
+
+  [[nodiscard]] std::filesystem::path const& socket_path() const noexcept {
+    return listener_socket_path;
+  }
+  [[nodiscard]] std::vector<base::FileDescriptor> poll_descriptors() const;
+
+  void process_readable(WorkspaceIpcCallbacks const& callbacks);
+
+  [[nodiscard]] bool has_editor_in_pane(std::string_view tray_key, PaneId pane_id) const;
+  [[nodiscard]] std::optional<PaneId> find_editor_pane_in_tray(std::string_view tray_key) const;
+
+  [[nodiscard]] std::optional<EditorVisualSelection> request_visual_selection(
+      std::string_view tray_key, PaneId pane_id, int timeout_ms = 200);
+
+  [[nodiscard]] EditorOpenTabResult request_open_tab(std::string_view tray_key, PaneId pane_id,
+                                                     std::string_view abs_path,
+                                                     std::optional<int> line = std::nullopt,
+                                                     int timeout_ms = 300);
+
+ private:
+  struct ClientConnection {
+    base::OwnedFileDescriptor descriptor;
+    std::string read_buffer;
+    bool is_editor = false;
+    std::string editor_kind;
+    std::string tray_key;
+    std::optional<PaneId> pane_id;
+    int pid = 0;
+  };
+
+  struct EditorRpcRequest {
+    std::string_view request_line;
+    std::uint64_t req_id = 0U;
+    std::chrono::milliseconds timeout{200};
+  };
+
+  WorkspaceIpcChannel(base::OwnedFileDescriptor listener_descriptor,
+                      std::filesystem::path owned_directory, std::filesystem::path socket_path);
+
+  void accept_pending_clients();
+  [[nodiscard]] ClientConnection* find_editor_connection(std::string_view tray_key, PaneId pane_id);
+  [[nodiscard]] ClientConnection const* find_editor_connection(std::string_view tray_key,
+                                                               PaneId pane_id) const;
+  [[nodiscard]] static std::optional<std::string> send_editor_rpc(ClientConnection& client,
+                                                                  EditorRpcRequest request);
+
+  base::OwnedFileDescriptor listener_descriptor;
+  std::filesystem::path owned_directory;
+  std::filesystem::path listener_socket_path;
+  std::vector<ClientConnection> clients;
+  std::uint64_t next_request_id = 1U;
+};
+
+}  // namespace moe::parent
