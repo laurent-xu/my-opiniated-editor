@@ -79,3 +79,12 @@ py_test(
     visibility = BRIDGE_SUITE_VISIBILITY,
     deps = BRIDGE_TEST_DEPS,
 )
+
+py_test(
+    name = "browser_agent_queue_integration_test",
+    srcs = ["browser_agent_queue_integration_test.py"],
+    size = BRIDGE_TEST_SIZE,
+    tags = BRIDGE_TEST_TAGS,
+    visibility = BRIDGE_SUITE_VISIBILITY,
+    deps = BRIDGE_TEST_DEPS,
+)

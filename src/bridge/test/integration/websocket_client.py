@@ -84,6 +84,10 @@ class WebSocketClient:
     def send_pane_action(self, action: str):
         self.send_binary(b"8" + action.encode())
 
+    def send_agent_action(self, payload: dict):
+        encoded = json.dumps(payload, separators=(",", ":")).encode()
+        self.send_binary(b"B" + encoded)
+
     def send_pane_resize(self, tray_key: str, pane_id: int, rows: int, columns: int):
         tray_bytes = tray_key.encode()
         payload = (
@@ -164,7 +168,10 @@ class WebSocketClient:
 
         while time.monotonic() < deadline:
             self.sock.settimeout(max(0.1, deadline - time.monotonic()))
-            opcode, payload = self.read_frame()
+            try:
+                opcode, payload = self.read_frame()
+            except TimeoutError:
+                break
             if opcode == 0x8:
                 break
             if opcode not in (0x1, 0x2) or not payload:
@@ -190,7 +197,10 @@ class WebSocketClient:
 
         while time.monotonic() < deadline:
             self.sock.settimeout(max(0.1, deadline - time.monotonic()))
-            opcode, payload = self.read_frame()
+            try:
+                opcode, payload = self.read_frame()
+            except TimeoutError:
+                break
             if opcode == 0x8:
                 break
             if opcode not in (0x1, 0x2) or payload[:1] != b"2":
@@ -225,7 +235,10 @@ class WebSocketClient:
 
         while time.monotonic() < deadline:
             self.sock.settimeout(max(0.1, deadline - time.monotonic()))
-            opcode, payload = self.read_frame()
+            try:
+                opcode, payload = self.read_frame()
+            except TimeoutError:
+                break
             if opcode == 0x8:
                 break
             if opcode not in (0x1, 0x2) or not payload or payload[:1] != b"1":
@@ -239,4 +252,31 @@ class WebSocketClient:
         raise AssertionError(
             f"timed out waiting for parent status {expected!r}; "
             f"statuses were {statuses!r}"
+        )
+
+    def read_parent_status_where(
+        self, predicate, description: str, timeout_seconds: float = 8.0
+    ) -> dict:
+        deadline = time.monotonic() + timeout_seconds
+        statuses = []
+
+        while time.monotonic() < deadline:
+            self.sock.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                opcode, payload = self.read_frame()
+            except TimeoutError:
+                break
+            if opcode == 0x8:
+                break
+            if opcode not in (0x1, 0x2) or not payload or payload[:1] != b"1":
+                continue
+
+            status = json.loads(payload[1:].decode())
+            statuses.append(status)
+            if predicate(status):
+                return status
+
+        raise AssertionError(
+            f"timed out waiting for parent status ({description}); "
+            f"statuses were {statuses[-5:]!r}"
         )

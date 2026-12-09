@@ -118,6 +118,7 @@ test_suite(
     name = "parent_ws_bridge_integration_test",
     tests = [
         "//src/bridge/test/integration:bridge_configuration_integration_test",
+        "//src/bridge/test/integration:browser_agent_queue_integration_test",
         "//src/bridge/test/integration:browser_input_routing_integration_test",
         "//src/bridge/test/integration:browser_lifecycle_integration_test",
         "//src/bridge/test/integration:tray_workflows_integration_test",

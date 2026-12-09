@@ -394,7 +394,7 @@ void reload_agent_overlay_if_open(AgentContext& agent,
 
 bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneId const pane_id,
                                 std::optional<base::FileDescriptor> const view_descriptor) {
-  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(800);
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
   while (std::chrono::steady_clock::now() < deadline) {
     if (trays.pane_is_prompt_ready(tray_id.key(), pane_id)) {
       return true;

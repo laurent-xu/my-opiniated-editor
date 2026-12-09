@@ -6,6 +6,7 @@ namespace moe::bridge {
 
 std::string browser_client_js() {
   return std::string(R"JS((async () => {
+  const workspaceBodyElement = document.getElementById("workspace-body");
   const terminalElement = document.getElementById("terminal");
   const paneRootElement = document.getElementById("pane-root");
   const paneStagingElement = document.getElementById("pane-staging");
@@ -13,6 +14,16 @@ std::string browser_client_js() {
     document.getElementById("worktree-overlay-background");
   const surfaceElement = document.getElementById("surface");
   const statusElement = document.getElementById("status");
+  const agentSidePaneElement = document.getElementById("agent-side-pane");
+  const agentSideSummaryElement = document.getElementById("agent-side-summary");
+  const agentQueueListElement = document.getElementById("agent-queue-list");
+  const agentSideNoticeElement = document.getElementById("agent-side-notice");
+  const agentArchiveConfirmElement = document.getElementById("agent-archive-confirm");
+  const agentArchiveConfirmYesButton = document.getElementById("agent-archive-confirm-yes");
+  const agentArchiveConfirmNoButton = document.getElementById("agent-archive-confirm-no");
+  const agentOpenPickerButton = document.getElementById("agent-open-picker");
+  const agentCloseSidePaneButton = document.getElementById("agent-close-side-pane");
+  const agentQueueToggleButton = document.getElementById("agent-queue-toggle");
   const shortcutHelpButton = document.getElementById("shortcut-help");
   const shortcutReference = document.getElementById("shortcut-reference");
 
@@ -77,6 +88,9 @@ std::string browser_client_js() {
   let activeOverlay = "none";
   let paneMode = "none";
   let paneSelectedNodes = 0;
+  let agentQueue = null;
+  let sidePaneWasOpen = false;
+  let lastReportedVisibilityKey = null;
   let escapeHeld = false;
   let escapeUsed = false;
   const heldShortcutKeys = new Set();
@@ -95,6 +109,7 @@ std::string browser_client_js() {
     WORKTREE_PICKER_COMMAND: "worktreePickerCommand",
     WORKTREE_OVERLAY_NAVIGATION: "worktreeOverlayNavigation",
     PANE_ACTION: "paneAction",
+    AGENT_ACTION: "agentAction",
     TERMINAL_INPUT: "terminalInput",
   });
   const BrowserToBridgeDiscriminator = Object.freeze({
@@ -118,6 +133,8 @@ std::string browser_client_js() {
          protocol::browser_to_bridge_discriminator::PANE_RESIZE + R"JS(",
     ESCAPE: ")JS" +
          protocol::browser_to_bridge_discriminator::ESCAPE + R"JS(",
+    AGENT_ACTION: ")JS" +
+         protocol::browser_to_bridge_discriminator::AGENT_ACTION + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     TERMINAL_OUTPUT: ")JS" +
@@ -128,9 +145,28 @@ std::string browser_client_js() {
          protocol::bridge_to_browser_discriminator::PANE_OUTPUT + R"JS(",
   });
 
+  function formatAgentSummary(counts) {
+    if (!counts) {
+      return null;
+    }
+    return `Agents ${counts.agents} | Working ${counts.working} | Action ${counts.action} | Unread ${counts.unread}`;
+  }
+
   function renderStatus() {
     const parts = [connectionState, activeTrayLabel];
-    if (activeOverlay === "worktreeManagement") {
+    const counts = agentQueue?.counts;
+    if (counts && counts.agents > 0) {
+      parts.push(formatAgentSummary(counts));
+    }
+    if (agentQueue?.pendingArchiveSessionId) {
+      parts.push("Archive working agent? Y confirm; N or Esc cancel");
+    } else if (activeOverlay === "agentPicker") {
+      const viewLabel = agentQueue?.pickerView === "archive" ? "Archive" : "Recent";
+      parts.push(
+        `Agents (${viewLabel})`,
+        "Tab switch view; Hold Esc + S priority; Hold Esc + Up/Down reorder; Hold Esc + X archive; Esc close",
+      );
+    } else if (activeOverlay === "worktreeManagement") {
       parts.push("Worktrees");
       if (worktreeControls?.running) {
         parts.push("Git operation in progress");
@@ -155,11 +191,161 @@ std::string browser_client_js() {
       parts.push("Arrows choose side; Enter apply move; Esc cancel");
     } else if (paneMode === "swapTarget") {
       parts.push("Arrows choose swap target; Enter swap; hold Esc + S move; Esc cancel");
+    } else if (agentQueue?.notice) {
+      parts.push(agentQueue.notice);
     } else {
-      parts.push("Hold Esc + W Worktrees; V split right; H split below");
+      parts.push("Hold Esc + W Worktrees; Q Queue; V split right; H split below");
     }
     statusElement.textContent = parts.join(" | ");
     statusElement.title = statusElement.textContent;
+
+    const actionCount = counts?.action || 0;
+    const unreadCount = counts?.unread || 0;
+    const activeCount = counts?.agents || 0;
+    agentQueueToggleButton.classList.toggle("has-action", actionCount > 0);
+    agentQueueToggleButton.classList.toggle("has-unread", actionCount === 0 && unreadCount > 0);
+    agentQueueToggleButton.textContent = activeCount > 0 ? `Queue (${activeCount})` : "Queue";
+    agentQueueToggleButton.setAttribute("aria-expanded", String(Boolean(agentQueue?.sidePaneOpen)));
+  }
+
+  function renderAgentSidePane() {
+    const isOpen = Boolean(agentQueue?.sidePaneOpen);
+    workspaceBodyElement.classList.toggle("agent-side-pane-open", isOpen);
+    agentSidePaneElement.setAttribute("aria-hidden", String(!isOpen));
+
+    const counts = agentQueue?.counts || { agents: 0, working: 0, action: 0, unread: 0 };
+    agentSideSummaryElement.textContent =
+      `W:${counts.working} A:${counts.action} U:${counts.unread}`;
+    const archivedCount = agentQueue?.archivedCount || 0;
+    agentOpenPickerButton.textContent = archivedCount > 0 ? `Picker (${archivedCount})` : "Picker";
+
+    if (agentQueue?.notice) {
+      agentSideNoticeElement.textContent = agentQueue.notice;
+      agentSideNoticeElement.hidden = false;
+    } else {
+      agentSideNoticeElement.hidden = true;
+    }
+    agentArchiveConfirmElement.hidden = !agentQueue?.pendingArchiveSessionId;
+
+    const sessions = agentQueue?.sessions || [];
+    agentQueueListElement.replaceChildren();
+    if (sessions.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "agent-queue-empty";
+      empty.textContent =
+        "No active agents. Hold Esc + O (Codex), A (Claude), or G (Agy) to launch in the focused pane.";
+      agentQueueListElement.append(empty);
+    } else {
+      for (const session of sessions) {
+        const row = document.createElement("div");
+        row.className = `agent-queue-row agent-state-${session.state}`;
+        row.setAttribute("role", "listitem");
+        row.dataset.sessionId = session.id;
+        if (session.trayKey === activeTrayKey && session.paneId === activePaneView?.focusedPane) {
+          row.classList.add("agent-row-focused");
+        }
+        row.addEventListener("click", () => {
+          sendAgentAction({ action: "focus", sessionId: session.id });
+          focusActiveTerminal();
+        });
+
+        const top = document.createElement("div");
+        top.className = "agent-row-top";
+        const badges = document.createElement("div");
+        badges.className = "agent-row-badges";
+
+        if (Number.isInteger(session.priorityRank)) {
+          const priorityBadge = document.createElement("span");
+          priorityBadge.className = "agent-priority-badge";
+          priorityBadge.textContent = `P${session.priorityRank}`;
+          badges.append(priorityBadge);
+        }
+
+        const stateBadge = document.createElement("span");
+        stateBadge.className = "agent-state-badge";
+        stateBadge.textContent = session.stateLabel;
+        badges.append(stateBadge);
+
+        const providerBadge = document.createElement("span");
+        providerBadge.className = "agent-provider-badge";
+        providerBadge.textContent = session.providerLabel;
+        badges.append(providerBadge);
+
+        const age = document.createElement("span");
+        age.className = "agent-row-age";
+        age.textContent = session.age;
+
+        top.append(badges, age);
+        row.append(top);
+
+        if (session.reason) {
+          const reason = document.createElement("div");
+          reason.className = "agent-row-reason";
+          reason.textContent = session.reason;
+          row.append(reason);
+        }
+
+        const meta = document.createElement("div");
+        meta.className = "agent-row-meta";
+        const location = document.createElement("span");
+        location.className = "agent-row-location";
+        location.textContent = `${session.trayLabel} · pane ${session.paneId}`;
+
+        const actions = document.createElement("div");
+        actions.className = "agent-row-actions";
+
+        const makeActionButton = (label, title, payload) => {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "agent-row-action";
+          button.textContent = label;
+          button.title = title;
+          button.addEventListener("click", (event) => {
+            event.stopPropagation();
+            sendAgentAction(payload);
+            focusActiveTerminal();
+          });
+          return button;
+        };
+
+        actions.append(
+          makeActionButton(
+            Number.isInteger(session.priorityRank) ? "★" : "☆",
+            "Toggle priority",
+            { action: "togglePriority", sessionId: session.id },
+          ),
+        );
+        if (Number.isInteger(session.priorityRank)) {
+          actions.append(
+            makeActionButton("↑", "Move priority up", {
+              action: "movePriority",
+              direction: "up",
+              sessionId: session.id,
+            }),
+            makeActionButton("↓", "Move priority down", {
+              action: "movePriority",
+              direction: "down",
+              sessionId: session.id,
+            }),
+          );
+        }
+        actions.append(
+          makeActionButton("×", "Archive session", { action: "archive", sessionId: session.id }),
+        );
+
+        meta.append(location, actions);
+        row.append(meta);
+        agentQueueListElement.append(row);
+      }
+    }
+
+    if (isOpen !== sidePaneWasOpen) {
+      sidePaneWasOpen = isOpen;
+      requestAnimationFrame(() => {
+        fitAndSendSize();
+        focusActiveTerminal();
+      });
+    }
   }
 
   function setConnectionState(text) {
@@ -545,6 +731,38 @@ std::string browser_client_js() {
     });
   }
 
+  function reportRenderedPaneVisibility(force = false) {
+    if (socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    const visible = document.visibilityState === "visible" &&
+      activeOverlay === "none" && activePaneView !== null;
+    const panes = [];
+    if (visible && activePaneView !== null) {
+      if (activePaneView.maximized) {
+        panes.push(Number(activePaneView.focusedPane));
+      } else if (activePaneView.layout) {
+        const ids = new Set();
+        collectPaneIds(activePaneView.layout, ids);
+        for (const id of ids) {
+          panes.push(Number(id));
+        }
+      }
+    }
+    panes.sort((a, b) => a - b);
+    const visibilityKey = `${visible}:${activeTrayKey}:${panes.join(",")}`;
+    if (!force && visibilityKey === lastReportedVisibilityKey) {
+      return;
+    }
+    lastReportedVisibilityKey = visibilityKey;
+    sendAgentAction({
+      action: "visibility",
+      visible,
+      trayKey: activeTrayKey,
+      panes,
+    });
+  }
+
   function renderWorktreeOverlayBackground() {
     const visible = activeOverlay === "worktreeManagement" &&
       Number.isInteger(worktreeOverlayStartRow);
@@ -593,6 +811,7 @@ std::string browser_client_js() {
       return;
     }
     worktreeControls = status.worktreeControls || null;
+    agentQueue = status.agentQueue || null;
     if (typeof status.trayKey === "string" && status.trayKey.length > 0) {
       activeTrayKey = status.trayKey;
     }
@@ -613,7 +832,9 @@ std::string browser_client_js() {
     }
     renderPaneView(status.paneView || null);
     renderWorktreeOverlayBackground();
+    renderAgentSidePane();
     renderStatus();
+    reportRenderedPaneVisibility();
   }
 
   function sendCommand(command, payload) {
@@ -645,6 +866,10 @@ std::string browser_client_js() {
 
   function sendPaneAction(action) {
     sendCommand(BrowserToBridgeDiscriminator.PANE_ACTION, action);
+  }
+
+  function sendAgentAction(payload) {
+    sendCommand(BrowserToBridgeDiscriminator.AGENT_ACTION, JSON.stringify(payload));
   }
 
   function fitAndSendSize() {
@@ -681,6 +906,33 @@ std::string browser_client_js() {
     if (!shortcutReference.open) {
       shortcutReference.showModal();
     }
+  }
+
+  agentQueueToggleButton.addEventListener("click", () => {
+    sendAgentAction({ action: "toggleSidePane" });
+    focusActiveTerminal();
+  });
+  agentCloseSidePaneButton.addEventListener("click", () => {
+    sendAgentAction({ action: "toggleSidePane" });
+    focusActiveTerminal();
+  });
+  agentOpenPickerButton.addEventListener("click", () => {
+    sendAgentAction({ action: "togglePicker" });
+    focusActiveTerminal();
+  });
+  agentArchiveConfirmYesButton.addEventListener("click", () => {
+    sendAgentAction({ action: "confirmArchive", confirmed: true });
+    focusActiveTerminal();
+  });
+  agentArchiveConfirmNoButton.addEventListener("click", () => {
+    sendAgentAction({ action: "confirmArchive", confirmed: false });
+    focusActiveTerminal();
+  });
+  for (const button of document.querySelectorAll(".agent-launch-button")) {
+    button.addEventListener("click", () => {
+      sendAgentAction({ action: "launch", provider: button.dataset.provider });
+      focusActiveTerminal();
+    });
   }
 
   shortcutHelpButton.addEventListener("click", showShortcutReference);
@@ -775,11 +1027,62 @@ std::string browser_client_js() {
       if (trayNumber !== null) {
         return { type: KeyActionType.SWITCH_TRAY, trayNumber };
       }
-      if (event.key?.toLowerCase() === "w") {
+      const lower = event.key?.toLowerCase();
+      if (lower === "w") {
         return { type: KeyActionType.TOGGLE_WORKTREE_MANAGER };
       }
-      if (event.key?.toLowerCase() === "p") {
+      if (lower === "p") {
         return { type: KeyActionType.SWITCH_PREVIOUS_TRAY };
+      }
+      if (lower === "q") {
+        return { type: KeyActionType.AGENT_ACTION, payload: { action: "toggleSidePane" } };
+      }
+      if (lower === "f") {
+        return { type: KeyActionType.AGENT_ACTION, payload: { action: "togglePicker" } };
+      }
+      if (lower === "j" || event.code === "Space" || event.key === " ") {
+        return { type: KeyActionType.AGENT_ACTION, payload: { action: "quickJump" } };
+      }
+      if (activeOverlay === "none") {
+        if (lower === "a") {
+          return {
+            type: KeyActionType.AGENT_ACTION,
+            payload: { action: "launch", provider: "claude" },
+          };
+        }
+        if (lower === "o") {
+          return {
+            type: KeyActionType.AGENT_ACTION,
+            payload: { action: "launch", provider: "codex" },
+          };
+        }
+        if (lower === "g") {
+          return {
+            type: KeyActionType.AGENT_ACTION,
+            payload: { action: "launch", provider: "antigravity" },
+          };
+        }
+      }
+    }
+    if (activeOverlay === "agentPicker" && !agentQueue?.pendingArchiveSessionId) {
+      const lower = event.key?.toLowerCase();
+      if (lower === "s") {
+        return { type: KeyActionType.AGENT_ACTION, payload: { action: "togglePriority" } };
+      }
+      if (event.key === "ArrowUp" || event.code === "ArrowUp") {
+        return {
+          type: KeyActionType.AGENT_ACTION,
+          payload: { action: "movePriority", direction: "up" },
+        };
+      }
+      if (event.key === "ArrowDown" || event.code === "ArrowDown") {
+        return {
+          type: KeyActionType.AGENT_ACTION,
+          payload: { action: "movePriority", direction: "down" },
+        };
+      }
+      if (lower === "x") {
+        return { type: KeyActionType.AGENT_ACTION, payload: { action: "archive" } };
       }
     }
     if (activeOverlay === "worktreeManagement" && !worktreeControls?.confirming) {
@@ -800,6 +1103,18 @@ std::string browser_client_js() {
   }
 
   function classifyTerminalKey(event) {
+    if (agentQueue?.pendingArchiveSessionId && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (!event.repeat) {
+        const decision = trayActionConfirmationFromKey(event);
+        if (decision !== null) {
+          return {
+            type: KeyActionType.AGENT_ACTION,
+            payload: { action: "confirmArchive", confirmed: decision === "y" },
+          };
+        }
+      }
+      return { type: KeyActionType.CONSUME };
+    }
     if (paneMode === "closeConfirm") {
       if (event.key === "Enter" && !event.repeat && !event.altKey && !event.ctrlKey && !event.metaKey) {
         return { type: KeyActionType.PANE_ACTION, action: "confirmClose" };
@@ -832,7 +1147,7 @@ std::string browser_client_js() {
       }
     }
     if (isTabKey(event) && !event.altKey && !event.ctrlKey && !event.metaKey) {
-      if (activeOverlay === "worktreeManagement") {
+      if (activeOverlay === "worktreeManagement" || activeOverlay === "agentPicker") {
         return event.repeat
           ? { type: KeyActionType.CONSUME }
           : {
@@ -868,6 +1183,8 @@ std::string browser_client_js() {
       sendWorktreeOverlayNavigation(action.navigation);
     } else if (action.type === KeyActionType.PANE_ACTION) {
       sendPaneAction(action.action);
+    } else if (action.type === KeyActionType.AGENT_ACTION) {
+      sendAgentAction(action.payload);
     } else if (action.type === KeyActionType.TERMINAL_INPUT) {
       sendCommand(BrowserToBridgeDiscriminator.TERMINAL_INPUT, action.data);
     }
@@ -935,6 +1252,9 @@ std::string browser_client_js() {
   }
 
   window.addEventListener("blur", resetHeldEscape);
+  document.addEventListener("visibilitychange", () => {
+    reportRenderedPaneVisibility();
+  });
   document.addEventListener("focusin", () => {
     if (!terminalShouldReceiveKey()) {
       resetHeldEscape();
@@ -957,6 +1277,7 @@ std::string browser_client_js() {
   socket.addEventListener("open", () => {
     setConnectionState("connected");
     fitAndSendSize();
+    reportRenderedPaneVisibility(true);
     terminal.focus();
   });
 

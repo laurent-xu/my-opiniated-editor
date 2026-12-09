@@ -20,6 +20,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
 
     html = fetch_text(port, "/")
     test_case.assertIn('id="pane-root"', html)
+    test_case.assertIn('id="agent-side-pane"', html)
+    test_case.assertIn('id="agent-queue-list"', html)
+    test_case.assertIn('id="agent-queue-toggle"', html)
     test_case.assertNotIn('id="pane-preview-root"', html)
     test_case.assertIn('id="shortcut-help"', html)
     test_case.assertIn('<dialog id="shortcut-reference"', html)
@@ -49,6 +52,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     PANE_ACTION: "8",
     PANE_RESIZE: "9",
     ESCAPE: "A",
+    AGENT_ACTION: "B",
   });"""
     expected_bridge_to_browser_discriminators = """\
   const BridgeToBrowserDiscriminator = Object.freeze({
@@ -163,8 +167,29 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("paneMode = status.paneMode", client_js)
     test_case.assertIn("paneSelectedNodes = status.paneSelectedNodes", client_js)
     test_case.assertIn(
-        "Hold Esc + W Worktrees; V split right; H split below", client_js
+        "Hold Esc + W Worktrees; Q Queue; V split right; H split below", client_js
     )
+    test_case.assertIn("function renderAgentSidePane()", client_js)
+    test_case.assertIn("function reportRenderedPaneVisibility(", client_js)
+    test_case.assertIn(
+        "sendCommand(BrowserToBridgeDiscriminator.AGENT_ACTION", client_js
+    )
+    test_case.assertIn('payload: { action: "toggleSidePane" }', client_js)
+    test_case.assertIn('payload: { action: "togglePicker" }', client_js)
+    test_case.assertIn('payload: { action: "quickJump" }', client_js)
+    test_case.assertIn(
+        'payload: { action: "launch", provider: "antigravity" }', client_js
+    )
+    test_case.assertIn(
+        "Hold Esc + S priority; Hold Esc + Up/Down reorder; Hold Esc + X archive",
+        client_js,
+    )
+    test_case.assertNotIn("Ctrl+Space", html)
+    test_case.assertNotIn("Ctrl+Up", html)
+    test_case.assertNotIn("Ctrl+X", html)
+    test_case.assertNotIn("Ctrl+Space", client_js)
+    test_case.assertNotIn("Ctrl+Up", client_js)
+    test_case.assertNotIn("Ctrl+X", client_js)
     test_case.assertIn(
         "Arrows choose side; Enter apply move; Esc cancel",
         client_js,
@@ -222,6 +247,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
 
     css = fetch_text(port, "/style.css")
     test_case.assertIn("#terminal", css)
+    test_case.assertIn("#workspace-body.agent-side-pane-open", css)
+    test_case.assertIn("#agent-side-pane", css)
     test_case.assertNotIn("#pane-preview-root", css)
     test_case.assertIn("#surface.pane-overlay-background-active #pane-root", css)
     test_case.assertIn("#worktree-overlay-background", css)

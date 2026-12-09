@@ -1,0 +1,343 @@
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+import unittest
+
+sys.path.append(os.path.dirname(__file__))
+
+from bridge_test_support import (
+    WebSocketClient,
+    free_loopback_port,
+    start_bridge,
+    stop_bridge,
+    wait_for_health,
+)
+
+
+def write_executable_script(path: Path, content: str) -> str:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return str(path)
+
+
+def launch_when_prompt_ready(
+    client: WebSocketClient,
+    provider: str,
+    predicate,
+    description: str,
+    timeout_seconds: float = 10.0,
+) -> dict:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        client.send_agent_action({"action": "launch", "provider": provider})
+        status = client.read_parent_status_where(
+            lambda s: predicate(s)
+            or s.get("agentQueue", {}).get("notice")
+            == "Pane is busy or shell prompt is not ready",
+            f"{description} or prompt-not-ready",
+            timeout_seconds=min(3.0, max(0.5, deadline - time.monotonic())),
+        )
+        if predicate(status):
+            return status
+        time.sleep(0.15)
+    raise AssertionError(f"timed out launching {provider} ({description})")
+
+
+class BrowserAgentQueueIntegrationTest(unittest.TestCase):
+    def test_side_pane_persistence_three_providers_visibility_jump_and_picker(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"agent-e2e-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        # Fake Codex emits PermissionRequest (A), then stays alive until SIGINT.
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex.sh",
+            """#!/bin/sh
+printf '{"session_id":"codex-1","hook_event_name":"PermissionRequest"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
+""",
+        )
+
+        # Fake Claude emits Stop immediately (becomes B when hidden).
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-claude.sh",
+            """#!/bin/sh
+printf '{"session_id":"claude-1","hook_event_name":"Stop"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+""",
+        )
+
+        # Fake Antigravity (agy) emits PreInvocation (C), then Stop with fullyIdle=false (stays C),
+        # then stays running so archiving requires confirmation.
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy.sh",
+            """#!/bin/sh
+printf '{"conversationId":"agy-1","hookEventName":"PreInvocation","invocationNum":1}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+printf '{"conversationId":"agy-1","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
+""",
+        )
+
+        process = start_bridge(
+            port,
+            extra_environment={
+                "HOME": str(tmp_dir),
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_CLAUDE_COMMAND": fake_claude,
+                "MOE_AGY_COMMAND": fake_agy,
+            },
+        )
+        client = None
+        reconnected = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            # Toggle side pane open and verify state persists across browser reconnect.
+            client.send_agent_action({"action": "toggleSidePane"})
+            status = client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("sidePaneOpen") is True,
+                "sidePaneOpen=True",
+            )
+            self.assertEqual(status["agentQueue"]["counts"]["agents"], 0)
+
+            reconnected = WebSocketClient(port)
+            reconnected.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("sidePaneOpen") is True,
+                "reconnected sidePaneOpen=True",
+            )
+            reconnected.close()
+            reconnected = None
+
+            # Launch Codex once tray 1's shell reaches its prompt.
+            status = launch_when_prompt_ready(
+                client,
+                "codex",
+                lambda s: any(
+                    item["provider"] == "codex" and item["state"] == "action"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "codex enters Action state",
+            )
+            codex_item = next(
+                item
+                for item in status["agentQueue"]["sessions"]
+                if item["provider"] == "codex"
+            )
+            self.assertEqual(codex_item["reason"], "Approval required")
+
+            # Launching again on the busy Codex pane is refused safely.
+            client.send_agent_action({"action": "launch", "provider": "claude"})
+            client.read_parent_status_where(
+                lambda s: bool(s.get("agentQueue", {}).get("notice")),
+                "busy pane launch refused with notice",
+            )
+
+            # Switch to tray 2 and launch Claude (while visibility is false -> becomes Unread B).
+            client.send_tray_switch(2)
+            client.read_parent_status_until({"trayKey": "anonymous:2"})
+            status = launch_when_prompt_ready(
+                client,
+                "claude",
+                lambda s: any(
+                    item["provider"] == "claude" and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude enters Unread state while hidden",
+            )
+            claude_item = next(
+                item
+                for item in status["agentQueue"]["sessions"]
+                if item["provider"] == "claude"
+            )
+
+            # Split right on tray 2 and launch Antigravity (agy) -> stays Working (fullyIdle=false).
+            client.send_pane_action("splitLeftToRight")
+            split_status = client.read_parent_status_where(
+                lambda s: s.get("paneView", {}).get("focusedPane")
+                != claude_item["paneId"],
+                "split right focuses new pane",
+            )
+            agy_pane_id = split_status["paneView"]["focusedPane"]
+            status = launch_when_prompt_ready(
+                client,
+                "antigravity",
+                lambda s: any(
+                    item["provider"] == "antigravity"
+                    and item["state"] == "working"
+                    and item["paneId"] == agy_pane_id
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "antigravity stays Working",
+            )
+            agy_item = next(
+                item
+                for item in status["agentQueue"]["sessions"]
+                if item["provider"] == "antigravity"
+            )
+            self.assertEqual(
+                status["agentQueue"]["counts"],
+                {"agents": 3, "working": 1, "action": 1, "unread": 1},
+            )
+            # Queue order is strictly A (codex), B (claude), C (antigravity).
+            self.assertEqual(
+                [item["provider"] for item in status["agentQueue"]["sessions"]],
+                ["codex", "claude", "antigravity"],
+            )
+
+            # Quick-jump visits Action (codex on tray 1), then Unread (claude on tray 2), skipping Working (agy).
+            client.send_agent_action({"action": "quickJump"})
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+            client.send_agent_action({"action": "quickJump"})
+            jumped = client.read_parent_status_where(
+                lambda s: s.get("trayKey") == "anonymous:2"
+                and s.get("paneView", {}).get("focusedPane") == claude_item["paneId"],
+                "quickJump focuses claude pane on tray 2",
+            )
+            self.assertEqual(jumped["trayKey"], "anonymous:2")
+
+            # Reporting visible rendered panes on tray 2 acknowledges Claude B -> D (Idle).
+            client.send_agent_action(
+                {
+                    "action": "visibility",
+                    "visible": True,
+                    "trayKey": "anonymous:2",
+                    "panes": [int(claude_item["paneId"]), int(agy_pane_id)],
+                }
+            )
+            status = client.read_parent_status_where(
+                lambda s: any(
+                    item["id"] == claude_item["id"] and item["state"] == "idle"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude acknowledged B -> D",
+            )
+            self.assertEqual(status["agentQueue"]["counts"]["unread"], 0)
+
+            # Toggle priority on Claude and verify P1 is assigned.
+            client.send_agent_action(
+                {"action": "togglePriority", "sessionId": claude_item["id"]}
+            )
+            status = client.read_parent_status_where(
+                lambda s: any(
+                    item["id"] == claude_item["id"] and item.get("priorityRank") == 1
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude gets priorityRank=1",
+            )
+
+            # Archiving Working Antigravity requires confirmation, then succeeds on confirm.
+            client.send_agent_action({"action": "archive", "sessionId": agy_item["id"]})
+            client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("pendingArchiveSessionId")
+                == agy_item["id"],
+                "working archive prompts for confirmation",
+            )
+            client.send_agent_action({"action": "confirmArchive", "confirmed": True})
+            status = client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("archivedCount") == 1
+                and s.get("agentQueue", {}).get("pendingArchiveSessionId") is None,
+                "confirmed archive moves working session to archive",
+            )
+            self.assertEqual(status["agentQueue"]["counts"]["agents"], 2)
+
+            # Open fzf Recent/Archive picker, Tab to Archive, then Esc to close.
+            client.send_agent_action({"action": "togglePicker"})
+            client.read_parent_status_where(
+                lambda s: s.get("overlay") == "agentPicker"
+                and s.get("agentQueue", {}).get("pickerView") == "recent",
+                "agentPicker opens in recent view",
+            )
+            client.send_worktree_overlay_navigation("tab")
+            client.read_parent_status_where(
+                lambda s: s.get("overlay") == "agentPicker"
+                and s.get("agentQueue", {}).get("pickerView") == "archive",
+                "Tab switches agentPicker to archive view",
+            )
+            client.send_escape()
+            client.read_parent_status_until({"overlay": "none"})
+        finally:
+            if reconnected is not None:
+                reconnected.close()
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_two_instances_on_same_host_isolate_agent_processes_and_events(self):
+        port_one = free_loopback_port()
+        port_two = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"agent-multi-{port_one}-{port_two}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-multi.sh",
+            """#!/bin/sh
+printf '{"session_id":"codex-inst-1","hook_event_name":"PermissionRequest"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
+""",
+        )
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-claude-multi.sh",
+            """#!/bin/sh
+printf '{"session_id":"claude-inst-2","hook_event_name":"Stop"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+""",
+        )
+
+        process_one = start_bridge(
+            port_one,
+            extra_environment={"HOME": str(tmp_dir), "MOE_CODEX_COMMAND": fake_codex},
+        )
+        process_two = start_bridge(
+            port_two,
+            extra_environment={"HOME": str(tmp_dir), "MOE_CLAUDE_COMMAND": fake_claude},
+        )
+        client_one = None
+        client_two = None
+        try:
+            wait_for_health(port_one, process_one)
+            wait_for_health(port_two, process_two)
+            client_one = WebSocketClient(port_one)
+            client_two = WebSocketClient(port_two)
+            client_one.read_parent_status_until({"trayKey": "anonymous:1"})
+            client_two.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            status_one = launch_when_prompt_ready(
+                client_one,
+                "codex",
+                lambda s: any(
+                    item["provider"] == "codex" and item["state"] == "action"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "instance 1 codex enters Action",
+            )
+            status_two = launch_when_prompt_ready(
+                client_two,
+                "claude",
+                lambda s: any(
+                    item["provider"] == "claude" and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "instance 2 claude enters Unread",
+            )
+
+            self.assertEqual(
+                [item["provider"] for item in status_one["agentQueue"]["sessions"]],
+                ["codex"],
+            )
+            self.assertEqual(
+                [item["provider"] for item in status_two["agentQueue"]["sessions"]],
+                ["claude"],
+            )
+        finally:
+            if client_one is not None:
+                client_one.close()
+            if client_two is not None:
+                client_two.close()
+            stop_bridge(process_one)
+            stop_bridge(process_two)
+
+
+if __name__ == "__main__":
+    unittest.main()
