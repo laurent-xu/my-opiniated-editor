@@ -28,6 +28,7 @@ class ClipboardManager {
                            std::int64_t now_ms = current_clipboard_timestamp_ms());
   [[nodiscard]] std::optional<ClipboardEntry> promote(
       ClipboardEntryId const& id, std::int64_t now_ms = current_clipboard_timestamp_ms());
+  bool reload_if_changed();
   [[nodiscard]] std::optional<ClipboardEntry> latest() const;
   [[nodiscard]] std::optional<ClipboardEntryMetadata> latest_metadata() const;
   [[nodiscard]] std::optional<ClipboardEntry> entry(ClipboardEntryId const& id) const;
@@ -41,8 +42,11 @@ class ClipboardManager {
   }
 
  private:
-  ClipboardManager(ClipboardStore store, ClipboardConfig config, ClipboardIndexSnapshot snapshot);
+  ClipboardManager(ClipboardStore store, ClipboardConfig config, ClipboardIndexSnapshot snapshot,
+                   ClipboardIndexSignature signature);
 
+  void apply_snapshot(ClipboardIndexSnapshot snapshot);
+  bool reload_if_changed_unlocked();
   [[nodiscard]] std::optional<ClipboardEntry> resolve_entry(
       ClipboardEntryMetadata const& meta) const;
   void enforce_limits();
@@ -51,6 +55,7 @@ class ClipboardManager {
 
   ClipboardStore store;
   ClipboardConfig config;
+  ClipboardIndexSignature last_loaded_signature;
   std::uint64_t next_sequence = 1U;
   std::uint64_t next_entry_id = 1U;
   std::deque<ClipboardEntryMetadata> short_queue;

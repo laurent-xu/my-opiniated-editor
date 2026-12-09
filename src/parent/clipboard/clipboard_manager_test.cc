@@ -126,5 +126,26 @@ TEST(ClipboardManagerTest, RecoversFromCorruptIndexFile) {
   EXPECT_TRUE(std::filesystem::exists(dir / "index.pb.corrupt"));
 }
 
+TEST(ClipboardManagerTest, TwoManagersSharingDirectoryStayInSyncWithoutClobbering) {
+  std::filesystem::path const dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "clipboard_multi_instance" / "clip";
+  std::filesystem::remove_all(dir);
+
+  ClipboardManager instance_a = ClipboardManager::load_or_recover(dir);
+  ClipboardManager instance_b = ClipboardManager::load_or_recover(dir);
+
+  ASSERT_TRUE(instance_a.push("from-a", ClipboardSource::PANE_SELECTION, 100).accepted);
+  EXPECT_TRUE(instance_b.reload_if_changed());
+  EXPECT_EQ(require_entry(instance_b.latest()).text, "from-a");
+
+  // Pushing from instance_b reloads instance_a's state under flock rather than overwriting it.
+  ASSERT_TRUE(instance_b.push("from-b", ClipboardSource::EDITOR, 200).accepted);
+  EXPECT_TRUE(instance_a.reload_if_changed());
+  std::vector<ClipboardEntryMetadata> const all = instance_a.list(ClipboardView::ALL);
+  ASSERT_EQ(all.size(), 2U);
+  EXPECT_EQ(require_entry(instance_a.entry(all[0].id)).text, "from-b");
+  EXPECT_EQ(require_entry(instance_a.entry(all[1].id)).text, "from-a");
+}
+
 }  // namespace
 }  // namespace moe::parent

@@ -1285,6 +1285,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
     } else {
       agent.overlay.reset();
       trays.clear_active_worktree_management_overlay();
+      clipboard.manager.reload_if_changed();
       clipboard.manager.clear_notice();
       clipboard.overlay = ClipboardOverlay::start(
           clipboard.fzf_executable, ClipboardView::ALL,
@@ -1326,6 +1327,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
       publish = true;
     }
   } else if (kind == "paste") {
+    clipboard.manager.reload_if_changed();
     std::optional<ClipboardEntry> const top = clipboard.manager.latest();
     if (top.has_value()) {
       std::string const tray_key = trays.active_id().key();
@@ -2294,6 +2296,7 @@ int run_workspace_parent() {
                 return false;
               },
           .on_clipboard_paste = [&]() -> std::optional<std::string> {
+            clipboard.manager.reload_if_changed();
             std::optional<ClipboardEntry> const top = clipboard.manager.latest();
             if (!top.has_value()) {
               return std::nullopt;

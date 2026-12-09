@@ -51,6 +51,8 @@ class ChromeExtensionTest(unittest.TestCase):
         self.assertIn("lastSyncedHash", background_js)
         self.assertIn("OFFSCREEN_CLIPBOARD_OBSERVED", background_js)
         self.assertIn("EDITOR_CLIPBOARD_UPDATE", background_js)
+        self.assertIn("sendToDistinctOrigins", background_js)
+        self.assertIn("portOrigin", background_js)
 
 
 if __name__ == "__main__":

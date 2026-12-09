@@ -112,6 +112,37 @@ async function pollOsClipboardOnce() {
   });
 }
 
+function portOrigin(port) {
+  const rawUrl = port?.sender?.tab?.url || port?.sender?.url || "";
+  if (rawUrl) {
+    try {
+      return new URL(rawUrl).origin;
+    } catch (_error) {
+      // Fallback below.
+    }
+  }
+  return `port:${port?.sender?.tab?.id ?? "unknown"}`;
+}
+
+function sendToDistinctOrigins(message, excludeOrigin = null) {
+  const sentOrigins = new Set();
+  for (const port of Array.from(connectedPorts)) {
+    const origin = portOrigin(port);
+    if (excludeOrigin !== null && origin === excludeOrigin) {
+      continue;
+    }
+    if (sentOrigins.has(origin)) {
+      continue;
+    }
+    try {
+      port.postMessage(message);
+      sentOrigins.add(origin);
+    } catch (_error) {
+      connectedPorts.delete(port);
+    }
+  }
+}
+
 function forwardClientClipboardToEditors(text, hash) {
   if (settings.paused || !text || connectedPorts.size === 0) {
     return;
@@ -121,19 +152,12 @@ function forwardClientClipboardToEditors(text, hash) {
   }
   lastSyncedHash = hash;
   lastSyncSummary = `Client -> Editor (${new Date().toLocaleTimeString()})`;
-  // Send to one active editor tab (parent broadcasts to all tabs).
-  const firstPort = connectedPorts.values().next().value;
-  if (firstPort) {
-    try {
-      firstPort.postMessage({
-        type: "CLIENT_CLIPBOARD_UPDATE",
-        text,
-        hash,
-      });
-    } catch (_error) {
-      connectedPorts.delete(firstPort);
-    }
-  }
+  // Send to one active tab per distinct editor origin (each parent broadcasts to its own tabs).
+  sendToDistinctOrigins({
+    type: "CLIENT_CLIPBOARD_UPDATE",
+    text,
+    hash,
+  });
 }
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -149,7 +173,24 @@ chrome.runtime.onConnect.addListener((port) => {
       return;
     }
     if (message.type === "EDITOR_CLIPBOARD_UPDATE") {
-      await writeToOsClipboard(message.text, message.hash);
+      const text = typeof message.text === "string" ? message.text : "";
+      if (!text || settings.paused) {
+        return;
+      }
+      const digest = message.hash || (await sha256Hex(text));
+      if (digest === lastSyncedHash) {
+        return;
+      }
+      await writeToOsClipboard(text, digest);
+      // Relay to any other connected editor instances (distinct origins) as well.
+      sendToDistinctOrigins(
+        {
+          type: "CLIENT_CLIPBOARD_UPDATE",
+          text,
+          hash: digest,
+        },
+        portOrigin(port),
+      );
     } else if (message.type === "TAB_FOCUS" || message.type === "CLIENT_COPY_HINT") {
       await pollOsClipboardOnce();
     }

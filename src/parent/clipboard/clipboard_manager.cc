@@ -107,8 +107,14 @@ ClipboardManager ClipboardManager::load_or_recover(std::filesystem::path store_d
                                                    ClipboardConfig const config_value) {
   ClipboardStore store(std::move(store_directory));
   try {
-    ClipboardIndexSnapshot snapshot = store.load();
-    ClipboardManager manager(std::move(store), config_value, std::move(snapshot));
+    ClipboardIndexSnapshot snapshot;
+    ClipboardIndexSignature sig;
+    {
+      ClipboardStore::ScopedLock const lock = store.lock_shared();
+      snapshot = store.load();
+      sig = store.index_signature();
+    }
+    ClipboardManager manager(std::move(store), config_value, std::move(snapshot), sig);
     return manager;
   } catch (std::exception const& error) {
     std::cerr << "workspace_parent: failed to load clipboard store (" << store.directory().string()
@@ -118,18 +124,26 @@ ClipboardManager ClipboardManager::load_or_recover(std::filesystem::path store_d
     std::filesystem::path backup = index;
     backup += ".corrupt";
     std::filesystem::rename(index, backup, rename_error);
-    ClipboardManager recovered(std::move(store), config_value, ClipboardIndexSnapshot{});
+    ClipboardManager recovered(std::move(store), config_value, ClipboardIndexSnapshot{},
+                               ClipboardIndexSignature{});
     recovered.set_notice("Recovered from unreadable clipboard state");
     return recovered;
   }
 }
 
 ClipboardManager::ClipboardManager(ClipboardStore store_value, ClipboardConfig const config_value,
-                                   ClipboardIndexSnapshot snapshot)
-    : store(std::move(store_value)),
-      config(config_value),
-      next_sequence(std::max<std::uint64_t>(1U, snapshot.next_sequence)),
-      next_entry_id(std::max<std::uint64_t>(1U, snapshot.next_entry_id)) {
+                                   ClipboardIndexSnapshot snapshot,
+                                   ClipboardIndexSignature const signature)
+    : store(std::move(store_value)), config(config_value), last_loaded_signature(signature) {
+  apply_snapshot(std::move(snapshot));
+}
+
+void ClipboardManager::apply_snapshot(ClipboardIndexSnapshot snapshot) {
+  short_queue.clear();
+  long_queue.clear();
+  long_total_bytes = 0U;
+  next_sequence = std::max<std::uint64_t>(1U, snapshot.next_sequence);
+  next_entry_id = std::max<std::uint64_t>(1U, snapshot.next_entry_id);
   for (ClipboardEntryMetadata& meta : snapshot.short_entries) {
     next_sequence = std::max(next_sequence, meta.sequence + 1U);
     short_queue.push_back(std::move(meta));
@@ -143,6 +157,29 @@ ClipboardManager::ClipboardManager(ClipboardStore store_value, ClipboardConfig c
     long_queue.push_back(std::move(meta));
   }
   enforce_limits();
+}
+
+bool ClipboardManager::reload_if_changed_unlocked() {
+  ClipboardIndexSignature const current = store.index_signature();
+  if (current == last_loaded_signature) {
+    return false;
+  }
+  try {
+    ClipboardIndexSnapshot snapshot = store.load();
+    apply_snapshot(std::move(snapshot));
+    last_loaded_signature = current;
+    return true;
+  } catch (std::exception const&) {
+    return false;
+  }
+}
+
+bool ClipboardManager::reload_if_changed() {
+  if (store.index_signature() == last_loaded_signature) {
+    return false;
+  }
+  ClipboardStore::ScopedLock const lock = store.lock_shared();
+  return reload_if_changed_unlocked();
 }
 
 ClipboardEntryId ClipboardManager::allocate_id() {
@@ -162,6 +199,9 @@ ClipboardPushResult ClipboardManager::push(std::string_view const text,
     status_notice = message;
     return {.accepted = false, .changed = false, .entry = std::nullopt, .error = message};
   }
+
+  ClipboardStore::ScopedLock const lock = store.lock_exclusive();
+  static_cast<void>(reload_if_changed_unlocked());
 
   std::string const hash = base::sha256_hex(text);
   ClipboardTier const tier =
@@ -233,6 +273,9 @@ ClipboardPushResult ClipboardManager::push(std::string_view const text,
 
 std::optional<ClipboardEntry> ClipboardManager::promote(ClipboardEntryId const& id,
                                                         std::int64_t const now_ms) {
+  ClipboardStore::ScopedLock const lock = store.lock_exclusive();
+  static_cast<void>(reload_if_changed_unlocked());
+
   auto promote_in =
       [&](std::deque<ClipboardEntryMetadata>& queue) -> std::optional<ClipboardEntry> {
     for (auto it = queue.begin(); it != queue.end(); ++it) {
@@ -374,6 +417,7 @@ void ClipboardManager::persist() {
   snapshot.long_entries.assign(long_queue.begin(), long_queue.end());
   store.save(snapshot);
   store.gc_blobs(referenced_long_hashes(long_queue));
+  last_loaded_signature = store.index_signature();
 }
 
 }  // namespace moe::parent

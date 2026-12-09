@@ -1,6 +1,7 @@
 #include "src/parent/clipboard/clipboard_store.h"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -196,12 +197,67 @@ ClipboardEntryMetadata from_entry_proto(persistence::ClipboardEntryRecord const&
 
 }  // namespace
 
+ClipboardStore::ScopedLock::ScopedLock(base::OwnedFileDescriptor descriptor)
+    : lock_descriptor(std::move(descriptor)) {}
+
+ClipboardStore::ScopedLock::~ScopedLock() {
+  if (lock_descriptor.valid()) {
+    while (::flock(lock_descriptor.get().value(), LOCK_UN) != 0 && errno == EINTR) {
+    }
+  }
+}
+
 ClipboardStore::ClipboardStore(std::filesystem::path directory_path)
     : base_dir(std::move(directory_path)) {
   if (base_dir.empty()) {
     throw std::invalid_argument("clipboard store directory must not be empty");
   }
 }
+
+ClipboardStore::ScopedLock ClipboardStore::lock_exclusive() const {
+  std::error_code dir_error;
+  std::filesystem::create_directories(base_dir, dir_error);
+  static_cast<void>(::chmod(base_dir.c_str(), DIRECTORY_MODE));
+  std::filesystem::path const path = lock_path();
+  int const fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, FILE_MODE);
+  if (fd < 0) {
+    return ScopedLock(base::OwnedFileDescriptor{});
+  }
+  while (::flock(fd, LOCK_EX) != 0 && errno == EINTR) {
+  }
+  return ScopedLock(base::OwnedFileDescriptor(base::FileDescriptor(fd)));
+}
+
+ClipboardStore::ScopedLock ClipboardStore::lock_shared() const {
+  std::error_code dir_error;
+  std::filesystem::create_directories(base_dir, dir_error);
+  static_cast<void>(::chmod(base_dir.c_str(), DIRECTORY_MODE));
+  std::filesystem::path const path = lock_path();
+  int const fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, FILE_MODE);
+  if (fd < 0) {
+    return ScopedLock(base::OwnedFileDescriptor{});
+  }
+  while (::flock(fd, LOCK_SH) != 0 && errno == EINTR) {
+  }
+  return ScopedLock(base::OwnedFileDescriptor(base::FileDescriptor(fd)));
+}
+
+ClipboardIndexSignature ClipboardStore::index_signature() const {
+  struct stat st{};
+  if (::stat(index_path().c_str(), &st) != 0) {
+    return {};
+  }
+  return ClipboardIndexSignature{
+      .dev = static_cast<std::uint64_t>(st.st_dev),
+      .ino = static_cast<std::uint64_t>(st.st_ino),
+      .mtime_ns = (static_cast<std::int64_t>(st.st_mtim.tv_sec) * std::int64_t{1'000'000'000}) +
+                  static_cast<std::int64_t>(st.st_mtim.tv_nsec),
+      .size = static_cast<std::uint64_t>(st.st_size),
+      .exists = true,
+  };
+}
+
+std::filesystem::path ClipboardStore::lock_path() const { return base_dir / "clipboard.lock"; }
 
 std::filesystem::path ClipboardStore::default_directory() {
   if (char const* const state_dir = std::getenv(STATE_DIRECTORY_ENVIRONMENT);
