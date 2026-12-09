@@ -73,7 +73,7 @@ std::string browser_html() {
             <dt><kbd>W</kbd></dt><dd>Toggle Worktrees</dd>
             <dt><kbd>Q</kbd></dt><dd>Toggle Agent Queue side pane</dd>
             <dt><kbd>F</kbd></dt><dd>Toggle Agent Recent / Archive fuzzy picker</dd>
-            <dt><kbd>J</kbd> / <kbd>Space</kbd></dt><dd>Quick-jump to next non-working agent</dd>
+            <dt><kbd>J</kbd> / <kbd>Space</kbd></dt><dd>Acknowledge focused Unread or quick-jump to next non-working agent</dd>
             <dt><kbd>O</kbd> / <kbd>A</kbd> / <kbd>G</kbd></dt><dd>Start Codex / Claude Code / Antigravity in focused pane</dd>
             <dt><kbd>1</kbd>&ndash;<kbd>9</kbd></dt><dd>Switch to numbered tray</dd>
             <dt><kbd>P</kbd></dt><dd>Switch to previous tray</dd>

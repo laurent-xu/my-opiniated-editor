@@ -79,6 +79,8 @@ class AgentSessionRuntime {
   [[nodiscard]] std::size_t report_visible_panes(std::string_view tray_key,
                                                  std::span<PaneId const> pane_ids,
                                                  AgentSessionTimestamp now);
+  [[nodiscard]] bool acknowledge_focused_pane(std::string_view tray_key, PaneId pane_id,
+                                              AgentSessionTimestamp now);
   void record_pane_activity(std::string_view tray_key, PaneId pane_id, AgentSessionTimestamp now);
 
   [[nodiscard]] std::optional<AgentSession> quick_jump(std::string_view current_tray_key,

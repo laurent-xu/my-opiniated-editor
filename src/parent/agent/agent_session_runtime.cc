@@ -1,6 +1,7 @@
 #include "src/parent/agent/agent_session_runtime.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -294,6 +295,13 @@ std::size_t AgentSessionRuntime::report_visible_panes(std::string_view const tra
     persist();
   }
   return acknowledged;
+}
+
+bool AgentSessionRuntime::acknowledge_focused_pane(std::string_view const tray_key,
+                                                   PaneId const pane_id,
+                                                   AgentSessionTimestamp const now) {
+  std::array<PaneId, 1> const focused{pane_id};
+  return report_visible_panes(tray_key, focused, now) > 0U;
 }
 
 void AgentSessionRuntime::record_pane_activity(std::string_view const tray_key,

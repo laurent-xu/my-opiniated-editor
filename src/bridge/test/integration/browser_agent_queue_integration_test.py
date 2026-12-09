@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import select
 import stat
 import sys
 import time
@@ -22,6 +23,21 @@ def write_executable_script(path: Path, content: str) -> str:
     return str(path)
 
 
+def drain_buffered_statuses(client: WebSocketClient) -> dict | None:
+    latest = None
+    while True:
+        ready, _, _ = select.select([client.sock], [], [], 0.0)
+        if not ready and not client.pending:
+            break
+        try:
+            latest = client.read_parent_status_where(
+                lambda _: True, "drain buffered status", timeout_seconds=0.05
+            )
+        except Exception:
+            break
+    return latest
+
+
 def launch_when_prompt_ready(
     client: WebSocketClient,
     provider: str,
@@ -31,9 +47,13 @@ def launch_when_prompt_ready(
 ) -> dict:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
+        drained = drain_buffered_statuses(client)
+        if drained is not None and predicate(drained):
+            return drained
         client.send_agent_action({"action": "launch", "provider": provider})
         status = client.read_parent_status_where(
             lambda s: predicate(s)
+            or s.get("agentQueue", {}).get("notice") is None
             or s.get("agentQueue", {}).get("notice")
             == "Pane is busy or shell prompt is not ready",
             f"{description} or prompt-not-ready",
@@ -41,6 +61,14 @@ def launch_when_prompt_ready(
         )
         if predicate(status):
             return status
+        # Once our launch succeeded (notice cleared), wait for the target predicate without
+        # sending a duplicate launch (which would auto-split a second pane).
+        if status.get("agentQueue", {}).get("notice") is None:
+            return client.read_parent_status_where(
+                predicate,
+                description,
+                timeout_seconds=max(0.5, deadline - time.monotonic()),
+            )
         time.sleep(0.15)
     raise AssertionError(f"timed out launching {provider} ({description})")
 
@@ -181,18 +209,8 @@ sleep 30
                 ["codex", "claude", "antigravity"],
             )
 
-            # Quick-jump visits Action (codex on tray 1), then Unread (claude on tray 2), skipping Working (agy).
-            client.send_agent_action({"action": "quickJump"})
-            client.read_parent_status_until({"trayKey": "anonymous:1"})
-            client.send_agent_action({"action": "quickJump"})
-            jumped = client.read_parent_status_where(
-                lambda s: s.get("trayKey") == "anonymous:2"
-                and s.get("paneView", {}).get("focusedPane") == claude_item["paneId"],
-                "quickJump focuses claude pane on tray 2",
-            )
-            self.assertEqual(jumped["trayKey"], "anonymous:2")
-
-            # Reporting visible rendered panes on tray 2 acknowledges Claude B -> D (Idle).
+            # Merely reporting tray 2 panes as visible while focused on Agy must NOT clear
+            # Claude's Unread state.
             client.send_agent_action(
                 {
                     "action": "visibility",
@@ -201,13 +219,24 @@ sleep 30
                     "panes": [int(claude_item["paneId"]), int(agy_pane_id)],
                 }
             )
+            # Quick-jump visits Action (codex on tray 1), then focuses onto Unread (claude on
+            # tray 2), which acknowledges Claude B -> D (Idle).
+            client.send_agent_action({"action": "quickJump"})
+            tray_one_status = client.read_parent_status_until(
+                {"trayKey": "anonymous:1"}
+            )
+            self.assertEqual(tray_one_status["agentQueue"]["counts"]["unread"], 1)
+            client.send_agent_action({"action": "quickJump"})
             status = client.read_parent_status_where(
-                lambda s: any(
+                lambda s: s.get("trayKey") == "anonymous:2"
+                and s.get("paneView", {}).get("focusedPane") == claude_item["paneId"]
+                and any(
                     item["id"] == claude_item["id"] and item["state"] == "idle"
                     for item in s.get("agentQueue", {}).get("sessions", [])
                 ),
-                "claude acknowledged B -> D",
+                "quickJump focuses claude pane on tray 2 and acknowledges B -> D",
             )
+            self.assertEqual(status["trayKey"], "anonymous:2")
             self.assertEqual(status["agentQueue"]["counts"]["unread"], 0)
 
             # Toggle priority on Claude and verify P1 is assigned.
@@ -636,6 +665,111 @@ printf '{"session_id":"claude-split-1","hook_event_name":"Stop"}' | "$MOE_AGENT_
                 "half-typed shell prompt without foreground process refuses without splitting",
             )
             self.assertEqual(int(refused["paneView"]["focusedPane"]), third_pane)
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_unread_on_already_focused_pane_clears_via_quick_jump_or_refocus(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"agent-unread-focus-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        second_turn_gate = tmp_dir / "second-turn.gate"
+
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-claude-two-turns.sh",
+            f"""#!/bin/sh
+printf '{{"session_id":"claude-focus-1","hook_event_name":"UserPromptSubmit","prompt":"Turn one"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+printf '{{"session_id":"claude-focus-1","hook_event_name":"Stop"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+while [ ! -f "{second_turn_gate}" ]; do
+  sleep 0.05
+done
+printf '{{"session_id":"claude-focus-1","hook_event_name":"UserPromptSubmit","prompt":"Turn two"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+printf '{{"session_id":"claude-focus-1","hook_event_name":"Stop"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
+""",
+        )
+
+        process = start_bridge(
+            port,
+            extra_environment={"HOME": str(tmp_dir), "MOE_CLAUDE_COMMAND": fake_claude},
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            first_pane = int(initial["paneView"]["focusedPane"])
+
+            # Report pane visible BEFORE launching Claude -> turn completion on already-focused
+            # pane must still enter Unread.
+            client.send_agent_action(
+                {
+                    "action": "visibility",
+                    "visible": True,
+                    "trayKey": "anonymous:1",
+                    "panes": [first_pane],
+                }
+            )
+            status = launch_when_prompt_ready(
+                client,
+                "claude",
+                lambda s: any(
+                    item["provider"] == "claude" and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude finishes into Unread even on already-focused visible pane",
+            )
+            self.assertEqual(int(status["paneView"]["focusedPane"]), first_pane)
+            self.assertEqual(status["agentQueue"]["counts"]["unread"], 1)
+
+            # Hold Esc + J while still focused on the Unread pane clears Unread -> Idle in place.
+            client.send_agent_action({"action": "quickJump"})
+            status = client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "claude" and item["state"] == "idle"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "Hold Esc + J acknowledges already-focused Unread pane in place",
+            )
+            self.assertEqual(int(status["paneView"]["focusedPane"]), first_pane)
+            self.assertEqual(status["agentQueue"]["counts"]["unread"], 0)
+            self.assertIsNone(status["agentQueue"].get("notice"))
+
+            # Second turn completes on the same focused pane -> enters Unread again.
+            second_turn_gate.write_text("go\n", encoding="utf-8")
+            status = client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "claude"
+                    and item["state"] == "unread"
+                    and item.get("prompt") == "Turn two"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "second turn enters Unread on already-focused pane",
+            )
+            self.assertEqual(status["agentQueue"]["counts"]["unread"], 1)
+
+            # Split right (focuses out to pane 2) -> pane 1 stays Unread; focus back onto pane 1
+            # -> clears Unread -> Idle.
+            client.send_pane_action("splitLeftToRight")
+            split_status = client.read_parent_status_where(
+                lambda s: int(s.get("paneView", {}).get("focusedPane", "0"))
+                != first_pane,
+                "split focuses out to second pane",
+            )
+            self.assertEqual(split_status["agentQueue"]["counts"]["unread"], 1)
+
+            client.send_pane_focus("anonymous:1", first_pane)
+            refocused = client.read_parent_status_where(
+                lambda s: int(s.get("paneView", {}).get("focusedPane", "0"))
+                == first_pane
+                and any(
+                    item["provider"] == "claude" and item["state"] == "idle"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "focusing back onto pane 1 clears Unread -> Idle",
+            )
+            self.assertEqual(refocused["agentQueue"]["counts"]["unread"], 0)
         finally:
             if client is not None:
                 client.close()

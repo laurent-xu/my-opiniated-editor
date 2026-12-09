@@ -2,7 +2,6 @@
 
 #include <gtest/gtest.h>
 
-#include <array>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -149,10 +148,12 @@ TEST(AgentSessionRuntimeTest, HandlesVisibilityArchiveAndResumeEndToEnd) {
   EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::UNREAD_FINISHED);
   EXPECT_EQ(runtime.find(session_id)->provider_session_id, ProviderSessionId("cl-9"));
 
-  // Visible pane acknowledges B -> D.
-  std::array<PaneId, 1> const visible{pane(1)};
-  EXPECT_EQ(runtime.report_visible_panes("anonymous:1", visible, AgentSessionTimestamp(1300)), 1U);
+  // Focusing onto the pane acknowledges B -> D (and is idempotent on repeat).
+  EXPECT_TRUE(
+      runtime.acknowledge_focused_pane("anonymous:1", pane(1), AgentSessionTimestamp(1300)));
   EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::SEEN_IDLE);
+  EXPECT_FALSE(
+      runtime.acknowledge_focused_pane("anonymous:1", pane(1), AgentSessionTimestamp(1310)));
 
   // Idle session archives immediately without confirmation, then resumes into D only on commit.
   EXPECT_EQ(runtime.request_archive(session_id, AgentSessionTimestamp(1400)),
