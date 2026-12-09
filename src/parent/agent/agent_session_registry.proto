@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package moe.parent.persistence;
+
+enum AgentProviderProto {
+  AGENT_PROVIDER_UNSPECIFIED = 0;
+  AGENT_PROVIDER_CODEX = 1;
+  AGENT_PROVIDER_CLAUDE_CODE = 2;
+  AGENT_PROVIDER_ANTIGRAVITY = 3;
+}
+
+enum AgentSessionStateProto {
+  AGENT_SESSION_STATE_UNSPECIFIED = 0;
+  AGENT_SESSION_STATE_NEEDS_ACTION = 1;
+  AGENT_SESSION_STATE_UNREAD_FINISHED = 2;
+  AGENT_SESSION_STATE_WORKING = 3;
+  AGENT_SESSION_STATE_SEEN_IDLE = 4;
+  AGENT_SESSION_STATE_ARCHIVED = 5;
+}
+
+enum AgentNeedsActionReasonProto {
+  AGENT_NEEDS_ACTION_REASON_UNSPECIFIED = 0;
+  AGENT_NEEDS_ACTION_REASON_PERMISSION = 1;
+  AGENT_NEEDS_ACTION_REASON_STRUCTURED_INPUT = 2;
+  AGENT_NEEDS_ACTION_REASON_AUTHENTICATION = 3;
+  AGENT_NEEDS_ACTION_REASON_RECOVERABLE_FAILURE = 4;
+  AGENT_NEEDS_ACTION_REASON_INTERRUPTED = 5;
+  AGENT_NEEDS_ACTION_REASON_STALE_INTEGRATION = 6;
+}
+
+enum AgentArchiveReasonProto {
+  AGENT_ARCHIVE_REASON_UNSPECIFIED = 0;
+  AGENT_ARCHIVE_REASON_EXPLICIT = 1;
+  AGENT_ARCHIVE_REASON_TRAY_REMOVED = 2;
+  AGENT_ARCHIVE_REASON_IDLE_EXPIRED = 3;
+}
+
+enum AgentResumeFailureReasonProto {
+  AGENT_RESUME_FAILURE_REASON_UNSPECIFIED = 0;
+  AGENT_RESUME_FAILURE_REASON_PROVIDER_HISTORY_UNAVAILABLE = 1;
+  AGENT_RESUME_FAILURE_REASON_WORKSPACE_UNAVAILABLE = 2;
+  AGENT_RESUME_FAILURE_REASON_PROVIDER_LAUNCH_FAILED = 3;
+}
+
+message AgentSessionRecord {
+  string id = 1;
+  AgentProviderProto provider = 2;
+  string provider_session_id = 3;
+  string tray_key = 4;
+  string tray_label = 5;
+  string workspace_path = 6;
+  uint64 pane_id = 7;
+  AgentSessionStateProto state = 8;
+  AgentNeedsActionReasonProto needs_action_reason = 9;
+  AgentArchiveReasonProto archive_reason = 10;
+  AgentResumeFailureReasonProto resume_failure_reason = 11;
+  int64 state_entered_at_ms = 12;
+  int64 last_activity_at_ms = 13;
+}
+
+message AgentSessionRegistryRecord {
+  uint32 format_version = 1;
+  repeated AgentSessionRecord sessions = 2;
+  repeated string priority_session_ids = 3;
+}

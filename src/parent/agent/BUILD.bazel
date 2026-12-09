@@ -1,0 +1,146 @@
+cc_library(
+    name = "agent_session_id",
+    srcs = ["agent_session_id.cc"],
+    hdrs = ["agent_session_id.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/input/command:__pkg__",
+        "//src/parent/runtime:__pkg__",
+        "//src/parent/status:__pkg__",
+        "//src/parent/tray:__pkg__",
+    ],
+)
+
+cc_library(
+    name = "agent_session",
+    hdrs = ["agent_session.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/input/command:__pkg__",
+        "//src/parent/runtime:__pkg__",
+        "//src/parent/status:__pkg__",
+        "//src/parent/tray:__pkg__",
+    ],
+    deps = [
+        ":agent_session_id",
+        "//src/parent/pane:pane_identity",
+    ],
+)
+
+cc_library(
+    name = "agent_session_registry",
+    srcs = ["agent_session_registry.cc"],
+    hdrs = ["agent_session_registry.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+        "//src/parent/status:__pkg__",
+        "//src/parent/tray:__pkg__",
+    ],
+    deps = [":agent_session"],
+)
+
+cc_test(
+    name = "agent_session_registry_test",
+    srcs = ["agent_session_registry_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":agent_session_registry",
+        "@googletest//:gtest_main",
+    ],
+)
+
+proto_library(
+    name = "agent_session_registry_proto",
+    srcs = ["agent_session_registry.proto"],
+)
+
+cc_proto_library(
+    name = "agent_session_registry_cc_proto",
+    deps = [":agent_session_registry_proto"],
+)
+
+cc_library(
+    name = "agent_session_registry_store",
+    srcs = ["agent_session_registry_store.cc"],
+    hdrs = ["agent_session_registry_store.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+    deps = [
+        ":agent_session_registry",
+        ":agent_session_registry_cc_proto",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+    ],
+)
+
+cc_test(
+    name = "agent_session_registry_store_test",
+    srcs = ["agent_session_registry_store_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":agent_session_registry_store",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "agent_lifecycle_event",
+    hdrs = ["agent_lifecycle_event.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+    deps = [":agent_session"],
+)
+
+cc_library(
+    name = "agent_lifecycle_reducer",
+    srcs = ["agent_lifecycle_reducer.cc"],
+    hdrs = ["agent_lifecycle_reducer.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+    deps = [
+        ":agent_lifecycle_event",
+        ":agent_session_registry",
+    ],
+)
+
+cc_test(
+    name = "agent_lifecycle_reducer_test",
+    srcs = ["agent_lifecycle_reducer_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":agent_lifecycle_reducer",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "agent_session_navigator",
+    srcs = ["agent_session_navigator.cc"],
+    hdrs = ["agent_session_navigator.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+    deps = [
+        ":agent_session_id",
+        ":agent_session_registry",
+    ],
+)
+
+cc_test(
+    name = "agent_session_navigator_test",
+    srcs = ["agent_session_navigator_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":agent_session_navigator",
+        "@googletest//:gtest_main",
+    ],
+)

@@ -1,0 +1,73 @@
+#pragma once
+
+#include <cstddef>
+#include <map>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+#include "src/parent/agent/agent_session.h"
+
+namespace moe::parent {
+
+class AgentSessionRegistry {
+ public:
+  [[nodiscard]] static AgentSessionRegistry from_snapshot(
+      AgentSessionRegistrySnapshot const& snapshot);
+
+  void add(AgentSessionRegistration const& registration, AgentSessionTimestamp now);
+
+  [[nodiscard]] AgentSession const* find(AgentSessionId const& id) const;
+  [[nodiscard]] AgentSession const* find(AgentProvider provider,
+                                         ProviderSessionId const& provider_session_id) const;
+  [[nodiscard]] AgentSession const* find_active_for_pane(std::string_view tray_key,
+                                                         PaneId pane_id) const;
+
+  [[nodiscard]] bool attach_provider_session_id(AgentSessionId const& id,
+                                                ProviderSessionId const& provider_session_id);
+  [[nodiscard]] bool relocate(AgentSessionId const& id, AgentSessionLocation const& location);
+  [[nodiscard]] bool discard_unidentified_launch(AgentSessionId const& id);
+
+  [[nodiscard]] bool turn_started(AgentSessionId const& id, AgentSessionTimestamp now);
+  [[nodiscard]] bool input_required(AgentSessionId const& id, AgentNeedsActionReason reason,
+                                    AgentSessionTimestamp now);
+  [[nodiscard]] bool input_resolved(AgentSessionId const& id, AgentSessionTimestamp now);
+  [[nodiscard]] bool turn_completed(AgentSessionId const& id, bool pane_visible,
+                                    AgentSessionTimestamp now);
+  [[nodiscard]] bool mark_visible(AgentSessionId const& id, AgentSessionTimestamp now);
+  [[nodiscard]] std::size_t mark_visible_panes(std::string_view tray_key,
+                                               std::span<PaneId const> pane_ids,
+                                               AgentSessionTimestamp now);
+  [[nodiscard]] bool record_activity(AgentSessionId const& id, AgentSessionTimestamp now);
+
+  [[nodiscard]] bool archive(AgentSessionId const& id, AgentArchiveReason reason,
+                             AgentSessionTimestamp now);
+  [[nodiscard]] bool mark_resume_failure(AgentSessionId const& id, AgentResumeFailureReason reason);
+  [[nodiscard]] std::size_t archive_tray_sessions(std::string_view tray_key,
+                                                  AgentSessionTimestamp now);
+  [[nodiscard]] bool resume(AgentSessionId const& id, AgentSessionTimestamp now);
+  [[nodiscard]] std::size_t archive_idle_sessions(AgentIdleExpiry const& expiry);
+  [[nodiscard]] std::size_t reconcile_after_restart(AgentSessionTimestamp now);
+  [[nodiscard]] std::size_t mark_stale_working_sessions(AgentStaleWorkingCheck const& check);
+
+  [[nodiscard]] bool toggle_priority(AgentSessionId const& id);
+  [[nodiscard]] bool move_priority(AgentSessionId const& id, AgentPriorityDirection direction);
+  [[nodiscard]] std::optional<std::size_t> priority_rank(AgentSessionId const& id) const;
+
+  [[nodiscard]] std::vector<AgentSession const*> ordered_active_sessions() const;
+  [[nodiscard]] std::vector<AgentSession const*> ordered_archived_sessions() const;
+  [[nodiscard]] AgentAttentionCounts attention_counts() const;
+  [[nodiscard]] AgentSessionRegistrySnapshot snapshot() const;
+
+ private:
+  [[nodiscard]] AgentSession* mutable_session(AgentSessionId const& id);
+  static void enter_active_state(AgentSession& session, AgentSessionState state,
+                                 AgentSessionTimestamp now, bool update_activity);
+  void remove_priority(AgentSessionId const& id);
+
+  std::map<AgentSessionId, AgentSession> sessions;
+  std::vector<AgentSessionId> priorities;
+};
+
+}  // namespace moe::parent
