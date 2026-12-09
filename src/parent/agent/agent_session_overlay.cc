@@ -41,19 +41,23 @@ std::size_t index_for_session(std::vector<AgentSessionPickerRow> const& rows,
 
 std::unique_ptr<AgentSessionOverlay> AgentSessionOverlay::start(
     std::string fzf_executable, AgentPickerView const view, std::vector<AgentSessionPickerRow> rows,
-    base::TerminalSize const parent_size, std::optional<AgentSessionId> const& initial_session_id) {
-  return std::unique_ptr<AgentSessionOverlay>(new AgentSessionOverlay(
-      std::move(fzf_executable), view, std::move(rows), parent_size, initial_session_id));
+    base::TerminalSize const parent_size, std::optional<AgentSessionId> const& initial_session_id,
+    std::optional<std::string> custom_prompt) {
+  return std::unique_ptr<AgentSessionOverlay>(
+      new AgentSessionOverlay(std::move(fzf_executable), view, std::move(rows), parent_size,
+                              initial_session_id, std::move(custom_prompt)));
 }
 
 AgentSessionOverlay::AgentSessionOverlay(std::string fzf_executable, AgentPickerView const view,
                                          std::vector<AgentSessionPickerRow> rows,
                                          base::TerminalSize const parent_size,
-                                         std::optional<AgentSessionId> const& initial_session_id)
+                                         std::optional<AgentSessionId> const& initial_session_id,
+                                         std::optional<std::string> custom_prompt)
     : fzf_path(std::move(fzf_executable)),
       current_view(view),
       current_rows(std::move(rows)),
-      current_size(parent_size) {
+      current_size(parent_size),
+      prompt_override(std::move(custom_prompt)) {
   start_picker(initial_session_id);
 }
 
@@ -70,8 +74,12 @@ void AgentSessionOverlay::start_picker(std::optional<AgentSessionId> const& pref
     }
   }
   std::size_t const initial_index = index_for_session(current_rows, preferred_session_id);
-  picker = PathPickerOverlay::start(fzf_path, candidates, prompt_for_view(current_view),
-                                    current_size, initial_index);
+  std::string const prompt = prompt_override.has_value()
+                                 ? *prompt_override + (current_view == AgentPickerView::RECENT
+                                                           ? " [Recent | Tab: Archive]> "
+                                                           : " [Archive | Tab: Recent]> ")
+                                 : prompt_for_view(current_view);
+  picker = PathPickerOverlay::start(fzf_path, candidates, prompt, current_size, initial_index);
 }
 
 void AgentSessionOverlay::write_input(std::string_view const bytes) {
@@ -115,6 +123,11 @@ void AgentSessionOverlay::reload(AgentPickerView const view,
 
 bool AgentSessionOverlay::finished() const noexcept {
   return picker != nullptr && picker->finished();
+}
+
+base::TerminalSize AgentSessionOverlay::available_region_above() const noexcept {
+  return picker != nullptr ? picker->available_region_above()
+                           : base::TerminalSize{.rows = 0, .cols = 0};
 }
 
 std::optional<AgentSessionId> AgentSessionOverlay::selected_session_id() const {

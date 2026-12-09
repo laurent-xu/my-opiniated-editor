@@ -25,6 +25,9 @@ TEST(AgentSessionOverlayTest, SelectsExactSessionIdAndReloadsArchiveView) {
       AgentSessionOverlay::start(fake_fzf.string(), AgentPickerView::RECENT, recent_rows,
                                  base::TerminalSize{.rows = 24, .cols = 80});
   EXPECT_EQ(overlay->view(), AgentPickerView::RECENT);
+  EXPECT_GT(overlay->available_region_above().rows, 0);
+  EXPECT_EQ(overlay->available_region_above().cols, 80);
+  EXPECT_EQ(overlay->highlighted_session_id(), AgentSessionId("agent-1"));
 
   // Reload to Archive view and select the first row.
   std::vector<AgentSessionPickerRow> const archive_rows{

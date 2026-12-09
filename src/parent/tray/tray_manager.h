@@ -64,6 +64,9 @@ class TrayManager {
                                                             PaneId pane_id) const;
   [[nodiscard]] std::optional<std::string> pane_snapshot(std::string_view tray_key,
                                                          PaneId pane_id) const;
+  [[nodiscard]] std::optional<std::string> pane_preview_output(
+      std::string_view tray_key, PaneId pane_id, TerminalPosition origin,
+      base::TerminalSize region_size) const;
   [[nodiscard]] PaneId split_active_focused_pane(PaneSplitAxis axis, PaneInsertion insertion);
   [[nodiscard]] bool focus_active_pane(PaneId pane_id);
   [[nodiscard]] bool focus_active_pane_direction(PaneFocusDirection direction);

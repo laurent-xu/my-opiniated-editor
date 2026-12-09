@@ -21,7 +21,8 @@ class AgentSessionOverlay : public Overlay {
   [[nodiscard]] static std::unique_ptr<AgentSessionOverlay> start(
       std::string fzf_executable, AgentPickerView view, std::vector<AgentSessionPickerRow> rows,
       base::TerminalSize parent_size,
-      std::optional<AgentSessionId> const& initial_session_id = std::nullopt);
+      std::optional<AgentSessionId> const& initial_session_id = std::nullopt,
+      std::optional<std::string> custom_prompt = std::nullopt);
 
   AgentSessionOverlay(AgentSessionOverlay const&) = delete;
   AgentSessionOverlay& operator=(AgentSessionOverlay const&) = delete;
@@ -39,13 +40,15 @@ class AgentSessionOverlay : public Overlay {
 
   [[nodiscard]] AgentPickerView view() const noexcept { return current_view; }
   [[nodiscard]] bool finished() const noexcept;
+  [[nodiscard]] base::TerminalSize available_region_above() const noexcept;
   [[nodiscard]] std::optional<AgentSessionId> selected_session_id() const;
   [[nodiscard]] std::optional<AgentSessionId> highlighted_session_id() const;
 
  private:
   AgentSessionOverlay(std::string fzf_executable, AgentPickerView view,
                       std::vector<AgentSessionPickerRow> rows, base::TerminalSize parent_size,
-                      std::optional<AgentSessionId> const& initial_session_id);
+                      std::optional<AgentSessionId> const& initial_session_id,
+                      std::optional<std::string> custom_prompt);
 
   void start_picker(std::optional<AgentSessionId> const& preferred_session_id);
 
@@ -53,6 +56,7 @@ class AgentSessionOverlay : public Overlay {
   AgentPickerView current_view;
   std::vector<AgentSessionPickerRow> current_rows;
   base::TerminalSize current_size;
+  std::optional<std::string> prompt_override;
   std::unique_ptr<PathPickerOverlay> picker;
 };
 

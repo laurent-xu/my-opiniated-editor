@@ -302,6 +302,16 @@ std::optional<std::string> Tray::pane_snapshot(PaneId const pane_id) const {
   return found->second->redraw_output();
 }
 
+std::optional<std::string> Tray::pane_preview_output(PaneId const pane_id,
+                                                     TerminalPosition const origin,
+                                                     base::TerminalSize const region_size) const {
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return std::nullopt;
+  }
+  return found->second->preview_output(origin, region_size);
+}
+
 TrayExitUpdate Tray::reap_exited_panes() {
   std::vector<std::pair<PaneId, process::ProcessExitStatus>> exited;
   for (auto const& [pane_id, pane] : panes) {

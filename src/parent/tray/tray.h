@@ -58,6 +58,8 @@ class Tray {
   [[nodiscard]] bool resize_pane_viewport(PaneId pane_id, base::TerminalSize size);
   [[nodiscard]] std::optional<base::TerminalSize> pane_size(PaneId pane_id) const;
   [[nodiscard]] std::optional<std::string> pane_snapshot(PaneId pane_id) const;
+  [[nodiscard]] std::optional<std::string> pane_preview_output(
+      PaneId pane_id, TerminalPosition origin, base::TerminalSize region_size) const;
   [[nodiscard]] TrayExitUpdate reap_exited_panes();
   [[nodiscard]] base::FileDescriptor file_descriptor() const;
   [[nodiscard]] std::vector<TrayPaneOutputSource> output_sources() const;

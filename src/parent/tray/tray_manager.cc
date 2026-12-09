@@ -136,6 +136,16 @@ std::optional<std::string> TrayManager::pane_snapshot(std::string_view const tra
   return target->pane_snapshot(pane_id);
 }
 
+std::optional<std::string> TrayManager::pane_preview_output(
+    std::string_view const tray_key, PaneId const pane_id, TerminalPosition const origin,
+    base::TerminalSize const region_size) const {
+  Tray const* const target = find_tray(tray_key);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return target->pane_preview_output(pane_id, origin, region_size);
+}
+
 PaneId TrayManager::split_active_focused_pane(PaneSplitAxis const axis,
                                               PaneInsertion const insertion) {
   return mutable_active_tray().split_focused_pane(axis, insertion);
