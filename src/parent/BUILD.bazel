@@ -14,6 +14,7 @@ cc_library(
         "//src/parent/agent:agent_session_picker_model",
         "//src/parent/agent:agent_session_registry_store",
         "//src/parent/agent:agent_session_runtime",
+        "//src/parent/agent:osc_program_status_parser",
         "//src/parent/agent:provider_event_wire_cc_proto",
         "//src/parent/input/command:parent_input_commands",
         "//src/parent/input/event:parent_input_events",

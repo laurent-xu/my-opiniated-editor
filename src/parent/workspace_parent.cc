@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -36,6 +37,7 @@
 #include "src/parent/agent/agent_session_picker_model.h"
 #include "src/parent/agent/agent_session_registry_store.h"
 #include "src/parent/agent/agent_session_runtime.h"
+#include "src/parent/agent/osc_program_status_parser.h"
 #include "src/parent/agent/provider_event_wire.pb.h"
 #include "src/parent/input/command/parent_input_command.h"
 #include "src/parent/input/event/parent_input_event.h"
@@ -83,6 +85,7 @@ struct AgentContext {
   bool browser_document_visible = false;
   std::string visible_tray_key;
   std::vector<PaneId> visible_panes;
+  std::map<std::pair<std::string, PaneId>, OscProgramStatusParser> pane_status_parsers;
   AgentSessionTimestamp last_maintenance_at;
 };
 
@@ -357,6 +360,9 @@ bool reconcile_closed_or_missing_panes(TrayManager& trays, AgentContext& agent) 
         return trays.has_pane(tray_key, pane_id);
       },
       now);
+  std::erase_if(agent.pane_status_parsers, [&trays](auto const& entry) {
+    return !trays.has_pane(entry.first.first, entry.first.second);
+  });
   return changed || reconciled_missing > 0U;
 }
 
@@ -926,20 +932,44 @@ bool forward_parent_input_to_active_tray(
       command_dispatcher, agent, size, status_descriptor, browser_pane_view);
 }
 
-bool draw_tray_output(TrayManager& trays, AgentContext& agent, TrayPaneOutputSource const& source,
-                      std::optional<base::FileDescriptor> const view_descriptor) {
+struct TrayOutputDrawResult {
+  bool returned_to_prompt = false;
+  bool agent_state_changed = false;
+};
+
+TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
+                                      TrayPaneOutputSource const& source,
+                                      std::optional<base::FileDescriptor> const view_descriptor) {
   std::string const tray_key = source.tray_id.key();
   std::uint64_t const before_generation = trays.pane_prompt_generation(tray_key, source.pane_id);
   std::optional<std::string> const output = trays.read_output(source.tray_id, source.pane_id);
   if (!output.has_value()) {
-    return false;
+    return {};
   }
   std::uint64_t const after_generation = trays.pane_prompt_generation(tray_key, source.pane_id);
   bool const returned_to_prompt =
       after_generation > before_generation && trays.pane_is_prompt_ready(tray_key, source.pane_id);
-  if (!output->empty() && trays.pane_has_foreground_process(tray_key, source.pane_id)) {
-    agent.runtime.record_pane_activity(tray_key, source.pane_id, current_agent_timestamp());
+  bool agent_state_changed = false;
+  if (!output->empty()) {
+    AgentSessionTimestamp const now = current_agent_timestamp();
+    if (trays.pane_has_foreground_process(tray_key, source.pane_id)) {
+      agent.runtime.record_pane_activity(tray_key, source.pane_id, now);
+    }
+    OscProgramStatusParser& parser = agent.pane_status_parsers[{tray_key, source.pane_id}];
+    std::vector<OscProgramStatusEvent> const status_events = parser.feed(*output);
+    if (!status_events.empty()) {
+      bool const pane_visible = is_pane_currently_visible(trays, agent, tray_key, source.pane_id);
+      for (OscProgramStatusEvent const& event : status_events) {
+        agent_state_changed = agent.runtime.handle_program_status(tray_key, source.pane_id, event,
+                                                                  pane_visible, now) ||
+                              agent_state_changed;
+      }
+    }
   }
+  TrayOutputDrawResult const draw_result{
+      .returned_to_prompt = returned_to_prompt,
+      .agent_state_changed = agent_state_changed,
+  };
   if (view_descriptor.has_value()) {
     if (!output->empty()) {
       write_all(*view_descriptor, encode_pane_view_frame(PaneViewOutput{
@@ -953,10 +983,10 @@ bool draw_tray_output(TrayManager& trays, AgentContext& agent, TrayPaneOutputSou
       write_all(PARENT_OUTPUT_DESCRIPTOR,
                 trays.active_worktree_management_overlay_redraw_output(true));
     }
-    return returned_to_prompt;
+    return draw_result;
   }
   if (agent.overlay != nullptr) {
-    return returned_to_prompt;
+    return draw_result;
   }
   if (source.tray_id == trays.active_id() &&
       trays.active_worktree_management_overlay() == nullptr) {
@@ -968,7 +998,7 @@ bool draw_tray_output(TrayManager& trays, AgentContext& agent, TrayPaneOutputSou
   } else if (trays.active_worktree_management_overlay_previews(source.tray_id)) {
     write_all(PARENT_OUTPUT_DESCRIPTOR, trays.active_worktree_management_overlay_redraw_output());
   }
-  return returned_to_prompt;
+  return draw_result;
 }
 
 void send_pane_snapshot(TrayManager const& trays, base::FileDescriptor const view_descriptor,
@@ -1112,6 +1142,7 @@ int run_workspace_parent() {
       .browser_document_visible = false,
       .visible_tray_key = {},
       .visible_panes = {},
+      .pane_status_parsers = {},
       .last_maintenance_at = start_now,
   };
 
@@ -1124,6 +1155,7 @@ int run_workspace_parent() {
           std::vector<std::string>{
               "MOE_AGENT_EVENT_SOCKET=" + agent.event_channel->socket_path().string(),
               "MOE_AGENT_HOOK_FORWARDER=" + parent_executable.string(),
+              "AGY_CLI_OSC7501=on",
           },
   });
   ParentCommandDispatcher command_dispatcher(
@@ -1326,24 +1358,32 @@ int run_workspace_parent() {
     }
 
     std::vector<std::pair<std::string, PaneId>> panes_returned_to_prompt;
+    bool any_pane_agent_state_changed = false;
     for (std::size_t index = 0; index < output_sources.size(); ++index) {
       pollfd const& descriptor = descriptors[tray_descriptor_start + index];
       if ((descriptor.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-        if (draw_tray_output(*trays, agent, output_sources[index], parent_view_descriptor)) {
+        TrayOutputDrawResult const draw_result =
+            draw_tray_output(*trays, agent, output_sources[index], parent_view_descriptor);
+        if (draw_result.returned_to_prompt) {
           panes_returned_to_prompt.emplace_back(output_sources[index].tray_id.key(),
                                                 output_sources[index].pane_id);
         }
+        any_pane_agent_state_changed =
+            any_pane_agent_state_changed || draw_result.agent_state_changed;
       }
     }
-    if (!panes_returned_to_prompt.empty()) {
+    if (!panes_returned_to_prompt.empty() || any_pane_agent_state_changed) {
       // Drain any hook events emitted right before the foreground process exited so clean
       // Stop/SessionEnd completions take precedence over unexpected-exit reconciliation.
-      bool any_changed = drain_agent_provider_events(*trays, agent);
-      AgentSessionTimestamp const reconcile_now = current_agent_timestamp();
-      for (auto const& [tray_key, pane_id] : panes_returned_to_prompt) {
-        any_changed =
-            agent.runtime.reconcile_pane_returned_to_prompt(tray_key, pane_id, reconcile_now) ||
-            any_changed;
+      bool any_changed = any_pane_agent_state_changed;
+      if (!panes_returned_to_prompt.empty()) {
+        any_changed = drain_agent_provider_events(*trays, agent) || any_changed;
+        AgentSessionTimestamp const reconcile_now = current_agent_timestamp();
+        for (auto const& [tray_key, pane_id] : panes_returned_to_prompt) {
+          any_changed =
+              agent.runtime.reconcile_pane_returned_to_prompt(tray_key, pane_id, reconcile_now) ||
+              any_changed;
+        }
       }
       if (any_changed) {
         reload_agent_overlay_if_open(agent);

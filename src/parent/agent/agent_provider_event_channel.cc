@@ -397,6 +397,9 @@ std::vector<std::string> AgentProviderEventChannel::instrument_command(
       "MOE_TRAY_KEY=" + request.tray_key,
       "MOE_PANE_ID=" + std::to_string(request.pane_id.value()),
   };
+  if (request.provider == AgentProvider::ANTIGRAVITY) {
+    instrumented.emplace_back("AGY_CLI_OSC7501=on");
+  }
   std::vector<std::string> const provider_command = instrument_provider_command(
       request.command, request.provider, event_forwarder_executable, codex_hook_mode);
   instrumented.insert(instrumented.end(), provider_command.begin(), provider_command.end());

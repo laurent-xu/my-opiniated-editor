@@ -263,6 +263,26 @@ cc_test(
 )
 
 cc_library(
+    name = "osc_program_status_parser",
+    srcs = ["osc_program_status_parser.cc"],
+    hdrs = ["osc_program_status_parser.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
+)
+
+cc_test(
+    name = "osc_program_status_parser_test",
+    srcs = ["osc_program_status_parser_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":osc_program_status_parser",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "agent_session_runtime",
     srcs = ["agent_session_runtime.cc"],
     hdrs = ["agent_session_runtime.h"],
@@ -279,6 +299,7 @@ cc_library(
         ":agent_session_navigator",
         ":agent_session_registry",
         ":agent_session_registry_store",
+        ":osc_program_status_parser",
     ],
 )
 

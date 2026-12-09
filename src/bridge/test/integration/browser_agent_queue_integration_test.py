@@ -486,6 +486,68 @@ exit 127
                 client.close()
             stop_bridge(process)
 
+    def test_antigravity_osc7501_transitions_approval_and_resolution(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"agent-osc7501-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        approve_gate = tmp_dir / "approve.gate"
+
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-osc7501.sh",
+            f"""#!/bin/sh
+if [ "${{AGY_CLI_OSC7501:-}}" != "on" ]; then
+  exit 42
+fi
+printf '{{"conversationId":"agy-osc-1","hookEventName":"PreInvocation","invocationNum":1,"lastUserInput":"Check approval flow"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+printf '\\033]7501;state=blocked:kind=permission:app=antigravity:msg=QWxsb3c/\\033\\\\'
+while [ ! -f "{approve_gate}" ]; do
+  sleep 0.05
+done
+printf '\\033]7501;state=working:app=antigravity\\033\\\\'
+sleep 0.1
+printf '\\033]7501;state=done:app=antigravity\\033\\\\'
+sleep 30
+""",
+        )
+
+        process = start_bridge(
+            port,
+            extra_environment={"HOME": str(tmp_dir), "MOE_AGY_COMMAND": fake_agy},
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            status = launch_when_prompt_ready(
+                client,
+                "antigravity",
+                lambda s: any(
+                    item["provider"] == "antigravity"
+                    and item["state"] == "action"
+                    and item.get("reason") == "Approval required"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "antigravity OSC 7501 blocked(permission) enters Action state",
+            )
+            self.assertEqual(status["agentQueue"]["counts"]["action"], 1)
+
+            approve_gate.write_text("go\n", encoding="utf-8")
+            status = client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "antigravity" and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "antigravity OSC 7501 working -> done transitions to Unread",
+            )
+            self.assertEqual(status["agentQueue"]["counts"]["action"], 0)
+            self.assertEqual(status["agentQueue"]["counts"]["unread"], 1)
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()

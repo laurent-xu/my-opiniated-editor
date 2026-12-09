@@ -111,6 +111,7 @@ TEST(AgentProviderEventChannelTest, TransfersAndRoutesEventsOverUnixSocketInclud
       .pane_id = pane(2),
   });
   EXPECT_NE(std::ranges::find(agy_cmd, "MOE_AGENT_PROVIDER=antigravity"), agy_cmd.end());
+  EXPECT_NE(std::ranges::find(agy_cmd, "AGY_CLI_OSC7501=on"), agy_cmd.end());
   EXPECT_NE(channel->antigravity_hooks_json().find("PreInvocation"), std::string::npos);
 
   // Send a forwarded Antigravity event for a manually started session (no launch ID) and verify

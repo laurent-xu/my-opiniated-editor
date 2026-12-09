@@ -16,6 +16,7 @@
 #include "src/parent/agent/agent_session_navigator.h"
 #include "src/parent/agent/agent_session_registry.h"
 #include "src/parent/agent/agent_session_registry_store.h"
+#include "src/parent/agent/osc_program_status_parser.h"
 
 namespace moe::parent {
 
@@ -71,6 +72,9 @@ class AgentSessionRuntime {
 
   [[nodiscard]] AgentProviderEventRouteResult handle_provider_event(
       std::string_view raw_message, AgentProviderEventRouteContext const& context);
+  [[nodiscard]] bool handle_program_status(std::string_view tray_key, PaneId pane_id,
+                                           OscProgramStatusEvent const& event, bool pane_visible,
+                                           AgentSessionTimestamp now);
 
   [[nodiscard]] std::size_t report_visible_panes(std::string_view tray_key,
                                                  std::span<PaneId const> pane_ids,

@@ -64,6 +64,39 @@ std::uint64_t next_sequence_from_registry(AgentSessionRegistry const& registry) 
   return highest + 1U;
 }
 
+bool program_status_matches_provider(AgentProvider const provider,
+                                     std::optional<std::string> const& app) noexcept {
+  if (!app.has_value()) {
+    return true;
+  }
+  switch (provider) {
+    case AgentProvider::ANTIGRAVITY:
+      return *app == "antigravity" || *app == "agy";
+    case AgentProvider::CODEX:
+      return *app == "codex";
+    case AgentProvider::CLAUDE_CODE:
+      return *app == "claude" || *app == "claude-code";
+  }
+  return false;
+}
+
+AgentNeedsActionReason needs_action_reason_for_blocked_kind(
+    std::optional<OscBlockedKind> const kind) noexcept {
+  if (!kind.has_value()) {
+    return AgentNeedsActionReason::STRUCTURED_INPUT;
+  }
+  switch (*kind) {
+    case OscBlockedKind::PERMISSION:
+      return AgentNeedsActionReason::PERMISSION;
+    case OscBlockedKind::AUTH:
+      return AgentNeedsActionReason::AUTHENTICATION;
+    case OscBlockedKind::QUESTION:
+    case OscBlockedKind::OTHER:
+      return AgentNeedsActionReason::STRUCTURED_INPUT;
+  }
+  return AgentNeedsActionReason::STRUCTURED_INPUT;
+}
+
 }  // namespace
 
 AgentProviderCommands configured_agent_provider_commands() {
@@ -193,6 +226,63 @@ AgentProviderEventRouteResult AgentSessionRuntime::handle_provider_event(
     persist();
   }
   return result;
+}
+
+bool AgentSessionRuntime::handle_program_status(std::string_view const tray_key,
+                                                PaneId const pane_id,
+                                                OscProgramStatusEvent const& event,
+                                                bool const pane_visible,
+                                                AgentSessionTimestamp const now) {
+  AgentSession const* const active = registry.find_active_for_pane(tray_key, pane_id);
+  if (active == nullptr || !program_status_matches_provider(active->provider, event.app)) {
+    return false;
+  }
+  AgentSessionId const session_id = active->id;
+  AgentSessionState const current_state = active->state;
+  bool changed = false;
+
+  switch (event.state) {
+    case OscProgramState::BLOCKED:
+      changed = registry.input_required(
+          session_id, needs_action_reason_for_blocked_kind(event.blocked_kind), now);
+      break;
+    case OscProgramState::WORKING:
+      if (current_state == AgentSessionState::NEEDS_ACTION) {
+        changed = registry.input_resolved(session_id, now);
+      } else if (current_state == AgentSessionState::SEEN_IDLE ||
+                 current_state == AgentSessionState::UNREAD_FINISHED) {
+        changed = registry.turn_started(session_id, now);
+      } else {
+        static_cast<void>(registry.record_activity(session_id, now));
+      }
+      break;
+    case OscProgramState::ERROR:
+      changed =
+          registry.input_required(session_id, AgentNeedsActionReason::RECOVERABLE_FAILURE, now);
+      break;
+    case OscProgramState::DONE:
+      if (current_state == AgentSessionState::WORKING ||
+          current_state == AgentSessionState::NEEDS_ACTION) {
+        changed = registry.turn_completed(session_id, pane_visible, now);
+      } else {
+        static_cast<void>(registry.record_activity(session_id, now));
+      }
+      break;
+    case OscProgramState::IDLE:
+    case OscProgramState::CLEAR:
+      if (current_state == AgentSessionState::NEEDS_ACTION) {
+        changed = registry.turn_completed(session_id, /*pane_visible=*/true, now);
+      } else if (current_state == AgentSessionState::WORKING) {
+        changed = registry.turn_completed(session_id, pane_visible, now);
+      }
+      break;
+  }
+
+  if (changed) {
+    navigator.invalidate();
+    persist();
+  }
+  return changed;
 }
 
 std::size_t AgentSessionRuntime::report_visible_panes(std::string_view const tray_key,

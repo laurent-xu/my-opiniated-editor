@@ -226,5 +226,99 @@ TEST(AgentSessionRuntimeTest, ReconcilesExitedAndMissingPanesAndRecoversCorruptS
   EXPECT_TRUE(std::filesystem::exists(corrupt_path.string() + ".corrupt"));
 }
 
+TEST(AgentSessionRuntimeTest, AppliesOscProgramStatusForApprovalsQuestionsAndIdleRecovery) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-osc7501";
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent");
+
+  AgentSessionRuntime runtime =
+      AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+  AgentLaunchPlan const launch =
+      runtime.prepare_launch(AgentProvider::ANTIGRAVITY, location("anonymous:1", 1, temp_dir),
+                             /*pane_prompt_ready=*/true, *channel, AgentSessionTimestamp(1100));
+  AgentSessionId const session_id = require_session_id(launch.session_id);
+
+  // Unrelated app (e.g. terraform) on the pane is ignored.
+  EXPECT_FALSE(runtime.handle_program_status("anonymous:1", pane(1),
+                                             OscProgramStatusEvent{
+                                                 .state = OscProgramState::BLOCKED,
+                                                 .blocked_kind = OscBlockedKind::PERMISSION,
+                                                 .app = "terraform",
+                                             },
+                                             /*pane_visible=*/false, AgentSessionTimestamp(1110)));
+  EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::SEEN_IDLE);
+
+  // Startup auth/folder-trust prompt transitions to NEEDS_ACTION and clears back to SEEN_IDLE on
+  // state=idle.
+  EXPECT_TRUE(runtime.handle_program_status("anonymous:1", pane(1),
+                                            OscProgramStatusEvent{
+                                                .state = OscProgramState::BLOCKED,
+                                                .blocked_kind = OscBlockedKind::AUTH,
+                                                .app = "antigravity",
+                                            },
+                                            /*pane_visible=*/false, AgentSessionTimestamp(1120)));
+  EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_EQ(runtime.find(session_id)->needs_action_reason, AgentNeedsActionReason::AUTHENTICATION);
+
+  EXPECT_TRUE(runtime.handle_program_status("anonymous:1", pane(1),
+                                            OscProgramStatusEvent{
+                                                .state = OscProgramState::IDLE,
+                                                .blocked_kind = std::nullopt,
+                                                .app = "antigravity",
+                                            },
+                                            /*pane_visible=*/false, AgentSessionTimestamp(1130)));
+  EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::SEEN_IDLE);
+
+  // Working -> blocked(permission) -> working -> blocked(question) -> working -> done(hidden).
+  EXPECT_TRUE(runtime.handle_program_status(
+      "anonymous:1", pane(1),
+      OscProgramStatusEvent{.state = OscProgramState::WORKING, .app = "antigravity"},
+      /*pane_visible=*/false, AgentSessionTimestamp(1140)));
+  EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::WORKING);
+
+  EXPECT_TRUE(runtime.handle_program_status("anonymous:1", pane(1),
+                                            OscProgramStatusEvent{
+                                                .state = OscProgramState::BLOCKED,
+                                                .blocked_kind = OscBlockedKind::PERMISSION,
+                                                .app = "antigravity",
+                                            },
+                                            /*pane_visible=*/false, AgentSessionTimestamp(1150)));
+  EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_EQ(runtime.find(session_id)->needs_action_reason, AgentNeedsActionReason::PERMISSION);
+
+  EXPECT_TRUE(runtime.handle_program_status(
+      "anonymous:1", pane(1),
+      OscProgramStatusEvent{.state = OscProgramState::WORKING, .app = "antigravity"},
+      /*pane_visible=*/false, AgentSessionTimestamp(1160)));
+  EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::WORKING);
+
+  EXPECT_TRUE(runtime.handle_program_status("anonymous:1", pane(1),
+                                            OscProgramStatusEvent{
+                                                .state = OscProgramState::BLOCKED,
+                                                .blocked_kind = OscBlockedKind::QUESTION,
+                                                .app = "antigravity",
+                                            },
+                                            /*pane_visible=*/false, AgentSessionTimestamp(1170)));
+  EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_EQ(runtime.find(session_id)->needs_action_reason,
+            AgentNeedsActionReason::STRUCTURED_INPUT);
+
+  EXPECT_TRUE(runtime.handle_program_status(
+      "anonymous:1", pane(1),
+      OscProgramStatusEvent{.state = OscProgramState::DONE, .app = "antigravity"},
+      /*pane_visible=*/false, AgentSessionTimestamp(1180)));
+  EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::UNREAD_FINISHED);
+
+  // Subsequent idle/done signals while pane stays hidden must NOT clear UNREAD_FINISHED.
+  EXPECT_FALSE(runtime.handle_program_status(
+      "anonymous:1", pane(1),
+      OscProgramStatusEvent{.state = OscProgramState::IDLE, .app = "antigravity"},
+      /*pane_visible=*/false, AgentSessionTimestamp(1190)));
+  EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::UNREAD_FINISHED);
+}
+
 }  // namespace
 }  // namespace moe::parent
