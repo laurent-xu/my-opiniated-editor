@@ -121,23 +121,32 @@ sleep 30
         try:
             wait_for_health(port, process)
             client = WebSocketClient(port)
-            client.read_parent_status_until({"trayKey": "anonymous:1"})
+            initial_status = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            self.assertTrue(initial_status["agentQueue"]["sidePaneOpen"])
+            self.assertEqual(initial_status["agentQueue"]["counts"]["agents"], 0)
 
-            # Toggle side pane open and verify state persists across browser reconnect.
+            # Toggle side pane closed, verify state persists across browser reconnect,
+            # then toggle it back open.
             client.send_agent_action({"action": "toggleSidePane"})
             status = client.read_parent_status_where(
-                lambda s: s.get("agentQueue", {}).get("sidePaneOpen") is True,
-                "sidePaneOpen=True",
+                lambda s: s.get("agentQueue", {}).get("sidePaneOpen") is False,
+                "sidePaneOpen=False",
             )
             self.assertEqual(status["agentQueue"]["counts"]["agents"], 0)
 
             reconnected = WebSocketClient(port)
             reconnected.read_parent_status_where(
-                lambda s: s.get("agentQueue", {}).get("sidePaneOpen") is True,
-                "reconnected sidePaneOpen=True",
+                lambda s: s.get("agentQueue", {}).get("sidePaneOpen") is False,
+                "reconnected sidePaneOpen=False",
             )
             reconnected.close()
             reconnected = None
+
+            client.send_agent_action({"action": "toggleSidePane"})
+            client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("sidePaneOpen") is True,
+                "sidePaneOpen=True",
+            )
 
             # Launch Codex once tray 1's shell reaches its prompt.
             status = launch_when_prompt_ready(
@@ -238,6 +247,15 @@ sleep 30
             )
             self.assertEqual(status["trayKey"], "anonymous:2")
             self.assertEqual(status["agentQueue"]["counts"]["unread"], 0)
+
+            # A third quick-jump visits Working (antigravity on tray 2) last in the cycle.
+            client.send_agent_action({"action": "quickJump"})
+            status = client.read_parent_status_where(
+                lambda s: s.get("trayKey") == "anonymous:2"
+                and s.get("paneView", {}).get("focusedPane") == agy_pane_id,
+                "quickJump visits working antigravity pane last",
+            )
+            self.assertEqual(status["agentQueue"]["counts"]["working"], 1)
 
             # Toggle priority on Claude and verify P1 is assigned.
             client.send_agent_action(

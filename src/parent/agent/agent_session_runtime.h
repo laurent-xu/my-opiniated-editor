@@ -144,7 +144,7 @@ class AgentSessionRuntime {
   AgentSessionNavigator navigator;
   AgentProviderCommands provider_commands;
   std::uint64_t next_session_sequence = 1U;
-  bool side_pane_visible = false;
+  bool side_pane_visible = true;
   std::optional<AgentSessionId> pending_archive_id;
   std::optional<std::string> notice;
 };

@@ -104,7 +104,7 @@ AgentProviderCommands configured_agent_provider_commands() {
   return AgentProviderCommands{
       .codex = parse_command_override("MOE_CODEX_COMMAND", {"codex"}),
       .claude_code = parse_command_override("MOE_CLAUDE_COMMAND", {"claude"}),
-      .antigravity = parse_command_override("MOE_AGY_COMMAND", {"agy"}),
+      .antigravity = parse_command_override("MOE_AGY_COMMAND", {"agy", "--remote-control"}),
   };
 }
 

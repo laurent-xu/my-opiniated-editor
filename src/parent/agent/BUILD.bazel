@@ -310,6 +310,7 @@ cc_test(
     deps = [
         ":agent_session_picker_model",
         ":agent_session_runtime",
+        "//src/parent/test/support:environment_guard",
         "//src/parent/test/support:test_paths",
         "@googletest//:gtest_main",
     ],

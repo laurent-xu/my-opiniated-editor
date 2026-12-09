@@ -14,7 +14,8 @@ browser workspace:
 
 - See which sessions are working, blocked, newly finished, or already seen in a
   toggleable browser side pane and compact footer status counts.
-- Jump directly to the next session that is not doing work.
+- Jump directly to the next active session by priority, visiting working
+  sessions last.
 - Open one searchable `fzf` switcher for Recent and Archived sessions.
 - Prioritize important sessions without manually maintaining rank numbers.
 - Run multiple top-level agents in one tray while keeping every live agent in
@@ -165,7 +166,7 @@ Hold Esc + O   start Codex in the focused pane (OpenAI)
 Hold Esc + G   start Antigravity (agy) in the focused pane (Google)
 Hold Esc + Q   toggle the Agent Queue side pane
 Hold Esc + F   toggle the fzf Recent/Archive agent switcher
-Hold Esc + J   quick-jump to the next non-working session (also Hold Esc + Space)
+Hold Esc + J   quick-jump to the next active session, working last (also Hold Esc + Space)
 ```
 
 ### Start Agents
@@ -183,12 +184,11 @@ socket.
 
 ### Quick Jump
 
-`Hold Esc + J` (and `Hold Esc + Space`) jumps among sessions that are not doing
-work:
+`Hold Esc + J` (and `Hold Esc + Space`) jumps among active sessions:
 
-- Eligible: A, B, and D.
-- Skipped: C and Archived.
-- Ordering starts from the normal queue order and wraps.
+- Eligible: A, B, D, then C (Working sessions are visited last).
+- Skipped: Archived.
+- Ordering follows queue priority within each group (A, B, D, then C) and wraps.
 - Switching to B marks it seen once the pane is actually visible.
 - Switching to A does not resolve it.
 - If no other eligible session exists, the command is a no-op with a short
@@ -203,8 +203,8 @@ eligible again in the same cycle.
 ### Agent Queue Side Pane
 
 `Hold Esc + Q` toggles a collapsible browser side pane alongside the terminal
-surface. Its open/closed state is parent-owned and preserved across browser
-reconnect.
+surface. It is open by default when the parent starts, and its open/closed
+state is parent-owned and preserved across browser reconnect.
 
 The side pane renders the live active queue in exact parent-computed order:
 
@@ -318,7 +318,7 @@ Direct adapters:
 - **Antigravity (`agy`)**: handles camelCase hook payloads (`conversationId`,
   `hookEventName`: `SessionStart`, `PreInvocation`, `PostInvocation`,
   `PostToolUse`, `Stop` with `terminationReason`, `error`, and `fullyIdle`),
-  plus `agy --resume <id>`.
+  plus `agy --remote-control` on launch and `agy --remote-control --resume <id>` on resume.
 
 ## Reconnect And Restart Contract
 

@@ -19,10 +19,14 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     )
 
     html = fetch_text(port, "/")
+    test_case.assertIn('id="workspace-body" class="agent-side-pane-open"', html)
     test_case.assertIn('id="pane-root"', html)
-    test_case.assertIn('id="agent-side-pane"', html)
+    test_case.assertIn(
+        'id="agent-side-pane" aria-label="Agent queue" aria-hidden="false"', html
+    )
     test_case.assertIn('id="agent-queue-list"', html)
     test_case.assertIn('id="agent-queue-toggle"', html)
+    test_case.assertIn('aria-expanded="true"', html)
     test_case.assertNotIn('id="pane-preview-root"', html)
     test_case.assertIn('id="shortcut-help"', html)
     test_case.assertIn('<dialog id="shortcut-reference"', html)
@@ -173,6 +177,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "Hold Esc + W Worktrees; Q Queue; V split right; H split below", client_js
     )
     test_case.assertIn("function renderAgentSidePane()", client_js)
+    test_case.assertIn("let sidePaneWasOpen = true", client_js)
     test_case.assertIn('prompt.className = "agent-row-prompt"', client_js)
     test_case.assertIn("function reportRenderedPaneVisibility(", client_js)
     test_case.assertIn(

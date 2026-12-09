@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include "src/parent/agent/agent_session_picker_model.h"
+#include "src/parent/test/support/environment_guard.h"
 #include "src/parent/test/support/test_paths.h"
 
 namespace moe::parent {
@@ -319,6 +321,40 @@ TEST(AgentSessionRuntimeTest, AppliesOscProgramStatusForApprovalsQuestionsAndIdl
       OscProgramStatusEvent{.state = OscProgramState::IDLE, .app = "antigravity"},
       /*pane_visible=*/false, AgentSessionTimestamp(1190)));
   EXPECT_EQ(runtime.find(session_id)->state, AgentSessionState::UNREAD_FINISHED);
+}
+
+TEST(AgentSessionRuntimeTest, OpensSidePaneByDefaultAndTogglesVisibility) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-side-pane";
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+
+  AgentSessionRuntime runtime =
+      AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+  EXPECT_TRUE(runtime.side_pane_open());
+  EXPECT_FALSE(runtime.toggle_side_pane());
+  EXPECT_FALSE(runtime.side_pane_open());
+  EXPECT_TRUE(runtime.toggle_side_pane());
+  EXPECT_TRUE(runtime.side_pane_open());
+
+  runtime.set_side_pane_open(false);
+  EXPECT_FALSE(runtime.side_pane_open());
+
+  AgentSessionRuntime const recovered = AgentSessionRuntime::load_or_recover(
+      store_path, AgentProviderCommands{}, AgentSessionTimestamp(1100));
+  EXPECT_TRUE(recovered.side_pane_open());
+}
+
+TEST(AgentSessionRuntimeTest, ConfiguredAntigravityCommandDefaultsToRemoteControl) {
+  test_support::EnvironmentGuard const agy_guard("MOE_AGY_COMMAND");
+  static_cast<void>(::unsetenv("MOE_AGY_COMMAND"));
+
+  AgentProviderCommands const defaults = configured_agent_provider_commands();
+  EXPECT_EQ(defaults.antigravity, (std::vector<std::string>{"agy", "--remote-control"}));
+
+  static_cast<void>(::setenv("MOE_AGY_COMMAND", "/custom/agy --mode auto", 1));
+  AgentProviderCommands const overridden = configured_agent_provider_commands();
+  EXPECT_EQ(overridden.antigravity, (std::vector<std::string>{"/custom/agy", "--mode", "auto"}));
 }
 
 }  // namespace

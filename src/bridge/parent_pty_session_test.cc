@@ -137,7 +137,7 @@ TEST(ParentPtySessionTest, StartsParentAndExchangesBytes) {
   wait_for_shell_command(*session, "__moe_parent_pty_ready__");
   EXPECT_EQ(
       read_parent_status(*session),
-      R"({"type":"parent.status","commandMode":false,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"none","paneMode":"none","paneSelectedNodes":0,"agentQueue":{"sidePaneOpen":false,"counts":{"agents":0,"working":0,"action":0,"unread":0},"archivedCount":0,"sessions":[]},"paneView":{"focusedPane":"1","maximized":false,"layout":{"id":"1","pane":"1"},"selection":null,"move":null}})");
+      R"({"type":"parent.status","commandMode":false,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"none","paneMode":"none","paneSelectedNodes":0,"agentQueue":{"sidePaneOpen":true,"counts":{"agents":0,"working":0,"action":0,"unread":0},"archivedCount":0,"sessions":[]},"paneView":{"focusedPane":"1","maximized":false,"layout":{"id":"1","pane":"1"},"selection":null,"move":null}})");
 }
 
 TEST(ParentPtySessionTest, InvalidSizeReportsBoundsAndActualValues) {

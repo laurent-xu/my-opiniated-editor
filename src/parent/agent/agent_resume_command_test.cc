@@ -57,5 +57,15 @@ TEST(AgentResumeCommandTest, BuildsNativeResumeCommandsForAllThreeProviders) {
             std::nullopt);
 }
 
+TEST(AgentResumeCommandTest, DefaultsAntigravityToRemoteControlForLaunchAndResume) {
+  AgentProviderCommands const defaults{};
+
+  EXPECT_EQ(agent_launch_command(AgentProvider::ANTIGRAVITY, defaults),
+            (std::vector<std::string>{"agy", "--remote-control"}));
+  EXPECT_EQ(agent_resume_command(
+                make_session(AgentProvider::ANTIGRAVITY, ProviderSessionId("conv-4")), defaults),
+            (std::vector<std::string>{"agy", "--remote-control", "--resume", "conv-4"}));
+}
+
 }  // namespace
 }  // namespace moe::parent

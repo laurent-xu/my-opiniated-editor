@@ -89,7 +89,7 @@ std::string browser_client_js() {
   let paneMode = "none";
   let paneSelectedNodes = 0;
   let agentQueue = null;
-  let sidePaneWasOpen = false;
+  let sidePaneWasOpen = true;
   let lastReportedVisibilityKey = null;
   let escapeHeld = false;
   let escapeUsed = false;
@@ -209,7 +209,8 @@ std::string browser_client_js() {
     agentQueueToggleButton.classList.toggle("has-action", actionCount > 0);
     agentQueueToggleButton.classList.toggle("has-unread", actionCount === 0 && unreadCount > 0);
     agentQueueToggleButton.textContent = activeCount > 0 ? `Queue (${activeCount})` : "Queue";
-    agentQueueToggleButton.setAttribute("aria-expanded", String(Boolean(agentQueue?.sidePaneOpen)));
+    const sidePaneOpen = agentQueue ? Boolean(agentQueue.sidePaneOpen) : sidePaneWasOpen;
+    agentQueueToggleButton.setAttribute("aria-expanded", String(sidePaneOpen));
   }
 
   function renderAgentSidePane() {

@@ -22,14 +22,14 @@ std::string browser_html() {
   </head>
   <body>
     <main id="workspace">
-      <div id="workspace-body">
+      <div id="workspace-body" class="agent-side-pane-open">
         <div id="surface">
           <div id="pane-root" aria-label="workspace panes"></div>
           <div id="pane-staging" aria-hidden="true"></div>
           <div id="worktree-overlay-background" aria-hidden="true"></div>
           <div id="terminal" aria-label="workspace terminal"></div>
         </div>
-        <aside id="agent-side-pane" aria-label="Agent queue" aria-hidden="true">
+        <aside id="agent-side-pane" aria-label="Agent queue" aria-hidden="false">
           <header id="agent-side-header">
             <div id="agent-side-title-group">
               <span id="agent-side-title">Agents</span>
@@ -60,7 +60,7 @@ std::string browser_html() {
         <div id="status" aria-live="polite">connecting</div>
         <div id="footer-actions">
           <button id="agent-queue-toggle" type="button" aria-controls="agent-side-pane"
-            aria-expanded="false" title="Hold Escape and press Q">Queue</button>
+            aria-expanded="true" title="Hold Escape and press Q">Queue</button>
           <button id="shortcut-help" type="button" aria-haspopup="dialog"
             title="Hold Escape and press ?">Keys</button>
         </div>
@@ -73,7 +73,7 @@ std::string browser_html() {
             <dt><kbd>W</kbd></dt><dd>Toggle Worktrees</dd>
             <dt><kbd>Q</kbd></dt><dd>Toggle Agent Queue side pane</dd>
             <dt><kbd>F</kbd></dt><dd>Toggle Agent Recent / Archive fuzzy picker</dd>
-            <dt><kbd>J</kbd> / <kbd>Space</kbd></dt><dd>Acknowledge focused Unread or quick-jump to next non-working agent</dd>
+            <dt><kbd>J</kbd> / <kbd>Space</kbd></dt><dd>Acknowledge focused Unread or quick-jump to next agent (working last)</dd>
             <dt><kbd>O</kbd> / <kbd>A</kbd> / <kbd>G</kbd></dt><dd>Start Codex / Claude Code / Antigravity in focused pane</dd>
             <dt><kbd>1</kbd>&ndash;<kbd>9</kbd></dt><dd>Switch to numbered tray</dd>
             <dt><kbd>P</kbd></dt><dd>Switch to previous tray</dd>

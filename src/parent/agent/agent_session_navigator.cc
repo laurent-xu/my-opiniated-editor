@@ -13,18 +13,32 @@ void AgentSessionNavigator::invalidate() noexcept {
 }
 
 bool AgentSessionNavigator::is_eligible(AgentSession const& session) noexcept {
-  return session.state == AgentSessionState::NEEDS_ACTION ||
-         session.state == AgentSessionState::UNREAD_FINISHED ||
-         session.state == AgentSessionState::SEEN_IDLE;
+  switch (session.state) {
+    case AgentSessionState::NEEDS_ACTION:
+    case AgentSessionState::UNREAD_FINISHED:
+    case AgentSessionState::SEEN_IDLE:
+    case AgentSessionState::WORKING:
+      return true;
+    case AgentSessionState::ARCHIVED:
+      return false;
+  }
+  return false;
 }
 
 void AgentSessionNavigator::rebuild_cycle(AgentSessionRegistry const& registry) {
   cycle.clear();
+  std::vector<AgentSessionId> working;
   for (AgentSession const* const session : registry.ordered_active_sessions()) {
-    if (is_eligible(*session)) {
+    if (!is_eligible(*session)) {
+      continue;
+    }
+    if (session->state == AgentSessionState::WORKING) {
+      working.push_back(session->id);
+    } else {
       cycle.push_back(session->id);
     }
   }
+  cycle.insert(cycle.end(), working.begin(), working.end());
   next_index = 0U;
   cycle_valid = true;
 }
