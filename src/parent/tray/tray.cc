@@ -366,6 +366,11 @@ bool Tray::pane_has_foreground_process(PaneId const pane_id) const {
   return found != panes.end() && found->second->has_foreground_process();
 }
 
+std::optional<base::ProcessId> Tray::pane_foreground_process_group(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  return found != panes.end() ? found->second->foreground_process_group() : std::nullopt;
+}
+
 std::uint64_t Tray::pane_prompt_generation(PaneId const pane_id) const {
   auto const found = panes.find(pane_id);
   return found != panes.end() ? found->second->prompt_generation() : 0U;
@@ -384,6 +389,11 @@ void Tray::interrupt_pane(PaneId const pane_id) const {
   if (found != panes.end()) {
     found->second->interrupt_foreground();
   }
+}
+
+std::optional<base::ProcessId> Tray::terminate_pane_foreground(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  return found != panes.end() ? found->second->terminate_foreground() : std::nullopt;
 }
 
 std::vector<PaneId> Tray::visible_pane_ids() const {
@@ -445,25 +455,28 @@ bool Tray::focus_pane_direction(PaneFocusDirection const direction) {
   return focus_pane(pane_layout.node(target.value()).pane_id());
 }
 
-bool Tray::close_focused_pane() {
-  if (panes.size() == 1) {
+bool Tray::close_pane(PaneId const pane_id) {
+  if (panes.size() == 1U || !panes.contains(pane_id)) {
     return false;
   }
 
-  PaneId const closing_pane = focused_pane;
-  PaneNodeId const closing_node = required_pane_node(pane_layout.find_pane(closing_pane));
+  PaneNodeId const closing_node = required_pane_node(pane_layout.find_pane(pane_id));
   std::optional<PaneNodeId> const next_focus = pane_layout.remove_leaf(closing_node);
   if (!next_focus.has_value()) {
     throw std::logic_error("multi-pane tray close did not choose a surviving pane");
   }
-  focused_pane = pane_layout.node(next_focus.value()).pane_id();
-  panes.erase(closing_pane);
+  if (focused_pane == pane_id) {
+    focused_pane = pane_layout.node(next_focus.value()).pane_id();
+  }
+  panes.erase(pane_id);
   pane_maximized = false;
   pane_selection.reset();
   pane_move_session.reset();
   resize_panes();
   return true;
 }
+
+bool Tray::close_focused_pane() { return close_pane(focused_pane); }
 
 bool Tray::toggle_focused_pane_maximized() {
   if (panes.size() == 1U) {

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "src/base/file_descriptor.h"
+#include "src/base/process_id.h"
 #include "src/base/terminal_size.h"
 #include "src/parent/pane/pane_id.h"
 #include "src/parent/pane/pane_layout.h"
@@ -63,15 +64,18 @@ class Tray {
   [[nodiscard]] bool has_pane(PaneId pane_id) const;
   [[nodiscard]] bool is_pane_prompt_ready(PaneId pane_id) const;
   [[nodiscard]] bool pane_has_foreground_process(PaneId pane_id) const;
+  [[nodiscard]] std::optional<base::ProcessId> pane_foreground_process_group(PaneId pane_id) const;
   [[nodiscard]] std::uint64_t pane_prompt_generation(PaneId pane_id) const;
   [[nodiscard]] bool launch_command_in_pane(PaneId pane_id,
                                             std::vector<std::string> const& command);
   void interrupt_pane(PaneId pane_id) const;
+  [[nodiscard]] std::optional<base::ProcessId> terminate_pane_foreground(PaneId pane_id) const;
   [[nodiscard]] std::vector<PaneId> visible_pane_ids() const;
   [[nodiscard]] PaneId focused_pane_id() const;
   [[nodiscard]] PaneId split_focused_pane(PaneSplitAxis axis, PaneInsertion insertion);
   [[nodiscard]] bool focus_pane(PaneId pane_id);
   [[nodiscard]] bool focus_pane_direction(PaneFocusDirection direction);
+  [[nodiscard]] bool close_pane(PaneId pane_id);
   [[nodiscard]] bool close_focused_pane();
   [[nodiscard]] bool toggle_focused_pane_maximized();
   [[nodiscard]] bool focused_pane_is_maximized() const;

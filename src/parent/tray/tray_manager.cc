@@ -255,6 +255,12 @@ bool TrayManager::pane_has_foreground_process(std::string_view const tray_key,
   return target != nullptr && target->pane_has_foreground_process(pane_id);
 }
 
+std::optional<base::ProcessId> TrayManager::pane_foreground_process_group(
+    std::string_view const tray_key, PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  return target != nullptr ? target->pane_foreground_process_group(pane_id) : std::nullopt;
+}
+
 std::uint64_t TrayManager::pane_prompt_generation(std::string_view const tray_key,
                                                   PaneId const pane_id) const {
   Tray const* const target = find_tray(tray_key);
@@ -266,11 +272,22 @@ bool TrayManager::has_pane(std::string_view const tray_key, PaneId const pane_id
   return target != nullptr && target->has_pane(pane_id);
 }
 
+bool TrayManager::close_pane(std::string_view const tray_key, PaneId const pane_id) {
+  Tray* const target = find_tray(tray_key);
+  return target != nullptr && target->close_pane(pane_id);
+}
+
 void TrayManager::interrupt_pane(std::string_view const tray_key, PaneId const pane_id) const {
   Tray const* const target = find_tray(tray_key);
   if (target != nullptr) {
     target->interrupt_pane(pane_id);
   }
+}
+
+std::optional<base::ProcessId> TrayManager::terminate_pane_foreground(
+    std::string_view const tray_key, PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  return target != nullptr ? target->terminate_pane_foreground(pane_id) : std::nullopt;
 }
 
 bool TrayManager::focus_tray_pane(std::string_view const tray_key, PaneId const pane_id) {

@@ -69,20 +69,24 @@ std::optional<std::string> Pane::read_output() {
   return visible;
 }
 
-bool Pane::has_foreground_process() const noexcept {
+std::optional<base::ProcessId> Pane::foreground_process_group() const noexcept {
   base::FileDescriptor const fd = content->file_descriptor();
   if (!fd.is_valid()) {
-    return false;
+    return std::nullopt;
   }
   pid_t const foreground_pgid = ::tcgetpgrp(fd.value());
   if (foreground_pgid <= 0) {
-    return false;
+    return std::nullopt;
   }
   pid_t const shell_pgid = ::getpgid(content->child_pid().value());
-  if (shell_pgid <= 0) {
-    return false;
+  if (shell_pgid <= 0 || foreground_pgid == shell_pgid) {
+    return std::nullopt;
   }
-  return foreground_pgid != shell_pgid;
+  return base::ProcessId(foreground_pgid);
+}
+
+bool Pane::has_foreground_process() const noexcept {
+  return foreground_process_group().has_value();
 }
 
 bool Pane::is_prompt_ready() const noexcept {
@@ -111,15 +115,18 @@ bool Pane::launch_command(std::vector<std::string> const& command) {
 }
 
 void Pane::interrupt_foreground() const noexcept {
-  base::FileDescriptor const fd = content->file_descriptor();
-  if (!fd.is_valid()) {
-    return;
+  if (std::optional<base::ProcessId> const pgid = foreground_process_group(); pgid.has_value()) {
+    static_cast<void>(::kill(-pgid->value(), SIGINT));
   }
-  pid_t const foreground_pgid = ::tcgetpgrp(fd.value());
-  pid_t const shell_pgid = ::getpgid(content->child_pid().value());
-  if (foreground_pgid > 0 && shell_pgid > 0 && foreground_pgid != shell_pgid) {
-    static_cast<void>(::kill(-foreground_pgid, SIGINT));
+}
+
+std::optional<base::ProcessId> Pane::terminate_foreground() const noexcept {
+  std::optional<base::ProcessId> const pgid = foreground_process_group();
+  if (!pgid.has_value()) {
+    return std::nullopt;
   }
+  static_cast<void>(::kill(-pgid->value(), SIGTERM));
+  return pgid;
 }
 
 std::string Pane::redraw_output() const { return terminal_screen->render_snapshot(); }

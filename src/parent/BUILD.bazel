@@ -4,6 +4,7 @@ cc_library(
     hdrs = ["workspace_parent.h"],
     deps = [
         "//src/base:file_descriptor",
+        "//src/base:process_id",
         "//src/base:terminal_size",
         "//src/parent/agent:agent_provider_event_channel",
         "//src/parent/agent:agent_provider_event_forwarder",

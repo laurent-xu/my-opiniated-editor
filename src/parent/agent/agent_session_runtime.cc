@@ -394,10 +394,9 @@ AgentArchiveResolution AgentSessionRuntime::resolve_archive_confirmation(
     return {};
   }
   std::optional<AgentSessionLocation> interrupt_location;
-  if (AgentSession const* const session = registry.find(target_id); session != nullptr) {
-    if (session->state == AgentSessionState::WORKING) {
-      interrupt_location = session->location;
-    }
+  if (AgentSession const* const session = registry.find(target_id);
+      session != nullptr && session->state != AgentSessionState::ARCHIVED) {
+    interrupt_location = session->location;
   }
   if (!registry.archive(target_id, AgentArchiveReason::EXPLICIT, now)) {
     return {};

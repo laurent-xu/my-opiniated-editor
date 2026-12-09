@@ -262,9 +262,13 @@ sleep 30
             status = client.read_parent_status_where(
                 lambda s: s.get("agentQueue", {}).get("archivedCount") == 1
                 and s.get("agentQueue", {}).get("pendingArchiveSessionId") is None,
-                "confirmed archive moves working session to archive",
+                "confirmed archive moves working session to archive and closes split pane",
             )
             self.assertEqual(status["agentQueue"]["counts"]["agents"], 2)
+            self.assertEqual(
+                status["paneView"]["layout"].get("pane"), claude_item["paneId"]
+            )
+            self.assertEqual(status["paneView"]["focusedPane"], claude_item["paneId"])
 
             # Open fzf Recent/Archive picker, Tab to Archive, then Esc to close.
             client.send_agent_action({"action": "togglePicker"})
@@ -770,6 +774,97 @@ sleep 30
                 "focusing back onto pane 1 clears Unread -> Idle",
             )
             self.assertEqual(refocused["agentQueue"]["counts"]["unread"], 0)
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_archive_closes_split_pane_and_terminates_last_pane_agent(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"agent-archive-close-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        # Fake Codex ignores SIGINT (like a TUI that stays open on Ctrl+C) but exits on SIGTERM.
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-sigterm.sh",
+            """#!/bin/sh
+trap '' INT
+printf '{"session_id":"codex-term-1","hook_event_name":"UserPromptSubmit","prompt":"Keep open on INT"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
+""",
+        )
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-claude-after-term.sh",
+            """#!/bin/sh
+printf '{"session_id":"claude-after-1","hook_event_name":"Stop"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+""",
+        )
+
+        process = start_bridge(
+            port,
+            extra_environment={
+                "HOME": str(tmp_dir),
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_CLAUDE_COMMAND": fake_claude,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            first_pane = int(initial["paneView"]["focusedPane"])
+
+            # Launch Codex on tray 1's only pane.
+            status = launch_when_prompt_ready(
+                client,
+                "codex",
+                lambda s: any(
+                    item["provider"] == "codex" and item["state"] == "working"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "codex starts working on tray 1 last pane",
+            )
+            codex_id = next(
+                item["id"]
+                for item in status["agentQueue"]["sessions"]
+                if item["provider"] == "codex"
+            )
+
+            # Confirm archive on tray 1's ONLY pane -> keeps pane 1 alive, sends SIGTERM to stop
+            # fake-codex so pane 1 returns to a clean shell prompt.
+            client.send_agent_action({"action": "archive", "sessionId": codex_id})
+            client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("pendingArchiveSessionId")
+                == codex_id,
+                "working archive prompts for confirmation",
+            )
+            client.send_agent_action({"action": "confirmArchive", "confirmed": True})
+            archived = client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("archivedCount") == 1
+                and s.get("agentQueue", {}).get("counts", {}).get("agents") == 0,
+                "codex archived on last pane",
+            )
+            self.assertEqual(
+                int(archived["paneView"]["layout"].get("pane", "0")), first_pane
+            )
+            self.assertEqual(int(archived["paneView"]["focusedPane"]), first_pane)
+
+            # Because SIGTERM exited fake-codex back to the shell prompt, launching Claude now
+            # reuses pane 1 directly without needing to auto-split.
+            reused = launch_when_prompt_ready(
+                client,
+                "claude",
+                lambda s: any(
+                    item["provider"] == "claude" and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude reuses cleaned pane 1 after SIGTERM teardown",
+            )
+            self.assertEqual(
+                int(reused["paneView"]["layout"].get("pane", "0")), first_pane
+            )
+            self.assertEqual(int(reused["paneView"]["focusedPane"]), first_pane)
         finally:
             if client is not None:
                 client.close()

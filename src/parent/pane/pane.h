@@ -31,10 +31,12 @@ class Pane {
   void write_input(std::string_view bytes);
   [[nodiscard]] std::optional<std::string> read_output();
   [[nodiscard]] bool has_foreground_process() const noexcept;
+  [[nodiscard]] std::optional<base::ProcessId> foreground_process_group() const noexcept;
   [[nodiscard]] bool is_prompt_ready() const noexcept;
   [[nodiscard]] std::uint64_t prompt_generation() const noexcept;
   [[nodiscard]] bool launch_command(std::vector<std::string> const& command);
   void interrupt_foreground() const noexcept;
+  [[nodiscard]] std::optional<base::ProcessId> terminate_foreground() const noexcept;
   [[nodiscard]] std::string redraw_output() const;
   [[nodiscard]] std::string redraw_output_at(TerminalPosition origin) const;
   [[nodiscard]] std::string preview_output(TerminalPosition origin,

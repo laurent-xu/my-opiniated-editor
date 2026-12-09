@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "src/base/file_descriptor.h"
+#include "src/base/process_id.h"
 #include "src/base/terminal_size.h"
 #include "src/parent/pane/pane_layout.h"
 #include "src/parent/pane/pane_move_session.h"
@@ -90,10 +91,15 @@ class TrayManager {
                                             std::vector<std::string> const& command);
   [[nodiscard]] bool pane_is_prompt_ready(std::string_view tray_key, PaneId pane_id) const;
   [[nodiscard]] bool pane_has_foreground_process(std::string_view tray_key, PaneId pane_id) const;
+  [[nodiscard]] std::optional<base::ProcessId> pane_foreground_process_group(
+      std::string_view tray_key, PaneId pane_id) const;
   [[nodiscard]] std::uint64_t pane_prompt_generation(std::string_view tray_key,
                                                      PaneId pane_id) const;
   [[nodiscard]] bool has_pane(std::string_view tray_key, PaneId pane_id) const;
+  [[nodiscard]] bool close_pane(std::string_view tray_key, PaneId pane_id);
   void interrupt_pane(std::string_view tray_key, PaneId pane_id) const;
+  [[nodiscard]] std::optional<base::ProcessId> terminate_pane_foreground(std::string_view tray_key,
+                                                                         PaneId pane_id) const;
   [[nodiscard]] bool focus_tray_pane(std::string_view tray_key, PaneId pane_id);
   [[nodiscard]] std::optional<TraySnapshot> tray_snapshot(std::string_view tray_key) const;
   [[nodiscard]] std::vector<std::string> take_destroyed_tray_keys();

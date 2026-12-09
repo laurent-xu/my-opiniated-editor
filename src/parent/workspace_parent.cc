@@ -28,6 +28,7 @@
 
 #include "google/protobuf/json/json.h"
 #include "src/base/file_descriptor.h"
+#include "src/base/process_id.h"
 #include "src/parent/agent/agent_provider_event_channel.h"
 #include "src/parent/agent/agent_provider_event_forwarder.h"
 #include "src/parent/agent/agent_provider_event_router.h"
@@ -67,6 +68,7 @@ namespace {
 constexpr TerminalSize DEFAULT_TERMINAL_SIZE{.rows = 24, .cols = 80};
 constexpr int POLL_TIMEOUT_MILLISECONDS = 50;
 constexpr std::int64_t MAINTENANCE_INTERVAL_MS = 60000;
+constexpr std::chrono::milliseconds ARCHIVE_STOP_GRACE_PERIOD{2500};
 constexpr char const* PARENT_STATUS_DESCRIPTOR_ENVIRONMENT = "MOE_PARENT_STATUS_FD";
 constexpr char const* PARENT_VIEW_DESCRIPTOR_ENVIRONMENT = "MOE_PARENT_VIEW_FD";
 constexpr base::FileDescriptor PARENT_INPUT_DESCRIPTOR{STDIN_FILENO};
@@ -78,6 +80,13 @@ constexpr std::string_view CLEAR_TERMINAL_SURFACE =
 
 std::sig_atomic_t volatile stop_requested = 0;
 
+struct PendingProcessKill {
+  std::string tray_key;
+  PaneId pane_id;
+  base::ProcessId process_group;
+  std::chrono::steady_clock::time_point escalate_at;
+};
+
 struct AgentContext {
   std::unique_ptr<AgentProviderEventChannel> event_channel;
   AgentSessionRuntime runtime;
@@ -87,6 +96,7 @@ struct AgentContext {
   std::string visible_tray_key;
   std::vector<PaneId> visible_panes;
   std::map<std::pair<std::string, PaneId>, OscProgramStatusParser> pane_status_parsers;
+  std::vector<PendingProcessKill> pending_kills;
   AgentSessionTimestamp last_maintenance_at;
 };
 
@@ -727,6 +737,63 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
   return effects.trays_destroyed || effects.output_sources_invalidated;
 }
 
+struct ArchivePaneTeardownResult {
+  bool closed_pane = false;
+};
+
+ArchivePaneTeardownResult close_or_stop_archived_session_pane(
+    TrayManager& trays, AgentContext& agent, AgentSessionLocation const& location) {
+  if (agent.runtime.find_active_for_pane(location.tray_key, location.pane_id) != nullptr) {
+    return {};
+  }
+  std::string const before_tray = trays.active_id().key();
+  PaneId const before_pane = trays.active_focused_pane_id();
+  if (trays.close_pane(location.tray_key, location.pane_id)) {
+    agent.pane_status_parsers.erase({location.tray_key, location.pane_id});
+    std::string const after_tray = trays.active_id().key();
+    PaneId const after_pane = trays.active_focused_pane_id();
+    if ((after_tray != before_tray || after_pane != before_pane) && agent.overlay == nullptr &&
+        trays.active_worktree_management_overlay() == nullptr) {
+      static_cast<void>(agent.runtime.acknowledge_focused_pane(after_tray, after_pane,
+                                                               current_agent_timestamp()));
+    }
+    return {.closed_pane = true};
+  }
+  if (std::optional<base::ProcessId> const pgid =
+          trays.terminate_pane_foreground(location.tray_key, location.pane_id);
+      pgid.has_value()) {
+    agent.pending_kills.push_back(PendingProcessKill{
+        .tray_key = location.tray_key,
+        .pane_id = location.pane_id,
+        .process_group = *pgid,
+        .escalate_at = std::chrono::steady_clock::now() + ARCHIVE_STOP_GRACE_PERIOD,
+    });
+  }
+  return {.closed_pane = false};
+}
+
+void process_pending_kills(TrayManager const& trays, AgentContext& agent) {
+  if (agent.pending_kills.empty()) {
+    return;
+  }
+  auto const now = std::chrono::steady_clock::now();
+  std::vector<PendingProcessKill> remaining;
+  remaining.reserve(agent.pending_kills.size());
+  for (PendingProcessKill& pending : agent.pending_kills) {
+    std::optional<base::ProcessId> const current_pgid =
+        trays.pane_foreground_process_group(pending.tray_key, pending.pane_id);
+    if (!current_pgid.has_value() || *current_pgid != pending.process_group) {
+      continue;
+    }
+    if (now >= pending.escalate_at) {
+      static_cast<void>(::kill(-pending.process_group.value(), SIGKILL));
+      continue;
+    }
+    remaining.push_back(std::move(pending));
+  }
+  agent.pending_kills = std::move(remaining);
+}
+
 struct ParentChannels {
   std::optional<base::FileDescriptor> status;
   std::optional<base::FileDescriptor> view;
@@ -869,25 +936,41 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     }
   } else if (kind == "archive") {
     if (std::optional<AgentSessionId> const id = resolve_target_session_id(); id.has_value()) {
+      std::optional<AgentSessionLocation> location;
+      if (AgentSession const* const existing = agent.runtime.find(*id); existing != nullptr) {
+        location = existing->location;
+      }
       AgentArchiveOutcome const outcome = agent.runtime.request_archive(*id, now);
       if (outcome == AgentArchiveOutcome::ARCHIVED) {
+        if (location.has_value()) {
+          ArchivePaneTeardownResult const teardown =
+              close_or_stop_archived_session_pane(trays, agent, *location);
+          if (teardown.closed_pane) {
+            sources_invalidated = true;
+            redraw = true;
+          }
+        }
         reload_agent_overlay_if_open(agent);
-        redraw = agent.overlay != nullptr;
-        sources_invalidated = agent.overlay != nullptr;
+        redraw = redraw || agent.overlay != nullptr;
+        sources_invalidated = sources_invalidated || agent.overlay != nullptr;
       }
       publish = outcome != AgentArchiveOutcome::NOT_FOUND;
     }
   } else if (kind == "confirmArchive") {
     AgentArchiveResolution const resolved =
         agent.runtime.resolve_archive_confirmation(action.confirmed(), now);
-    if (resolved.location_to_interrupt.has_value()) {
-      trays.interrupt_pane(resolved.location_to_interrupt->tray_key,
-                           resolved.location_to_interrupt->pane_id);
-    }
     if (resolved.archived) {
+      if (resolved.location_to_interrupt.has_value()) {
+        ArchivePaneTeardownResult const teardown =
+            close_or_stop_archived_session_pane(trays, agent, *resolved.location_to_interrupt);
+        if (teardown.closed_pane) {
+          sources_invalidated = true;
+          redraw = true;
+        }
+      }
       reload_agent_overlay_if_open(agent);
-      redraw = agent.overlay != nullptr;
-      sources_invalidated = agent.overlay != nullptr;
+      redraw = redraw || agent.overlay != nullptr;
+      sources_invalidated = sources_invalidated || agent.overlay != nullptr;
     }
     publish = true;
   } else if (kind == "visibility") {
@@ -1175,6 +1258,7 @@ int run_workspace_parent() {
       .visible_tray_key = {},
       .visible_panes = {},
       .pane_status_parsers = {},
+      .pending_kills = {},
       .last_maintenance_at = start_now,
   };
 
@@ -1202,6 +1286,8 @@ int run_workspace_parent() {
   publish_parent_status(*trays, command_dispatcher, agent, parent_status_descriptor);
 
   while (stop_requested == 0) {
+    process_pending_kills(*trays, agent);
+
     if (trays->destroy_exited_trays()) {
       static_cast<void>(reconcile_closed_or_missing_panes(*trays, agent));
       publish_parent_status(*trays, command_dispatcher, agent, parent_status_descriptor);
