@@ -1,0 +1,51 @@
+proto_library(
+    name = "file_search_wire_proto",
+    srcs = ["file_search_wire.proto"],
+)
+
+cc_proto_library(
+    name = "file_search_wire_cc_proto",
+    visibility = ["//src/parent:__pkg__"],
+    deps = [":file_search_wire_proto"],
+)
+
+cc_library(
+    name = "fuzzy_matcher",
+    srcs = ["fuzzy_matcher.cc"],
+    hdrs = ["fuzzy_matcher.h"],
+)
+
+cc_test(
+    name = "fuzzy_matcher_test",
+    srcs = ["fuzzy_matcher_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":fuzzy_matcher",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "file_search_runner",
+    srcs = ["file_search_runner.cc"],
+    hdrs = ["file_search_runner.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":fuzzy_matcher",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+        "@protobuf//:struct_cc_proto",
+        "@protobuf//src/google/protobuf/json",
+    ],
+)
+
+cc_test(
+    name = "file_search_runner_test",
+    srcs = ["file_search_runner_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":file_search_runner",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)

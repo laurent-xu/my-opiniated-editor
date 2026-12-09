@@ -1,0 +1,82 @@
+#include "src/parent/search/file_search_runner.h"
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include "src/parent/test/support/test_paths.h"
+
+namespace moe::parent {
+namespace {
+
+void write_file(std::filesystem::path const& path, std::string_view const content) {
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream out(path);
+  out << content;
+}
+
+FileSearchRequest make_request(std::uint64_t const id, std::filesystem::path const& root,
+                               std::string file_query, bool const file_regex,
+                               std::string content_query, bool const content_regex) {
+  FileSearchRequest req;
+  req.search_id = id;
+  req.root_directory = root;
+  req.file_query = std::move(file_query);
+  req.file_regex = file_regex;
+  req.content_query = std::move(content_query);
+  req.content_regex = content_regex;
+  return req;
+}
+
+TEST(FileSearchRunnerTest, SupportsFuzzyRegexContentAndCombinedAndFilters) {
+  std::filesystem::path const root =
+      test_support::required_environment_path("TEST_TMPDIR") / "file_search_test_repo";
+  std::filesystem::remove_all(root);
+  write_file(root / "src/alpha_handler.cc", "int foo(bar) { return 42; }\n// alpha\n");
+  write_file(root / "src/alpha_notes.md", "foo(bar) in markdown\n");
+  write_file(root / "src/beta_handler.cc", "int other() { return 0; }\n");
+
+  // 1. File fuzzy only (exact match filtering + ranking).
+  FileSearchResponse const fuzzy =
+      execute_file_search(make_request(1, root, "alphah", false, "", false));
+  ASSERT_FALSE(fuzzy.error.has_value()) << fuzzy.error.value_or("");
+  ASSERT_EQ(fuzzy.items.size(), 1U);
+  EXPECT_EQ(fuzzy.items[0].relative_path, "src/alpha_handler.cc");
+
+  FileSearchResponse const fuzzy_ranked =
+      execute_file_search(make_request(10, root, "ahand", false, "", false));
+  ASSERT_FALSE(fuzzy_ranked.error.has_value()) << fuzzy_ranked.error.value_or("");
+  ASSERT_FALSE(fuzzy_ranked.items.empty());
+  EXPECT_EQ(fuzzy_ranked.items[0].relative_path, "src/alpha_handler.cc");
+
+  // 2. File regex only.
+  FileSearchResponse const regex_file =
+      execute_file_search(make_request(2, root, R"(\.cc$)", true, "", false));
+  ASSERT_FALSE(regex_file.error.has_value());
+  EXPECT_EQ(regex_file.items.size(), 2U);
+
+  // 3. Content literal with regex metacharacters "foo(bar)" works without escaping!
+  FileSearchResponse const content_lit =
+      execute_file_search(make_request(3, root, "", false, "foo(bar)", false));
+  ASSERT_FALSE(content_lit.error.has_value());
+  EXPECT_EQ(content_lit.items.size(), 2U);
+  EXPECT_EQ(content_lit.items[0].first_line, 1);
+
+  // 4. Combined File regex AND Content regex.
+  FileSearchResponse const combined =
+      execute_file_search(make_request(4, root, R"(\.cc$)", true, R"(return\s+42)", true));
+  ASSERT_FALSE(combined.error.has_value());
+  ASSERT_EQ(combined.items.size(), 1U);
+  EXPECT_EQ(combined.items[0].relative_path, "src/alpha_handler.cc");
+  EXPECT_EQ(combined.items[0].match_count, 1);
+
+  // 5. Invalid content regex surfaces a clear error.
+  FileSearchResponse const bad_regex =
+      execute_file_search(make_request(5, root, "", false, "[unclosed", true));
+  EXPECT_TRUE(bad_regex.error.has_value());
+}
+
+}  // namespace
+}  // namespace moe::parent
