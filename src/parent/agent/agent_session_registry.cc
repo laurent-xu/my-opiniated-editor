@@ -502,6 +502,25 @@ std::vector<AgentSession const*> AgentSessionRegistry::ordered_active_sessions()
   return result;
 }
 
+std::vector<AgentSession const*> AgentSessionRegistry::ordered_active_sessions_by_recency() const {
+  std::vector<AgentSession const*> result;
+  for (auto const& [id, session] : sessions) {
+    if (session.state != AgentSessionState::ARCHIVED) {
+      result.push_back(&session);
+    }
+  }
+  std::ranges::sort(result, [](AgentSession const* const lhs, AgentSession const* const rhs) {
+    if (lhs->last_activity_at != rhs->last_activity_at) {
+      return lhs->last_activity_at > rhs->last_activity_at;
+    }
+    if (lhs->state_entered_at != rhs->state_entered_at) {
+      return lhs->state_entered_at > rhs->state_entered_at;
+    }
+    return lhs->id < rhs->id;
+  });
+  return result;
+}
+
 std::vector<AgentSession const*> AgentSessionRegistry::ordered_archived_sessions() const {
   std::vector<AgentSession const*> result;
   for (auto const& [id, session] : sessions) {

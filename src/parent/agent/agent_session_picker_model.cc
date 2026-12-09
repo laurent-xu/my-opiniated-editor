@@ -64,9 +64,9 @@ std::string format_agent_relative_age_ms(std::int64_t const elapsed_ms) {
 std::vector<AgentSessionPickerRow> build_agent_picker_rows(AgentSessionRuntime const& runtime,
                                                            AgentPickerView const view,
                                                            AgentSessionTimestamp const now) {
-  std::vector<AgentSession const*> const sessions = view == AgentPickerView::RECENT
-                                                        ? runtime.ordered_active_sessions()
-                                                        : runtime.ordered_archived_sessions();
+  std::vector<AgentSession const*> const sessions =
+      view == AgentPickerView::RECENT ? runtime.ordered_active_sessions_by_recency()
+                                      : runtime.ordered_archived_sessions();
   std::vector<AgentSessionPickerRow> rows;
   rows.reserve(sessions.size());
   for (AgentSession const* const session : sessions) {

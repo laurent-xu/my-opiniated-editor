@@ -123,6 +123,7 @@ class AgentSessionRuntime {
   [[nodiscard]] AgentSession const* find_active_for_pane(std::string_view tray_key,
                                                          PaneId pane_id) const;
   [[nodiscard]] std::vector<AgentSession const*> ordered_active_sessions() const;
+  [[nodiscard]] std::vector<AgentSession const*> ordered_active_sessions_by_recency() const;
   [[nodiscard]] std::vector<AgentSession const*> ordered_archived_sessions() const;
   [[nodiscard]] std::optional<std::size_t> priority_rank(AgentSessionId const& id) const;
   [[nodiscard]] AgentAttentionCounts attention_counts() const;

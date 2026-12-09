@@ -308,7 +308,9 @@ bool AgentSessionRuntime::acknowledge_focused_pane(std::string_view const tray_k
                                                    PaneId const pane_id,
                                                    AgentSessionTimestamp const now) {
   std::array<PaneId, 1> const focused{pane_id};
-  return report_visible_panes(tray_key, focused, now) > 0U;
+  bool const acknowledged = report_visible_panes(tray_key, focused, now) > 0U;
+  record_pane_activity(tray_key, pane_id, now);
+  return acknowledged;
 }
 
 void AgentSessionRuntime::record_pane_activity(std::string_view const tray_key,
@@ -611,6 +613,10 @@ AgentSession const* AgentSessionRuntime::find_active_for_pane(std::string_view c
 
 std::vector<AgentSession const*> AgentSessionRuntime::ordered_active_sessions() const {
   return registry.ordered_active_sessions();
+}
+
+std::vector<AgentSession const*> AgentSessionRuntime::ordered_active_sessions_by_recency() const {
+  return registry.ordered_active_sessions_by_recency();
 }
 
 std::vector<AgentSession const*> AgentSessionRuntime::ordered_archived_sessions() const {

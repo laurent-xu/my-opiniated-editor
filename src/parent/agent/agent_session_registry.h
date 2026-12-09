@@ -57,6 +57,7 @@ class AgentSessionRegistry {
   [[nodiscard]] std::optional<std::size_t> priority_rank(AgentSessionId const& id) const;
 
   [[nodiscard]] std::vector<AgentSession const*> ordered_active_sessions() const;
+  [[nodiscard]] std::vector<AgentSession const*> ordered_active_sessions_by_recency() const;
   [[nodiscard]] std::vector<AgentSession const*> ordered_archived_sessions() const;
   [[nodiscard]] AgentAttentionCounts attention_counts() const;
   [[nodiscard]] AgentSessionRegistrySnapshot snapshot() const;

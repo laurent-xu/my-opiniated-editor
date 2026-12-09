@@ -212,5 +212,28 @@ TEST(AgentSessionRegistryTest, SanitizesAndUpdatesPromptSnippets) {
   EXPECT_EQ(registry.find(AgentSessionId("s1"))->prompt_snippet, "Refactor auth");
 }
 
+TEST(AgentSessionRegistryTest, OrdersActiveSessionsByRecencyDescending) {
+  AgentSessionRegistry registry;
+  registry.add(make_registration("s_action", AgentProvider::CODEX, "tray:1", 1),
+               AgentSessionTimestamp(100));
+  EXPECT_TRUE(registry.input_required(
+      AgentSessionId("s_action"), AgentNeedsActionReason::PERMISSION, AgentSessionTimestamp(200)));
+
+  registry.add(make_registration("s_idle_recent", AgentProvider::CLAUDE_CODE, "tray:2", 2),
+               AgentSessionTimestamp(300));
+  EXPECT_TRUE(
+      registry.record_activity(AgentSessionId("s_idle_recent"), AgentSessionTimestamp(500)));
+
+  registry.add(make_registration("s_working_mid", AgentProvider::ANTIGRAVITY, "tray:3", 3),
+               AgentSessionTimestamp(150));
+  EXPECT_TRUE(registry.turn_started(AgentSessionId("s_working_mid"), AgentSessionTimestamp(400)));
+
+  std::vector<AgentSession const*> const by_recency = registry.ordered_active_sessions_by_recency();
+  ASSERT_EQ(by_recency.size(), 3U);
+  EXPECT_EQ(by_recency[0]->id, AgentSessionId("s_idle_recent"));
+  EXPECT_EQ(by_recency[1]->id, AgentSessionId("s_working_mid"));
+  EXPECT_EQ(by_recency[2]->id, AgentSessionId("s_action"));
+}
+
 }  // namespace
 }  // namespace moe::parent
