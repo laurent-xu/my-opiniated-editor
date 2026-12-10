@@ -118,5 +118,34 @@ TEST(FileSearchRunnerTest, CapsPerFileMatchesAndSupportsRapidAsyncCancellation) 
   EXPECT_EQ(final_response->items.size(), 1U);
 }
 
+TEST(FileSearchRunnerTest, PrefiltersFilenamesBeforeContentSearchIncludingDashedNames) {
+  std::filesystem::path const root =
+      test_support::required_environment_path("TEST_TMPDIR") / "file_search_prefilter_repo";
+  std::filesystem::remove_all(root);
+  for (int i = 0; i < 40; ++i) {
+    write_file(root / ("noise/file_" + std::to_string(i) + ".txt"),
+               "common_token\ncommon_token\ncommon_token\n");
+  }
+  write_file(root / "-dashed_target.cc", "int hit() { return common_token; }\n");
+
+  FileSearchResponse const fuzzy_combined =
+      execute_file_search(make_request(1, root, "dashed_target", false, "common_token", false));
+  ASSERT_FALSE(fuzzy_combined.error.has_value()) << fuzzy_combined.error.value_or("");
+  ASSERT_EQ(fuzzy_combined.items.size(), 1U);
+  EXPECT_EQ(fuzzy_combined.items[0].relative_path, "-dashed_target.cc");
+  EXPECT_EQ(fuzzy_combined.items[0].first_line, 1);
+
+  FileSearchResponse const regex_combined =
+      execute_file_search(make_request(2, root, R"(target\.cc$)", true, "common_token", false));
+  ASSERT_FALSE(regex_combined.error.has_value()) << regex_combined.error.value_or("");
+  ASSERT_EQ(regex_combined.items.size(), 1U);
+  EXPECT_EQ(regex_combined.items[0].relative_path, "-dashed_target.cc");
+
+  FileSearchResponse const zero_file_matches =
+      execute_file_search(make_request(3, root, "no_such_file_xyz", false, "common_token", false));
+  ASSERT_FALSE(zero_file_matches.error.has_value()) << zero_file_matches.error.value_or("");
+  EXPECT_TRUE(zero_file_matches.items.empty());
+}
+
 }  // namespace
 }  // namespace moe::parent

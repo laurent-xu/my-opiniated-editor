@@ -33,6 +33,8 @@ constexpr std::size_t MAX_COLLECTED_PATHS = 200000U;
 constexpr std::size_t MAX_SNIPPET_CHARS = 180U;
 constexpr std::size_t MAX_RG_STDOUT_BYTES = std::size_t{16} * 1024U * 1024U;
 constexpr std::size_t MAX_RG_STDERR_BYTES = std::size_t{64} * 1024U;
+constexpr std::size_t MAX_PREFILTERED_CONTENT_FILES = 4000U;
+constexpr std::size_t RG_FILE_BATCH_SIZE = 500U;
 constexpr int MAX_CONTENT_MATCHES_PER_FILE = 50;
 constexpr int MAX_CONTENT_LINE_COLUMNS = 300;
 
@@ -345,6 +347,72 @@ std::optional<std::string> extract_rg_text_field(google::protobuf::Struct const&
   return text_it->second.string_value();
 }
 
+void parse_rg_json_matches(std::string_view const stdout_bytes,
+                           std::filesystem::path const& root_directory,
+                           std::map<std::string, FileSearchItem>& by_path,
+                           std::vector<std::string>& order) {
+  google::protobuf::json::ParseOptions parse_opts;
+  parse_opts.ignore_unknown_fields = true;
+
+  std::size_t pos = 0U;
+  while (pos < stdout_bytes.size()) {
+    std::size_t const nl = stdout_bytes.find('\n', pos);
+    std::string_view const line = nl == std::string_view::npos ? stdout_bytes.substr(pos)
+                                                               : stdout_bytes.substr(pos, nl - pos);
+    if (nl == std::string_view::npos) {
+      pos = stdout_bytes.size();
+    } else {
+      pos = nl + 1U;
+    }
+    if (line.empty()) {
+      continue;
+    }
+    google::protobuf::Struct obj;
+    if (!google::protobuf::json::JsonStringToMessage(line, &obj, parse_opts).ok()) {
+      continue;
+    }
+    auto const type_it = obj.fields().find("type");
+    if (type_it == obj.fields().end() || type_it->second.string_value() != "match") {
+      continue;
+    }
+    auto const data_it = obj.fields().find("data");
+    if (data_it == obj.fields().end() || !data_it->second.has_struct_value()) {
+      continue;
+    }
+    google::protobuf::Struct const& data = data_it->second.struct_value();
+    std::optional<std::string> const rel_path = extract_rg_text_field(data, "path");
+    if (!rel_path.has_value() || rel_path->empty()) {
+      continue;
+    }
+    int line_number = 0;
+    if (auto const ln_it = data.fields().find("line_number");
+        ln_it != data.fields().end() &&
+        ln_it->second.kind_case() == google::protobuf::Value::kNumberValue) {
+      line_number = static_cast<int>(ln_it->second.number_value());
+    }
+    std::string snippet;
+    if (std::optional<std::string> const raw_line = extract_rg_text_field(data, "lines");
+        raw_line.has_value()) {
+      snippet = sanitize_snippet(*raw_line);
+    }
+
+    auto [it, inserted] = by_path.emplace(
+        *rel_path, FileSearchItem{
+                       .relative_path = *rel_path,
+                       .absolute_path = (root_directory / *rel_path).lexically_normal().string(),
+                       .match_count = 1,
+                       .first_line = line_number,
+                       .first_snippet = std::move(snippet),
+                       .fuzzy_score = 0,
+                   });
+    if (inserted) {
+      order.push_back(*rel_path);
+    } else {
+      ++it->second.match_count;
+    }
+  }
+}
+
 }  // namespace
 
 std::string configured_rg_executable() {
@@ -423,24 +491,49 @@ FileSearchResponse execute_file_search(FileSearchRequest const& request,
     return split_non_empty_lines(res.stdout_bytes, &response.truncated);
   };
 
-  std::vector<FileSearchItem> matched_items;
-  if (request.content_query.empty()) {
-    // File-only mode (fuzzy or regex, or listing root when both queries are empty).
+  auto list_root_files = [&]() -> std::optional<std::vector<std::string>> {
     std::vector<std::string> const list_cmd{rg, "--files", "--color=never"};
     ProcessOutput const list_out =
         run_cancelable_process(list_cmd, request.root_directory, std::nullopt, cancelled);
     if (list_out.cancelled) {
-      return response;
+      return std::nullopt;
     }
     if (!list_out.stdout_truncated && list_out.exit_code != 0 && list_out.exit_code != 1) {
       response.error = "Failed to list files: " + trim_line_endings(list_out.stderr_bytes);
-      return response;
+      return std::nullopt;
     }
     if (list_out.stdout_truncated) {
       response.truncated = true;
     }
-    std::vector<std::string> files =
-        split_non_empty_lines(list_out.stdout_bytes, &response.truncated);
+    return split_non_empty_lines(list_out.stdout_bytes, &response.truncated);
+  };
+
+  auto build_content_cmd = [&]() {
+    std::vector<std::string> cmd{
+        rg,
+        "--json",
+        "--with-filename",
+        "--smart-case",
+        "--max-count=" + std::to_string(MAX_CONTENT_MATCHES_PER_FILE),
+        "--max-columns=" + std::to_string(MAX_CONTENT_LINE_COLUMNS),
+        "--max-columns-preview",
+    };
+    if (!request.content_regex) {
+      cmd.emplace_back("-F");
+    }
+    cmd.emplace_back("--");
+    cmd.push_back(request.content_query);
+    return cmd;
+  };
+
+  std::vector<FileSearchItem> matched_items;
+  if (request.content_query.empty()) {
+    // File-only mode (fuzzy or regex, or listing root when both queries are empty).
+    std::optional<std::vector<std::string>> maybe_files = list_root_files();
+    if (!maybe_files.has_value()) {
+      return response;
+    }
+    std::vector<std::string> files = std::move(*maybe_files);
 
     if (!request.file_query.empty() && request.file_regex) {
       std::optional<std::vector<std::string>> filtered = filter_paths_by_file_regex(files);
@@ -493,104 +586,110 @@ FileSearchResponse execute_file_search(FileSearchRequest const& request,
     }
   } else {
     // Content search (literal or regex), optionally AND-filtered by file query (fuzzy or regex).
-    std::vector<std::string> cmd{
-        rg,
-        "--json",
-        "--smart-case",
-        "--max-count=" + std::to_string(MAX_CONTENT_MATCHES_PER_FILE),
-        "--max-columns=" + std::to_string(MAX_CONTENT_LINE_COLUMNS),
-        "--max-columns-preview",
-    };
-    if (!request.content_regex) {
-      cmd.emplace_back("-F");
-    }
-    cmd.emplace_back("--");
-    cmd.push_back(request.content_query);
-
-    ProcessOutput const rg_out =
-        run_cancelable_process(cmd, request.root_directory, std::nullopt, cancelled);
-    if (rg_out.cancelled) {
-      return response;
-    }
-    if (rg_out.exit_code == 2) {
-      response.error = "Invalid content pattern: " + trim_line_endings(rg_out.stderr_bytes);
-      return response;
-    }
-    if (!rg_out.stdout_truncated && rg_out.exit_code != 0 && rg_out.exit_code != 1) {
-      response.error = "Content search failed: " + trim_line_endings(rg_out.stderr_bytes);
-      return response;
-    }
-    if (rg_out.stdout_truncated) {
-      response.truncated = true;
-    }
-
+    // When a file filter is also present, pre-filter candidate filenames first so a broad content
+    // query cannot hit the ripgrep stdout cap before reaching the matching files.
+    bool ran_prefiltered = false;
+    std::map<std::string, int> prefiltered_fuzzy_scores;
     std::map<std::string, FileSearchItem> by_path;
     std::vector<std::string> order;
-    google::protobuf::json::ParseOptions parse_opts;
-    parse_opts.ignore_unknown_fields = true;
 
-    std::size_t pos = 0U;
-    while (pos < rg_out.stdout_bytes.size()) {
-      std::size_t const nl = rg_out.stdout_bytes.find('\n', pos);
-      std::string_view const line =
-          nl == std::string_view::npos
-              ? std::string_view(rg_out.stdout_bytes).substr(pos)
-              : std::string_view(rg_out.stdout_bytes).substr(pos, nl - pos);
-      if (nl == std::string_view::npos) {
-        pos = rg_out.stdout_bytes.size();
+    if (!request.file_query.empty()) {
+      std::optional<std::vector<std::string>> maybe_files = list_root_files();
+      if (!maybe_files.has_value()) {
+        return response;
+      }
+      std::vector<std::string> candidate_paths;
+      if (request.file_regex) {
+        std::optional<std::vector<std::string>> filtered = filter_paths_by_file_regex(*maybe_files);
+        if (!filtered.has_value()) {
+          return response;
+        }
+        candidate_paths = std::move(*filtered);
       } else {
-        pos = nl + 1U;
+        for (std::string const& rel : *maybe_files) {
+          if (std::optional<int> const score = fuzzy_match_path_score(request.file_query, rel);
+              score.has_value()) {
+            prefiltered_fuzzy_scores.emplace(rel, *score);
+            candidate_paths.push_back(rel);
+          }
+        }
       }
-      if (line.empty()) {
-        continue;
+      if (candidate_paths.empty()) {
+        return response;
       }
-      google::protobuf::Struct obj;
-      if (!google::protobuf::json::JsonStringToMessage(line, &obj, parse_opts).ok()) {
-        continue;
-      }
-      auto const type_it = obj.fields().find("type");
-      if (type_it == obj.fields().end() || type_it->second.string_value() != "match") {
-        continue;
-      }
-      auto const data_it = obj.fields().find("data");
-      if (data_it == obj.fields().end() || !data_it->second.has_struct_value()) {
-        continue;
-      }
-      google::protobuf::Struct const& data = data_it->second.struct_value();
-      std::optional<std::string> const rel_path = extract_rg_text_field(data, "path");
-      if (!rel_path.has_value() || rel_path->empty()) {
-        continue;
-      }
-      int line_number = 0;
-      if (auto const ln_it = data.fields().find("line_number");
-          ln_it != data.fields().end() &&
-          ln_it->second.kind_case() == google::protobuf::Value::kNumberValue) {
-        line_number = static_cast<int>(ln_it->second.number_value());
-      }
-      std::string snippet;
-      if (std::optional<std::string> const raw_line = extract_rg_text_field(data, "lines");
-          raw_line.has_value()) {
-        snippet = sanitize_snippet(*raw_line);
-      }
-
-      auto [it, inserted] = by_path.emplace(
-          *rel_path,
-          FileSearchItem{
-              .relative_path = *rel_path,
-              .absolute_path = (request.root_directory / *rel_path).lexically_normal().string(),
-              .match_count = 1,
-              .first_line = line_number,
-              .first_snippet = std::move(snippet),
-              .fuzzy_score = 0,
-          });
-      if (inserted) {
-        order.push_back(*rel_path);
-      } else {
-        ++it->second.match_count;
+      if (candidate_paths.size() <= MAX_PREFILTERED_CONTENT_FILES) {
+        ran_prefiltered = true;
+        std::vector<std::string> const base_cmd = build_content_cmd();
+        for (std::size_t start = 0U; start < candidate_paths.size(); start += RG_FILE_BATCH_SIZE) {
+          std::size_t const end = std::min(candidate_paths.size(), start + RG_FILE_BATCH_SIZE);
+          std::vector<std::string> batch_cmd = base_cmd;
+          batch_cmd.reserve(base_cmd.size() + (end - start));
+          for (std::size_t index = start; index < end; ++index) {
+            batch_cmd.push_back(candidate_paths[index]);
+          }
+          ProcessOutput const rg_out =
+              run_cancelable_process(batch_cmd, request.root_directory, std::nullopt, cancelled);
+          if (rg_out.cancelled) {
+            return response;
+          }
+          if (rg_out.exit_code == 2 && rg_out.stdout_bytes.empty()) {
+            response.error = "Invalid content pattern: " + trim_line_endings(rg_out.stderr_bytes);
+            return response;
+          }
+          if (!rg_out.stdout_truncated && rg_out.exit_code != 0 && rg_out.exit_code != 1 &&
+              rg_out.exit_code != 2) {
+            response.error = "Content search failed: " + trim_line_endings(rg_out.stderr_bytes);
+            return response;
+          }
+          if (rg_out.stdout_truncated) {
+            response.truncated = true;
+          }
+          parse_rg_json_matches(rg_out.stdout_bytes, request.root_directory, by_path, order);
+        }
       }
     }
 
-    if (!request.file_query.empty() && request.file_regex) {
+    if (!ran_prefiltered) {
+      std::vector<std::string> const cmd = build_content_cmd();
+      ProcessOutput const rg_out =
+          run_cancelable_process(cmd, request.root_directory, std::nullopt, cancelled);
+      if (rg_out.cancelled) {
+        return response;
+      }
+      if (rg_out.exit_code == 2) {
+        response.error = "Invalid content pattern: " + trim_line_endings(rg_out.stderr_bytes);
+        return response;
+      }
+      if (!rg_out.stdout_truncated && rg_out.exit_code != 0 && rg_out.exit_code != 1) {
+        response.error = "Content search failed: " + trim_line_endings(rg_out.stderr_bytes);
+        return response;
+      }
+      if (rg_out.stdout_truncated) {
+        response.truncated = true;
+      }
+      parse_rg_json_matches(rg_out.stdout_bytes, request.root_directory, by_path, order);
+    }
+
+    if (ran_prefiltered && !request.file_regex) {
+      for (std::string const& rel : order) {
+        FileSearchItem item = std::move(by_path.at(rel));
+        if (auto const score_it = prefiltered_fuzzy_scores.find(rel);
+            score_it != prefiltered_fuzzy_scores.end()) {
+          item.fuzzy_score = score_it->second;
+        }
+        matched_items.push_back(std::move(item));
+      }
+      std::ranges::sort(matched_items, [](FileSearchItem const& a, FileSearchItem const& b) {
+        if (a.fuzzy_score != b.fuzzy_score) {
+          return a.fuzzy_score > b.fuzzy_score;
+        }
+        return a.relative_path < b.relative_path;
+      });
+    } else if (ran_prefiltered) {
+      for (std::string const& rel : order) {
+        matched_items.push_back(std::move(by_path.at(rel)));
+      }
+    } else if (!request.file_query.empty() && request.file_regex) {
       std::optional<std::vector<std::string>> const allowed = filter_paths_by_file_regex(order);
       if (!allowed.has_value()) {
         return response;
