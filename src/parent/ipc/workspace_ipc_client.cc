@@ -1,5 +1,6 @@
 #include "src/parent/ipc/workspace_ipc_client.h"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -8,6 +9,7 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -24,8 +26,15 @@ namespace moe::parent {
 namespace {
 
 constexpr std::size_t MAX_CLIPBOARD_IO_BYTES = static_cast<std::size_t>(16U) * 1024U * 1024U;
+constexpr std::size_t MAX_IPC_WIRE_LINE_BYTES = static_cast<std::size_t>(40U) * 1024U * 1024U;
+constexpr std::size_t MAX_BRIDGE_BUFFER_BYTES = static_cast<std::size_t>(16U) * 1024U * 1024U;
 
 bool has_env(char const* const value) { return value != nullptr && value[0] != '\0'; }
+
+bool set_nonblocking(int const fd) {
+  int const flags = ::fcntl(fd, F_GETFL);
+  return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
 
 std::optional<base::OwnedFileDescriptor> connect_workspace_socket() {
   char const* const path = std::getenv("MOE_WORKSPACE_SOCKET");
@@ -66,8 +75,8 @@ bool write_all(int const fd, std::string_view bytes) {
 
 std::optional<std::string> read_line(int const fd) {
   std::string buffer;
-  std::array<char, 4096> chunk{};
-  while (buffer.size() <= MAX_CLIPBOARD_IO_BYTES + 4096U) {
+  std::array<char, 8192> chunk{};
+  while (buffer.size() <= MAX_IPC_WIRE_LINE_BYTES) {
     ssize_t const count = ::read(fd, chunk.data(), chunk.size());
     if (count > 0) {
       buffer.append(chunk.data(), static_cast<std::size_t>(count));
@@ -189,15 +198,37 @@ int run_editor_bridge_command() {
     return 1;
   }
   reg_json.push_back('\n');
-  if (!write_all(sock->get().value(), reg_json)) {
-    return 1;
-  }
 
-  std::array<char, 4096> buffer{};
+  std::signal(SIGPIPE, SIG_IGN);
+  int const sock_fd = sock->get().value();
+  static_cast<void>(set_nonblocking(STDIN_FILENO));
+  static_cast<void>(set_nonblocking(STDOUT_FILENO));
+  static_cast<void>(set_nonblocking(sock_fd));
+
+  std::string stdin_to_sock = std::move(reg_json);
+  std::string sock_to_stdout;
+  bool sock_eof = false;
+  std::array<char, 8192> buffer{};
+
   while (true) {
-    std::array<pollfd, 2> fds{
-        pollfd{.fd = STDIN_FILENO, .events = POLLIN, .revents = 0},
-        pollfd{.fd = sock->get().value(), .events = POLLIN, .revents = 0},
+    if (sock_eof && sock_to_stdout.empty()) {
+      return 0;
+    }
+    short const stdin_events =
+        (!sock_eof && stdin_to_sock.size() < MAX_BRIDGE_BUFFER_BYTES) ? POLLIN : 0;
+    short const stdout_events = !sock_to_stdout.empty() ? POLLOUT : 0;
+    short sock_events = 0;
+    if (!sock_eof && sock_to_stdout.size() < MAX_BRIDGE_BUFFER_BYTES) {
+      sock_events = static_cast<short>(sock_events | POLLIN);
+    }
+    if (!sock_eof && !stdin_to_sock.empty()) {
+      sock_events = static_cast<short>(sock_events | POLLOUT);
+    }
+    std::array<pollfd, 3> fds{
+        pollfd{.fd = stdin_events != 0 ? STDIN_FILENO : -1, .events = stdin_events, .revents = 0},
+        pollfd{
+            .fd = stdout_events != 0 ? STDOUT_FILENO : -1, .events = stdout_events, .revents = 0},
+        pollfd{.fd = sock_events != 0 ? sock_fd : -1, .events = sock_events, .revents = 0},
     };
     int const ready = ::poll(fds.data(), static_cast<nfds_t>(fds.size()), -1);
     if (ready < 0) {
@@ -206,23 +237,83 @@ int run_editor_bridge_command() {
       }
       return 0;
     }
+
     if ((fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-      ssize_t const count = ::read(STDIN_FILENO, buffer.data(), buffer.size());
-      if (count <= 0) {
-        return 0;
-      }
-      if (!write_all(sock->get().value(),
-                     std::string_view(buffer.data(), static_cast<std::size_t>(count)))) {
+      while (stdin_to_sock.size() < MAX_BRIDGE_BUFFER_BYTES) {
+        ssize_t const count = ::read(STDIN_FILENO, buffer.data(), buffer.size());
+        if (count > 0) {
+          stdin_to_sock.append(buffer.data(), static_cast<std::size_t>(count));
+          continue;
+        }
+        if (count == 0) {
+          return 0;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          break;
+        }
+        if (errno == EINTR) {
+          continue;
+        }
         return 0;
       }
     }
-    if ((fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-      ssize_t const count = ::read(sock->get().value(), buffer.data(), buffer.size());
-      if (count <= 0) {
+
+    if ((fds[2].revents & POLLOUT) != 0 || (!sock_eof && !stdin_to_sock.empty())) {
+      while (!stdin_to_sock.empty()) {
+        ssize_t const written =
+            ::send(sock_fd, stdin_to_sock.data(), stdin_to_sock.size(), MSG_NOSIGNAL);
+        if (written > 0) {
+          stdin_to_sock.erase(0U, static_cast<std::size_t>(written));
+          continue;
+        }
+        if (written < 0 && errno == EINTR) {
+          continue;
+        }
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          break;
+        }
         return 0;
       }
-      if (!write_all(STDOUT_FILENO,
-                     std::string_view(buffer.data(), static_cast<std::size_t>(count)))) {
+    }
+
+    if ((fds[2].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+      while (sock_to_stdout.size() < MAX_BRIDGE_BUFFER_BYTES) {
+        ssize_t const count = ::read(sock_fd, buffer.data(), buffer.size());
+        if (count > 0) {
+          sock_to_stdout.append(buffer.data(), static_cast<std::size_t>(count));
+          continue;
+        }
+        if (count == 0) {
+          sock_eof = true;
+          break;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          break;
+        }
+        if (errno == EINTR) {
+          continue;
+        }
+        return 0;
+      }
+    }
+
+    if ((fds[1].revents & (POLLOUT | POLLERR | POLLHUP)) != 0 || !sock_to_stdout.empty()) {
+      if ((fds[1].revents & (POLLERR | POLLHUP)) != 0) {
+        return 0;
+      }
+      while (!sock_to_stdout.empty()) {
+        ssize_t const written =
+            ::write(STDOUT_FILENO, sock_to_stdout.data(), sock_to_stdout.size());
+        if (written > 0) {
+          sock_to_stdout.erase(0U, static_cast<std::size_t>(written));
+          continue;
+        }
+        if (written < 0 && errno == EINTR) {
+          continue;
+        }
+        if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          break;
+        }
         return 0;
       }
     }

@@ -574,7 +574,13 @@ void broadcast_clipboard_change(WorkspaceServices& services,
     send_clipboard_sync(view_descriptor, entry, options.source_label);
   }
   if (services.ipc != nullptr) {
-    services.ipc->broadcast_clipboard_update(entry.text, options.exclude_editor);
+    if (entry.text.size() > MAX_EDITOR_CLIPBOARD_PUSH_BYTES) {
+      services.clipboard.manager.set_notice("Clipboard updated (" +
+                                            format_clipboard_byte_size(entry.metadata.byte_size) +
+                                            "; use Esc+P or \"+p in Vim)");
+    } else {
+      services.ipc->broadcast_clipboard_update(entry.text, options.exclude_editor);
+    }
   }
 }
 
@@ -2528,9 +2534,9 @@ int run_workspace_parent() {
 
     std::vector<base::FileDescriptor> const agent_event_descriptors =
         agent.event_channel->poll_descriptors();
-    std::vector<base::FileDescriptor> const ipc_descriptors =
-        services.ipc != nullptr ? services.ipc->poll_descriptors()
-                                : std::vector<base::FileDescriptor>{};
+    std::vector<WorkspaceIpcPollEntry> const ipc_entries =
+        services.ipc != nullptr ? services.ipc->poll_entries()
+                                : std::vector<WorkspaceIpcPollEntry>{};
     base::FileDescriptor const file_search_notify_fd =
         services.file_search.runner.notification_descriptor();
     std::optional<base::FileDescriptor> const agent_overlay_fd =
@@ -2541,7 +2547,7 @@ int run_workspace_parent() {
         trays->worktree_management_overlay_output_sources();
     std::vector<TrayPaneOutputSource> output_sources = trays->output_sources();
     std::vector<pollfd> descriptors;
-    descriptors.reserve(agent_event_descriptors.size() + ipc_descriptors.size() +
+    descriptors.reserve(agent_event_descriptors.size() + ipc_entries.size() +
                         overlay_sources.size() + output_sources.size() + 5U);
     descriptors.push_back(readable_descriptor(PARENT_INPUT_DESCRIPTOR));
     std::optional<std::size_t> view_descriptor_index;
@@ -2556,8 +2562,9 @@ int run_workspace_parent() {
       descriptors.push_back(readable_descriptor(fd));
     }
     std::size_t const ipc_event_start = descriptors.size();
-    for (base::FileDescriptor const fd : ipc_descriptors) {
-      descriptors.push_back(readable_descriptor(fd));
+    for (WorkspaceIpcPollEntry const& entry : ipc_entries) {
+      short const events = entry.want_write ? static_cast<short>(POLLIN | POLLOUT) : POLLIN;
+      descriptors.push_back(pollfd{.fd = entry.descriptor.value(), .events = events, .revents = 0});
     }
     std::optional<std::size_t> agent_overlay_index;
     if (agent_overlay_fd.has_value()) {
@@ -2635,11 +2642,18 @@ int run_workspace_parent() {
     }
 
     bool ipc_ready = false;
-    for (std::size_t index = 0U; index < ipc_descriptors.size(); ++index) {
-      if ((descriptors[ipc_event_start + index].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+    bool ipc_writable = false;
+    for (std::size_t index = 0U; index < ipc_entries.size(); ++index) {
+      short const revents = descriptors[ipc_event_start + index].revents;
+      if ((revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
         ipc_ready = true;
-        break;
       }
+      if ((revents & POLLOUT) != 0) {
+        ipc_writable = true;
+      }
+    }
+    if (ipc_writable && !ipc_ready && services.ipc != nullptr) {
+      services.ipc->flush_writable();
     }
     if (ipc_ready && services.ipc != nullptr) {
       bool clipboard_updated = false;

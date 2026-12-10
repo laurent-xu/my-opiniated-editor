@@ -194,5 +194,80 @@ TEST(WorkspaceIpcChannelTest, HandlesClipboardCopyPasteAndEditorRpc) {
   ::close(editor_fd);
 }
 
+TEST(WorkspaceIpcChannelTest, QueuesLargeOutboundClipboardPushWithoutCorruptingSubsequentRpc) {
+  std::filesystem::path const tmp =
+      test_support::required_environment_path("TEST_TMPDIR") / "ipc_queue_test";
+  std::filesystem::remove_all(tmp);
+  std::unique_ptr<WorkspaceIpcChannel> channel = WorkspaceIpcChannel::start(tmp);
+
+  WorkspaceIpcCallbacks callbacks{};
+  std::optional<PaneId> const maybe_pane = PaneId::from_value(11U);
+  if (!maybe_pane.has_value()) {
+    FAIL() << "invalid pane id";
+    return;
+  }
+  PaneId const pane = *maybe_pane;
+  int const editor_fd = connect_unix(channel->socket_path());
+  std::string const reg_msg =
+      R"({"op":"register_editor","editor":"nvim","trayKey":"anonymous:1","paneId":11,"pid":99})"
+      "\n";
+  ASSERT_EQ(::write(editor_fd, reg_msg.data(), reg_msg.size()),
+            static_cast<ssize_t>(reg_msg.size()));
+  for (int i = 0; i < 10 && !channel->has_editor_in_pane("anonymous:1", pane); ++i) {
+    channel->process_readable(callbacks);
+    ::usleep(10000);
+  }
+  ASSERT_TRUE(channel->has_editor_in_pane("anonymous:1", pane));
+
+  // Push a 1 MiB payload (exceeds typical Unix socket buffer) while the editor is not reading yet.
+  std::string const large_text(static_cast<std::size_t>(1024U) * 1024U, 'A');
+  channel->broadcast_clipboard_update(large_text);
+
+  std::string received_clip_text;
+  std::thread reader([editor_fd, &received_clip_text]() {
+    std::string buf;
+    std::array<char, 8192> chunk{};
+    auto read_next_line = [&]() -> std::string {
+      while (true) {
+        if (std::size_t const nl = buf.find('\n'); nl != std::string::npos) {
+          std::string line = buf.substr(0U, nl);
+          buf.erase(0U, nl + 1U);
+          return line;
+        }
+        ssize_t const n = ::read(editor_fd, chunk.data(), chunk.size());
+        if (n <= 0) {
+          return {};
+        }
+        buf.append(chunk.data(), static_cast<std::size_t>(n));
+      }
+    };
+
+    google::protobuf::json::ParseOptions opts;
+    opts.ignore_unknown_fields = true;
+    std::string const first_line = read_next_line();
+    ipc_wire::IpcEnvelope first;
+    ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(first_line, &first, opts).ok());
+    EXPECT_EQ(first.op(), "clipboard_updated");
+    received_clip_text = first.text();
+
+    std::string const second_line = read_next_line();
+    ipc_wire::IpcEnvelope second;
+    ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(second_line, &second, opts).ok());
+    EXPECT_EQ(second.op(), "open_tab");
+    std::string const reply =
+        R"({"op":"reply","reqId":)" + std::to_string(second.req_id()) + R"(,"ok":true})" + "\n";
+    ASSERT_EQ(::write(editor_fd, reply.data(), reply.size()), static_cast<ssize_t>(reply.size()));
+  });
+
+  // Immediately issue an open_tab RPC while the 1 MiB clipboard_updated is still draining.
+  EditorOpenTabResult const tab_res =
+      channel->request_open_tab("anonymous:1", pane, "/repo/file.cc", 7, 3000);
+  reader.join();
+
+  EXPECT_TRUE(tab_res.ok) << tab_res.error;
+  EXPECT_EQ(received_clip_text, large_text);
+  ::close(editor_fd);
+}
+
 }  // namespace
 }  // namespace moe::parent

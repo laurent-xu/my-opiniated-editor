@@ -29,9 +29,10 @@
 namespace moe::parent {
 namespace {
 
-constexpr std::size_t MAX_CLIENT_BUFFER_BYTES = static_cast<std::size_t>(20U) * 1024U * 1024U;
-constexpr std::size_t MAX_EDITOR_CLIPBOARD_PUSH_BYTES =
-    static_cast<std::size_t>(2U) * 1024U * 1024U;
+constexpr std::size_t MAX_CLIENT_BUFFER_BYTES = static_cast<std::size_t>(40U) * 1024U * 1024U;
+constexpr std::size_t MAX_EDITOR_PUSH_QUEUE_BYTES = static_cast<std::size_t>(10U) * 1024U * 1024U;
+constexpr std::size_t MAX_ONE_SHOT_REPLY_QUEUE_BYTES =
+    static_cast<std::size_t>(40U) * 1024U * 1024U;
 constexpr std::size_t MAX_CONCURRENT_CLIENTS = 128U;
 constexpr mode_t SOCKET_DIR_MODE = 0700;
 constexpr mode_t SOCKET_FILE_MODE = 0600;
@@ -66,34 +67,6 @@ std::filesystem::path choose_socket_base_directory(
     return temp_dir;
   }
   return {"/tmp"};
-}
-
-bool write_all_nonblocking(int const fd, std::string_view bytes, int const timeout_ms) {
-  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-  while (!bytes.empty()) {
-    ssize_t const written = ::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
-    if (written > 0) {
-      bytes.remove_prefix(static_cast<std::size_t>(written));
-      continue;
-    }
-    if (written < 0 && errno == EINTR) {
-      continue;
-    }
-    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      auto const remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-          deadline - std::chrono::steady_clock::now());
-      if (remaining.count() <= 0) {
-        return false;
-      }
-      pollfd pfd{.fd = fd, .events = POLLOUT, .revents = 0};
-      if (::poll(&pfd, 1, static_cast<int>(remaining.count())) <= 0) {
-        return false;
-      }
-      continue;
-    }
-    return false;
-  }
-  return true;
 }
 
 std::string serialize_envelope_line(ipc_wire::IpcEnvelope const& envelope) {
@@ -199,6 +172,70 @@ std::vector<base::FileDescriptor> WorkspaceIpcChannel::poll_descriptors() const 
   return descriptors;
 }
 
+std::vector<WorkspaceIpcPollEntry> WorkspaceIpcChannel::poll_entries() const {
+  std::vector<WorkspaceIpcPollEntry> entries;
+  entries.reserve(1U + clients.size());
+  if (clients.size() < MAX_CONCURRENT_CLIENTS) {
+    entries.push_back(
+        WorkspaceIpcPollEntry{.descriptor = listener_descriptor.get(), .want_write = false});
+  }
+  for (ClientConnection const& client : clients) {
+    entries.push_back(WorkspaceIpcPollEntry{.descriptor = client.descriptor.get(),
+                                            .want_write = !client.write_buffer.empty()});
+  }
+  return entries;
+}
+
+void WorkspaceIpcChannel::flush_client_write_buffer(ClientConnection& client) {
+  int const fd = client.descriptor.get().value();
+  while (!client.write_buffer.empty()) {
+    ssize_t const written =
+        ::send(fd, client.write_buffer.data(), client.write_buffer.size(), MSG_NOSIGNAL);
+    if (written > 0) {
+      client.write_buffer.erase(0U, static_cast<std::size_t>(written));
+      continue;
+    }
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
+    if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      break;
+    }
+    client.broken = true;
+    client.write_buffer.clear();
+    break;
+  }
+}
+
+bool WorkspaceIpcChannel::queue_client_line(ClientConnection& client, std::string_view const line,
+                                            std::size_t const max_write_buffer_bytes) {
+  if (client.broken) {
+    return false;
+  }
+  if (line.size() > max_write_buffer_bytes ||
+      client.write_buffer.size() > max_write_buffer_bytes - line.size()) {
+    return false;
+  }
+  client.write_buffer.append(line);
+  flush_client_write_buffer(client);
+  return !client.broken;
+}
+
+void WorkspaceIpcChannel::prune_closed_clients() {
+  std::erase_if(clients, [](ClientConnection const& client) {
+    return client.broken || (client.close_after_write && client.write_buffer.empty());
+  });
+}
+
+void WorkspaceIpcChannel::flush_writable() {
+  for (ClientConnection& client : clients) {
+    if (!client.write_buffer.empty()) {
+      flush_client_write_buffer(client);
+    }
+  }
+  prune_closed_clients();
+}
+
 void WorkspaceIpcChannel::accept_pending_clients() {
   while (clients.size() < MAX_CONCURRENT_CLIENTS) {
     int const client_fd = ::accept4(listener_descriptor.get().value(), nullptr, nullptr,
@@ -212,6 +249,9 @@ void WorkspaceIpcChannel::accept_pending_clients() {
     clients.push_back(ClientConnection{
         .descriptor = base::OwnedFileDescriptor(base::FileDescriptor(client_fd)),
         .read_buffer = {},
+        .write_buffer = {},
+        .close_after_write = false,
+        .broken = false,
         .is_editor = false,
         .editor_kind = {},
         .tray_key = {},
@@ -231,33 +271,42 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
   std::vector<EditorPaneIdentity> newly_registered_editors;
 
   for (ClientConnection& client : clients) {
+    if (!client.write_buffer.empty()) {
+      flush_client_write_buffer(client);
+    }
+    if (client.broken || (client.close_after_write && client.write_buffer.empty())) {
+      continue;
+    }
+
     bool keep = true;
-    while (true) {
-      ssize_t const count = ::read(client.descriptor.get().value(), chunk.data(), chunk.size());
-      if (count > 0) {
-        client.read_buffer.append(chunk.data(), static_cast<std::size_t>(count));
-        if (client.read_buffer.size() > MAX_CLIENT_BUFFER_BYTES) {
+    if (!client.close_after_write) {
+      while (true) {
+        ssize_t const count = ::read(client.descriptor.get().value(), chunk.data(), chunk.size());
+        if (count > 0) {
+          client.read_buffer.append(chunk.data(), static_cast<std::size_t>(count));
+          if (client.read_buffer.size() > MAX_CLIENT_BUFFER_BYTES) {
+            keep = false;
+            break;
+          }
+          continue;
+        }
+        if (count == 0) {
           keep = false;
           break;
         }
-        continue;
-      }
-      if (count == 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          break;
+        }
+        if (errno == EINTR) {
+          continue;
+        }
         keep = false;
         break;
       }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        break;
-      }
-      if (errno == EINTR) {
-        continue;
-      }
-      keep = false;
-      break;
     }
 
     std::size_t newline = client.read_buffer.find('\n');
-    while (newline != std::string::npos) {
+    while (newline != std::string::npos && !client.close_after_write && !client.broken) {
       std::string const line = client.read_buffer.substr(0U, newline);
       client.read_buffer.erase(0U, newline + 1U);
       newline = client.read_buffer.find('\n');
@@ -282,11 +331,12 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
           reply.set_op("reply");
           reply.set_req_id(msg.req_id());
           reply.set_ok(ok);
-          static_cast<void>(write_all_nonblocking(client.descriptor.get().value(),
-                                                  serialize_envelope_line(reply), 200));
+          static_cast<void>(queue_client_line(
+              client, serialize_envelope_line(reply),
+              client.is_editor ? MAX_EDITOR_PUSH_QUEUE_BYTES : MAX_ONE_SHOT_REPLY_QUEUE_BYTES));
         }
         if (!client.is_editor) {
-          keep = false;
+          client.close_after_write = true;
           break;
         }
         continue;
@@ -301,10 +351,10 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
         if (text.has_value()) {
           reply.set_text(*text);
         }
-        static_cast<void>(write_all_nonblocking(client.descriptor.get().value(),
-                                                serialize_envelope_line(reply), 500));
+        static_cast<void>(queue_client_line(client, serialize_envelope_line(reply),
+                                            MAX_ONE_SHOT_REPLY_QUEUE_BYTES));
         if (!client.is_editor) {
-          keep = false;
+          client.close_after_write = true;
           break;
         }
         continue;
@@ -321,6 +371,12 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
               EditorPaneIdentity{.tray_key = client.tray_key, .pane_id = *pane});
         }
       }
+    }
+
+    if (client.broken) {
+      keep = false;
+    } else if (client.close_after_write) {
+      keep = !client.write_buffer.empty();
     }
 
     if (keep) {
@@ -341,7 +397,8 @@ WorkspaceIpcChannel::ClientConnection* WorkspaceIpcChannel::find_editor_connecti
     std::string_view const tray_key, PaneId const pane_id) {
   // Search newest-first so the innermost/latest editor on the pane wins.
   for (ClientConnection& client : std::ranges::reverse_view(clients)) {
-    if (client.is_editor && client.tray_key == tray_key && client.pane_id == pane_id) {
+    if (!client.broken && client.is_editor && client.tray_key == tray_key &&
+        client.pane_id == pane_id) {
       return &client;
     }
   }
@@ -351,7 +408,8 @@ WorkspaceIpcChannel::ClientConnection* WorkspaceIpcChannel::find_editor_connecti
 WorkspaceIpcChannel::ClientConnection const* WorkspaceIpcChannel::find_editor_connection(
     std::string_view const tray_key, PaneId const pane_id) const {
   for (ClientConnection const& client : std::ranges::reverse_view(clients)) {
-    if (client.is_editor && client.tray_key == tray_key && client.pane_id == pane_id) {
+    if (!client.broken && client.is_editor && client.tray_key == tray_key &&
+        client.pane_id == pane_id) {
       return &client;
     }
   }
@@ -376,9 +434,10 @@ std::vector<PaneId> WorkspaceIpcChannel::editor_panes_in_tray(
     std::string_view const tray_key) const {
   std::vector<PaneId> result;
   for (ClientConnection const& client : std::ranges::reverse_view(clients)) {
-    if (client.is_editor && client.tray_key == tray_key && client.pane_id.has_value()) {
-      if (std::ranges::find(result, *client.pane_id) == result.end()) {
-        result.push_back(*client.pane_id);
+    if (std::optional<PaneId> const pane = client.pane_id;
+        !client.broken && client.is_editor && client.tray_key == tray_key && pane.has_value()) {
+      if (std::ranges::find(result, *pane) == result.end()) {
+        result.push_back(*pane);
       }
     }
   }
@@ -388,12 +447,55 @@ std::vector<PaneId> WorkspaceIpcChannel::editor_panes_in_tray(
 std::optional<std::string> WorkspaceIpcChannel::send_editor_rpc(ClientConnection& client,
                                                                 EditorRpcRequest const request) {
   int const fd = client.descriptor.get().value();
-  int const timeout_ms = static_cast<int>(request.timeout.count());
-  if (!write_all_nonblocking(fd, request.request_line, timeout_ms)) {
+  auto const deadline = std::chrono::steady_clock::now() + request.timeout;
+
+  auto flush_until_deadline = [&]() -> bool {
+    while (!client.write_buffer.empty()) {
+      flush_client_write_buffer(client);
+      if (client.broken) {
+        return false;
+      }
+      if (client.write_buffer.empty()) {
+        return true;
+      }
+      auto const remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+      if (remaining.count() <= 0) {
+        return false;
+      }
+      pollfd pfd{.fd = fd, .events = POLLOUT, .revents = 0};
+      int const ready = ::poll(&pfd, 1, static_cast<int>(remaining.count()));
+      if (ready < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        client.broken = true;
+        client.write_buffer.clear();
+        return false;
+      }
+      if (ready == 0) {
+        return false;
+      }
+    }
+    return !client.broken;
+  };
+
+  // Finish flushing any queued async frames before queuing this RPC so line boundaries stay
+  // intact and an unresponsive editor never receives a delayed stale RPC later.
+  if (!flush_until_deadline()) {
+    return std::nullopt;
+  }
+  if (!queue_client_line(client, request.request_line, MAX_ONE_SHOT_REPLY_QUEUE_BYTES)) {
+    return std::nullopt;
+  }
+  if (!flush_until_deadline()) {
+    // Request line started transmitting but could not finish before deadline: drop the connection
+    // so the partial line cannot corrupt subsequent JSON-lines framing.
+    client.broken = true;
+    client.write_buffer.clear();
     return std::nullopt;
   }
 
-  auto const deadline = std::chrono::steady_clock::now() + request.timeout;
   std::array<char, 4096> chunk{};
   std::string deferred_lines;
   auto restore_deferred = [&]() {
@@ -437,10 +539,12 @@ std::optional<std::string> WorkspaceIpcChannel::send_editor_rpc(ClientConnection
     if (count > 0) {
       client.read_buffer.append(chunk.data(), static_cast<std::size_t>(count));
       if (client.read_buffer.size() > MAX_CLIENT_BUFFER_BYTES) {
+        client.broken = true;
         restore_deferred();
         return std::nullopt;
       }
     } else if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+      client.broken = true;
       restore_deferred();
       return std::nullopt;
     }
@@ -462,6 +566,7 @@ std::optional<EditorVisualSelection> WorkspaceIpcChannel::request_visual_selecti
       send_editor_rpc(*client, EditorRpcRequest{.request_line = request_line,
                                                 .req_id = req_id,
                                                 .timeout = std::chrono::milliseconds(timeout_ms)});
+  prune_closed_clients();
   if (!raw.has_value()) {
     return std::nullopt;
   }
@@ -500,6 +605,7 @@ EditorOpenTabResult WorkspaceIpcChannel::request_open_tab(std::string_view const
       send_editor_rpc(*client, EditorRpcRequest{.request_line = request_line,
                                                 .req_id = req_id,
                                                 .timeout = std::chrono::milliseconds(timeout_ms)});
+  prune_closed_clients();
   if (!raw.has_value()) {
     return {.ok = false, .error = "Editor did not respond in time"};
   }
@@ -519,16 +625,18 @@ void WorkspaceIpcChannel::broadcast_clipboard_update(
   msg.set_op("clipboard_updated");
   msg.set_text(std::string(text));
   std::string const line = serialize_envelope_line(msg);
-  for (ClientConnection const& client : clients) {
-    if (!client.is_editor || !client.pane_id.has_value()) {
+  for (ClientConnection& client : clients) {
+    std::optional<PaneId> const pane = client.pane_id;
+    if (!client.is_editor || !pane.has_value()) {
       continue;
     }
     if (exclude_sender.has_value() && client.tray_key == exclude_sender->tray_key &&
-        *client.pane_id == exclude_sender->pane_id) {
+        *pane == exclude_sender->pane_id) {
       continue;
     }
-    static_cast<void>(write_all_nonblocking(client.descriptor.get().value(), line, 50));
+    static_cast<void>(queue_client_line(client, line, MAX_EDITOR_PUSH_QUEUE_BYTES));
   }
+  prune_closed_clients();
 }
 
 void WorkspaceIpcChannel::send_clipboard_update(EditorPaneIdentity const& target,
@@ -544,7 +652,8 @@ void WorkspaceIpcChannel::send_clipboard_update(EditorPaneIdentity const& target
   msg.set_op("clipboard_updated");
   msg.set_text(std::string(text));
   std::string const line = serialize_envelope_line(msg);
-  static_cast<void>(write_all_nonblocking(client->descriptor.get().value(), line, 50));
+  static_cast<void>(queue_client_line(*client, line, MAX_EDITOR_PUSH_QUEUE_BYTES));
+  prune_closed_clients();
 }
 
 }  // namespace moe::parent

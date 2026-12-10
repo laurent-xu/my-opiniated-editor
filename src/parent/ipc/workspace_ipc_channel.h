@@ -44,6 +44,14 @@ struct WorkspaceIpcCallbacks {
   std::function<void(EditorPaneIdentity const& editor)> on_editor_registered;
 };
 
+struct WorkspaceIpcPollEntry {
+  base::FileDescriptor descriptor;
+  bool want_write = false;
+};
+
+inline constexpr std::size_t MAX_EDITOR_CLIPBOARD_PUSH_BYTES =
+    static_cast<std::size_t>(4U) * 1024U * 1024U;
+
 class WorkspaceIpcChannel {
  public:
   [[nodiscard]] static std::unique_ptr<WorkspaceIpcChannel> start(
@@ -57,8 +65,10 @@ class WorkspaceIpcChannel {
     return listener_socket_path;
   }
   [[nodiscard]] std::vector<base::FileDescriptor> poll_descriptors() const;
+  [[nodiscard]] std::vector<WorkspaceIpcPollEntry> poll_entries() const;
 
   void process_readable(WorkspaceIpcCallbacks const& callbacks);
+  void flush_writable();
 
   [[nodiscard]] bool has_editor_in_pane(std::string_view tray_key, PaneId pane_id) const;
   [[nodiscard]] std::optional<PaneId> find_editor_pane_in_tray(std::string_view tray_key) const;
@@ -81,6 +91,9 @@ class WorkspaceIpcChannel {
   struct ClientConnection {
     base::OwnedFileDescriptor descriptor;
     std::string read_buffer;
+    std::string write_buffer;
+    bool close_after_write = false;
+    bool broken = false;
     bool is_editor = false;
     std::string editor_kind;
     std::string tray_key;
@@ -98,6 +111,10 @@ class WorkspaceIpcChannel {
                       std::filesystem::path owned_directory, std::filesystem::path socket_path);
 
   void accept_pending_clients();
+  void prune_closed_clients();
+  static void flush_client_write_buffer(ClientConnection& client);
+  static bool queue_client_line(ClientConnection& client, std::string_view line,
+                                std::size_t max_write_buffer_bytes);
   [[nodiscard]] ClientConnection* find_editor_connection(std::string_view tray_key, PaneId pane_id);
   [[nodiscard]] ClientConnection const* find_editor_connection(std::string_view tray_key,
                                                                PaneId pane_id) const;
