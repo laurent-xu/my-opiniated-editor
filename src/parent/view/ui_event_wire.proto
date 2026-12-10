@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package moe.parent.view_wire;
+
+message PromptComposerEvent {
+  string event = 1;
+  string mode = 2;
+  string session_id = 3;
+  string provider = 4;
+  string provider_label = 5;
+  string tray_key = 6;
+  string tray_label = 7;
+  string pane_id = 8;
+  string text = 9;
+  string source_label = 10;
+  string language = 11;
+  bool resuming = 12;
+}
+
+message FileSearchItemEvent {
+  string relative_path = 1;
+  string absolute_path = 2;
+  int32 match_count = 3;
+  int32 first_line = 4;
+  string first_snippet = 5;
+}
+
+message FileSearchResultsEvent {
+  string event = 1;
+  uint64 search_id = 2;
+  string root_directory = 3;
+  uint32 total_matches = 4;
+  bool truncated = 5;
+  optional string error = 6;
+  repeated FileSearchItemEvent items = 7;
+}

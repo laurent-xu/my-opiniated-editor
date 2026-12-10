@@ -26,3 +26,14 @@ cc_test(
     ],
     tags = ["unit"],
 )
+
+proto_library(
+    name = "ui_event_wire_proto",
+    srcs = ["ui_event_wire.proto"],
+)
+
+cc_proto_library(
+    name = "ui_event_wire_cc_proto",
+    visibility = ["//src/parent:__pkg__"],
+    deps = [":ui_event_wire_proto"],
+)

@@ -29,6 +29,7 @@
 #include "google/protobuf/json/json.h"
 #include "src/base/file_descriptor.h"
 #include "src/base/process_id.h"
+#include "src/parent/agent/agent_picker_preview.h"
 #include "src/parent/agent/agent_provider_event_channel.h"
 #include "src/parent/agent/agent_provider_event_forwarder.h"
 #include "src/parent/agent/agent_provider_event_router.h"
@@ -63,6 +64,7 @@
 #include "src/parent/tray/tray_id_kind.h"
 #include "src/parent/tray/tray_manager.h"
 #include "src/parent/view/pane_view_protocol.h"
+#include "src/parent/view/ui_event_wire.pb.h"
 #include "src/parent/worktree/overlay/worktree_management_overlay.h"
 #include "src/parent/worktree/registration/worktree_repository_registrar.h"
 #include "src/parent/worktree/registry/worktree_registry_store.h"
@@ -116,10 +118,14 @@ struct FileSearchContext {
 struct ClipboardContext {
   ClipboardManager manager;
   std::unique_ptr<ClipboardOverlay> overlay;
-  std::unique_ptr<WorkspaceIpcChannel> ipc;
-  FileSearchContext file_search;
   std::filesystem::path parent_executable;
   std::string fzf_executable;
+};
+
+struct WorkspaceServices {
+  ClipboardContext clipboard;
+  FileSearchContext file_search;
+  std::unique_ptr<WorkspaceIpcChannel> ipc;
 };
 
 struct QuotedPromptContext {
@@ -372,47 +378,6 @@ ClipboardStatus build_clipboard_status(ClipboardContext const& clipboard) {
   };
 }
 
-void append_json_escaped(std::string& output, std::string_view const value) {
-  constexpr std::array<char, 16> HEX = {'0', '1', '2', '3', '4', '5', '6', '7',
-                                        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
-  output.push_back('"');
-  for (unsigned char const byte : value) {
-    switch (byte) {
-      case '"':
-        output.append("\\\"");
-        break;
-      case '\\':
-        output.append("\\\\");
-        break;
-      case '\b':
-        output.append("\\b");
-        break;
-      case '\f':
-        output.append("\\f");
-        break;
-      case '\n':
-        output.append("\\n");
-        break;
-      case '\r':
-        output.append("\\r");
-        break;
-      case '\t':
-        output.append("\\t");
-        break;
-      default:
-        if (byte < 0x20U) {
-          output.append("\\u00");
-          output.push_back(HEX[byte >> 4U]);
-          output.push_back(HEX[byte & 0x0FU]);
-        } else {
-          output.push_back(static_cast<char>(byte));
-        }
-        break;
-    }
-  }
-  output.push_back('"');
-}
-
 void send_ui_event(std::optional<base::FileDescriptor> const view_descriptor,
                    std::string_view const json_payload) {
   if (!view_descriptor.has_value()) {
@@ -431,50 +396,52 @@ void send_ui_event(std::optional<base::FileDescriptor> const view_descriptor,
   }
 }
 
+void send_ui_proto_event(std::optional<base::FileDescriptor> const view_descriptor,
+                         google::protobuf::Message const& message) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  google::protobuf::json::PrintOptions options;
+  options.always_print_fields_with_no_presence = true;
+  std::string json;
+  if (!google::protobuf::json::MessageToJsonString(message, &json, options).ok()) {
+    return;
+  }
+  send_ui_event(view_descriptor, json);
+}
+
 void send_open_prompt_composer_event(std::optional<base::FileDescriptor> const view_descriptor,
                                      AgentProvider const provider, TrayId const& tray_id,
                                      QuotedPromptContext const& quoted) {
-  std::string json = R"({"event":"openPromptComposer","mode":"newAgent","provider":)";
-  append_json_escaped(json, agent_provider_wire_name(provider));
-  json.append(R"(,"trayKey":)");
-  append_json_escaped(json, tray_id.key());
-  json.append(R"(,"trayLabel":)");
-  append_json_escaped(json, tray_id.label());
-  json.append(R"(,"text":)");
-  append_json_escaped(json, quoted.text);
-  json.append(R"(,"sourceLabel":)");
-  append_json_escaped(json, quoted.source_label);
-  json.append(R"(,"language":)");
-  append_json_escaped(json, quoted.language);
-  json.push_back('}');
-  send_ui_event(view_descriptor, json);
+  view_wire::PromptComposerEvent message;
+  message.set_event("openPromptComposer");
+  message.set_mode("newAgent");
+  message.set_provider(std::string(agent_provider_wire_name(provider)));
+  message.set_tray_key(tray_id.key());
+  message.set_tray_label(tray_id.label());
+  message.set_text(quoted.text);
+  message.set_source_label(quoted.source_label);
+  message.set_language(quoted.language);
+  send_ui_proto_event(view_descriptor, message);
 }
 
 void send_open_existing_session_composer_event(
     std::optional<base::FileDescriptor> const view_descriptor, AgentSession const& session,
     QuotedPromptContext const& quoted, bool const resuming = false) {
-  std::string json = R"({"event":"openPromptComposer","mode":"existingSession","sessionId":)";
-  append_json_escaped(json, session.id.value());
-  json.append(R"(,"provider":)");
-  append_json_escaped(json, agent_provider_wire_name(session.provider));
-  json.append(R"(,"providerLabel":)");
-  append_json_escaped(json, agent_provider_display_name(session.provider));
-  json.append(R"(,"trayKey":)");
-  append_json_escaped(json, session.location.tray_key);
-  json.append(R"(,"trayLabel":)");
-  append_json_escaped(json, session.location.tray_label);
-  json.append(R"(,"paneId":)");
-  append_json_escaped(json, std::to_string(session.location.pane_id.value()));
-  json.append(R"(,"text":)");
-  append_json_escaped(json, quoted.text);
-  json.append(R"(,"sourceLabel":)");
-  append_json_escaped(json, quoted.source_label);
-  json.append(R"(,"language":)");
-  append_json_escaped(json, quoted.language);
-  json.append(R"(,"resuming":)");
-  json.append(resuming ? "true" : "false");
-  json.push_back('}');
-  send_ui_event(view_descriptor, json);
+  view_wire::PromptComposerEvent message;
+  message.set_event("openPromptComposer");
+  message.set_mode("existingSession");
+  message.set_session_id(session.id.value());
+  message.set_provider(std::string(agent_provider_wire_name(session.provider)));
+  message.set_provider_label(std::string(agent_provider_display_name(session.provider)));
+  message.set_tray_key(session.location.tray_key);
+  message.set_tray_label(session.location.tray_label);
+  message.set_pane_id(std::to_string(session.location.pane_id.value()));
+  message.set_text(quoted.text);
+  message.set_source_label(quoted.source_label);
+  message.set_language(quoted.language);
+  message.set_resuming(resuming);
+  send_ui_proto_event(view_descriptor, message);
 }
 
 std::filesystem::path effective_file_search_root(TrayManager const& trays,
@@ -503,38 +470,24 @@ FileSearchSidePaneStatus build_file_search_status(TrayManager const& trays,
 
 void send_file_search_results_event(std::optional<base::FileDescriptor> const view_descriptor,
                                     FileSearchResponse const& resp) {
-  std::string json = R"({"event":"fileSearchResults","searchId":)";
-  json.append(std::to_string(resp.search_id));
-  json.append(R"(,"rootDirectory":)");
-  append_json_escaped(json, resp.root_directory);
-  json.append(R"(,"totalMatches":)");
-  json.append(std::to_string(resp.total_matches));
-  json.append(R"(,"truncated":)");
-  json.append(resp.truncated ? "true" : "false");
+  view_wire::FileSearchResultsEvent message;
+  message.set_event("fileSearchResults");
+  message.set_search_id(resp.search_id);
+  message.set_root_directory(resp.root_directory);
+  message.set_total_matches(static_cast<std::uint32_t>(resp.total_matches));
+  message.set_truncated(resp.truncated);
   if (resp.error.has_value()) {
-    json.append(R"(,"error":)");
-    append_json_escaped(json, *resp.error);
+    message.set_error(*resp.error);
   }
-  json.append(R"(,"items":[)");
-  for (std::size_t index = 0U; index < resp.items.size(); ++index) {
-    if (index > 0U) {
-      json.push_back(',');
-    }
-    FileSearchItem const& item = resp.items[index];
-    json.append(R"({"relativePath":)");
-    append_json_escaped(json, item.relative_path);
-    json.append(R"(,"absolutePath":)");
-    append_json_escaped(json, item.absolute_path);
-    json.append(R"(,"matchCount":)");
-    json.append(std::to_string(item.match_count));
-    json.append(R"(,"firstLine":)");
-    json.append(std::to_string(item.first_line));
-    json.append(R"(,"firstSnippet":)");
-    append_json_escaped(json, item.first_snippet);
-    json.push_back('}');
+  for (FileSearchItem const& item : resp.items) {
+    view_wire::FileSearchItemEvent* const entry = message.add_items();
+    entry->set_relative_path(item.relative_path);
+    entry->set_absolute_path(item.absolute_path);
+    entry->set_match_count(item.match_count);
+    entry->set_first_line(item.first_line);
+    entry->set_first_snippet(item.first_snippet);
   }
-  json.append("]}");
-  send_ui_event(view_descriptor, json);
+  send_ui_proto_event(view_descriptor, message);
 }
 
 void trigger_file_search(TrayManager const& trays, FileSearchContext& fs) {
@@ -613,25 +566,26 @@ struct ClipboardBroadcastOptions {
   std::optional<EditorPaneIdentity> exclude_editor = std::nullopt;
 };
 
-void broadcast_clipboard_change(ClipboardContext& clipboard,
+void broadcast_clipboard_change(WorkspaceServices& services,
                                 std::optional<base::FileDescriptor> const view_descriptor,
                                 ClipboardEntry const& entry,
                                 ClipboardBroadcastOptions const& options) {
   if (options.sync_browser) {
     send_clipboard_sync(view_descriptor, entry, options.source_label);
   }
-  if (clipboard.ipc != nullptr) {
-    clipboard.ipc->broadcast_clipboard_update(entry.text, options.exclude_editor);
+  if (services.ipc != nullptr) {
+    services.ipc->broadcast_clipboard_update(entry.text, options.exclude_editor);
   }
 }
 
 void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,
-                           AgentContext const& agent, ClipboardContext const& clipboard,
+                           AgentContext const& agent, WorkspaceServices const& services,
                            std::optional<base::FileDescriptor> const status_descriptor) {
   if (!status_descriptor.has_value()) {
     return;
   }
 
+  ClipboardContext const& clipboard = services.clipboard;
   WorktreeManagementOverlay const* const worktree_overlay =
       (agent.overlay == nullptr && clipboard.overlay == nullptr)
           ? trays.active_worktree_management_overlay()
@@ -657,7 +611,7 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
               ? std::optional<std::string>(
                     agent_provider_display_name(agent.pending_tray_launch->provider))
               : std::nullopt,
-      .file_search = build_file_search_status(trays, clipboard.file_search),
+      .file_search = build_file_search_status(trays, services.file_search),
   };
   ParentPaneView const pane_view{
       .layout = trays.active_pane_layout(),
@@ -718,63 +672,23 @@ std::string render_agent_picker_preview(TrayManager const& trays, AgentContext c
     return {};
   }
 
-  auto clear_rows = [&](int const start_row) {
-    std::string blank("\x1b[0m");
-    for (int row = start_row; row < region.rows; ++row) {
-      blank += "\x1b[" + std::to_string(row + 1) + ";1H\x1b[2K";
-    }
-    return blank;
-  };
-
-  auto format_header = [&](std::string title) {
-    auto const width = static_cast<std::size_t>(region.cols);
-    if (title.size() > width) {
-      title.resize(width);
-    } else if (title.size() < width) {
-      title.resize(width, ' ');
-    }
-    return "\x1b[?25l\x1b[1;1H\x1b[48;5;236m\x1b[38;5;252m" + title + "\x1b[0m";
-  };
-
   std::optional<AgentSessionId> const highlighted = agent.overlay->highlighted_session_id();
   AgentSession const* const session =
       highlighted.has_value() ? agent.runtime.find(*highlighted) : nullptr;
-  if (session == nullptr || session->state == AgentSessionState::ARCHIVED) {
-    std::string output = clear_rows(1);
-    std::string label = "Agent Preview: ";
-    if (session == nullptr) {
-      label += "(no active agent selected)";
-    } else {
-      label += std::string(agent_provider_display_name(session->provider)) + " | " +
-               session->location.tray_label + " (archived - no live pane)";
-    }
-    output += format_header(std::move(label));
-    return output;
+  std::optional<std::string> pane_preview;
+  if (session != nullptr && session->state != AgentSessionState::ARCHIVED) {
+    base::TerminalSize const content_size{
+        .rows = std::max(0, region.rows - 1),
+        .cols = region.cols,
+    };
+    pane_preview = trays.pane_preview_output(session->location.tray_key, session->location.pane_id,
+                                             TerminalPosition{.row = 1, .column = 0}, content_size);
   }
-
-  base::TerminalSize const content_size{
-      .rows = std::max(0, region.rows - 1),
-      .cols = region.cols,
-  };
-  std::optional<std::string> const pane_preview =
-      trays.pane_preview_output(session->location.tray_key, session->location.pane_id,
-                                TerminalPosition{.row = 1, .column = 0}, content_size);
-  if (!pane_preview.has_value()) {
-    std::string output = clear_rows(1);
-    output += format_header(
-        "Agent Preview: " + std::string(agent_provider_display_name(session->provider)) + " | " +
-        session->location.tray_label + " (pane closed)");
-    return output;
-  }
-
-  std::string header = "Preview: " + std::string(agent_provider_display_name(session->provider)) +
-                       " | " + std::string(agent_state_label(session->state)) + " | " +
-                       session->location.tray_label + " | pane " +
-                       std::to_string(session->location.pane_id.value());
-  if (session->prompt_snippet.has_value()) {
-    header += " | " + *session->prompt_snippet;
-  }
-  return *pane_preview + format_header(std::move(header));
+  return render_agent_picker_preview_surface(AgentPickerPreviewInput{
+      .region = region,
+      .session = session,
+      .pane_preview = std::move(pane_preview),
+  });
 }
 
 void maybe_redraw_agent_picker_preview(TrayManager const& trays, AgentContext& agent,
@@ -1094,21 +1008,21 @@ FocusOrResumeResult focus_or_resume_session(
 }
 
 void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const& command_dispatcher,
-                              AgentContext const& agent, ClipboardContext const& clipboard,
+                              AgentContext const& agent, WorkspaceServices const& services,
                               std::optional<base::FileDescriptor> const status_descriptor,
                               bool const browser_pane_view, bool const status_published) {
-  if (clipboard.overlay != nullptr) {
+  if (services.clipboard.overlay != nullptr) {
     if (!status_published) {
-      publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
     }
-    redraw_active_surface(trays, agent, clipboard, browser_pane_view);
+    redraw_active_surface(trays, agent, services.clipboard, browser_pane_view);
     return;
   }
   if (agent.overlay != nullptr) {
     if (!status_published) {
-      publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
     }
-    redraw_active_surface(trays, agent, clipboard, browser_pane_view);
+    redraw_active_surface(trays, agent, services.clipboard, browser_pane_view);
     return;
   }
   WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
@@ -1117,9 +1031,9 @@ void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const&
   }
   if (overlay->take_full_redraw_request()) {
     if (!status_published) {
-      publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
     }
-    redraw_active_surface(trays, agent, clipboard, browser_pane_view);
+    redraw_active_surface(trays, agent, services.clipboard, browser_pane_view);
   } else {
     write_all(PARENT_OUTPUT_DESCRIPTOR,
               trays.active_worktree_management_overlay_redraw_output(true));
@@ -1127,14 +1041,15 @@ void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const&
 }
 
 bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,
-                             AgentContext& agent, ClipboardContext& clipboard,
+                             AgentContext& agent, WorkspaceServices& services,
                              ParentInputCommand const& command, TerminalSize const size,
                              std::optional<base::FileDescriptor> const status_descriptor,
                              bool const browser_pane_view, bool& status_published) {
+  ClipboardContext& clipboard = services.clipboard;
   if (clipboard.overlay != nullptr) {
     if (std::holds_alternative<EscapeCommand>(command)) {
       clipboard.overlay.reset();
-      publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
       status_published = true;
       redraw_active_surface(trays, agent, clipboard, browser_pane_view);
       return true;
@@ -1148,7 +1063,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
                                   build_clipboard_picker_rows(clipboard.manager, next_view,
                                                               current_clipboard_timestamp_ms()),
                                   std::nullopt, clipboard_preview_command(clipboard));
-        publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
+        publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
         status_published = true;
         redraw_active_surface(trays, agent, clipboard, browser_pane_view);
         return true;
@@ -1191,7 +1106,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
         agent.pending_existing_session_quote.reset();
         closed_overlay = true;
       }
-      publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
       status_published = true;
       redraw_active_surface(trays, agent, clipboard, browser_pane_view);
       return closed_overlay;
@@ -1205,7 +1120,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
                                               : AgentPickerView::RECENT;
         agent.overlay->reload(next_view, build_agent_picker_rows(agent.runtime, next_view,
                                                                  current_agent_timestamp()));
-        publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
+        publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
         status_published = true;
         redraw_active_surface(trays, agent, clipboard, browser_pane_view);
         return true;
@@ -1241,7 +1156,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
   } else if (std::holds_alternative<EscapeCommand>(command) &&
              agent.runtime.pending_archive_confirmation().has_value()) {
     agent.runtime.cancel_archive_confirmation();
-    publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
+    publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
     status_published = true;
     return false;
   }
@@ -1271,7 +1186,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
       focused_onto_pane && agent.runtime.acknowledge_focused_pane(
                                after_tray_key, after_focused_pane, current_agent_timestamp());
   if (effects.publish_status || reconciled || acknowledged) {
-    publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
+    publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
     status_published = true;
   }
   if (effects.redraw) {
@@ -1466,7 +1381,7 @@ struct AgentLaunchResult {
 
 AgentLaunchResult launch_agent_in_active_tray(
     TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
-    ClipboardContext const& clipboard, AgentProvider const provider,
+    WorkspaceServices const& services, AgentProvider const provider,
     std::optional<std::string> initial_prompt, ParentChannels const channels) {
   AgentLaunchResult result;
   AgentSessionTimestamp const now = current_agent_timestamp();
@@ -1478,7 +1393,7 @@ AgentLaunchResult launch_agent_in_active_tray(
     target_pane = trays.split_active_focused_pane(axis, PaneInsertion::AFTER);
     result.sources_invalidated = true;
     result.redraw = true;
-    publish_parent_status(trays, dispatcher, agent, clipboard, channels.status);
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
     static_cast<void>(
         wait_for_pane_prompt_ready(trays, trays.active_id(), target_pane, channels.view));
   }
@@ -1550,7 +1465,7 @@ bool open_tray_selector_for_agent(TrayManager& trays, ParentCommandDispatcher& d
 }
 
 bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
-                                     AgentContext& agent, ClipboardContext& clipboard,
+                                     AgentContext& agent, WorkspaceServices& services,
                                      std::string_view const payload, TerminalSize const size,
                                      ParentChannels const channels) {
   clipboard_wire::BrowserClipboardAction action;
@@ -1560,6 +1475,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
     return false;
   }
 
+  ClipboardContext& clipboard = services.clipboard;
   std::string_view const kind = action.action();
   bool publish = false;
   bool redraw = false;
@@ -1588,8 +1504,8 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
     std::string copy_text = action.text();
     ClipboardSource source = kind == "syncFromClient" ? ClipboardSource::CLIENT_EXTENSION
                                                       : parse_clipboard_source(action.source());
-    if (kind == "copy" && copy_text.empty() && clipboard.ipc != nullptr) {
-      if (std::optional<EditorVisualSelection> const sel = clipboard.ipc->request_visual_selection(
+    if (kind == "copy" && copy_text.empty() && services.ipc != nullptr) {
+      if (std::optional<EditorVisualSelection> const sel = services.ipc->request_visual_selection(
               trays.active_id().key(), trays.active_focused_pane_id());
           sel.has_value() && !sel->text.empty()) {
         copy_text = sel->text;
@@ -1601,10 +1517,10 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
       if (kind == "copy") {
         clipboard.manager.set_notice("Copied " +
                                      format_clipboard_byte_size(pushed.entry->metadata.byte_size));
-        broadcast_clipboard_change(clipboard, channels.view, *pushed.entry,
+        broadcast_clipboard_change(services, channels.view, *pushed.entry,
                                    {.source_label = "editor", .sync_browser = true});
       } else {
-        broadcast_clipboard_change(clipboard, channels.view, *pushed.entry,
+        broadcast_clipboard_change(services, channels.view, *pushed.entry,
                                    {.source_label = "client", .sync_browser = false});
       }
       if (clipboard.overlay != nullptr && pushed.changed) {
@@ -1650,7 +1566,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
           promoted.has_value()) {
         clipboard.manager.set_notice(
             "Promoted to top (" + format_clipboard_byte_size(promoted->metadata.byte_size) + ")");
-        broadcast_clipboard_change(clipboard, channels.view, *promoted,
+        broadcast_clipboard_change(services, channels.view, *promoted,
                                    {.source_label = "promote", .sync_browser = true});
         if (clipboard.overlay != nullptr) {
           clipboard.overlay.reset();
@@ -1714,7 +1630,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
   }
 
   if (publish) {
-    publish_parent_status(trays, dispatcher, agent, clipboard, channels.status);
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
   }
   if (redraw) {
     redraw_active_surface(trays, agent, clipboard, true);
@@ -1723,7 +1639,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
 }
 
 bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
-                                       AgentContext& agent, ClipboardContext& clipboard,
+                                       AgentContext& agent, WorkspaceServices& services,
                                        std::string_view const payload,
                                        ParentChannels const channels) {
   search_wire::BrowserFileSearchAction action;
@@ -1733,7 +1649,8 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
     return false;
   }
 
-  FileSearchContext& fs = clipboard.file_search;
+  ClipboardContext& clipboard = services.clipboard;
+  FileSearchContext& fs = services.file_search;
   std::string_view const kind = action.action();
   bool publish = false;
   bool redraw = false;
@@ -1786,7 +1703,7 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
       ClipboardPushResult const pushed = clipboard.manager.push(
           copy_path, ClipboardSource::FILE_SEARCH, current_clipboard_timestamp_ms());
       if (pushed.accepted && pushed.entry.has_value()) {
-        broadcast_clipboard_change(clipboard, channels.view, *pushed.entry,
+        broadcast_clipboard_change(services, channels.view, *pushed.entry,
                                    {.source_label = "fileSearch", .sync_browser = true});
         fs.notice = "Copied path";
       }
@@ -1820,7 +1737,7 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
       ClipboardPushResult const pushed = clipboard.manager.push(
           joined, ClipboardSource::FILE_SEARCH, current_clipboard_timestamp_ms());
       if (pushed.accepted && pushed.entry.has_value()) {
-        broadcast_clipboard_change(clipboard, channels.view, *pushed.entry,
+        broadcast_clipboard_change(services, channels.view, *pushed.entry,
                                    {.source_label = "fileSearch", .sync_browser = true});
         if (total > MAX_COPY_ALL_FILE_PATHS) {
           fs.notice = "Copied first " + std::to_string(MAX_COPY_ALL_FILE_PATHS) + " of " +
@@ -1844,12 +1761,12 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
       PaneId const focused_pane = trays.active_focused_pane_id();
 
       bool opened_in_tab = false;
-      if (!action.force_new_pane() && clipboard.ipc != nullptr) {
+      if (!action.force_new_pane() && services.ipc != nullptr) {
         std::optional<PaneId> editor_pane;
-        if (clipboard.ipc->has_editor_in_pane(active_tray_key, focused_pane)) {
+        if (services.ipc->has_editor_in_pane(active_tray_key, focused_pane)) {
           editor_pane = focused_pane;
         } else {
-          for (PaneId const candidate : clipboard.ipc->editor_panes_in_tray(active_tray_key)) {
+          for (PaneId const candidate : services.ipc->editor_panes_in_tray(active_tray_key)) {
             if (trays.has_pane(active_tray_key, candidate)) {
               editor_pane = candidate;
               break;
@@ -1861,7 +1778,7 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
             static_cast<void>(trays.focus_active_pane(*editor_pane));
             redraw = true;
           }
-          EditorOpenTabResult const tab_result = clipboard.ipc->request_open_tab(
+          EditorOpenTabResult const tab_result = services.ipc->request_open_tab(
               active_tray_key, *editor_pane, target_path.string(), line);
           if (tab_result.ok) {
             opened_in_tab = true;
@@ -1884,7 +1801,7 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
           target_pane = trays.split_active_focused_pane(axis, PaneInsertion::AFTER);
           sources_invalidated = true;
           redraw = true;
-          publish_parent_status(trays, dispatcher, agent, clipboard, channels.status);
+          publish_parent_status(trays, dispatcher, agent, services, channels.status);
           static_cast<void>(
               wait_for_pane_prompt_ready(trays, trays.active_id(), target_pane, channels.view));
         }
@@ -1902,7 +1819,7 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
   }
 
   if (publish) {
-    publish_parent_status(trays, dispatcher, agent, clipboard, channels.status);
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
   }
   if (redraw) {
     redraw_active_surface(trays, agent, clipboard, true);
@@ -1910,8 +1827,40 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
   return sources_invalidated;
 }
 
+std::optional<QuotedPromptContext> resolve_editor_quoted_context(
+    TrayManager const& trays, WorkspaceIpcChannel* const ipc,
+    agent_wire::BrowserAgentAction const& action, bool const allow_editor_fallback) {
+  if (!action.quoted_text().empty()) {
+    return QuotedPromptContext{
+        .text = action.quoted_text(),
+        .source_label = action.quoted_source().empty() ? "Selection" : action.quoted_source(),
+        .language = action.quoted_language(),
+    };
+  }
+  if (!allow_editor_fallback || ipc == nullptr) {
+    return std::nullopt;
+  }
+  std::optional<EditorVisualSelection> const sel =
+      ipc->request_visual_selection(trays.active_id().key(), trays.active_focused_pane_id());
+  if (!sel.has_value() || sel->text.empty()) {
+    return std::nullopt;
+  }
+  std::string label = sel->file;
+  if (!label.empty() && sel->start_line > 0) {
+    label += ":" + std::to_string(sel->start_line);
+    if (sel->end_line > sel->start_line) {
+      label += "-" + std::to_string(sel->end_line);
+    }
+  }
+  return QuotedPromptContext{
+      .text = sel->text,
+      .source_label = label.empty() ? "Editor selection" : std::move(label),
+      .language = sel->filetype,
+  };
+}
+
 bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
-                                 AgentContext& agent, ClipboardContext& clipboard,
+                                 AgentContext& agent, WorkspaceServices& services,
                                  std::string_view const payload, TerminalSize const size,
                                  ParentChannels const channels) {
   agent_wire::BrowserAgentAction action;
@@ -1920,6 +1869,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
   if (!google::protobuf::json::JsonStringToMessage(payload, &action, options).ok()) {
     return false;
   }
+
+  ClipboardContext& clipboard = services.clipboard;
 
   AgentSessionTimestamp const now = current_agent_timestamp();
   std::string_view const kind = action.action();
@@ -1957,31 +1908,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     redraw = true;
     sources_invalidated = true;
   } else if (kind == "quoteToExisting") {
-    std::optional<QuotedPromptContext> resolved_quoted;
-    if (!action.quoted_text().empty()) {
-      resolved_quoted = QuotedPromptContext{
-          .text = action.quoted_text(),
-          .source_label = action.quoted_source().empty() ? "Selection" : action.quoted_source(),
-          .language = action.quoted_language(),
-      };
-    } else if (clipboard.ipc != nullptr) {
-      if (std::optional<EditorVisualSelection> const sel = clipboard.ipc->request_visual_selection(
-              trays.active_id().key(), trays.active_focused_pane_id());
-          sel.has_value() && !sel->text.empty()) {
-        std::string label = sel->file;
-        if (!label.empty() && sel->start_line > 0) {
-          label += ":" + std::to_string(sel->start_line);
-          if (sel->end_line > sel->start_line) {
-            label += "-" + std::to_string(sel->end_line);
-          }
-        }
-        resolved_quoted = QuotedPromptContext{
-            .text = sel->text,
-            .source_label = label.empty() ? "Editor selection" : std::move(label),
-            .language = sel->filetype,
-        };
-      }
-    }
+    std::optional<QuotedPromptContext> resolved_quoted =
+        resolve_editor_quoted_context(trays, services.ipc.get(), action, true);
     if (resolved_quoted.has_value()) {
       open_agent_picker_for_quote(trays, dispatcher, agent, clipboard, std::move(*resolved_quoted),
                                   size);
@@ -2065,32 +1993,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         sources_invalidated = true;
         redraw = true;
       }
-      std::optional<QuotedPromptContext> resolved_quoted;
-      if (!action.quoted_text().empty()) {
-        resolved_quoted = QuotedPromptContext{
-            .text = action.quoted_text(),
-            .source_label = action.quoted_source().empty() ? "Selection" : action.quoted_source(),
-            .language = action.quoted_language(),
-        };
-      } else if (action.initial_prompt().empty() && clipboard.ipc != nullptr) {
-        if (std::optional<EditorVisualSelection> const sel =
-                clipboard.ipc->request_visual_selection(trays.active_id().key(),
-                                                        trays.active_focused_pane_id());
-            sel.has_value() && !sel->text.empty()) {
-          std::string label = sel->file;
-          if (!label.empty() && sel->start_line > 0) {
-            label += ":" + std::to_string(sel->start_line);
-            if (sel->end_line > sel->start_line) {
-              label += "-" + std::to_string(sel->end_line);
-            }
-          }
-          resolved_quoted = QuotedPromptContext{
-              .text = sel->text,
-              .source_label = label.empty() ? "Editor selection" : std::move(label),
-              .language = sel->filetype,
-          };
-        }
-      }
+      std::optional<QuotedPromptContext> resolved_quoted = resolve_editor_quoted_context(
+          trays, services.ipc.get(), action, action.initial_prompt().empty());
       if (action.pick_tray()) {
         static_cast<void>(open_tray_selector_for_agent(
             trays, dispatcher, agent, clipboard, *provider, std::move(resolved_quoted), size));
@@ -2113,7 +2017,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
               action.initial_prompt().empty() ? std::nullopt
                                               : std::optional<std::string>(action.initial_prompt());
           AgentLaunchResult const launched = launch_agent_in_active_tray(
-              trays, dispatcher, agent, clipboard, *provider, std::move(prompt), channels);
+              trays, dispatcher, agent, services, *provider, std::move(prompt), channels);
           sources_invalidated = launched.sources_invalidated || sources_invalidated;
           redraw = launched.redraw || redraw;
         }
@@ -2208,7 +2112,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
   }
 
   if (publish) {
-    publish_parent_status(trays, dispatcher, agent, clipboard, channels.status);
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
   }
   if (redraw) {
     redraw_active_surface(trays, agent, clipboard, true);
@@ -2219,7 +2123,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
 bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view const bytes,
                                        ParentInputDecoder& input_decoder,
                                        ParentCommandDispatcher& command_dispatcher,
-                                       AgentContext& agent, ClipboardContext& clipboard,
+                                       AgentContext& agent, WorkspaceServices& services,
                                        TerminalSize const size,
                                        std::optional<base::FileDescriptor> const status_descriptor,
                                        bool const browser_pane_view) {
@@ -2227,34 +2131,34 @@ bool route_parent_input_to_active_tray(TrayManager& trays, std::string_view cons
   bool status_published = false;
   if (browser_pane_view) {
     if (!command_dispatcher.command_mode()) {
-      write_active_surface_input(trays, agent, clipboard, bytes);
+      write_active_surface_input(trays, agent, services.clipboard, bytes);
     }
   } else {
     for (ParentInputEvent const& event : input_decoder.consume(bytes)) {
       if (LiteralInputEvent const* const literal = std::get_if<LiteralInputEvent>(&event);
           literal != nullptr) {
         if (!command_dispatcher.command_mode()) {
-          write_active_surface_input(trays, agent, clipboard, literal->bytes);
+          write_active_surface_input(trays, agent, services.clipboard, literal->bytes);
         }
         continue;
       }
 
       ParentInputCommand const& command = std::get<CommandInputEvent>(event).command;
       sources_invalidated =
-          dispatch_parent_command(trays, command_dispatcher, agent, clipboard, command, size,
+          dispatch_parent_command(trays, command_dispatcher, agent, services, command, size,
                                   status_descriptor, browser_pane_view, status_published) ||
           sources_invalidated;
     }
   }
 
-  redraw_overlay_if_active(trays, command_dispatcher, agent, clipboard, status_descriptor,
+  redraw_overlay_if_active(trays, command_dispatcher, agent, services, status_descriptor,
                            browser_pane_view, status_published);
   return sources_invalidated;
 }
 
 bool forward_parent_input_to_active_tray(
     TrayManager& trays, ParentInputDecoder& input_decoder,
-    ParentCommandDispatcher& command_dispatcher, AgentContext& agent, ClipboardContext& clipboard,
+    ParentCommandDispatcher& command_dispatcher, AgentContext& agent, WorkspaceServices& services,
     TerminalSize const size, std::optional<base::FileDescriptor> const status_descriptor,
     bool const browser_pane_view) {
   std::array<char, 4096> buffer{};
@@ -2268,7 +2172,7 @@ bool forward_parent_input_to_active_tray(
 
   return route_parent_input_to_active_tray(
       trays, std::string_view(buffer.data(), static_cast<std::size_t>(read_count)), input_decoder,
-      command_dispatcher, agent, clipboard, size, status_descriptor, browser_pane_view);
+      command_dispatcher, agent, services, size, status_descriptor, browser_pane_view);
 }
 
 struct TrayOutputDrawResult {
@@ -2363,10 +2267,11 @@ void send_pane_snapshot(TrayManager const& trays, base::FileDescriptor const vie
 }
 
 bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,
-                          AgentContext& agent, ClipboardContext& clipboard,
+                          AgentContext& agent, WorkspaceServices& services,
                           base::FileDescriptor const view_descriptor, std::string& view_buffer,
                           TerminalSize const size,
                           std::optional<base::FileDescriptor> const status_descriptor) {
+  ClipboardContext& clipboard = services.clipboard;
   std::array<char, 4096> buffer{};
   ssize_t const read_count = ::read(view_descriptor.value(), buffer.data(), buffer.size());
   if (read_count <= 0) {
@@ -2411,30 +2316,30 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
                command != nullptr) {
       bool status_published = false;
       sources_invalidated =
-          dispatch_parent_command(trays, command_dispatcher, agent, clipboard, command->command,
+          dispatch_parent_command(trays, command_dispatcher, agent, services, command->command,
                                   size, status_descriptor, true, status_published) ||
           sources_invalidated;
-      redraw_overlay_if_active(trays, command_dispatcher, agent, clipboard, status_descriptor, true,
+      redraw_overlay_if_active(trays, command_dispatcher, agent, services, status_descriptor, true,
                                status_published);
     } else if (auto const* const agent_action = std::get_if<PaneViewAgentAction>(&*message);
                agent_action != nullptr) {
       sources_invalidated =
           handle_agent_browser_action(
-              trays, command_dispatcher, agent, clipboard, agent_action->payload, size,
+              trays, command_dispatcher, agent, services, agent_action->payload, size,
               ParentChannels{.status = status_descriptor, .view = view_descriptor}) ||
           sources_invalidated;
     } else if (auto const* const clip_action = std::get_if<PaneViewClipboardAction>(&*message);
                clip_action != nullptr) {
       sources_invalidated =
           handle_clipboard_browser_action(
-              trays, command_dispatcher, agent, clipboard, clip_action->payload, size,
+              trays, command_dispatcher, agent, services, clip_action->payload, size,
               ParentChannels{.status = status_descriptor, .view = view_descriptor}) ||
           sources_invalidated;
     } else if (auto const* const search_action = std::get_if<PaneViewFileSearchAction>(&*message);
                search_action != nullptr) {
       sources_invalidated =
           handle_file_search_browser_action(
-              trays, command_dispatcher, agent, clipboard, search_action->payload,
+              trays, command_dispatcher, agent, services, search_action->payload,
               ParentChannels{.status = status_descriptor, .view = view_descriptor}) ||
           sources_invalidated;
     } else if (auto const* const focus = std::get_if<PaneViewFocus>(&*message); focus != nullptr) {
@@ -2448,7 +2353,7 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
           trays.focus_active_pane(focus->pane_id)) {
         static_cast<void>(agent.runtime.acknowledge_focused_pane(focus->tray_key, focus->pane_id,
                                                                  current_agent_timestamp()));
-        publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
+        publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
       }
     }
   }
@@ -2456,7 +2361,7 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
 
 void synchronize_active_tray_size_if_changed(
     TrayManager& trays, ParentCommandDispatcher const& command_dispatcher, AgentContext& agent,
-    ClipboardContext& clipboard, TerminalSize& last_size,
+    WorkspaceServices& services, TerminalSize& last_size,
     std::optional<base::FileDescriptor> const status_descriptor, bool const browser_pane_view) {
   TerminalSize const current_size = terminal_size_from(PARENT_OUTPUT_DESCRIPTOR);
   if (same_size(current_size, last_size)) {
@@ -2466,11 +2371,11 @@ void synchronize_active_tray_size_if_changed(
   if (agent.overlay != nullptr) {
     agent.overlay->resize(current_size);
   }
-  if (clipboard.overlay != nullptr) {
-    clipboard.overlay->resize(current_size);
+  if (services.clipboard.overlay != nullptr) {
+    services.clipboard.overlay->resize(current_size);
   }
-  publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
-  redraw_active_surface(trays, agent, clipboard, browser_pane_view);
+  publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+  redraw_active_surface(trays, agent, services.clipboard, browser_pane_view);
   last_size = current_size;
 }
 
@@ -2535,14 +2440,18 @@ int run_workspace_parent() {
     shell_env.push_back("MOE_NVIM_INTEGRATION=" + editor_scripts->nvim_script.string());
     shell_env.push_back("MOE_VIM_INTEGRATION=" + editor_scripts->vim_script.string());
   }
-  ClipboardContext clipboard{
-      .manager = ClipboardManager::load_or_recover(ClipboardStore::default_directory()),
-      .overlay = nullptr,
-      .ipc = std::move(ipc_channel),
+  WorkspaceServices services{
+      .clipboard =
+          ClipboardContext{
+              .manager = ClipboardManager::load_or_recover(ClipboardStore::default_directory()),
+              .overlay = nullptr,
+              .parent_executable = parent_executable,
+              .fzf_executable = fzf_executable,
+          },
       .file_search = {},
-      .parent_executable = parent_executable,
-      .fzf_executable = fzf_executable,
+      .ipc = std::move(ipc_channel),
   };
+  ClipboardContext& clipboard = services.clipboard;
 
   std::unique_ptr<TrayManager> trays = TrayManager::start(TrayConfig{
       .command = interactive_shell_command(configured_login_shell()),
@@ -2560,7 +2469,7 @@ int run_workspace_parent() {
                   .fzf_executable = fzf_executable,
                   .confirm_last_pane_close = browser_pane_view,
               });
-  publish_parent_status(*trays, command_dispatcher, agent, clipboard, parent_status_descriptor);
+  publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
 
   while (stop_requested == 0) {
     process_pending_kills(*trays, agent);
@@ -2572,7 +2481,7 @@ int run_workspace_parent() {
 
     if (trays->destroy_exited_trays()) {
       static_cast<void>(reconcile_closed_or_missing_panes(*trays, agent));
-      publish_parent_status(*trays, command_dispatcher, agent, clipboard, parent_status_descriptor);
+      publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
       redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
     }
 
@@ -2589,7 +2498,7 @@ int run_workspace_parent() {
       if (clipboard.manager.reload_if_changed()) {
         external_clipboard_changed = true;
         if (std::optional<ClipboardEntry> const top = clipboard.manager.latest(); top.has_value()) {
-          broadcast_clipboard_change(clipboard, parent_view_descriptor, *top,
+          broadcast_clipboard_change(services, parent_view_descriptor, *top,
                                      {.source_label = "external", .sync_browser = true});
         }
         if (clipboard.overlay != nullptr) {
@@ -2603,27 +2512,27 @@ int run_workspace_parent() {
       }
       if (maintained > 0U || external_clipboard_changed ||
           !agent.runtime.ordered_active_sessions().empty()) {
-        publish_parent_status(*trays, command_dispatcher, agent, clipboard,
+        publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
       }
     }
 
-    synchronize_active_tray_size_if_changed(*trays, command_dispatcher, agent, clipboard, last_size,
+    synchronize_active_tray_size_if_changed(*trays, command_dispatcher, agent, services, last_size,
                                             parent_status_descriptor, browser_pane_view);
 
-    if (clipboard.file_search.open && !clipboard.file_search.folder_override.has_value() &&
-        clipboard.file_search.last_tray_key != trays->active_id().key()) {
-      trigger_file_search(*trays, clipboard.file_search);
-      publish_parent_status(*trays, command_dispatcher, agent, clipboard, parent_status_descriptor);
+    if (services.file_search.open && !services.file_search.folder_override.has_value() &&
+        services.file_search.last_tray_key != trays->active_id().key()) {
+      trigger_file_search(*trays, services.file_search);
+      publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
     }
 
     std::vector<base::FileDescriptor> const agent_event_descriptors =
         agent.event_channel->poll_descriptors();
     std::vector<base::FileDescriptor> const ipc_descriptors =
-        clipboard.ipc != nullptr ? clipboard.ipc->poll_descriptors()
-                                 : std::vector<base::FileDescriptor>{};
+        services.ipc != nullptr ? services.ipc->poll_descriptors()
+                                : std::vector<base::FileDescriptor>{};
     base::FileDescriptor const file_search_notify_fd =
-        clipboard.file_search.runner.notification_descriptor();
+        services.file_search.runner.notification_descriptor();
     std::optional<base::FileDescriptor> const agent_overlay_fd =
         agent.overlay != nullptr ? agent.overlay->process_file_descriptor() : std::nullopt;
     std::optional<base::FileDescriptor> const clipboard_overlay_fd =
@@ -2690,18 +2599,18 @@ int run_workspace_parent() {
       continue;
     }
 
-    synchronize_active_tray_size_if_changed(*trays, command_dispatcher, agent, clipboard, last_size,
+    synchronize_active_tray_size_if_changed(*trays, command_dispatcher, agent, services, last_size,
                                             parent_status_descriptor, browser_pane_view);
 
     if ((descriptors[file_search_notify_index].revents & POLLIN) != 0) {
       if (std::optional<FileSearchResponse> resp =
-              clipboard.file_search.runner.take_completed_response();
-          resp.has_value() && resp->search_id == clipboard.file_search.latest_search_id) {
-        clipboard.file_search.searching = false;
-        clipboard.file_search.error = resp->error;
+              services.file_search.runner.take_completed_response();
+          resp.has_value() && resp->search_id == services.file_search.latest_search_id) {
+        services.file_search.searching = false;
+        services.file_search.error = resp->error;
         send_file_search_results_event(parent_view_descriptor, *resp);
-        clipboard.file_search.last_response = std::move(*resp);
-        publish_parent_status(*trays, command_dispatcher, agent, clipboard,
+        services.file_search.last_response = std::move(*resp);
+        publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
       }
     }
@@ -2717,7 +2626,7 @@ int run_workspace_parent() {
     if (agent_event_ready) {
       if (drain_agent_provider_events(*trays, agent)) {
         reload_agent_overlay_if_open(agent);
-        publish_parent_status(*trays, command_dispatcher, agent, clipboard,
+        publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
         if (agent.overlay != nullptr) {
           redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
@@ -2732,9 +2641,9 @@ int run_workspace_parent() {
         break;
       }
     }
-    if (ipc_ready && clipboard.ipc != nullptr) {
+    if (ipc_ready && services.ipc != nullptr) {
       bool clipboard_updated = false;
-      clipboard.ipc->process_readable(WorkspaceIpcCallbacks{
+      services.ipc->process_readable(WorkspaceIpcCallbacks{
           .on_clipboard_copy =
               [&](std::string_view const text, std::string_view const source_str,
                   std::optional<EditorPaneIdentity> const& sender) {
@@ -2744,7 +2653,7 @@ int run_workspace_parent() {
                   clipboard.manager.set_notice(
                       "Copied " + format_clipboard_byte_size(pushed.entry->metadata.byte_size));
                   broadcast_clipboard_change(
-                      clipboard, parent_view_descriptor, *pushed.entry,
+                      services, parent_view_descriptor, *pushed.entry,
                       {.source_label = "editor", .sync_browser = true, .exclude_editor = sender});
                   clipboard_updated = true;
                   return true;
@@ -2764,7 +2673,7 @@ int run_workspace_parent() {
                 clipboard.manager.reload_if_changed();
                 if (std::optional<ClipboardEntry> const top = clipboard.manager.latest();
                     top.has_value()) {
-                  clipboard.ipc->send_clipboard_update(editor, top->text);
+                  services.ipc->send_clipboard_update(editor, top->text);
                 }
               },
       });
@@ -2777,7 +2686,7 @@ int run_workspace_parent() {
                                     std::nullopt, clipboard_preview_command(clipboard));
           redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
         }
-        publish_parent_status(*trays, command_dispatcher, agent, clipboard,
+        publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
       }
     }
@@ -2787,7 +2696,7 @@ int run_workspace_parent() {
       if (!parent_view_descriptor.has_value()) {
         throw std::logic_error("pane view poll index has no descriptor");
       }
-      if (read_pane_view_input(*trays, command_dispatcher, agent, clipboard,
+      if (read_pane_view_input(*trays, command_dispatcher, agent, services,
                                parent_view_descriptor.value(), parent_view_buffer, last_size,
                                parent_status_descriptor)) {
         continue;
@@ -2796,7 +2705,7 @@ int run_workspace_parent() {
 
     if ((descriptors[0].revents & POLLIN) != 0) {
       if (forward_parent_input_to_active_tray(*trays, input_decoder, command_dispatcher, agent,
-                                              clipboard, last_size, parent_status_descriptor,
+                                              services, last_size, parent_status_descriptor,
                                               browser_pane_view)) {
         continue;
       }
@@ -2821,7 +2730,7 @@ int run_workspace_parent() {
             if (std::optional<ClipboardEntry> const promoted =
                     clipboard.manager.promote(*selected, current_clipboard_timestamp_ms());
                 promoted.has_value()) {
-              broadcast_clipboard_change(clipboard, parent_view_descriptor, *promoted,
+              broadcast_clipboard_change(services, parent_view_descriptor, *promoted,
                                          {.source_label = "promote", .sync_browser = true});
               std::string const tray_key = trays->active_id().key();
               PaneId const pane_id = trays->active_focused_pane_id();
@@ -2834,7 +2743,7 @@ int run_workspace_parent() {
               }
             }
           }
-          publish_parent_status(*trays, command_dispatcher, agent, clipboard,
+          publish_parent_status(*trays, command_dispatcher, agent, services,
                                 parent_status_descriptor);
           redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
           continue;
@@ -2885,7 +2794,7 @@ int run_workspace_parent() {
               }
             }
           }
-          publish_parent_status(*trays, command_dispatcher, agent, clipboard,
+          publish_parent_status(*trays, command_dispatcher, agent, services,
                                 parent_status_descriptor);
           redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
           continue;
@@ -2945,12 +2854,12 @@ int run_workspace_parent() {
                                               trays->active_id(), *pending.quoted);
             } else {
               static_cast<void>(launch_agent_in_active_tray(
-                  *trays, command_dispatcher, agent, clipboard, pending.provider, std::nullopt,
+                  *trays, command_dispatcher, agent, services, pending.provider, std::nullopt,
                   ParentChannels{.status = parent_status_descriptor,
                                  .view = parent_view_descriptor}));
             }
           }
-          publish_parent_status(*trays, command_dispatcher, agent, clipboard,
+          publish_parent_status(*trays, command_dispatcher, agent, services,
                                 parent_status_descriptor);
           redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
         } catch (std::exception const& error) {
@@ -2960,7 +2869,7 @@ int run_workspace_parent() {
         continue;
       }
       if (changed && overlay_sources[index].tray_id == trays->active_id()) {
-        publish_parent_status(*trays, command_dispatcher, agent, clipboard,
+        publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
         if (overlay->take_full_redraw_request()) {
           redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
@@ -3001,7 +2910,7 @@ int run_workspace_parent() {
       }
       if (any_changed) {
         reload_agent_overlay_if_open(agent);
-        publish_parent_status(*trays, command_dispatcher, agent, clipboard,
+        publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
         if (agent.overlay != nullptr) {
           redraw_active_surface(*trays, agent, clipboard, browser_pane_view);

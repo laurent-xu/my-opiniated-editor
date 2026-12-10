@@ -359,3 +359,25 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "agent_picker_preview",
+    srcs = ["agent_picker_preview.cc"],
+    hdrs = ["agent_picker_preview.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":agent_session",
+        "//src/base:terminal_size",
+    ],
+)
+
+cc_test(
+    name = "agent_picker_preview_test",
+    srcs = ["agent_picker_preview_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":agent_picker_preview",
+        "//src/parent/pane:pane_identity",
+        "@googletest//:gtest_main",
+    ],
+)
