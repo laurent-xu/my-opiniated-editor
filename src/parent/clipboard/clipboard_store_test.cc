@@ -63,6 +63,9 @@ TEST(ClipboardStoreTest, RoundTripsIndexAndBlobsAndGcsOrphans) {
   ASSERT_EQ(loaded.long_entries.size(), 1U);
   EXPECT_EQ(loaded.long_entries[0].sha256_hex, long_hash);
 
+  EXPECT_TRUE(store.has_blob(long_hash));
+  EXPECT_FALSE(store.has_blob(orphan_hash));
+  EXPECT_FALSE(store.has_blob("not-a-valid-sha256"));
   EXPECT_EQ(store.read_blob(long_hash), long_text);
   EXPECT_FALSE(store.read_blob(orphan_hash).has_value());
 }

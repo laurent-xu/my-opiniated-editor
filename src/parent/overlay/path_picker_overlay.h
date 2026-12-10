@@ -23,7 +23,7 @@ class PathPickerOverlay : public Overlay {
   static std::unique_ptr<PathPickerOverlay> start(
       std::string fzf_executable, std::vector<std::filesystem::path> const& candidates,
       std::string prompt, base::TerminalSize parent_size, std::size_t initial_index = 0,
-      std::string preview_command = {});
+      std::string preview_command = {}, bool tab_delimited_id_column = false);
 
   PathPickerOverlay(PathPickerOverlay const&) = delete;
   PathPickerOverlay& operator=(PathPickerOverlay const&) = delete;

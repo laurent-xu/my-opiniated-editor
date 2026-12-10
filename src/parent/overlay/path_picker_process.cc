@@ -105,7 +105,8 @@ std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_exec
                                                             std::string prompt,
                                                             base::TerminalSize const size,
                                                             std::size_t const initial_index,
-                                                            std::string preview_command) {
+                                                            std::string preview_command,
+                                                            bool const tab_delimited_id_column) {
   if (fzf_executable.empty()) {
     throw std::invalid_argument("fzf executable must not be empty");
   }
@@ -127,6 +128,32 @@ std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_exec
   base::OwnedFileDescriptor result_read{base::FileDescriptor(raw_result[0])};
   base::OwnedFileDescriptor result_write{base::FileDescriptor(raw_result[1])};
 
+  std::vector<std::string> command{
+      std::move(fzf_executable),
+      "--read0",
+      "--print0",
+      "--accept-nth={n}",
+      "--no-multi",
+      "--layout=reverse",
+      "--border",
+      "--info=inline",
+      "--prompt=" + std::move(prompt),
+      "--bind=focus:execute-silent(printf '\\033]697;focus;{n}\\007' > /dev/tty)",
+  };
+  if (tab_delimited_id_column) {
+    command.emplace_back("--delimiter=\t");
+    command.emplace_back("--with-nth=2..");
+  }
+  if (!preview_command.empty()) {
+    command.emplace_back("--preview=" + std::move(preview_command));
+    command.emplace_back("--preview-window=right:45%:wrap");
+  }
+  if (initial_index > 0U) {
+    command.emplace_back("--sync");
+    command.emplace_back("--bind=start:pos(" + std::to_string(initial_index + 1U) + ")");
+  }
+  std::vector<char*> arguments = command_argv(command);
+
   int raw_master = -1;
   winsize window_size = to_winsize(size);
   base::ProcessId const child_pid(::forkpty(&raw_master, nullptr, nullptr, &window_size));
@@ -143,27 +170,6 @@ std::unique_ptr<PathPickerProcess> PathPickerProcess::start(std::string fzf_exec
     candidate_read.reset();
     result_write.reset();
 
-    std::vector<std::string> command{
-        std::move(fzf_executable),
-        "--read0",
-        "--print0",
-        "--accept-nth={n}",
-        "--no-multi",
-        "--layout=reverse",
-        "--border",
-        "--info=inline",
-        "--prompt=" + std::move(prompt),
-        "--bind=focus:execute-silent(printf '\\033]697;focus;{n}\\007' > /dev/tty)",
-    };
-    if (!preview_command.empty()) {
-      command.emplace_back("--preview=" + std::move(preview_command));
-      command.emplace_back("--preview-window=right:45%:wrap");
-    }
-    if (initial_index > 0U) {
-      command.emplace_back("--sync");
-      command.emplace_back("--bind=start:pos(" + std::to_string(initial_index + 1U) + ")");
-    }
-    std::vector<char*> arguments = command_argv(command);
     ::execvp(arguments[0], arguments.data());
     _exit(127);
   }

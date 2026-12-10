@@ -16,11 +16,10 @@ namespace moe::parent {
 
 class PathPickerProcess {
  public:
-  [[nodiscard]] static std::unique_ptr<PathPickerProcess> start(std::string fzf_executable,
-                                                                std::string prompt,
-                                                                base::TerminalSize size,
-                                                                std::size_t initial_index = 0,
-                                                                std::string preview_command = {});
+  [[nodiscard]] static std::unique_ptr<PathPickerProcess> start(
+      std::string fzf_executable, std::string prompt, base::TerminalSize size,
+      std::size_t initial_index = 0, std::string preview_command = {},
+      bool tab_delimited_id_column = false);
 
   PathPickerProcess(PathPickerProcess const&) = delete;
   PathPickerProcess& operator=(PathPickerProcess const&) = delete;

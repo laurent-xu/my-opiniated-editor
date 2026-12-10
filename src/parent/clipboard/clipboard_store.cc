@@ -357,6 +357,15 @@ void ClipboardStore::write_blob(ClipboardBlobWrite const blob) const {
   write_atomic_file(path, blob.content);
 }
 
+bool ClipboardStore::has_blob(std::string_view const sha256_hex) const {
+  if (!is_valid_sha256_hex(sha256_hex)) {
+    return false;
+  }
+  std::filesystem::path const path = blob_path(sha256_hex);
+  std::error_code error;
+  return std::filesystem::is_regular_file(path, error) && error == std::error_code{};
+}
+
 std::optional<std::string> ClipboardStore::read_blob(std::string_view const sha256_hex) const {
   if (!is_valid_sha256_hex(sha256_hex)) {
     return std::nullopt;

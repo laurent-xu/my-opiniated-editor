@@ -78,6 +78,12 @@ TEST(ClipboardOverlayTest, NavigatesAndSelectsStableEntryId) {
   drain_until(*overlay, std::chrono::seconds(5), [&]() { return overlay->finished(); });
   EXPECT_TRUE(overlay->finished());
   EXPECT_EQ(overlay->selected_entry_id(), first_id);
+
+  // Verify stable-ID preview reads the requested entry even after newer entries are pushed.
+  static_cast<void>(manager.push("third snippet", ClipboardSource::EDITOR, 3000));
+  testing::internal::CaptureStdout();
+  EXPECT_EQ(run_clipboard_preview_command(dir, first_id.value()), 0);
+  EXPECT_EQ(testing::internal::GetCapturedStdout(), "first snippet");
 }
 
 }  // namespace

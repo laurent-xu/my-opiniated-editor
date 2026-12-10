@@ -178,10 +178,9 @@ std::string shell_quote_single(std::string_view const value) {
   return quoted;
 }
 
-std::string clipboard_preview_command(ClipboardContext const& clipboard, ClipboardView const view) {
+std::string clipboard_preview_command(ClipboardContext const& clipboard) {
   return shell_quote_single(clipboard.parent_executable.string()) + " --clipboard-preview " +
-         shell_quote_single(clipboard.manager.store_directory().string()) + " " +
-         std::string(clipboard_view_wire_name(view)) + " {n}";
+         shell_quote_single(clipboard.manager.store_directory().string()) + " {1}";
 }
 
 bool has_value(char const* value) { return value != nullptr && value[0] != '\0'; }
@@ -1107,7 +1106,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
         clipboard.overlay->reload(next_view,
                                   build_clipboard_picker_rows(clipboard.manager, next_view,
                                                               current_clipboard_timestamp_ms()),
-                                  std::nullopt, clipboard_preview_command(clipboard, next_view));
+                                  std::nullopt, clipboard_preview_command(clipboard));
         publish_parent_status(trays, command_dispatcher, agent, clipboard, status_descriptor);
         status_published = true;
         redraw_active_surface(trays, agent, clipboard, browser_pane_view);
@@ -1539,7 +1538,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
       clipboard.overlay = ClipboardOverlay::start(
           clipboard.fzf_executable, ClipboardView::ALL,
           build_clipboard_picker_rows(clipboard.manager, ClipboardView::ALL, now_ms), size,
-          std::nullopt, clipboard_preview_command(clipboard, ClipboardView::ALL));
+          std::nullopt, clipboard_preview_command(clipboard));
     }
     publish = true;
     redraw = true;
@@ -1567,7 +1566,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
         ClipboardView const view = clipboard.overlay->view();
         clipboard.overlay->reload(view,
                                   build_clipboard_picker_rows(clipboard.manager, view, now_ms),
-                                  std::nullopt, clipboard_preview_command(clipboard, view));
+                                  std::nullopt, clipboard_preview_command(clipboard));
         redraw = true;
         sources_invalidated = true;
       }
@@ -2679,7 +2678,7 @@ int run_workspace_parent() {
           clipboard.overlay->reload(view,
                                     build_clipboard_picker_rows(clipboard.manager, view,
                                                                 current_clipboard_timestamp_ms()),
-                                    std::nullopt, clipboard_preview_command(clipboard, view));
+                                    std::nullopt, clipboard_preview_command(clipboard));
           redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
         }
         publish_parent_status(*trays, command_dispatcher, agent, clipboard,
@@ -2919,15 +2918,8 @@ int run_workspace_parent_command(std::span<char*> const arguments) {
     return run_worktree_provision_command(
         arguments, {.standard_output = std::cout, .error_output = std::cerr});
   }
-  if (arguments.size() == 5 && std::string_view(arguments[1]) == "--clipboard-preview") {
-    std::size_t index = 0U;
-    std::string_view const raw_index(arguments[4]);
-    auto const [ptr, ec] =
-        std::from_chars(raw_index.data(), raw_index.data() + raw_index.size(), index);
-    if (ec != std::errc{} || ptr != raw_index.data() + raw_index.size()) {
-      return 0;
-    }
-    return run_clipboard_preview_command(arguments[2], arguments[3], index);
+  if (arguments.size() == 4 && std::string_view(arguments[1]) == "--clipboard-preview") {
+    return run_clipboard_preview_command(arguments[2], arguments[3]);
   }
   if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--clipboard-copy") {
     return run_clipboard_copy_command();

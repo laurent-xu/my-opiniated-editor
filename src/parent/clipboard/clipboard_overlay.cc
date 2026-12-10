@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "src/parent/clipboard/clipboard_manager.h"
+#include "src/parent/clipboard/clipboard_store.h"
 #include "src/parent/overlay/path_picker_overlay.h"
 
 namespace moe::parent {
@@ -55,14 +56,19 @@ std::size_t index_for_entry(std::vector<ClipboardPickerRow> const& rows,
   return 0U;
 }
 
-ClipboardView parse_clipboard_view(std::string_view const name) {
-  if (name == "short") {
-    return ClipboardView::SHORT;
+std::optional<ClipboardEntryMetadata> find_entry_in_snapshot(ClipboardIndexSnapshot const& snapshot,
+                                                             std::string_view const entry_id) {
+  for (ClipboardEntryMetadata const& meta : snapshot.short_entries) {
+    if (meta.id.value() == entry_id) {
+      return meta;
+    }
   }
-  if (name == "long") {
-    return ClipboardView::LONG;
+  for (ClipboardEntryMetadata const& meta : snapshot.long_entries) {
+    if (meta.id.value() == entry_id) {
+      return meta;
+    }
   }
-  return ClipboardView::ALL;
+  return std::nullopt;
 }
 
 }  // namespace
@@ -87,22 +93,37 @@ std::vector<ClipboardPickerRow> build_clipboard_picker_rows(ClipboardManager con
 }
 
 int run_clipboard_preview_command(std::filesystem::path const& store_directory,
-                                  std::string_view const view_name, std::size_t const index) {
-  ClipboardManager const manager = ClipboardManager::load_or_recover(store_directory);
-  std::vector<ClipboardEntryMetadata> const items = manager.list(parse_clipboard_view(view_name));
-  if (index >= items.size()) {
+                                  std::string_view const entry_id) {
+  if (entry_id.empty()) {
     return 0;
   }
-  std::optional<ClipboardEntry> const item = manager.entry(items[index].id);
-  if (!item.has_value()) {
+  try {
+    ClipboardStore const store(store_directory);
+    std::optional<ClipboardEntryMetadata> meta;
+    std::optional<std::string> text;
+    {
+      ClipboardStore::ScopedLock const lock = store.lock_shared();
+      ClipboardIndexSnapshot const snapshot = store.load();
+      meta = find_entry_in_snapshot(snapshot, entry_id);
+      if (meta.has_value()) {
+        if (meta->tier == ClipboardTier::SHORT) {
+          text = meta->inline_text.value_or(std::string{});
+        } else {
+          text = store.read_blob(meta->sha256_hex);
+        }
+      }
+    }
+    if (!text.has_value()) {
+      return 0;
+    }
+    if (text->size() <= MAX_PREVIEW_OUTPUT_BYTES) {
+      std::cout << *text;
+    } else {
+      std::cout << std::string_view(text->data(), MAX_PREVIEW_OUTPUT_BYTES) << "\n\n... [truncated "
+                << format_clipboard_byte_size(text->size()) << " total] ...\n";
+    }
+  } catch (std::exception const&) {
     return 0;
-  }
-  if (item->text.size() <= MAX_PREVIEW_OUTPUT_BYTES) {
-    std::cout << item->text;
-  } else {
-    std::cout << std::string_view(item->text.data(), MAX_PREVIEW_OUTPUT_BYTES)
-              << "\n\n... [truncated " << format_clipboard_byte_size(item->text.size())
-              << " total] ...\n";
   }
   return 0;
 }
@@ -133,18 +154,19 @@ ClipboardOverlay::~ClipboardOverlay() = default;
 
 void ClipboardOverlay::start_picker(std::optional<ClipboardEntryId> const& preferred_entry_id) {
   std::vector<std::filesystem::path> candidates;
-  if (current_rows.empty()) {
+  bool const has_rows = !current_rows.empty();
+  if (!has_rows) {
     candidates.emplace_back(placeholder_for_view(current_view));
   } else {
     candidates.reserve(current_rows.size());
     for (ClipboardPickerRow const& row : current_rows) {
-      candidates.emplace_back(row.display_line);
+      candidates.emplace_back(row.id.value() + "\t" + row.display_line);
     }
   }
   std::size_t const initial_index = index_for_entry(current_rows, preferred_entry_id);
-  std::string const preview = current_rows.empty() ? std::string{} : current_preview_command;
+  std::string const preview = has_rows ? current_preview_command : std::string{};
   picker = PathPickerOverlay::start(fzf_path, candidates, prompt_for_view(current_view),
-                                    current_size, initial_index, preview);
+                                    current_size, initial_index, preview, has_rows);
 }
 
 void ClipboardOverlay::write_input(std::string_view const bytes) {

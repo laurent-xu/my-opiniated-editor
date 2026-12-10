@@ -61,6 +61,7 @@ class ClipboardStore {
   [[nodiscard]] ClipboardIndexSnapshot load() const;
   void save(ClipboardIndexSnapshot const& snapshot) const;
   void write_blob(ClipboardBlobWrite blob) const;
+  [[nodiscard]] bool has_blob(std::string_view sha256_hex) const;
   [[nodiscard]] std::optional<std::string> read_blob(std::string_view sha256_hex) const;
   void gc_blobs(std::vector<std::string> const& referenced_hashes) const;
 

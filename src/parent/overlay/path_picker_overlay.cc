@@ -47,7 +47,7 @@ std::string configured_fzf_executable() {
 std::unique_ptr<PathPickerOverlay> PathPickerOverlay::start(
     std::string fzf_executable, std::vector<std::filesystem::path> const& candidates,
     std::string prompt, base::TerminalSize const parent_size, std::size_t const initial_index,
-    std::string preview_command) {
+    std::string preview_command, bool const tab_delimited_id_column) {
   if (fzf_executable.empty()) {
     throw std::invalid_argument("fzf executable must not be empty");
   }
@@ -58,7 +58,7 @@ std::unique_ptr<PathPickerOverlay> PathPickerOverlay::start(
   base::TerminalSize const picker_size = picker_size_for(parent_size);
   std::unique_ptr<PathPickerProcess> process =
       PathPickerProcess::start(std::move(fzf_executable), std::move(prompt), picker_size,
-                               initial_index, std::move(preview_command));
+                               initial_index, std::move(preview_command), tab_delimited_id_column);
   auto picker = std::unique_ptr<PathPickerOverlay>(
       new PathPickerOverlay(std::move(process), candidates, parent_size, initial_index));
   picker->write_candidates();

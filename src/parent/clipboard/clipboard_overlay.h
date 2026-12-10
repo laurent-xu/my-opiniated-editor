@@ -26,7 +26,7 @@ struct ClipboardPickerRow {
     ClipboardManager const& manager, ClipboardView view, std::int64_t now_ms);
 
 int run_clipboard_preview_command(std::filesystem::path const& store_directory,
-                                  std::string_view view_name, std::size_t index);
+                                  std::string_view entry_id);
 
 class ClipboardOverlay : public Overlay {
  public:

@@ -161,7 +161,7 @@ void ClipboardManager::apply_snapshot(ClipboardIndexSnapshot snapshot) {
     short_queue.push_back(std::move(meta));
   }
   for (ClipboardEntryMetadata& meta : snapshot.long_entries) {
-    if (!store.read_blob(meta.sha256_hex).has_value()) {
+    if (!store.has_blob(meta.sha256_hex)) {
       continue;
     }
     next_sequence = std::max(next_sequence, meta.sequence + 1U);

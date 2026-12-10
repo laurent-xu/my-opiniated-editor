@@ -88,6 +88,7 @@ cc_library(
     visibility = ["//src/parent:__pkg__"],
     deps = [
         ":clipboard_manager",
+        ":clipboard_store",
         ":clipboard_types",
         "//src/base:file_descriptor",
         "//src/base:terminal_size",
