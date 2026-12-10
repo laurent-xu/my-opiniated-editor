@@ -3,8 +3,8 @@ syntax = "proto3";
 package moe.parent.ipc_wire;
 
 message IpcEnvelope {
-  // "clipboard_copy", "clipboard_paste", "register_editor", "get_visual_selection",
-  // "open_tab", "reply"
+  // "clipboard_copy", "clipboard_paste", "clipboard_updated", "register_editor",
+  // "get_visual_selection", "open_tab", "reply"
   string op = 1;
   uint64 req_id = 2;
   bool ok = 3;

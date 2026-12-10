@@ -100,14 +100,36 @@ if not sock or sock == "" or not helper or helper == "" then
   return
 end
 
+local bridge_job_id = 0
+
+local function send_bridge_msg(tbl)
+  if bridge_job_id <= 0 then
+    return false
+  end
+  local ok, encoded = pcall(vim.json.encode, tbl)
+  if not ok then
+    return false
+  end
+  local sent = pcall(vim.fn.chansend, bridge_job_id, encoded .. "\n")
+  return sent
+end
+
+local function moe_push_clipboard(text)
+  if not text or #text == 0 then
+    return
+  end
+  if send_bridge_msg({ op = "clipboard_copy", source = "editor", text = text }) then
+    return
+  end
+  vim.fn.system({ helper, "--clipboard-copy" }, text)
+end
+
 local function moe_copy(lines, regtype)
   local text = table.concat(lines, "\n")
   if regtype == "V" and not text:match("\n$") then
     text = text .. "\n"
   end
-  if #text > 0 then
-    vim.fn.system({ helper, "--clipboard-copy" }, text)
-  end
+  moe_push_clipboard(text)
 end
 
 local function moe_paste()
@@ -123,59 +145,101 @@ local function moe_paste()
   return { vim.split(raw, "\n", { plain = true }), regtype }
 end
 
+local function apply_clipboard_to_registers(text)
+  if not text or #text == 0 then
+    return
+  end
+  local regtype = "v"
+  local body = text
+  if body:sub(-1) == "\n" then
+    regtype = "V"
+    body = body:sub(1, -2)
+  end
+  local lines = vim.split(body, "\n", { plain = true })
+  pcall(vim.fn.setreg, '"', lines, regtype)
+  pcall(vim.fn.setreg, "0", lines, regtype)
+end
+
+-- Keep explicit "+y / "+p wired to workspace clipboard while leaving the default
+-- unnamed register local so deletes (d/x/c/s) never enter the workspace clipboard.
 vim.g.clipboard = {
   name = "moe",
   copy = { ["+"] = moe_copy, ["*"] = moe_copy },
   paste = { ["+"] = moe_paste, ["*"] = moe_paste },
   cache_enabled = 0,
 }
-vim.opt.clipboard = "unnamedplus"
+
+vim.api.nvim_create_autocmd("TextYankPost", {
+  callback = function()
+    local ev = vim.v.event
+    if not ev or ev.operator ~= "y" then
+      return
+    end
+    if ev.regname ~= nil and ev.regname ~= "" then
+      return
+    end
+    local text = table.concat(ev.regcontents or {}, "\n")
+    if ev.regtype == "V" and not text:match("\n$") then
+      text = text .. "\n"
+    end
+    moe_push_clipboard(text)
+  end,
+})
 
 vim.api.nvim_create_autocmd("VimEnter", {
   callback = function()
-    vim.opt.clipboard = "unnamedplus"
     local buf = ""
-    local job_id = 0
 
     local function reply(tbl)
-      if job_id > 0 then
-        local ok, encoded = pcall(vim.json.encode, tbl)
-        if ok then
-          vim.fn.chansend(job_id, encoded .. "\n")
-        end
-      end
+      send_bridge_msg(tbl)
     end
 
     local function handle_request(req)
-      if req.op == "get_visual_selection" then
-        local mode_info = vim.api.nvim_get_mode()
-        local mode = mode_info.mode or ""
-        if mode ~= "v" and mode ~= "V" and mode ~= "\22" then
-          reply({ op = "reply", reqId = req.reqId, active = false })
-          return
+      if req.op == "clipboard_updated" then
+        local text = req.text or ""
+        if #text > 0 then
+          vim.schedule(function()
+            apply_clipboard_to_registers(text)
+          end)
         end
-        local p1 = vim.fn.getpos("v")
-        local p2 = vim.fn.getpos(".")
-        local lines = {}
-        if vim.fn.exists("*getregion") == 1 then
-          lines = vim.fn.getregion(p1, p2, { type = mode })
-        else
-          local s = math.min(p1[2], p2[2])
-          local e = math.max(p1[2], p2[2])
-          lines = vim.api.nvim_buf_get_lines(0, s - 1, e, false)
-        end
-        local start_line = math.min(p1[2], p2[2])
-        local end_line = math.max(p1[2], p2[2])
-        reply({
-          op = "reply",
-          reqId = req.reqId,
-          active = #lines > 0,
-          text = table.concat(lines, "\n"),
-          file = vim.fn.expand("%:p"),
-          startLine = start_line,
-          endLine = end_line,
-          filetype = vim.bo.filetype or "",
-        })
+      elseif req.op == "get_visual_selection" then
+        vim.schedule(function()
+          local ok_mode, mode_info = pcall(vim.api.nvim_get_mode)
+          local mode = (ok_mode and mode_info and mode_info.mode) or ""
+          if mode ~= "v" and mode ~= "V" and mode ~= "\22" then
+            reply({ op = "reply", reqId = req.reqId, active = false })
+            return
+          end
+          local ok_sel, payload = pcall(function()
+            local p1 = vim.fn.getpos("v")
+            local p2 = vim.fn.getpos(".")
+            local lines = {}
+            if vim.fn.exists("*getregion") == 1 then
+              lines = vim.fn.getregion(p1, p2, { type = mode })
+            else
+              local s = math.min(p1[2], p2[2])
+              local e = math.max(p1[2], p2[2])
+              lines = vim.api.nvim_buf_get_lines(0, s - 1, e, false)
+            end
+            local start_line = math.min(p1[2], p2[2])
+            local end_line = math.max(p1[2], p2[2])
+            return {
+              op = "reply",
+              reqId = req.reqId,
+              active = #lines > 0,
+              text = table.concat(lines, "\n"),
+              file = vim.fn.expand("%:p"),
+              startLine = start_line,
+              endLine = end_line,
+              filetype = vim.bo.filetype or "",
+            }
+          end)
+          if ok_sel and type(payload) == "table" then
+            reply(payload)
+          else
+            reply({ op = "reply", reqId = req.reqId, active = false })
+          end
+        end)
       elseif req.op == "open_tab" then
         local mode_info = vim.api.nvim_get_mode()
         if mode_info.blocking then
@@ -220,7 +284,7 @@ vim.api.nvim_create_autocmd("VimEnter", {
       end
     end
 
-    job_id = vim.fn.jobstart({ helper, "--editor-bridge" }, {
+    bridge_job_id = vim.fn.jobstart({ helper, "--editor-bridge" }, {
       env = { MOE_EDITOR_KIND = "nvim" },
       on_stdout = function(_, data)
         if not data then
@@ -240,6 +304,9 @@ vim.api.nvim_create_autocmd("VimEnter", {
           buf = buf .. chunk
         end
       end,
+      on_exit = function()
+        bridge_job_id = 0
+      end,
     })
   end,
 })
@@ -255,6 +322,37 @@ if empty($MOE_WORKSPACE_SOCKET) || empty($MOE_WORKSPACE_HELPER)
   finish
 endif
 
+let s:moe_bridge_channel = v:null
+
+function! s:MoePushClipboard(text) abort
+  if empty(a:text)
+    return
+  endif
+  if type(s:moe_bridge_channel) == v:t_channel && ch_status(s:moe_bridge_channel) ==# 'open'
+    try
+      call ch_sendraw(s:moe_bridge_channel, json_encode({'op': 'clipboard_copy', 'source': 'editor', 'text': a:text}) . "\n")
+      return
+    catch
+    endtry
+  endif
+  call system([$MOE_WORKSPACE_HELPER, '--clipboard-copy'], a:text)
+endfunction
+
+function! s:MoeApplyClipboard(text) abort
+  if empty(a:text)
+    return
+  endif
+  let l:regtype = 'v'
+  let l:body = a:text
+  if l:body =~# "\n$"
+    let l:regtype = 'V'
+    let l:body = strpart(l:body, 0, strlen(l:body) - 1)
+  endif
+  let l:lines = split(l:body, "\n", 1)
+  call setreg('"', l:lines, l:regtype)
+  call setreg('0', l:lines, l:regtype)
+endfunction
+
 function! s:MoeClipAvailable() abort
   return 'moe'
 endfunction
@@ -264,9 +362,7 @@ function! s:MoeClipCopy(regtype, lines) abort
   if a:regtype ==# 'V' && l:text !~# "\n$"
     let l:text .= "\n"
   endif
-  if !empty(l:text)
-    call system([$MOE_WORKSPACE_HELPER, '--clipboard-copy'], l:text)
-  endif
+  call s:MoePushClipboard(l:text)
 endfunction
 
 function! s:MoeClipPaste() abort
@@ -289,8 +385,18 @@ if has('clipboard_provider')
         \ 'paste': { '+': function('s:MoeClipPaste'), '*': function('s:MoeClipPaste') },
         \ }
   set clipmethod^=moe
-  set clipboard=unnamedplus
 endif
+
+function! s:MoeOnTextYankPost() abort
+  if v:event.operator !=# 'y' || !empty(v:event.regname)
+    return
+  endif
+  let l:text = join(v:event.regcontents, "\n")
+  if v:event.regtype ==# 'V' && l:text !~# "\n$"
+    let l:text .= "\n"
+  endif
+  call s:MoePushClipboard(l:text)
+endfunction
 
 function! s:MoeBridgeCallback(channel, msg) abort
   try
@@ -303,7 +409,9 @@ function! s:MoeBridgeCallback(channel, msg) abort
   endif
   let l:op = get(l:req, 'op', '')
   let l:req_id = get(l:req, 'reqId', 0)
-  if l:op ==# 'get_visual_selection'
+  if l:op ==# 'clipboard_updated'
+    call s:MoeApplyClipboard(get(l:req, 'text', ''))
+  elseif l:op ==# 'get_visual_selection'
     let l:m = mode()
     if l:m !=# 'v' && l:m !=# 'V' && l:m !=# "\<C-v>"
       call ch_sendraw(a:channel, json_encode({'op': 'reply', 'reqId': l:req_id, 'active': v:false}) . "\n")
@@ -323,11 +431,20 @@ function! s:MoeBridgeCallback(channel, msg) abort
           \ 'filetype': &filetype,
           \ }) . "\n")
   elseif l:op ==# 'open_tab'
+    let l:m = mode(1)
+    if l:m[0] ==# 'c' || l:m[0] ==# 'r' || l:m[0] ==# '!'
+      call ch_sendraw(a:channel, json_encode({'op': 'reply', 'reqId': l:req_id, 'ok': v:false, 'error': 'Vim is waiting on an interactive prompt'}) . "\n")
+      return
+    endif
+    if l:m[0] !=# 'n'
+      call feedkeys("\<C-\>\<C-n>", 'nx')
+    endif
     try
       execute 'tabedit ' . fnameescape(get(l:req, 'path', ''))
       let l:line = str2nr(get(l:req, 'line', 0))
       if l:line > 0
         call cursor(l:line, 1)
+        normal! zz
       endif
       call ch_sendraw(a:channel, json_encode({'op': 'reply', 'reqId': l:req_id, 'ok': v:true}) . "\n")
     catch
@@ -336,12 +453,18 @@ function! s:MoeBridgeCallback(channel, msg) abort
   endif
 endfunction
 
+function! s:MoeStartBridge() abort
+  if has('job') && has('channel')
+    let s:moe_bridge_job = job_start([$MOE_WORKSPACE_HELPER, '--editor-bridge'],
+          \ {'env': {'MOE_EDITOR_KIND': 'vim'}, 'mode': 'nl', 'out_cb': function('s:MoeBridgeCallback')})
+    let s:moe_bridge_channel = job_getchannel(s:moe_bridge_job)
+  endif
+endfunction
+
 augroup MoeWorkspaceBridge
   autocmd!
-  autocmd VimEnter * if has('job') && has('channel') |
-        \ let s:moe_bridge_job = job_start([$MOE_WORKSPACE_HELPER, '--editor-bridge'],
-        \   {'env': {'MOE_EDITOR_KIND': 'vim'}, 'mode': 'nl', 'out_cb': function('s:MoeBridgeCallback')}) |
-        \ endif
+  autocmd VimEnter * call s:MoeStartBridge()
+  autocmd TextYankPost * call s:MoeOnTextYankPost()
 augroup END
 )VIM";
 

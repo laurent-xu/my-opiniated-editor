@@ -30,6 +30,8 @@ namespace moe::parent {
 namespace {
 
 constexpr std::size_t MAX_CLIENT_BUFFER_BYTES = static_cast<std::size_t>(20U) * 1024U * 1024U;
+constexpr std::size_t MAX_EDITOR_CLIPBOARD_PUSH_BYTES =
+    static_cast<std::size_t>(2U) * 1024U * 1024U;
 constexpr std::size_t MAX_CONCURRENT_CLIENTS = 128U;
 constexpr mode_t SOCKET_DIR_MODE = 0700;
 constexpr mode_t SOCKET_FILE_MODE = 0600;
@@ -226,6 +228,8 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
   std::vector<ClientConnection> remaining;
   remaining.reserve(clients.size());
 
+  std::vector<EditorPaneIdentity> newly_registered_editors;
+
   for (ClientConnection& client : clients) {
     bool keep = true;
     while (true) {
@@ -266,16 +270,26 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
       }
       std::string_view const op = msg.op();
       if (op == "clipboard_copy") {
-        bool const ok =
-            callbacks.on_clipboard_copy && callbacks.on_clipboard_copy(msg.text(), msg.source());
-        ipc_wire::IpcEnvelope reply;
-        reply.set_op("reply");
-        reply.set_req_id(msg.req_id());
-        reply.set_ok(ok);
-        static_cast<void>(write_all_nonblocking(client.descriptor.get().value(),
-                                                serialize_envelope_line(reply), 200));
-        keep = false;
-        break;
+        std::optional<EditorPaneIdentity> sender;
+        if (std::optional<PaneId> const pane = client.pane_id;
+            client.is_editor && pane.has_value()) {
+          sender = EditorPaneIdentity{.tray_key = client.tray_key, .pane_id = *pane};
+        }
+        bool const ok = callbacks.on_clipboard_copy &&
+                        callbacks.on_clipboard_copy(msg.text(), msg.source(), sender);
+        if (!client.is_editor || msg.req_id() > 0U) {
+          ipc_wire::IpcEnvelope reply;
+          reply.set_op("reply");
+          reply.set_req_id(msg.req_id());
+          reply.set_ok(ok);
+          static_cast<void>(write_all_nonblocking(client.descriptor.get().value(),
+                                                  serialize_envelope_line(reply), 200));
+        }
+        if (!client.is_editor) {
+          keep = false;
+          break;
+        }
+        continue;
       }
       if (op == "clipboard_paste") {
         std::optional<std::string> const text =
@@ -289,8 +303,11 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
         }
         static_cast<void>(write_all_nonblocking(client.descriptor.get().value(),
                                                 serialize_envelope_line(reply), 500));
-        keep = false;
-        break;
+        if (!client.is_editor) {
+          keep = false;
+          break;
+        }
+        continue;
       }
       if (op == "register_editor") {
         std::optional<PaneId> const pane = PaneId::from_value(msg.pane_id());
@@ -300,6 +317,8 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
           client.tray_key = msg.tray_key();
           client.pane_id = *pane;
           client.pid = msg.pid();
+          newly_registered_editors.push_back(
+              EditorPaneIdentity{.tray_key = client.tray_key, .pane_id = *pane});
         }
       }
     }
@@ -310,6 +329,12 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
   }
 
   clients = std::move(remaining);
+
+  if (callbacks.on_editor_registered) {
+    for (EditorPaneIdentity const& editor : newly_registered_editors) {
+      callbacks.on_editor_registered(editor);
+    }
+  }
 }
 
 WorkspaceIpcChannel::ClientConnection* WorkspaceIpcChannel::find_editor_connection(
@@ -370,6 +395,12 @@ std::optional<std::string> WorkspaceIpcChannel::send_editor_rpc(ClientConnection
 
   auto const deadline = std::chrono::steady_clock::now() + request.timeout;
   std::array<char, 4096> chunk{};
+  std::string deferred_lines;
+  auto restore_deferred = [&]() {
+    if (!deferred_lines.empty()) {
+      client.read_buffer.insert(0U, deferred_lines);
+    }
+  };
   while (true) {
     std::size_t newline = client.read_buffer.find('\n');
     while (newline != std::string::npos) {
@@ -378,13 +409,19 @@ std::optional<std::string> WorkspaceIpcChannel::send_editor_rpc(ClientConnection
       newline = client.read_buffer.find('\n');
       ipc_wire::IpcEnvelope reply;
       if (parse_envelope(line, reply) && reply.req_id() == request.req_id) {
+        restore_deferred();
         return line;
+      }
+      if (!line.empty()) {
+        deferred_lines.append(line);
+        deferred_lines.push_back('\n');
       }
     }
 
     auto const remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
         deadline - std::chrono::steady_clock::now());
     if (remaining.count() <= 0) {
+      restore_deferred();
       return std::nullopt;
     }
     pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
@@ -393,15 +430,18 @@ std::optional<std::string> WorkspaceIpcChannel::send_editor_rpc(ClientConnection
       if (ready < 0 && errno == EINTR) {
         continue;
       }
+      restore_deferred();
       return std::nullopt;
     }
     ssize_t const count = ::read(fd, chunk.data(), chunk.size());
     if (count > 0) {
       client.read_buffer.append(chunk.data(), static_cast<std::size_t>(count));
       if (client.read_buffer.size() > MAX_CLIENT_BUFFER_BYTES) {
+        restore_deferred();
         return std::nullopt;
       }
     } else if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+      restore_deferred();
       return std::nullopt;
     }
   }
@@ -468,6 +508,43 @@ EditorOpenTabResult WorkspaceIpcChannel::request_open_tab(std::string_view const
     return {.ok = false, .error = "Invalid editor reply"};
   }
   return {.ok = reply.ok(), .error = reply.error()};
+}
+
+void WorkspaceIpcChannel::broadcast_clipboard_update(
+    std::string_view const text, std::optional<EditorPaneIdentity> const& exclude_sender) {
+  if (text.empty() || text.size() > MAX_EDITOR_CLIPBOARD_PUSH_BYTES) {
+    return;
+  }
+  ipc_wire::IpcEnvelope msg;
+  msg.set_op("clipboard_updated");
+  msg.set_text(std::string(text));
+  std::string const line = serialize_envelope_line(msg);
+  for (ClientConnection const& client : clients) {
+    if (!client.is_editor || !client.pane_id.has_value()) {
+      continue;
+    }
+    if (exclude_sender.has_value() && client.tray_key == exclude_sender->tray_key &&
+        *client.pane_id == exclude_sender->pane_id) {
+      continue;
+    }
+    static_cast<void>(write_all_nonblocking(client.descriptor.get().value(), line, 50));
+  }
+}
+
+void WorkspaceIpcChannel::send_clipboard_update(EditorPaneIdentity const& target,
+                                                std::string_view const text) {
+  if (text.empty() || text.size() > MAX_EDITOR_CLIPBOARD_PUSH_BYTES) {
+    return;
+  }
+  ClientConnection* const client = find_editor_connection(target.tray_key, target.pane_id);
+  if (client == nullptr) {
+    return;
+  }
+  ipc_wire::IpcEnvelope msg;
+  msg.set_op("clipboard_updated");
+  msg.set_text(std::string(text));
+  std::string const line = serialize_envelope_line(msg);
+  static_cast<void>(write_all_nonblocking(client->descriptor.get().value(), line, 50));
 }
 
 }  // namespace moe::parent

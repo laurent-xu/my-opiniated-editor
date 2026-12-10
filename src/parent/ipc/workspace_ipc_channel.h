@@ -29,9 +29,19 @@ struct EditorOpenTabResult {
   std::string error;
 };
 
+struct EditorPaneIdentity {
+  std::string tray_key;
+  PaneId pane_id;
+
+  [[nodiscard]] bool operator==(EditorPaneIdentity const&) const = default;
+};
+
 struct WorkspaceIpcCallbacks {
-  std::function<bool(std::string_view text, std::string_view source)> on_clipboard_copy;
+  std::function<bool(std::string_view text, std::string_view source,
+                     std::optional<EditorPaneIdentity> const& sender)>
+      on_clipboard_copy;
   std::function<std::optional<std::string>()> on_clipboard_paste;
+  std::function<void(EditorPaneIdentity const& editor)> on_editor_registered;
 };
 
 class WorkspaceIpcChannel {
@@ -61,6 +71,11 @@ class WorkspaceIpcChannel {
                                                      std::string_view abs_path,
                                                      std::optional<int> line = std::nullopt,
                                                      int timeout_ms = 300);
+
+  void broadcast_clipboard_update(
+      std::string_view text,
+      std::optional<EditorPaneIdentity> const& exclude_sender = std::nullopt);
+  void send_clipboard_update(EditorPaneIdentity const& target, std::string_view text);
 
  private:
   struct ClientConnection {

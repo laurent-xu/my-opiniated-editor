@@ -1,6 +1,8 @@
 #include "src/parent/shell/shell_configuration.h"
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,26 @@ TEST(ShellConfigurationTest, MaterializesNeovimAndVimIntegrationScripts) {
   }
   EXPECT_TRUE(std::filesystem::exists(paths->nvim_script));
   EXPECT_TRUE(std::filesystem::exists(paths->vim_script));
+
+  auto read_all = [](std::filesystem::path const& path) {
+    std::ifstream in(path);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  std::string const nvim_src = read_all(paths->nvim_script);
+  std::string const vim_src = read_all(paths->vim_script);
+
+  // Neither script should enable unnamedplus (deletes d/x/c must not enter workspace clipboard).
+  EXPECT_EQ(nvim_src.find("unnamedplus"), std::string::npos);
+  EXPECT_EQ(vim_src.find("unnamedplus"), std::string::npos);
+
+  // Both scripts sync explicit yanks via TextYankPost and receive pushed clipboard updates.
+  EXPECT_NE(nvim_src.find("TextYankPost"), std::string::npos);
+  EXPECT_NE(nvim_src.find("ev.operator ~= \"y\""), std::string::npos);
+  EXPECT_NE(nvim_src.find("clipboard_updated"), std::string::npos);
+  EXPECT_NE(vim_src.find("TextYankPost"), std::string::npos);
+  EXPECT_NE(vim_src.find("v:event.operator !=# 'y'"), std::string::npos);
+  EXPECT_NE(vim_src.find("clipboard_updated"), std::string::npos);
+  EXPECT_NE(vim_src.find("mode(1)"), std::string::npos);
 }
 
 }  // namespace

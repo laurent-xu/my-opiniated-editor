@@ -603,6 +603,24 @@ void send_clipboard_sync(std::optional<base::FileDescriptor> const view_descript
   }
 }
 
+struct ClipboardBroadcastOptions {
+  std::string_view source_label;
+  bool sync_browser = true;
+  std::optional<EditorPaneIdentity> exclude_editor = std::nullopt;
+};
+
+void broadcast_clipboard_change(ClipboardContext& clipboard,
+                                std::optional<base::FileDescriptor> const view_descriptor,
+                                ClipboardEntry const& entry,
+                                ClipboardBroadcastOptions const& options) {
+  if (options.sync_browser) {
+    send_clipboard_sync(view_descriptor, entry, options.source_label);
+  }
+  if (clipboard.ipc != nullptr) {
+    clipboard.ipc->broadcast_clipboard_update(entry.text, options.exclude_editor);
+  }
+}
+
 void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,
                            AgentContext const& agent, ClipboardContext const& clipboard,
                            std::optional<base::FileDescriptor> const status_descriptor) {
@@ -1560,7 +1578,11 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
       if (kind == "copy") {
         clipboard.manager.set_notice("Copied " +
                                      format_clipboard_byte_size(pushed.entry->metadata.byte_size));
-        send_clipboard_sync(channels.view, *pushed.entry, "editor");
+        broadcast_clipboard_change(clipboard, channels.view, *pushed.entry,
+                                   {.source_label = "editor", .sync_browser = true});
+      } else {
+        broadcast_clipboard_change(clipboard, channels.view, *pushed.entry,
+                                   {.source_label = "client", .sync_browser = false});
       }
       if (clipboard.overlay != nullptr && pushed.changed) {
         ClipboardView const view = clipboard.overlay->view();
@@ -1605,7 +1627,8 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
           promoted.has_value()) {
         clipboard.manager.set_notice(
             "Promoted to top (" + format_clipboard_byte_size(promoted->metadata.byte_size) + ")");
-        send_clipboard_sync(channels.view, *promoted, "promote");
+        broadcast_clipboard_change(clipboard, channels.view, *promoted,
+                                   {.source_label = "promote", .sync_browser = true});
         if (clipboard.overlay != nullptr) {
           clipboard.overlay.reset();
           redraw = true;
@@ -1732,7 +1755,8 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
       ClipboardPushResult const pushed = clipboard.manager.push(
           action.path(), ClipboardSource::FILE_SEARCH, current_clipboard_timestamp_ms());
       if (pushed.accepted && pushed.entry.has_value()) {
-        send_clipboard_sync(channels.view, *pushed.entry, "fileSearch");
+        broadcast_clipboard_change(clipboard, channels.view, *pushed.entry,
+                                   {.source_label = "fileSearch", .sync_browser = true});
         fs.notice = "Copied path";
       }
       publish = true;
@@ -1758,7 +1782,8 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
       ClipboardPushResult const pushed = clipboard.manager.push(
           joined, ClipboardSource::FILE_SEARCH, current_clipboard_timestamp_ms());
       if (pushed.accepted && pushed.entry.has_value()) {
-        send_clipboard_sync(channels.view, *pushed.entry, "fileSearch");
+        broadcast_clipboard_change(clipboard, channels.view, *pushed.entry,
+                                   {.source_label = "fileSearch", .sync_browser = true});
         if (total > MAX_COPY_ALL_FILE_PATHS) {
           fs.notice = "Copied first " + std::to_string(MAX_COPY_ALL_FILE_PATHS) + " of " +
                       std::to_string(total) + " matching paths (capped)";
@@ -2519,7 +2544,24 @@ int run_workspace_parent() {
       if (maintained > 0U) {
         reload_agent_overlay_if_open(agent);
       }
-      if (maintained > 0U || !agent.runtime.ordered_active_sessions().empty()) {
+      bool external_clipboard_changed = false;
+      if (clipboard.manager.reload_if_changed()) {
+        external_clipboard_changed = true;
+        if (std::optional<ClipboardEntry> const top = clipboard.manager.latest(); top.has_value()) {
+          broadcast_clipboard_change(clipboard, parent_view_descriptor, *top,
+                                     {.source_label = "external", .sync_browser = true});
+        }
+        if (clipboard.overlay != nullptr) {
+          ClipboardView const view = clipboard.overlay->view();
+          clipboard.overlay->reload(view,
+                                    build_clipboard_picker_rows(clipboard.manager, view,
+                                                                current_clipboard_timestamp_ms()),
+                                    std::nullopt, clipboard_preview_command(clipboard));
+          redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
+        }
+      }
+      if (maintained > 0U || external_clipboard_changed ||
+          !agent.runtime.ordered_active_sessions().empty()) {
         publish_parent_status(*trays, command_dispatcher, agent, clipboard,
                               parent_status_descriptor);
       }
@@ -2651,13 +2693,16 @@ int run_workspace_parent() {
       bool clipboard_updated = false;
       clipboard.ipc->process_readable(WorkspaceIpcCallbacks{
           .on_clipboard_copy =
-              [&](std::string_view const text, std::string_view const source_str) {
+              [&](std::string_view const text, std::string_view const source_str,
+                  std::optional<EditorPaneIdentity> const& sender) {
                 ClipboardPushResult const pushed = clipboard.manager.push(
                     text, parse_clipboard_source(source_str), current_clipboard_timestamp_ms());
                 if (pushed.accepted && pushed.entry.has_value()) {
                   clipboard.manager.set_notice(
                       "Copied " + format_clipboard_byte_size(pushed.entry->metadata.byte_size));
-                  send_clipboard_sync(parent_view_descriptor, *pushed.entry, "editor");
+                  broadcast_clipboard_change(
+                      clipboard, parent_view_descriptor, *pushed.entry,
+                      {.source_label = "editor", .sync_browser = true, .exclude_editor = sender});
                   clipboard_updated = true;
                   return true;
                 }
@@ -2671,6 +2716,14 @@ int run_workspace_parent() {
             }
             return top->text;
           },
+          .on_editor_registered =
+              [&](EditorPaneIdentity const& editor) {
+                clipboard.manager.reload_if_changed();
+                if (std::optional<ClipboardEntry> const top = clipboard.manager.latest();
+                    top.has_value()) {
+                  clipboard.ipc->send_clipboard_update(editor, top->text);
+                }
+              },
       });
       if (clipboard_updated) {
         if (clipboard.overlay != nullptr) {
@@ -2725,7 +2778,8 @@ int run_workspace_parent() {
             if (std::optional<ClipboardEntry> const promoted =
                     clipboard.manager.promote(*selected, current_clipboard_timestamp_ms());
                 promoted.has_value()) {
-              send_clipboard_sync(parent_view_descriptor, *promoted, "promote");
+              broadcast_clipboard_change(clipboard, parent_view_descriptor, *promoted,
+                                         {.source_label = "promote", .sync_browser = true});
               std::string const tray_key = trays->active_id().key();
               PaneId const pane_id = trays->active_focused_pane_id();
               static_cast<void>(enqueue_pane_paste(
