@@ -1,11 +1,13 @@
 #include "src/parent/terminal/content_pty_session.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <pty.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -85,6 +87,15 @@ std::unique_ptr<ContentPtySession> ContentPtySession::start(
     throw std::invalid_argument("content pty command must not be empty");
   }
 
+  std::string const cwd_string = working_directory.string();
+  char const* const cwd_cstr = cwd_string.empty() ? nullptr : cwd_string.c_str();
+  std::vector<char*> argv;
+  argv.reserve(command.size() + 1U);
+  for (std::string const& part : command) {
+    argv.push_back(const_cast<char*>(part.c_str()));
+  }
+  argv.push_back(nullptr);
+
   int raw_master_fd = -1;
   winsize window_size = to_winsize(size);
   base::ProcessId const child_pid(forkpty(&raw_master_fd, nullptr, nullptr, &window_size));
@@ -93,16 +104,9 @@ std::unique_ptr<ContentPtySession> ContentPtySession::start(
   }
 
   if (child_pid.is_child_process()) {
-    if (!working_directory.empty() && chdir(working_directory.c_str()) != 0) {
+    if (cwd_cstr != nullptr && chdir(cwd_cstr) != 0) {
       _exit(126);
     }
-
-    std::vector<char*> argv;
-    argv.reserve(command.size() + 1);
-    for (std::string const& part : command) {
-      argv.push_back(const_cast<char*>(part.c_str()));
-    }
-    argv.push_back(nullptr);
 
     execvp(argv[0], argv.data());
     _exit(127);
@@ -154,6 +158,58 @@ void ContentPtySession::write(std::string_view bytes) const {
     }
     bytes.remove_prefix(static_cast<std::size_t>(written));
   }
+}
+
+std::optional<std::size_t> ContentPtySession::write_nonblocking_chunk(
+    std::string_view const bytes) const {
+  if (bytes.empty()) {
+    return 0U;
+  }
+  constexpr std::size_t MAX_CHUNK_BYTES = 2048U;
+  int const fd = master_file_descriptor.get().value();
+  pollfd writable{.fd = fd, .events = POLLOUT, .revents = 0};
+  int const ready = ::poll(&writable, 1, 0);
+  if (ready < 0) {
+    if (errno == EINTR) {
+      return 0U;
+    }
+    return std::nullopt;
+  }
+  if (ready == 0) {
+    return 0U;
+  }
+  if ((writable.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+    return std::nullopt;
+  }
+  if ((writable.revents & POLLOUT) == 0) {
+    return 0U;
+  }
+
+  int const original_flags = ::fcntl(fd, F_GETFL);
+  if (original_flags < 0) {
+    return std::nullopt;
+  }
+  bool const changed_flags = (original_flags & O_NONBLOCK) == 0;
+  if (changed_flags && ::fcntl(fd, F_SETFL, original_flags | O_NONBLOCK) != 0) {
+    return std::nullopt;
+  }
+
+  std::size_t const chunk_len = std::min(bytes.size(), MAX_CHUNK_BYTES);
+  ssize_t const written = ::write(fd, bytes.data(), chunk_len);
+  int const saved_errno = errno;
+
+  if (changed_flags) {
+    static_cast<void>(::fcntl(fd, F_SETFL, original_flags));
+  }
+
+  if (written > 0) {
+    return static_cast<std::size_t>(written);
+  }
+  if (written < 0 &&
+      (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK || saved_errno == EINTR)) {
+    return 0U;
+  }
+  return std::nullopt;
 }
 
 std::optional<std::string> ContentPtySession::read_available() const {

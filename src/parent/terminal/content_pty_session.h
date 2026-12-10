@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -30,6 +31,7 @@ class ContentPtySession {
   [[nodiscard]] base::ProcessId child_pid() const;
   [[nodiscard]] base::FileDescriptor file_descriptor() const;
   void write(std::string_view bytes) const;
+  [[nodiscard]] std::optional<std::size_t> write_nonblocking_chunk(std::string_view bytes) const;
   [[nodiscard]] std::optional<std::string> read_available() const;
   void resize(base::TerminalSize size) const;
   [[nodiscard]] std::optional<process::ProcessExitStatus> try_wait_for_exit() noexcept;

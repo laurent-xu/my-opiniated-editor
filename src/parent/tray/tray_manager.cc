@@ -82,6 +82,15 @@ bool TrayManager::write_pane_input(std::string_view const tray_key, PaneId const
   return target != nullptr && target->write_input(pane_id, bytes);
 }
 
+std::optional<std::size_t> TrayManager::write_pane_input_nonblocking_chunk(
+    std::string_view const tray_key, PaneId const pane_id, std::string_view const bytes) {
+  Tray* const target = find_tray(tray_key);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return target->write_input_nonblocking_chunk(pane_id, bytes);
+}
+
 std::optional<std::string> TrayManager::read_active_output() {
   return mutable_active_tray().read_output();
 }
@@ -266,17 +275,17 @@ bool TrayManager::pane_bracketed_paste_enabled(std::string_view const tray_key,
   return target != nullptr && target->pane_bracketed_paste_enabled(pane_id);
 }
 
-bool TrayManager::paste_text_to_pane(std::string_view const tray_key, PaneId const pane_id,
-                                     std::string_view const text) {
+std::optional<std::string> TrayManager::build_pane_paste_payload(
+    std::string_view const tray_key, PaneId const pane_id, std::string_view const text) const {
   if (text.empty()) {
-    return false;
+    return std::nullopt;
   }
-  Tray* const target = find_tray(tray_key);
+  Tray const* const target = find_tray(tray_key);
   if (target == nullptr || !target->has_pane(pane_id)) {
-    return false;
+    return std::nullopt;
   }
   if (!target->pane_bracketed_paste_enabled(pane_id)) {
-    return target->write_input(pane_id, text);
+    return std::string(text);
   }
   constexpr std::string_view END_BRACKET = "\x1b[201~";
   std::string payload;
@@ -293,7 +302,17 @@ bool TrayManager::paste_text_to_pane(std::string_view const tray_key, PaneId con
     pos = found + END_BRACKET.size();
   }
   payload.append(END_BRACKET);
-  return target->write_input(pane_id, payload);
+  return payload;
+}
+
+bool TrayManager::paste_text_to_pane(std::string_view const tray_key, PaneId const pane_id,
+                                     std::string_view const text) {
+  std::optional<std::string> const payload = build_pane_paste_payload(tray_key, pane_id, text);
+  if (!payload.has_value()) {
+    return false;
+  }
+  Tray* const target = find_tray(tray_key);
+  return target != nullptr && target->write_input(pane_id, *payload);
 }
 
 bool TrayManager::pane_has_foreground_process(std::string_view const tray_key,

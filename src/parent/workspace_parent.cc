@@ -140,6 +140,14 @@ struct PendingDelayedWrite {
   std::chrono::steady_clock::time_point send_at;
 };
 
+struct PendingPanePaste {
+  std::string tray_key;
+  PaneId pane_id;
+  std::string payload;
+  std::size_t offset = 0U;
+  bool submit_enter_after = false;
+};
+
 struct AgentContext {
   std::unique_ptr<AgentProviderEventChannel> event_channel;
   AgentSessionRuntime runtime;
@@ -151,6 +159,7 @@ struct AgentContext {
   std::map<std::pair<std::string, PaneId>, OscProgramStatusParser> pane_status_parsers;
   std::vector<PendingProcessKill> pending_kills;
   std::vector<PendingDelayedWrite> pending_delayed_writes;
+  std::vector<PendingPanePaste> pending_pane_pastes;
   AgentSessionTimestamp last_maintenance_at;
   std::optional<PendingTrayAgentLaunch> pending_tray_launch;
   std::optional<QuotedPromptContext> pending_existing_session_quote;
@@ -1308,6 +1317,71 @@ void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent) {
   agent.pending_delayed_writes = std::move(remaining);
 }
 
+void process_pending_pane_pastes(TrayManager& trays, AgentContext& agent) {
+  if (agent.pending_pane_pastes.empty()) {
+    return;
+  }
+  std::vector<PendingPanePaste> remaining;
+  remaining.reserve(agent.pending_pane_pastes.size());
+  std::vector<std::pair<std::string, PaneId>> busy_panes;
+  for (PendingPanePaste& paste : agent.pending_pane_pastes) {
+    std::pair<std::string, PaneId> const key{paste.tray_key, paste.pane_id};
+    if (std::ranges::find(busy_panes, key) != busy_panes.end()) {
+      remaining.push_back(std::move(paste));
+      continue;
+    }
+    if (paste.offset < paste.payload.size()) {
+      std::string_view const slice(paste.payload.data() + paste.offset,
+                                   paste.payload.size() - paste.offset);
+      std::optional<std::size_t> const written =
+          trays.write_pane_input_nonblocking_chunk(paste.tray_key, paste.pane_id, slice);
+      if (!written.has_value()) {
+        // Target pane exited or errored; drop this paste without blocking.
+        continue;
+      }
+      paste.offset += *written;
+    }
+    if (paste.offset < paste.payload.size()) {
+      busy_panes.push_back(key);
+      remaining.push_back(std::move(paste));
+      continue;
+    }
+    if (paste.submit_enter_after) {
+      agent.pending_delayed_writes.push_back(PendingDelayedWrite{
+          .tray_key = std::move(paste.tray_key),
+          .pane_id = paste.pane_id,
+          .bytes = "\r",
+          .send_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(60),
+      });
+    }
+  }
+  agent.pending_pane_pastes = std::move(remaining);
+}
+
+struct PanePasteRequest {
+  std::string_view tray_key;
+  PaneId pane_id;
+  std::string_view text;
+  bool submit_enter_after = false;
+};
+
+bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, PanePasteRequest const request) {
+  std::optional<std::string> payload =
+      trays.build_pane_paste_payload(request.tray_key, request.pane_id, request.text);
+  if (!payload.has_value()) {
+    return false;
+  }
+  agent.pending_pane_pastes.push_back(PendingPanePaste{
+      .tray_key = std::string(request.tray_key),
+      .pane_id = request.pane_id,
+      .payload = std::move(*payload),
+      .offset = 0U,
+      .submit_enter_after = request.submit_enter_after,
+  });
+  process_pending_pane_pastes(trays, agent);
+  return true;
+}
+
 void open_agent_picker_for_quote(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                  AgentContext& agent, ClipboardContext& clipboard,
                                  QuotedPromptContext quoted, TerminalSize const size) {
@@ -1507,7 +1581,9 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
     if (top.has_value()) {
       std::string const tray_key = trays.active_id().key();
       PaneId const pane_id = trays.active_focused_pane_id();
-      if (trays.paste_text_to_pane(tray_key, pane_id, top->text)) {
+      if (enqueue_pane_paste(
+              trays, agent,
+              PanePasteRequest{.tray_key = tray_key, .pane_id = pane_id, .text = top->text})) {
         clipboard.manager.clear_notice();
         if (trays.pane_has_foreground_process(tray_key, pane_id)) {
           agent.runtime.record_pane_activity(tray_key, pane_id, current_agent_timestamp());
@@ -1862,18 +1938,15 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         if (trays.has_pane(session.location.tray_key, session.location.pane_id)) {
           static_cast<void>(
               trays.focus_tray_pane(session.location.tray_key, session.location.pane_id));
-          if (trays.paste_text_to_pane(session.location.tray_key, session.location.pane_id,
-                                       action.initial_prompt())) {
+          if (enqueue_pane_paste(trays, agent,
+                                 PanePasteRequest{
+                                     .tray_key = session.location.tray_key,
+                                     .pane_id = session.location.pane_id,
+                                     .text = action.initial_prompt(),
+                                     .submit_enter_after = action.submit(),
+                                 })) {
             agent.runtime.record_pane_activity(session.location.tray_key, session.location.pane_id,
                                                now);
-            if (action.submit()) {
-              agent.pending_delayed_writes.push_back(PendingDelayedWrite{
-                  .tray_key = session.location.tray_key,
-                  .pane_id = session.location.pane_id,
-                  .bytes = "\r",
-                  .send_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(60),
-              });
-            }
             agent.runtime.set_status_notice(
                 std::string(action.submit() ? "Sent quote to " : "Pasted quote into ") +
                 std::string(agent_provider_display_name(session.provider)));
@@ -2382,6 +2455,7 @@ int run_workspace_parent() {
       .pane_status_parsers = {},
       .pending_kills = {},
       .pending_delayed_writes = {},
+      .pending_pane_pastes = {},
       .last_maintenance_at = start_now,
       .pending_tray_launch = std::nullopt,
       .pending_existing_session_quote = std::nullopt,
@@ -2428,6 +2502,7 @@ int run_workspace_parent() {
 
   while (stop_requested == 0) {
     process_pending_kills(*trays, agent);
+    process_pending_pane_pastes(*trays, agent);
     process_pending_delayed_writes(*trays, agent);
 
     if (trays->destroy_exited_trays()) {
@@ -2512,7 +2587,12 @@ int run_workspace_parent() {
       descriptors.push_back(readable_descriptor(source.file_descriptor));
     }
 
-    int const poll_timeout = agent.pending_delayed_writes.empty() ? POLL_TIMEOUT_MILLISECONDS : 20;
+    int poll_timeout = POLL_TIMEOUT_MILLISECONDS;
+    if (!agent.pending_pane_pastes.empty()) {
+      poll_timeout = 10;
+    } else if (!agent.pending_delayed_writes.empty()) {
+      poll_timeout = 20;
+    }
     int const result =
         poll(descriptors.data(), static_cast<nfds_t>(descriptors.size()), poll_timeout);
     if (result < 0) {
@@ -2649,7 +2729,10 @@ int run_workspace_parent() {
               send_clipboard_sync(parent_view_descriptor, *promoted, "promote");
               std::string const tray_key = trays->active_id().key();
               PaneId const pane_id = trays->active_focused_pane_id();
-              static_cast<void>(trays->paste_text_to_pane(tray_key, pane_id, promoted->text));
+              static_cast<void>(enqueue_pane_paste(
+                  *trays, agent,
+                  PanePasteRequest{
+                      .tray_key = tray_key, .pane_id = pane_id, .text = promoted->text}));
               if (trays->pane_has_foreground_process(tray_key, pane_id)) {
                 agent.runtime.record_pane_activity(tray_key, pane_id, current_agent_timestamp());
               }

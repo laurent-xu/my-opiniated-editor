@@ -57,6 +57,14 @@ void Pane::write_input(std::string_view const bytes) {
   content->write(bytes);
 }
 
+std::optional<std::size_t> Pane::write_input_nonblocking_chunk(std::string_view const bytes) {
+  std::optional<std::size_t> const written = content->write_nonblocking_chunk(bytes);
+  if (written.has_value() && *written > 0U) {
+    prompt_tracker.note_input(bytes.substr(0U, *written));
+  }
+  return written;
+}
+
 std::optional<std::string> Pane::read_output() {
   std::optional<std::string> output = content->read_available();
   if (!output.has_value()) {

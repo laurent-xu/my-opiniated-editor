@@ -241,6 +241,15 @@ bool Tray::write_input(PaneId const pane_id, std::string_view const bytes) {
   return true;
 }
 
+std::optional<std::size_t> Tray::write_input_nonblocking_chunk(PaneId const pane_id,
+                                                               std::string_view const bytes) {
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return std::nullopt;
+  }
+  return found->second->write_input_nonblocking_chunk(bytes);
+}
+
 std::optional<std::string> Tray::read_output() { return mutable_pane(focused_pane).read_output(); }
 
 std::optional<std::string> Tray::read_output(PaneId const pane_id) {

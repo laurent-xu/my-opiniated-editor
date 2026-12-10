@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -49,6 +50,11 @@ class TrayManager {
   void write_input(std::string_view bytes);
   [[nodiscard]] bool write_pane_input(std::string_view tray_key, PaneId pane_id,
                                       std::string_view bytes);
+  [[nodiscard]] std::optional<std::size_t> write_pane_input_nonblocking_chunk(
+      std::string_view tray_key, PaneId pane_id, std::string_view bytes);
+  [[nodiscard]] std::optional<std::string> build_pane_paste_payload(std::string_view tray_key,
+                                                                    PaneId pane_id,
+                                                                    std::string_view text) const;
   [[nodiscard]] bool paste_text_to_pane(std::string_view tray_key, PaneId pane_id,
                                         std::string_view text);
   [[nodiscard]] bool pane_bracketed_paste_enabled(std::string_view tray_key, PaneId pane_id) const;

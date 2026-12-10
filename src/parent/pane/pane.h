@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -29,6 +30,7 @@ class Pane {
   ~Pane();
 
   void write_input(std::string_view bytes);
+  [[nodiscard]] std::optional<std::size_t> write_input_nonblocking_chunk(std::string_view bytes);
   [[nodiscard]] std::optional<std::string> read_output();
   [[nodiscard]] bool has_foreground_process() const noexcept;
   [[nodiscard]] std::optional<base::ProcessId> foreground_process_group() const noexcept;

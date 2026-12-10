@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -48,6 +49,8 @@ class Tray {
 
   void write_input(std::string_view bytes);
   [[nodiscard]] bool write_input(PaneId pane_id, std::string_view bytes);
+  [[nodiscard]] std::optional<std::size_t> write_input_nonblocking_chunk(PaneId pane_id,
+                                                                         std::string_view bytes);
   [[nodiscard]] std::optional<std::string> read_output();
   [[nodiscard]] std::optional<std::string> read_output(PaneId pane_id);
   [[nodiscard]] bool can_passthrough_output(PaneId pane_id) const;

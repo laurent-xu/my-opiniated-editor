@@ -65,4 +65,44 @@ TEST(ContentPtySessionTest, EscalatesToSigkillWhenChildIgnoresSighup) {
   EXPECT_LT(elapsed, 2s);
 }
 
+TEST(ContentPtySessionTest, WriteNonblockingChunkTransfersLargePayloadWithoutDeadlock) {
+  std::unique_ptr<moe::parent::ContentPtySession> session = moe::parent::ContentPtySession::start(
+      {"/bin/sh", "-c", "stty raw -echo; cat"}, "", {.rows = 24, .cols = 80});
+
+  // 32 KiB exceeds typical 4 KiB Linux PTY line discipline buffers; interleaving chunked writes
+  // with reads must complete cleanly without deadlocking.
+  std::string payload;
+  payload.reserve((std::size_t{32} * 1024U) + 16U);
+  for (int i = 0; i < 1024; ++i) {
+    payload.append("0123456789abcdef0123456789abcdef");
+  }
+  payload.append("__END_MARKER__");
+
+  std::size_t write_offset = 0U;
+  std::string echoed;
+  auto const deadline = std::chrono::steady_clock::now() + 5s;
+  while (std::chrono::steady_clock::now() < deadline &&
+         echoed.find("__END_MARKER__") == std::string::npos) {
+    if (write_offset < payload.size()) {
+      std::string_view const remaining(payload.data() + write_offset,
+                                       payload.size() - write_offset);
+      std::optional<std::size_t> const written = session->write_nonblocking_chunk(remaining);
+      if (!written.has_value()) {
+        FAIL() << "unexpected write_nonblocking_chunk error";
+        return;
+      }
+      write_offset += *written;
+    }
+    pollfd readable{.fd = session->file_descriptor().value(), .events = POLLIN, .revents = 0};
+    if (::poll(&readable, 1, 10) > 0 && (readable.revents & POLLIN) != 0) {
+      std::optional<std::string> const chunk = session->read_available();
+      if (chunk.has_value()) {
+        echoed.append(*chunk);
+      }
+    }
+  }
+  EXPECT_EQ(write_offset, payload.size());
+  EXPECT_NE(echoed.find("__END_MARKER__"), std::string::npos);
+}
+
 }  // namespace
