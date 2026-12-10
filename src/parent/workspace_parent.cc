@@ -163,6 +163,8 @@ struct AgentContext {
   AgentSessionTimestamp last_maintenance_at;
   std::optional<PendingTrayAgentLaunch> pending_tray_launch;
   std::optional<QuotedPromptContext> pending_existing_session_quote;
+  std::chrono::steady_clock::time_point last_preview_redraw_at;
+  bool preview_redraw_dirty = false;
 };
 
 std::string shell_quote_single(std::string_view const value) {
@@ -450,7 +452,7 @@ void send_open_prompt_composer_event(std::optional<base::FileDescriptor> const v
 
 void send_open_existing_session_composer_event(
     std::optional<base::FileDescriptor> const view_descriptor, AgentSession const& session,
-    QuotedPromptContext const& quoted) {
+    QuotedPromptContext const& quoted, bool const resuming = false) {
   std::string json = R"({"event":"openPromptComposer","mode":"existingSession","sessionId":)";
   append_json_escaped(json, session.id.value());
   json.append(R"(,"provider":)");
@@ -469,6 +471,8 @@ void send_open_existing_session_composer_event(
   append_json_escaped(json, quoted.source_label);
   json.append(R"(,"language":)");
   append_json_escaped(json, quoted.language);
+  json.append(R"(,"resuming":)");
+  json.append(resuming ? "true" : "false");
   json.push_back('}');
   send_ui_event(view_descriptor, json);
 }
@@ -771,6 +775,25 @@ std::string render_agent_picker_preview(TrayManager const& trays, AgentContext c
     header += " | " + *session->prompt_snippet;
   }
   return *pane_preview + format_header(std::move(header));
+}
+
+void maybe_redraw_agent_picker_preview(TrayManager const& trays, AgentContext& agent,
+                                       bool const force) {
+  if (agent.overlay == nullptr) {
+    agent.preview_redraw_dirty = false;
+    return;
+  }
+  constexpr auto PREVIEW_REDRAW_INTERVAL = std::chrono::milliseconds(50);
+  auto const now = std::chrono::steady_clock::now();
+  if (!force && agent.last_preview_redraw_at != std::chrono::steady_clock::time_point{} &&
+      (now - agent.last_preview_redraw_at) < PREVIEW_REDRAW_INTERVAL) {
+    agent.preview_redraw_dirty = true;
+    return;
+  }
+  write_all(PARENT_OUTPUT_DESCRIPTOR, render_agent_picker_preview(trays, agent));
+  write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
+  agent.last_preview_redraw_at = now;
+  agent.preview_redraw_dirty = false;
 }
 
 void redraw_active_surface(TrayManager const& trays, AgentContext const& agent,
@@ -1752,8 +1775,16 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
     publish = true;
   } else if (kind == "copySelectedPath") {
     if (!action.path().empty()) {
+      std::string copy_path = action.path();
+      if (fs.folder_override.has_value()) {
+        std::filesystem::path candidate(copy_path);
+        if (candidate.is_relative()) {
+          copy_path =
+              (effective_file_search_root(trays, fs) / candidate).lexically_normal().string();
+        }
+      }
       ClipboardPushResult const pushed = clipboard.manager.push(
-          action.path(), ClipboardSource::FILE_SEARCH, current_clipboard_timestamp_ms());
+          copy_path, ClipboardSource::FILE_SEARCH, current_clipboard_timestamp_ms());
       if (pushed.accepted && pushed.entry.has_value()) {
         broadcast_clipboard_change(clipboard, channels.view, *pushed.entry,
                                    {.source_label = "fileSearch", .sync_browser = true});
@@ -1772,12 +1803,19 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
       std::size_t const total = fs.last_response->total_matches;
       std::size_t const count =
           std::min(fs.last_response->all_matched_paths.size(), MAX_COPY_ALL_FILE_PATHS);
+      std::filesystem::path const resp_root(fs.last_response->root_directory);
+      bool const copy_absolute = fs.folder_override.has_value() && !resp_root.empty();
       std::string joined;
       for (std::size_t index = 0U; index < count; ++index) {
         if (index > 0U) {
           joined.push_back('\n');
         }
-        joined.append(fs.last_response->all_matched_paths[index]);
+        std::string const& rel = fs.last_response->all_matched_paths[index];
+        if (copy_absolute) {
+          joined.append((resp_root / rel).lexically_normal().string());
+        } else {
+          joined.append(rel);
+        }
       }
       ClipboardPushResult const pushed = clipboard.manager.push(
           joined, ClipboardSource::FILE_SEARCH, current_clipboard_timestamp_ms());
@@ -2281,8 +2319,7 @@ TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
     }
     if (clipboard.overlay == nullptr && agent.overlay != nullptr &&
         agent_overlay_previews_pane(agent, tray_key, source.pane_id)) {
-      write_all(PARENT_OUTPUT_DESCRIPTOR, render_agent_picker_preview(trays, agent));
-      write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
+      maybe_redraw_agent_picker_preview(trays, agent, /*force=*/false);
     } else if (agent.overlay == nullptr && clipboard.overlay == nullptr &&
                trays.active_worktree_management_overlay_previews(source.tray_id)) {
       write_all(PARENT_OUTPUT_DESCRIPTOR,
@@ -2295,8 +2332,7 @@ TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
   }
   if (agent.overlay != nullptr) {
     if (agent_overlay_previews_pane(agent, tray_key, source.pane_id)) {
-      write_all(PARENT_OUTPUT_DESCRIPTOR, render_agent_picker_preview(trays, agent));
-      write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
+      maybe_redraw_agent_picker_preview(trays, agent, /*force=*/false);
     }
     return draw_result;
   }
@@ -2483,6 +2519,8 @@ int run_workspace_parent() {
       .last_maintenance_at = start_now,
       .pending_tray_launch = std::nullopt,
       .pending_existing_session_quote = std::nullopt,
+      .last_preview_redraw_at = {},
+      .preview_redraw_dirty = false,
   };
   std::unique_ptr<WorkspaceIpcChannel> ipc_channel = WorkspaceIpcChannel::start();
   std::optional<EditorIntegrationPaths> const editor_scripts = ensure_editor_integration_scripts();
@@ -2528,6 +2566,9 @@ int run_workspace_parent() {
     process_pending_kills(*trays, agent);
     process_pending_pane_pastes(*trays, agent);
     process_pending_delayed_writes(*trays, agent);
+    if (agent.preview_redraw_dirty && clipboard.overlay == nullptr) {
+      maybe_redraw_agent_picker_preview(*trays, agent, /*force=*/false);
+    }
 
     if (trays->destroy_exited_trays()) {
       static_cast<void>(reconcile_closed_or_missing_panes(*trays, agent));
@@ -2633,6 +2674,8 @@ int run_workspace_parent() {
       poll_timeout = 10;
     } else if (!agent.pending_delayed_writes.empty()) {
       poll_timeout = 20;
+    } else if (agent.preview_redraw_dirty && agent.overlay != nullptr) {
+      poll_timeout = 50;
     }
     int const result =
         poll(descriptors.data(), static_cast<nfds_t>(descriptors.size()), poll_timeout);
@@ -2822,14 +2865,23 @@ int run_workspace_parent() {
               std::move(agent.pending_existing_session_quote);
           agent.pending_existing_session_quote.reset();
           agent.overlay.reset();
+          agent.preview_redraw_dirty = false;
           if (selected.has_value()) {
+            AgentSession const* const before = agent.runtime.find(*selected);
+            bool const will_resume =
+                before != nullptr &&
+                (before->state == AgentSessionState::ARCHIVED ||
+                 (before->state == AgentSessionState::NEEDS_ACTION &&
+                  before->needs_action_reason == AgentNeedsActionReason::INTERRUPTED) ||
+                 !trays->has_pane(before->location.tray_key, before->location.pane_id));
             static_cast<void>(
                 focus_or_resume_session(*selected, *trays, agent, parent_view_descriptor));
             if (pending_quote.has_value()) {
               if (AgentSession const* const target = agent.runtime.find(*selected);
-                  target != nullptr) {
+                  target != nullptr && target->state != AgentSessionState::ARCHIVED &&
+                  trays->has_pane(target->location.tray_key, target->location.pane_id)) {
                 send_open_existing_session_composer_event(parent_view_descriptor, *target,
-                                                          *pending_quote);
+                                                          *pending_quote, will_resume);
               }
             }
           }
@@ -2840,9 +2892,10 @@ int run_workspace_parent() {
         }
         if (changed) {
           if (agent.overlay->highlighted_session_id() != previous_highlighted) {
-            write_all(PARENT_OUTPUT_DESCRIPTOR, render_agent_picker_preview(*trays, agent));
+            maybe_redraw_agent_picker_preview(*trays, agent, /*force=*/true);
+          } else {
+            write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
           }
-          write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
         }
       }
     }

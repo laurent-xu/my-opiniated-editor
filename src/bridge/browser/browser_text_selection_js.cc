@@ -20,6 +20,7 @@ std::string browser_text_selection_js() {
       searching: false,
       searchInput: "",
       lastSearch: "",
+      hint: "",
       overlayElement: null,
       scrollCleanup: null,
     };
@@ -52,9 +53,12 @@ std::string browser_text_selection_js() {
       return line ? line.translateToString(true) : "";
     }
 
-    function rawLineText(buf, lineIndex) {
+    function lineCellSlice(buf, lineIndex, startCol, endColExclusive, trimRight = true) {
       const line = buf.getLine(lineIndex);
-      return line ? line.translateToString(false) : "";
+      if (!line) {
+        return "";
+      }
+      return line.translateToString(trimRight, startCol, endColExclusive);
     }
 
     function clampCursor(terminal) {
@@ -119,33 +123,28 @@ std::string browser_text_selection_js() {
         const maxCol = state.anchor ? Math.max(state.anchor.col, state.cursor.col) : state.cursor.col;
         const lines = [];
         for (let lineIndex = startLine; lineIndex <= endLine; ++lineIndex) {
-          const full = rawLineText(buf, lineIndex);
-          lines.push(full.slice(minCol, maxCol + 1).replace(/\s+$/, ""));
+          lines.push(lineCellSlice(buf, lineIndex, minCol, Math.min(cols, maxCol + 1), true));
         }
         return lines.join("\n");
       }
 
-      // Characterwise stream selection.
+      // Characterwise stream selection using terminal cell columns (wide/CJK/emoji-safe).
       const { start, end } = orderedRange();
       if (start.line === end.line) {
-        return rawLineText(buf, start.line).slice(start.col, end.col + 1).replace(/\s+$/, "");
+        return lineCellSlice(buf, start.line, start.col, Math.min(cols, end.col + 1), true);
       }
       const chunks = [];
       for (let lineIndex = start.line; lineIndex <= end.line; ++lineIndex) {
         const lineObj = buf.getLine(lineIndex);
-        const raw = lineObj ? lineObj.translateToString(false) : "";
-        let piece = "";
-        if (lineIndex === start.line) {
-          piece = raw.slice(start.col);
-        } else if (lineIndex === end.line) {
-          piece = raw.slice(0, Math.min(cols, end.col + 1));
-        } else {
-          piece = raw;
-        }
         const nextLineObj = lineIndex < end.line ? buf.getLine(lineIndex + 1) : null;
         const continuesWrapped = Boolean(nextLineObj && nextLineObj.isWrapped);
-        if (!continuesWrapped) {
-          piece = piece.replace(/\s+$/, "");
+        let piece = "";
+        if (lineIndex === start.line) {
+          piece = lineCellSlice(buf, lineIndex, start.col, cols, !continuesWrapped);
+        } else if (lineIndex === end.line) {
+          piece = lineCellSlice(buf, lineIndex, 0, Math.min(cols, end.col + 1), true);
+        } else {
+          piece = lineCellSlice(buf, lineIndex, 0, cols, !continuesWrapped);
         }
         if (lineIndex > start.line && lineObj && lineObj.isWrapped && chunks.length > 0) {
           chunks[chunks.length - 1] += piece;
@@ -242,6 +241,7 @@ std::string browser_text_selection_js() {
       state.pendingG = false;
       state.searching = false;
       state.searchInput = "";
+      state.hint = "";
       state.cursor = {
         line: buf.baseY + buf.cursorY,
         col: buf.cursorX,
@@ -254,7 +254,21 @@ std::string browser_text_selection_js() {
       record.element.append(overlay);
       state.overlayElement = overlay;
       const scrollDisposable = terminal.onScroll(() => render());
-      state.scrollCleanup = () => scrollDisposable.dispose();
+      const lineFeedDisposable = terminal.onLineFeed(() => {
+        const currentBuf = terminal.buffer.active;
+        const maxLines = (terminal.options?.scrollback ?? 1000) + terminal.rows;
+        if (currentBuf.length >= maxLines && currentBuf.cursorY >= terminal.rows - 1) {
+          state.cursor.line = Math.max(0, state.cursor.line - 1);
+          if (state.anchor !== null) {
+            state.anchor.line = Math.max(0, state.anchor.line - 1);
+          }
+          render();
+        }
+      });
+      state.scrollCleanup = () => {
+        scrollDisposable.dispose();
+        lineFeedDisposable.dispose();
+      };
 
       render();
       onStatusChange();
@@ -270,6 +284,7 @@ std::string browser_text_selection_js() {
       state.pendingG = false;
       state.searching = false;
       state.searchInput = "";
+      state.hint = "";
       if (state.scrollCleanup) {
         state.scrollCleanup();
         state.scrollCleanup = null;
@@ -341,6 +356,7 @@ std::string browser_text_selection_js() {
       if (!record) {
         return false;
       }
+      state.hint = "";
       const terminal = record.terminal;
       const { buf, length, rows, cols } = bufferInfo(terminal);
 
@@ -485,13 +501,28 @@ std::string browser_text_selection_js() {
       }
       const modeLabel = state.shape.toUpperCase();
       const anchorLabel = state.anchor === null
-        ? "Move cursor, Space to anchor"
+        ? (state.shape === "line" ? "Current line (Space to extend)" : "Move cursor, Space to anchor")
         : `${Math.abs(state.cursor.line - state.anchor.line) + 1} line(s) selected`;
-      return `Text Select [${modeLabel} | ${anchorLabel}] | v/V/Ctrl+V shape; Esc+Y copy; Esc+A/G/O/I quote; Esc exit`;
+      const prefix = state.hint ? `${state.hint} | ` : "";
+      return `${prefix}Text Select [${modeLabel} | ${anchorLabel}] | v/V/Ctrl+V shape; Esc+Y copy; Esc+A/G/O/I quote; Esc exit`;
+    }
+
+    function hasSelection() {
+      return state.active && (state.shape === "line" || state.anchor !== null);
+    }
+
+    function showAnchorHint() {
+      if (!state.active) {
+        return;
+      }
+      state.hint = "Press Space first to set selection anchor";
+      onStatusChange();
     }
 
     return {
       isActive: () => state.active,
+      hasSelection,
+      showAnchorHint,
       enter,
       exit,
       handleKey,

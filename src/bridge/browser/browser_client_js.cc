@@ -587,6 +587,9 @@ std::string browser_client_js() {
     if (surfaceElement.classList.contains("pane-view-active") ||
         surfaceElement.classList.contains("pane-overlay-background-active")) {
       fitPaneTerminalsIn(paneRootElement);
+      if (paneTextSelection.isActive()) {
+        paneTextSelection.render();
+      }
     }
   }
 
@@ -1233,11 +1236,18 @@ std::string browser_client_js() {
     fileSearchContentRegexButton.classList.toggle("active");
     dispatchFileSearchQuery();
   });
+  function copyPathForSearchItem(item) {
+    if (fileSearchStatus?.folderOverridden && item.absolutePath) {
+      return item.absolutePath;
+    }
+    return item.relativePath;
+  }
+
   fileSearchOpenButton.addEventListener("click", () => openSelectedSearchFile(false));
   fileSearchCopyOneButton.addEventListener("click", () => {
     const item = selectedFileSearchItem();
     if (item) {
-      sendFileSearchAction({ action: "copySelectedPath", path: item.relativePath });
+      sendFileSearchAction({ action: "copySelectedPath", path: copyPathForSearchItem(item) });
     }
   });
   fileSearchCopyAllButton.addEventListener("click", () => {
@@ -1302,6 +1312,7 @@ std::string browser_client_js() {
     text,
     sourceLabel = "",
     language = "",
+    resuming = false,
   }) {
     composerState = {
       mode: mode === "existingSession" ? "existingSession" : "newAgent",
@@ -1322,7 +1333,14 @@ std::string browser_client_js() {
     agentComposerHint.innerHTML = isExisting
       ? "<kbd>Ctrl+Enter</kbd> paste &amp; send &middot; <kbd>Ctrl+Shift+Enter</kbd> paste only &middot; <kbd>Esc</kbd> cancel"
       : "<kbd>Ctrl+Enter</kbd> send &middot; <kbd>Alt+1/2/3</kbd> provider &middot; <kbd>Esc</kbd> cancel";
-    agentComposerMeta.textContent = sourceLabel ? `Quoted from ${sourceLabel}` : "";
+    const metaParts = [];
+    if (sourceLabel) {
+      metaParts.push(`Quoted from ${sourceLabel}`);
+    }
+    if (isExisting && resuming) {
+      metaParts.push("Session is resuming — wait until ready before Send, or use Paste Only");
+    }
+    agentComposerMeta.textContent = metaParts.join(" · ");
     const formatted = formatQuotedMarkdown(text, language, sourceLabel);
     agentPromptInput.value = formatted;
     if (!agentPromptComposer.open) {
@@ -1556,7 +1574,7 @@ std::string browser_client_js() {
           if (item) {
             return {
               type: KeyActionType.FILE_SEARCH_ACTION,
-              payload: { action: "copySelectedPath", path: item.relativePath },
+              payload: { action: "copySelectedPath", path: copyPathForSearchItem(item) },
             };
           }
           return { type: KeyActionType.CONSUME };
@@ -1566,6 +1584,10 @@ std::string browser_client_js() {
         }
         if (activeOverlay === "none") {
           if (paneTextSelection.isActive()) {
+            if (!paneTextSelection.hasSelection()) {
+              paneTextSelection.showAnchorHint();
+              return { type: KeyActionType.CONSUME };
+            }
             const text = paneTextSelection.extractText();
             paneTextSelection.exit();
             if (text.length > 0) {
@@ -1611,6 +1633,10 @@ std::string browser_client_js() {
         }
         if (activeOverlay === "none") {
           if (paneTextSelection.isActive()) {
+            if (!paneTextSelection.hasSelection()) {
+              paneTextSelection.showAnchorHint();
+              return { type: KeyActionType.CONSUME };
+            }
             const text = paneTextSelection.extractText();
             paneTextSelection.exit();
             if (text.length > 0) {
@@ -1658,6 +1684,10 @@ std::string browser_client_js() {
         }
         if (activeOverlay === "none") {
           if (paneTextSelection.isActive()) {
+            if (!paneTextSelection.hasSelection()) {
+              paneTextSelection.showAnchorHint();
+              return { type: KeyActionType.CONSUME };
+            }
             const text = paneTextSelection.extractText();
             paneTextSelection.exit();
             if (text.length > 0) {
@@ -1693,6 +1723,11 @@ std::string browser_client_js() {
     if (event.shiftKey) {
       const lower = event.key?.toLowerCase();
       if (lower === "f") {
+        if (fileSearchStatus?.open && !focusInFileSearchPane()) {
+          fileSearchFileInput.focus();
+          fileSearchFileInput.select();
+          return { type: KeyActionType.CONSUME };
+        }
         return { type: KeyActionType.FILE_SEARCH_ACTION, payload: { action: "toggle" } };
       }
       if (lower === "y" && focusInFileSearchPane()) {
@@ -1712,6 +1747,10 @@ std::string browser_client_js() {
         if (activeOverlay === "none") {
           let quotedText = "";
           if (paneTextSelection.isActive()) {
+            if (!paneTextSelection.hasSelection()) {
+              paneTextSelection.showAnchorHint();
+              return { type: KeyActionType.CONSUME };
+            }
             quotedText = paneTextSelection.extractText();
             paneTextSelection.exit();
           } else {
