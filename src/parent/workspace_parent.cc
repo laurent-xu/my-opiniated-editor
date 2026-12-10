@@ -408,8 +408,17 @@ void send_ui_event(std::optional<base::FileDescriptor> const view_descriptor,
   if (!view_descriptor.has_value()) {
     return;
   }
-  write_all(*view_descriptor,
-            encode_pane_view_frame(PaneViewUiEvent{.payload = std::string(json_payload)}));
+  if (json_payload.size() + 1U > MAX_PANE_VIEW_FRAME_SIZE) {
+    std::cerr << "workspace_parent: skipping oversized ui event (" << json_payload.size()
+              << " bytes)\n";
+    return;
+  }
+  try {
+    write_all(*view_descriptor,
+              encode_pane_view_frame(PaneViewUiEvent{.payload = std::string(json_payload)}));
+  } catch (std::invalid_argument const& error) {
+    std::cerr << "workspace_parent: failed to encode ui event: " << error.what() << '\n';
+  }
 }
 
 void send_open_prompt_composer_event(std::optional<base::FileDescriptor> const view_descriptor,
@@ -573,7 +582,17 @@ void send_clipboard_sync(std::optional<base::FileDescriptor> const view_descript
   if (!google::protobuf::json::MessageToJsonString(message, &json).ok()) {
     return;
   }
-  write_all(*view_descriptor, encode_pane_view_frame(PaneViewClipboardSync{.payload = json}));
+  if (json.size() + 1U > MAX_PANE_VIEW_FRAME_SIZE) {
+    std::cerr << "workspace_parent: skipping browser clipboard sync for oversized JSON payload ("
+              << json.size() << " bytes)\n";
+    return;
+  }
+  try {
+    write_all(*view_descriptor, encode_pane_view_frame(PaneViewClipboardSync{.payload = json}));
+  } catch (std::invalid_argument const& error) {
+    std::cerr << "workspace_parent: failed to encode clipboard sync frame: " << error.what()
+              << '\n';
+  }
 }
 
 void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,

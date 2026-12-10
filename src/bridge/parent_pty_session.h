@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -52,6 +53,8 @@ class ParentPtySession {
   base::OwnedFileDescriptor status_descriptor;
   base::OwnedFileDescriptor view_descriptor;
   base::ProcessId child_process_id;
+  mutable std::unique_ptr<std::mutex> write_mutex;
+  mutable std::unique_ptr<std::mutex> view_write_mutex;
 };
 
 }  // namespace moe::bridge

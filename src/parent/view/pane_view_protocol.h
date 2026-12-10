@@ -11,6 +11,8 @@
 
 namespace moe::parent {
 
+inline constexpr std::uint32_t MAX_PANE_VIEW_FRAME_SIZE = 20U * 1024U * 1024U;
+
 struct PaneViewOutput {
   std::string tray_key;
   PaneId pane_id;

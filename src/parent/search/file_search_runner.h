@@ -70,13 +70,21 @@ class AsyncFileSearchRunner {
  private:
   void notify_ready();
   void drain_notifications();
+  void reap_finished_workers();
+  void shutdown_and_join();
+
+  struct WorkerEntry {
+    std::shared_ptr<std::atomic<bool>> cancel_flag;
+    std::shared_ptr<std::atomic<bool>> done;
+    std::thread thread;
+  };
 
   base::OwnedFileDescriptor notify_read;
   base::OwnedFileDescriptor notify_write;
   std::mutex mutex;
   std::shared_ptr<std::atomic<bool>> active_cancel;
   std::optional<FileSearchResponse> completed_response;
-  std::thread worker;
+  std::vector<WorkerEntry> workers;
 };
 
 }  // namespace moe::parent

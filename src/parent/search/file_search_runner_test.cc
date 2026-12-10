@@ -1,7 +1,9 @@
 #include "src/parent/search/file_search_runner.h"
 
 #include <gtest/gtest.h>
+#include <poll.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -76,6 +78,44 @@ TEST(FileSearchRunnerTest, SupportsFuzzyRegexContentAndCombinedAndFilters) {
   FileSearchResponse const bad_regex =
       execute_file_search(make_request(5, root, "", false, "[unclosed", true));
   EXPECT_TRUE(bad_regex.error.has_value());
+}
+
+TEST(FileSearchRunnerTest, CapsPerFileMatchesAndSupportsRapidAsyncCancellation) {
+  std::filesystem::path const root =
+      test_support::required_environment_path("TEST_TMPDIR") / "file_search_cap_repo";
+  std::filesystem::remove_all(root);
+  std::string many_lines;
+  for (int i = 0; i < 120; ++i) {
+    many_lines.append("needle_line_" + std::to_string(i) + "\n");
+  }
+  write_file(root / "many.txt", many_lines);
+
+  FileSearchResponse const capped =
+      execute_file_search(make_request(1, root, "", false, "needle_line_", false));
+  ASSERT_FALSE(capped.error.has_value()) << capped.error.value_or("");
+  ASSERT_EQ(capped.items.size(), 1U);
+  EXPECT_LE(capped.items[0].match_count, 50);
+
+  // Rapidly start multiple searches on AsyncFileSearchRunner; only the final search result
+  // should be delivered without blocking or deadlocking.
+  AsyncFileSearchRunner runner;
+  for (std::uint64_t id = 1U; id <= 8U; ++id) {
+    runner.start_search(make_request(id, root, "many", false, "needle_line_", false));
+  }
+  std::optional<FileSearchResponse> final_response;
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline && !final_response.has_value()) {
+    pollfd pfd{.fd = runner.notification_descriptor().value(), .events = POLLIN, .revents = 0};
+    if (::poll(&pfd, 1, 50) > 0) {
+      final_response = runner.take_completed_response();
+    }
+  }
+  if (!final_response.has_value()) {
+    FAIL() << "expected completed file search response";
+    return;
+  }
+  EXPECT_EQ(final_response->search_id, 8U);
+  EXPECT_EQ(final_response->items.size(), 1U);
 }
 
 }  // namespace

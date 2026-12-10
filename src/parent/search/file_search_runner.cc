@@ -29,14 +29,19 @@
 namespace moe::parent {
 namespace {
 
-constexpr std::size_t MAX_COLLECTED_PATHS = 20000U;
+constexpr std::size_t MAX_COLLECTED_PATHS = 200000U;
 constexpr std::size_t MAX_SNIPPET_CHARS = 180U;
+constexpr std::size_t MAX_RG_STDOUT_BYTES = std::size_t{16} * 1024U * 1024U;
+constexpr std::size_t MAX_RG_STDERR_BYTES = std::size_t{64} * 1024U;
+constexpr int MAX_CONTENT_MATCHES_PER_FILE = 50;
+constexpr int MAX_CONTENT_LINE_COLUMNS = 300;
 
 struct ProcessOutput {
   int exit_code = -1;
   std::string stdout_bytes;
   std::string stderr_bytes;
   bool cancelled = false;
+  bool stdout_truncated = false;
 };
 
 std::string trim_line_endings(std::string_view value) {
@@ -73,6 +78,13 @@ ProcessOutput run_cancelable_process(std::vector<std::string> const& command,
                                      std::filesystem::path const& working_directory,
                                      std::optional<std::string_view> const stdin_bytes,
                                      std::atomic<bool> const* const cancelled) {
+  if (command.empty()) {
+    return {.exit_code = -1,
+            .stdout_bytes = {},
+            .stderr_bytes = "empty command",
+            .cancelled = false,
+            .stdout_truncated = false};
+  }
   std::array<int, 2> out_pipe{-1, -1};
   std::array<int, 2> err_pipe{-1, -1};
   std::array<int, 2> in_pipe{-1, -1};
@@ -83,15 +95,34 @@ ProcessOutput run_cancelable_process(std::vector<std::string> const& command,
     if (out_pipe[1] >= 0) {
       ::close(out_pipe[1]);
     }
-    return {.exit_code = -1, .stdout_bytes = {}, .stderr_bytes = "pipe failed", .cancelled = false};
+    return {.exit_code = -1,
+            .stdout_bytes = {},
+            .stderr_bytes = "pipe failed",
+            .cancelled = false,
+            .stdout_truncated = false};
   }
   if (stdin_bytes.has_value() && ::pipe2(in_pipe.data(), O_CLOEXEC) != 0) {
     ::close(out_pipe[0]);
     ::close(out_pipe[1]);
     ::close(err_pipe[0]);
     ::close(err_pipe[1]);
-    return {.exit_code = -1, .stdout_bytes = {}, .stderr_bytes = "pipe failed", .cancelled = false};
+    return {.exit_code = -1,
+            .stdout_bytes = {},
+            .stderr_bytes = "pipe failed",
+            .cancelled = false,
+            .stdout_truncated = false};
   }
+
+  // Pre-build child argv and working directory C-string BEFORE fork() so the child process only
+  // executes async-signal-safe syscalls (avoiding multithreaded malloc lock deadlocks).
+  std::string const cwd_string = working_directory.string();
+  char const* const cwd_cstr = cwd_string.empty() ? nullptr : cwd_string.c_str();
+  std::vector<char*> argv;
+  argv.reserve(command.size() + 1U);
+  for (std::string const& arg : command) {
+    argv.push_back(const_cast<char*>(arg.c_str()));
+  }
+  argv.push_back(nullptr);
 
   pid_t const pid = ::fork();
   if (pid < 0) {
@@ -105,13 +136,17 @@ ProcessOutput run_cancelable_process(std::vector<std::string> const& command,
     if (in_pipe[1] >= 0) {
       ::close(in_pipe[1]);
     }
-    return {.exit_code = -1, .stdout_bytes = {}, .stderr_bytes = "fork failed", .cancelled = false};
+    return {.exit_code = -1,
+            .stdout_bytes = {},
+            .stderr_bytes = "fork failed",
+            .cancelled = false,
+            .stdout_truncated = false};
   }
 
   if (pid == 0) {
     static_cast<void>(::setpgid(0, 0));
-    if (!working_directory.empty()) {
-      if (::chdir(working_directory.c_str()) != 0) {
+    if (cwd_cstr != nullptr) {
+      if (::chdir(cwd_cstr) != 0) {
         _exit(126);
       }
     }
@@ -133,12 +168,6 @@ ProcessOutput run_cancelable_process(std::vector<std::string> const& command,
     ::close(err_pipe[0]);
     ::close(err_pipe[1]);
 
-    std::vector<char*> argv;
-    argv.reserve(command.size() + 1U);
-    for (std::string const& arg : command) {
-      argv.push_back(const_cast<char*>(arg.c_str()));
-    }
-    argv.push_back(nullptr);
     ::execvp(argv[0], argv.data());
     _exit(127);
   }
@@ -208,7 +237,24 @@ ProcessOutput run_cancelable_process(std::vector<std::string> const& command,
       while (true) {
         ssize_t const count = ::read(out_fd.get().value(), chunk.data(), chunk.size());
         if (count > 0) {
-          output.stdout_bytes.append(chunk.data(), static_cast<std::size_t>(count));
+          auto const read_size = static_cast<std::size_t>(count);
+          std::size_t const remaining = output.stdout_bytes.size() < MAX_RG_STDOUT_BYTES
+                                            ? MAX_RG_STDOUT_BYTES - output.stdout_bytes.size()
+                                            : 0U;
+          if (read_size <= remaining) {
+            output.stdout_bytes.append(chunk.data(), read_size);
+          } else {
+            if (remaining > 0U) {
+              output.stdout_bytes.append(chunk.data(), remaining);
+            }
+            output.stdout_truncated = true;
+            static_cast<void>(::kill(-pid, SIGKILL));
+            static_cast<void>(::kill(pid, SIGKILL));
+            out_open = false;
+            err_open = false;
+            in_fd.reset();
+            break;
+          }
         } else if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
           break;
         } else if (count < 0 && errno == EINTR) {
@@ -223,7 +269,11 @@ ProcessOutput run_cancelable_process(std::vector<std::string> const& command,
       while (true) {
         ssize_t const count = ::read(err_fd.get().value(), chunk.data(), chunk.size());
         if (count > 0) {
-          output.stderr_bytes.append(chunk.data(), static_cast<std::size_t>(count));
+          if (output.stderr_bytes.size() < MAX_RG_STDERR_BYTES) {
+            std::size_t const take = std::min(static_cast<std::size_t>(count),
+                                              MAX_RG_STDERR_BYTES - output.stderr_bytes.size());
+            output.stderr_bytes.append(chunk.data(), take);
+          }
         } else if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
           break;
         } else if (count < 0 && errno == EINTR) {
@@ -236,6 +286,16 @@ ProcessOutput run_cancelable_process(std::vector<std::string> const& command,
     }
   }
 
+  if (output.stdout_truncated) {
+    // Discard any partial trailing line cut off at the output cap.
+    std::size_t const last_nl = output.stdout_bytes.rfind('\n');
+    if (last_nl == std::string::npos) {
+      output.stdout_bytes.clear();
+    } else {
+      output.stdout_bytes.resize(last_nl + 1U);
+    }
+  }
+
   int status = 0;
   while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
   }
@@ -245,7 +305,8 @@ ProcessOutput run_cancelable_process(std::vector<std::string> const& command,
   return output;
 }
 
-std::vector<std::string> split_non_empty_lines(std::string_view const text) {
+std::vector<std::string> split_non_empty_lines(std::string_view const text,
+                                               bool* const truncated = nullptr) {
   std::vector<std::string> lines;
   std::size_t pos = 0U;
   while (pos < text.size()) {
@@ -254,10 +315,13 @@ std::vector<std::string> split_non_empty_lines(std::string_view const text) {
         nl == std::string_view::npos ? text.substr(pos) : text.substr(pos, nl - pos);
     std::string trimmed = trim_line_endings(slice);
     if (!trimmed.empty()) {
-      lines.push_back(std::move(trimmed));
       if (lines.size() >= MAX_COLLECTED_PATHS) {
+        if (truncated != nullptr) {
+          *truncated = true;
+        }
         break;
       }
+      lines.push_back(std::move(trimmed));
     }
     if (nl == std::string_view::npos) {
       break;
@@ -349,11 +413,14 @@ FileSearchResponse execute_file_search(FileSearchRequest const& request,
       response.error = "Invalid file regex: " + trim_line_endings(res.stderr_bytes);
       return std::nullopt;
     }
-    if (res.exit_code != 0 && res.exit_code != 1) {
+    if (!res.stdout_truncated && res.exit_code != 0 && res.exit_code != 1) {
       response.error = "File search failed: " + trim_line_endings(res.stderr_bytes);
       return std::nullopt;
     }
-    return split_non_empty_lines(res.stdout_bytes);
+    if (res.stdout_truncated) {
+      response.truncated = true;
+    }
+    return split_non_empty_lines(res.stdout_bytes, &response.truncated);
   };
 
   std::vector<FileSearchItem> matched_items;
@@ -365,11 +432,15 @@ FileSearchResponse execute_file_search(FileSearchRequest const& request,
     if (list_out.cancelled) {
       return response;
     }
-    if (list_out.exit_code != 0 && list_out.exit_code != 1) {
+    if (!list_out.stdout_truncated && list_out.exit_code != 0 && list_out.exit_code != 1) {
       response.error = "Failed to list files: " + trim_line_endings(list_out.stderr_bytes);
       return response;
     }
-    std::vector<std::string> files = split_non_empty_lines(list_out.stdout_bytes);
+    if (list_out.stdout_truncated) {
+      response.truncated = true;
+    }
+    std::vector<std::string> files =
+        split_non_empty_lines(list_out.stdout_bytes, &response.truncated);
 
     if (!request.file_query.empty() && request.file_regex) {
       std::optional<std::vector<std::string>> filtered = filter_paths_by_file_regex(files);
@@ -422,7 +493,14 @@ FileSearchResponse execute_file_search(FileSearchRequest const& request,
     }
   } else {
     // Content search (literal or regex), optionally AND-filtered by file query (fuzzy or regex).
-    std::vector<std::string> cmd{rg, "--json", "--smart-case"};
+    std::vector<std::string> cmd{
+        rg,
+        "--json",
+        "--smart-case",
+        "--max-count=" + std::to_string(MAX_CONTENT_MATCHES_PER_FILE),
+        "--max-columns=" + std::to_string(MAX_CONTENT_LINE_COLUMNS),
+        "--max-columns-preview",
+    };
     if (!request.content_regex) {
       cmd.emplace_back("-F");
     }
@@ -438,9 +516,12 @@ FileSearchResponse execute_file_search(FileSearchRequest const& request,
       response.error = "Invalid content pattern: " + trim_line_endings(rg_out.stderr_bytes);
       return response;
     }
-    if (rg_out.exit_code != 0 && rg_out.exit_code != 1) {
+    if (!rg_out.stdout_truncated && rg_out.exit_code != 0 && rg_out.exit_code != 1) {
       response.error = "Content search failed: " + trim_line_endings(rg_out.stderr_bytes);
       return response;
+    }
+    if (rg_out.stdout_truncated) {
+      response.truncated = true;
     }
 
     std::map<std::string, FileSearchItem> by_path;
@@ -565,7 +646,42 @@ AsyncFileSearchRunner::AsyncFileSearchRunner() {
   notify_write = base::OwnedFileDescriptor(base::FileDescriptor(pipe_fds[1]));
 }
 
-AsyncFileSearchRunner::~AsyncFileSearchRunner() { cancel(); }
+AsyncFileSearchRunner::~AsyncFileSearchRunner() { shutdown_and_join(); }
+
+void AsyncFileSearchRunner::reap_finished_workers() {
+  for (auto it = workers.begin(); it != workers.end();) {
+    if (it->done != nullptr && it->done->load()) {
+      if (it->thread.joinable()) {
+        it->thread.join();
+      }
+      it = workers.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void AsyncFileSearchRunner::shutdown_and_join() {
+  {
+    std::scoped_lock const lock(mutex);
+    if (active_cancel != nullptr) {
+      active_cancel->store(true);
+    }
+    active_cancel.reset();
+    completed_response.reset();
+  }
+  for (WorkerEntry& entry : workers) {
+    if (entry.cancel_flag != nullptr) {
+      entry.cancel_flag->store(true);
+    }
+  }
+  for (WorkerEntry& entry : workers) {
+    if (entry.thread.joinable()) {
+      entry.thread.join();
+    }
+  }
+  workers.clear();
+}
 
 void AsyncFileSearchRunner::cancel() {
   {
@@ -573,33 +689,46 @@ void AsyncFileSearchRunner::cancel() {
     if (active_cancel != nullptr) {
       active_cancel->store(true);
     }
+    active_cancel.reset();
+    completed_response.reset();
   }
-  if (worker.joinable()) {
-    worker.join();
-  }
+  reap_finished_workers();
 }
 
 void AsyncFileSearchRunner::start_search(FileSearchRequest request) {
-  cancel();
   auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+  auto done_flag = std::make_shared<std::atomic<bool>>(false);
   {
     std::scoped_lock const lock(mutex);
+    if (active_cancel != nullptr) {
+      active_cancel->store(true);
+    }
     active_cancel = cancel_flag;
     completed_response.reset();
   }
-  worker = std::thread([this, req = std::move(request), cancel_flag]() {
+  reap_finished_workers();
+
+  WorkerEntry entry;
+  entry.cancel_flag = cancel_flag;
+  entry.done = done_flag;
+  entry.thread = std::thread([this, req = std::move(request), cancel_flag, done_flag]() {
     FileSearchResponse result = execute_file_search(req, cancel_flag.get());
-    if (cancel_flag->load()) {
-      return;
-    }
-    {
-      std::scoped_lock const lock(mutex);
-      if (active_cancel == cancel_flag) {
-        completed_response = std::move(result);
+    if (!cancel_flag->load()) {
+      bool should_notify = false;
+      {
+        std::scoped_lock const lock(mutex);
+        if (active_cancel == cancel_flag) {
+          completed_response = std::move(result);
+          should_notify = true;
+        }
+      }
+      if (should_notify) {
+        notify_ready();
       }
     }
-    notify_ready();
+    done_flag->store(true);
   });
+  workers.push_back(std::move(entry));
 }
 
 void AsyncFileSearchRunner::notify_ready() {
@@ -615,6 +744,7 @@ void AsyncFileSearchRunner::drain_notifications() {
 
 std::optional<FileSearchResponse> AsyncFileSearchRunner::take_completed_response() {
   drain_notifications();
+  reap_finished_workers();
   std::scoped_lock const lock(mutex);
   if (!completed_response.has_value()) {
     return std::nullopt;

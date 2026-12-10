@@ -118,12 +118,24 @@ ClipboardManager ClipboardManager::load_or_recover(std::filesystem::path store_d
     return manager;
   } catch (std::exception const& error) {
     std::cerr << "workspace_parent: failed to load clipboard store (" << store.directory().string()
-              << "): " << error.what() << "; starting empty\n";
-    std::error_code rename_error;
-    std::filesystem::path const index = store.index_path();
-    std::filesystem::path backup = index;
-    backup += ".corrupt";
-    std::filesystem::rename(index, backup, rename_error);
+              << "): " << error.what() << "; verifying under exclusive lock\n";
+    try {
+      ClipboardStore::ScopedLock const exclusive_lock = store.lock_exclusive();
+      try {
+        ClipboardIndexSnapshot snapshot = store.load();
+        ClipboardIndexSignature const sig = store.index_signature();
+        ClipboardManager manager(std::move(store), config_value, std::move(snapshot), sig);
+        return manager;
+      } catch (std::exception const&) {
+        std::error_code rename_error;
+        std::filesystem::path const index = store.index_path();
+        std::filesystem::path backup = index;
+        backup += ".corrupt";
+        std::filesystem::rename(index, backup, rename_error);
+      }
+    } catch (std::exception const& lock_error) {
+      std::cerr << "workspace_parent: clipboard recovery lock error: " << lock_error.what() << '\n';
+    }
     ClipboardManager recovered(std::move(store), config_value, ClipboardIndexSnapshot{},
                                ClipboardIndexSignature{});
     recovered.set_notice("Recovered from unreadable clipboard state");

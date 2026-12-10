@@ -117,6 +117,15 @@ std::unique_ptr<ParentPtySession> ParentPtySession::start(
     throw errno_error("create parent view socket failed");
   }
 
+  std::string const cwd_string = working_directory.string();
+  char const* const cwd_cstr = cwd_string.empty() ? nullptr : cwd_string.c_str();
+  std::vector<char*> argv;
+  argv.reserve(command.size() + 1U);
+  for (std::string const& part : command) {
+    argv.push_back(const_cast<char*>(part.c_str()));
+  }
+  argv.push_back(nullptr);
+
   int raw_master_fd = -1;
   winsize window_size = to_winsize(size);
   base::ProcessId const child_pid(forkpty(&raw_master_fd, nullptr, nullptr, &window_size));
@@ -134,16 +143,9 @@ std::unique_ptr<ParentPtySession> ParentPtySession::start(
     prepare_inherited_descriptor(status_pipe[1], PARENT_STATUS_DESCRIPTOR_ENVIRONMENT);
     prepare_inherited_descriptor(view_socket[1], PARENT_VIEW_DESCRIPTOR_ENVIRONMENT);
 
-    if (!working_directory.empty() && chdir(working_directory.c_str()) != 0) {
+    if (cwd_cstr != nullptr && chdir(cwd_cstr) != 0) {
       _exit(126);
     }
-
-    std::vector<char*> argv;
-    argv.reserve(command.size() + 1);
-    for (std::string const& part : command) {
-      argv.push_back(const_cast<char*>(part.c_str()));
-    }
-    argv.push_back(nullptr);
 
     execvp(argv[0], argv.data());
     _exit(127);
@@ -168,13 +170,17 @@ ParentPtySession::ParentPtySession(Handles handles)
     : master_file_descriptor(std::move(handles.master_fd)),
       status_descriptor(std::move(handles.status_fd)),
       view_descriptor(std::move(handles.view_fd)),
-      child_process_id(handles.child_pid) {}
+      child_process_id(handles.child_pid),
+      write_mutex(std::make_unique<std::mutex>()),
+      view_write_mutex(std::make_unique<std::mutex>()) {}
 
 ParentPtySession::ParentPtySession(ParentPtySession&& other) noexcept
     : master_file_descriptor(std::move(other.master_file_descriptor)),
       status_descriptor(std::move(other.status_descriptor)),
       view_descriptor(std::move(other.view_descriptor)),
-      child_process_id(std::exchange(other.child_process_id, base::ProcessId{})) {}
+      child_process_id(std::exchange(other.child_process_id, base::ProcessId{})),
+      write_mutex(std::move(other.write_mutex)),
+      view_write_mutex(std::move(other.view_write_mutex)) {}
 
 ParentPtySession& ParentPtySession::operator=(ParentPtySession&& other) noexcept {
   if (this != &other) {
@@ -183,6 +189,8 @@ ParentPtySession& ParentPtySession::operator=(ParentPtySession&& other) noexcept
     status_descriptor = std::move(other.status_descriptor);
     view_descriptor = std::move(other.view_descriptor);
     child_process_id = std::exchange(other.child_process_id, base::ProcessId{});
+    write_mutex = std::move(other.write_mutex);
+    view_write_mutex = std::move(other.view_write_mutex);
   }
   return *this;
 }
@@ -204,6 +212,8 @@ base::FileDescriptor ParentPtySession::view_file_descriptor() const {
 }
 
 void ParentPtySession::write(std::string_view bytes) const {
+  std::unique_lock<std::mutex> const lock =
+      write_mutex ? std::unique_lock<std::mutex>(*write_mutex) : std::unique_lock<std::mutex>();
   while (!bytes.empty()) {
     ssize_t const written =
         ::write(master_file_descriptor.get().value(), bytes.data(), bytes.size());
@@ -218,6 +228,9 @@ void ParentPtySession::write(std::string_view bytes) const {
 }
 
 void ParentPtySession::write_view(std::string_view bytes) const {
+  std::unique_lock<std::mutex> const lock = view_write_mutex
+                                                ? std::unique_lock<std::mutex>(*view_write_mutex)
+                                                : std::unique_lock<std::mutex>();
   while (!bytes.empty()) {
     ssize_t const written = ::write(view_descriptor.get().value(), bytes.data(), bytes.size());
     if (written < 0) {

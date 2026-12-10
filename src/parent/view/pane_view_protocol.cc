@@ -26,7 +26,7 @@ constexpr std::uint8_t UI_EVENT_MESSAGE = 10;
 constexpr std::size_t FRAME_HEADER_SIZE = 4;
 constexpr std::size_t IDENTITY_SIZE_WITHOUT_TRAY = 2 + 8;
 constexpr std::size_t RESIZE_PAYLOAD_SIZE = 8;
-constexpr std::uint32_t MAX_FRAME_SIZE = 20U * 1024U * 1024U;
+constexpr std::uint32_t MAX_FRAME_SIZE = MAX_PANE_VIEW_FRAME_SIZE;
 
 void append_u16(std::string& output, std::uint16_t const value) {
   output.push_back(static_cast<char>((value >> 8U) & 0xffU));
