@@ -1426,7 +1426,12 @@ AgentLaunchResult launch_agent_in_active_tray(
   AgentSessionTimestamp const now = current_agent_timestamp();
   std::string const active_tray_key = trays.active_id().key();
   PaneId target_pane = trays.active_focused_pane_id();
-  if (trays.pane_prompt_generation(active_tray_key, target_pane) > 0U &&
+  bool const stopping_archived_foreground =
+      std::ranges::any_of(agent.pending_kills, [&](PendingProcessKill const& pending) {
+        return pending.tray_key == active_tray_key && pending.pane_id == target_pane;
+      });
+  if (!stopping_archived_foreground &&
+      trays.pane_prompt_generation(active_tray_key, target_pane) > 0U &&
       trays.pane_has_foreground_process(active_tray_key, target_pane)) {
     PaneSplitAxis const axis = auto_split_axis_for_pane(trays, active_tray_key, target_pane);
     target_pane = trays.split_active_focused_pane(axis, PaneInsertion::AFTER);
