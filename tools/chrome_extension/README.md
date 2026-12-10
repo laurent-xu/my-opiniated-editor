@@ -17,3 +17,11 @@ Click the extension icon to:
 
 - **Pause / Resume** sync (recommended before copying passwords from a password manager).
 - Switch between **Continuous background sync (500 ms)** and **Sync only on editor focus**.
+
+## Custom Origins
+
+By default, `manifest.json` attaches only to `localhost`, `127.0.0.1`, `[::1]`,
+and `*.ts.net` origins (and activates only on pages marked with
+`data-moe-clipboard-bridge="v1"`). If you host `my-opiniated-editor` on a custom
+LAN IP or domain, add its origin pattern to `content_scripts[0].matches` in
+`manifest.json` and click **Reload** in `chrome://extensions`.

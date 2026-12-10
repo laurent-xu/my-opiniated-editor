@@ -26,6 +26,17 @@ class ChromeExtensionTest(unittest.TestCase):
         self.assertTrue((EXTENSION_DIR / popup).is_file())
 
         for script_entry in manifest["content_scripts"]:
+            matches = script_entry["matches"]
+            for expected_match in (
+                "https://*.ts.net/*",
+                "https://localhost/*",
+                "https://127.0.0.1/*",
+                "http://localhost/*",
+                "http://127.0.0.1/*",
+                "http://[::1]/*",
+                "https://[::1]/*",
+            ):
+                self.assertIn(expected_match, matches)
             for js_file in script_entry["js"]:
                 self.assertTrue((EXTENSION_DIR / js_file).is_file())
 
@@ -48,6 +59,7 @@ class ChromeExtensionTest(unittest.TestCase):
         self.assertIn("bridgeReady", content_js)
         self.assertIn("bridgeDisconnected", content_js)
         self.assertIn("bridgePing", content_js)
+        self.assertIn("scheduleCopyHint", content_js)
 
     def test_background_tracks_last_hash_for_loop_prevention(self) -> None:
         background_js = (EXTENSION_DIR / "background.js").read_text(encoding="utf-8")
@@ -59,7 +71,9 @@ class ChromeExtensionTest(unittest.TestCase):
         self.assertIn("EDITOR_CLIPBOARD_UPDATE", background_js)
         self.assertIn("sendToDistinctOrigins", background_js)
         self.assertIn("portOrigin", background_js)
+        self.assertIn("response.ok === false", background_js)
         self.assertIn("normalizeText", offscreen_js)
+        self.assertIn("sendResponse({ ok })", offscreen_js)
 
 
 if __name__ == "__main__":

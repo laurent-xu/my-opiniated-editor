@@ -115,18 +115,23 @@ async function configureOffscreenPolling() {
 
 async function writeToOsClipboard(text, hash) {
   if (settings.paused || !text) {
-    return;
+    return false;
   }
   const normalized = normalizeClipboardText(text);
   const digest = hash || (await sha256Hex(normalized));
-  await setLastSyncedHash(digest);
   await ensureOffscreenDocument();
-  await chrome.runtime.sendMessage({
+  const response = await chrome.runtime.sendMessage({
     target: "offscreen",
     type: "WRITE_CLIPBOARD",
     text: normalized,
   });
+  if (response && response.ok === false) {
+    lastSyncSummary = `Editor -> Client blocked (${new Date().toLocaleTimeString()})`;
+    return false;
+  }
+  await setLastSyncedHash(digest);
   lastSyncSummary = `Editor -> Client (${new Date().toLocaleTimeString()})`;
+  return true;
 }
 
 async function pollOsClipboardOnce() {

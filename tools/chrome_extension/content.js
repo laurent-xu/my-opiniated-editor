@@ -6,6 +6,19 @@
 
   let port = null;
   let reconnectTimer = null;
+  let copyHintTimer = null;
+
+  function scheduleCopyHint() {
+    if (copyHintTimer !== null) {
+      clearTimeout(copyHintTimer);
+    }
+    copyHintTimer = setTimeout(() => {
+      copyHintTimer = null;
+      if (port) {
+        port.postMessage({ type: "CLIENT_COPY_HINT" });
+      }
+    }, 25);
+  }
 
   function notifyBridgeState(type) {
     window.postMessage(
@@ -94,17 +107,8 @@
     }
   });
 
-  document.addEventListener("copy", () => {
-    if (port) {
-      port.postMessage({ type: "CLIENT_COPY_HINT" });
-    }
-  });
-
-  document.addEventListener("cut", () => {
-    if (port) {
-      port.postMessage({ type: "CLIENT_COPY_HINT" });
-    }
-  });
+  document.addEventListener("copy", scheduleCopyHint);
+  document.addEventListener("cut", scheduleCopyHint);
 
   connect();
 })();

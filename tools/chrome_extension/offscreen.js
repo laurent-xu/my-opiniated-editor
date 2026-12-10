@@ -20,11 +20,14 @@ function readClipboardText() {
 
 function writeClipboardText(text) {
   const normalized = normalizeText(text);
-  lastObservedText = normalized;
   buffer.value = normalized;
   buffer.focus();
   buffer.select();
-  document.execCommand("copy");
+  const ok = Boolean(document.execCommand("copy"));
+  if (ok) {
+    lastObservedText = normalized;
+  }
+  return ok;
 }
 
 function checkClipboard() {
@@ -49,15 +52,24 @@ function setPolling(enabled) {
   }
 }
 
-chrome.runtime.onMessage.addListener((message) => {
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.target !== "offscreen") {
-    return;
+    return false;
   }
   if (message.type === "WRITE_CLIPBOARD" && typeof message.text === "string") {
-    writeClipboardText(message.text);
-  } else if (message.type === "SET_POLLING") {
-    setPolling(Boolean(message.enabled));
-  } else if (message.type === "READ_CLIPBOARD_ONCE") {
-    checkClipboard();
+    const ok = writeClipboardText(message.text);
+    sendResponse({ ok });
+    return false;
   }
+  if (message.type === "SET_POLLING") {
+    setPolling(Boolean(message.enabled));
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (message.type === "READ_CLIPBOARD_ONCE") {
+    checkClipboard();
+    sendResponse({ ok: true });
+    return false;
+  }
+  return false;
 });
