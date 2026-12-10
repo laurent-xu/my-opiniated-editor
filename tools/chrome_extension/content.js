@@ -7,6 +7,16 @@
   let port = null;
   let reconnectTimer = null;
 
+  function notifyBridgeState(type) {
+    window.postMessage(
+      {
+        channel: "moe-clipboard",
+        type,
+      },
+      window.location.origin,
+    );
+  }
+
   function connect() {
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
@@ -15,6 +25,7 @@
     try {
       port = chrome.runtime.connect({ name: "moe-clipboard-tab" });
     } catch (_error) {
+      notifyBridgeState("bridgeDisconnected");
       reconnectTimer = setTimeout(connect, 2000);
       return;
     }
@@ -39,6 +50,7 @@
 
     port.onDisconnect.addListener(() => {
       port = null;
+      notifyBridgeState("bridgeDisconnected");
       reconnectTimer = setTimeout(connect, 1500);
     });
 
@@ -47,6 +59,7 @@
       origin: window.location.origin,
       focused: document.hasFocus(),
     });
+    notifyBridgeState("bridgeReady");
   }
 
   window.addEventListener("message", (event) => {
@@ -54,7 +67,14 @@
       return;
     }
     const data = event.data;
-    if (!data || data.channel !== "moe-clipboard" || data.type !== "editorUpdate") {
+    if (!data || data.channel !== "moe-clipboard") {
+      return;
+    }
+    if (data.type === "bridgePing") {
+      notifyBridgeState(port ? "bridgeReady" : "bridgeDisconnected");
+      return;
+    }
+    if (data.type !== "editorUpdate") {
       return;
     }
     if (port && typeof data.text === "string" && data.text.length > 0) {

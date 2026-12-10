@@ -3,6 +3,10 @@ const buffer = document.getElementById("clipboard-buffer");
 let pollTimer = null;
 let lastObservedText = "";
 
+function normalizeText(text) {
+  return typeof text === "string" ? text.replace(/\r\n/g, "\n") : "";
+}
+
 function readClipboardText() {
   buffer.value = "";
   buffer.focus();
@@ -11,12 +15,13 @@ function readClipboardText() {
   if (!ok) {
     return "";
   }
-  return buffer.value || "";
+  return normalizeText(buffer.value || "");
 }
 
 function writeClipboardText(text) {
-  lastObservedText = text;
-  buffer.value = text;
+  const normalized = normalizeText(text);
+  lastObservedText = normalized;
+  buffer.value = normalized;
   buffer.focus();
   buffer.select();
   document.execCommand("copy");

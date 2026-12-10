@@ -116,6 +116,7 @@ std::string browser_client_js() {
   let paneSelectedNodes = 0;
   let agentQueue = null;
   let clipboardStatus = null;
+  let clipboardExtensionConnected = false;
   let worktreeLaunchProvider = null;
   let fileSearchStatus = null;
   let fileSearchWasOpen = false;
@@ -2012,7 +2013,8 @@ std::string browser_client_js() {
           },
           window.location.origin,
         );
-        if (document.hasFocus() && navigator.clipboard && navigator.clipboard.writeText &&
+        if (!clipboardExtensionConnected && document.hasFocus() &&
+            navigator.clipboard && navigator.clipboard.writeText &&
             typeof sync.text === "string" && sync.text.length > 0) {
           navigator.clipboard.writeText(sync.text).catch(() => {});
         }
@@ -2036,13 +2038,28 @@ std::string browser_client_js() {
       return;
     }
     const data = event.data;
-    if (!data || data.channel !== "moe-clipboard" || data.type !== "clientUpdate") {
+    if (!data || data.channel !== "moe-clipboard") {
+      return;
+    }
+    if (data.type === "bridgeReady") {
+      clipboardExtensionConnected = true;
+      return;
+    }
+    if (data.type === "bridgeDisconnected") {
+      clipboardExtensionConnected = false;
+      return;
+    }
+    if (data.type !== "clientUpdate") {
       return;
     }
     if (typeof data.text === "string" && data.text.length > 0) {
       sendClipboardAction({ action: "syncFromClient", text: data.text, source: "client" });
     }
   });
+  window.postMessage(
+    { channel: "moe-clipboard", type: "bridgePing" },
+    window.location.origin,
+  );
 
   socket.addEventListener("close", () => {
     const pendingPayload = decoder.decode();

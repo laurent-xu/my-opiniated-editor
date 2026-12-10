@@ -45,14 +45,21 @@ class ChromeExtensionTest(unittest.TestCase):
             "event.source !== window || event.origin !== window.location.origin",
             content_js,
         )
+        self.assertIn("bridgeReady", content_js)
+        self.assertIn("bridgeDisconnected", content_js)
+        self.assertIn("bridgePing", content_js)
 
     def test_background_tracks_last_hash_for_loop_prevention(self) -> None:
         background_js = (EXTENSION_DIR / "background.js").read_text(encoding="utf-8")
+        offscreen_js = (EXTENSION_DIR / "offscreen.js").read_text(encoding="utf-8")
         self.assertIn("lastSyncedHash", background_js)
+        self.assertIn("chrome.storage?.session", background_js)
+        self.assertIn("normalizeClipboardText", background_js)
         self.assertIn("OFFSCREEN_CLIPBOARD_OBSERVED", background_js)
         self.assertIn("EDITOR_CLIPBOARD_UPDATE", background_js)
         self.assertIn("sendToDistinctOrigins", background_js)
         self.assertIn("portOrigin", background_js)
+        self.assertIn("normalizeText", offscreen_js)
 
 
 if __name__ == "__main__":

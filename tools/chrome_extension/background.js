@@ -10,12 +10,27 @@ let lastSyncedHash = "";
 let lastSyncSummary = "Idle";
 let offscreenCreating = null;
 
+function normalizeClipboardText(text) {
+  return typeof text === "string" ? text.replace(/\r\n/g, "\n") : "";
+}
+
 async function sha256Hex(text) {
-  const bytes = new TextEncoder().encode(text);
+  const bytes = new TextEncoder().encode(normalizeClipboardText(text));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+async function setLastSyncedHash(hash) {
+  lastSyncedHash = hash || "";
+  if (chrome.storage?.session) {
+    try {
+      await chrome.storage.session.set({ lastSyncedHash });
+    } catch (_error) {
+      // Session storage may be unavailable in restricted contexts.
+    }
+  }
 }
 
 async function loadSettings() {
@@ -24,8 +39,20 @@ async function loadSettings() {
     paused: Boolean(stored.paused),
     mode: stored.mode === "onFocus" ? "onFocus" : "continuous",
   };
+  if (chrome.storage?.session) {
+    try {
+      const session = await chrome.storage.session.get({ lastSyncedHash: "" });
+      if (typeof session.lastSyncedHash === "string" && session.lastSyncedHash.length > 0) {
+        lastSyncedHash = session.lastSyncedHash;
+      }
+    } catch (_error) {
+      // Ignore session restore errors.
+    }
+  }
   await updateBadge();
 }
+
+const stateReady = loadSettings();
 
 async function updateBadge() {
   if (settings.paused) {
@@ -90,13 +117,14 @@ async function writeToOsClipboard(text, hash) {
   if (settings.paused || !text) {
     return;
   }
-  const digest = hash || (await sha256Hex(text));
-  lastSyncedHash = digest;
+  const normalized = normalizeClipboardText(text);
+  const digest = hash || (await sha256Hex(normalized));
+  await setLastSyncedHash(digest);
   await ensureOffscreenDocument();
   await chrome.runtime.sendMessage({
     target: "offscreen",
     type: "WRITE_CLIPBOARD",
-    text,
+    text: normalized,
   });
   lastSyncSummary = `Editor -> Client (${new Date().toLocaleTimeString()})`;
 }
@@ -143,14 +171,14 @@ function sendToDistinctOrigins(message, excludeOrigin = null) {
   }
 }
 
-function forwardClientClipboardToEditors(text, hash) {
+async function forwardClientClipboardToEditors(text, hash) {
   if (settings.paused || !text || connectedPorts.size === 0) {
     return;
   }
   if (hash === lastSyncedHash) {
     return;
   }
-  lastSyncedHash = hash;
+  await setLastSyncedHash(hash);
   lastSyncSummary = `Client -> Editor (${new Date().toLocaleTimeString()})`;
   // Send to one active tab per distinct editor origin (each parent broadcasts to its own tabs).
   sendToDistinctOrigins({
@@ -165,28 +193,31 @@ chrome.runtime.onConnect.addListener((port) => {
     return;
   }
   connectedPorts.add(port);
-  updateBadge();
-  configureOffscreenPolling();
+  stateReady.then(() => {
+    updateBadge();
+    configureOffscreenPolling();
+  });
 
   port.onMessage.addListener(async (message) => {
+    await stateReady;
     if (!message || typeof message.type !== "string") {
       return;
     }
     if (message.type === "EDITOR_CLIPBOARD_UPDATE") {
-      const text = typeof message.text === "string" ? message.text : "";
-      if (!text || settings.paused) {
+      const normalized = normalizeClipboardText(message.text);
+      if (!normalized || settings.paused) {
         return;
       }
-      const digest = message.hash || (await sha256Hex(text));
+      const digest = await sha256Hex(normalized);
       if (digest === lastSyncedHash) {
         return;
       }
-      await writeToOsClipboard(text, digest);
+      await writeToOsClipboard(normalized, digest);
       // Relay to any other connected editor instances (distinct origins) as well.
       sendToDistinctOrigins(
         {
           type: "CLIENT_CLIPBOARD_UPDATE",
-          text,
+          text: normalized,
           hash: digest,
         },
         portOrigin(port),
@@ -209,26 +240,31 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message.type === "OFFSCREEN_CLIPBOARD_OBSERVED") {
     (async () => {
-      const text = typeof message.text === "string" ? message.text : "";
-      if (!text) {
+      await stateReady;
+      const normalized = normalizeClipboardText(message.text);
+      if (!normalized) {
         return;
       }
-      const hash = await sha256Hex(text);
-      forwardClientClipboardToEditors(text, hash);
+      const hash = await sha256Hex(normalized);
+      await forwardClientClipboardToEditors(normalized, hash);
     })();
     return false;
   }
   if (message.type === "POPUP_GET_STATE") {
-    sendResponse({
-      paused: settings.paused,
-      mode: settings.mode,
-      connectedTabs: connectedPorts.size,
-      lastSyncSummary,
-    });
-    return false;
+    (async () => {
+      await stateReady;
+      sendResponse({
+        paused: settings.paused,
+        mode: settings.mode,
+        connectedTabs: connectedPorts.size,
+        lastSyncSummary,
+      });
+    })();
+    return true;
   }
   if (message.type === "POPUP_UPDATE_SETTINGS") {
     (async () => {
+      await stateReady;
       settings = {
         paused: Boolean(message.paused),
         mode: message.mode === "onFocus" ? "onFocus" : "continuous",
@@ -242,5 +278,3 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   return false;
 });
-
-loadSettings();
