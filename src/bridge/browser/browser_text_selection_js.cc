@@ -48,9 +48,82 @@ std::string browser_text_selection_js() {
       };
     }
 
-    function lineText(buf, lineIndex) {
+    function lineCellModel(buf, lineIndex) {
       const line = buf.getLine(lineIndex);
-      return line ? line.translateToString(true) : "";
+      if (!line) {
+        return { entries: [], text: "", colForOffset: [], firstNonSpaceCol: 0, lastCol: 0 };
+      }
+      if (typeof line.getCell !== "function") {
+        const text = line.translateToString(true);
+        const entries = [];
+        const colForOffset = [];
+        let firstNonSpaceCol = 0;
+        let foundNonSpace = false;
+        for (let i = 0; i < text.length; ++i) {
+          entries.push({ col: i, chars: text[i] });
+          colForOffset.push(i);
+          if (!foundNonSpace && /\S/.test(text[i])) {
+            firstNonSpaceCol = i;
+            foundNonSpace = true;
+          }
+        }
+        return {
+          entries,
+          text,
+          colForOffset,
+          firstNonSpaceCol,
+          lastCol: text.length > 0 ? text.length - 1 : 0,
+        };
+      }
+      const raw = [];
+      let lastNonEmpty = -1;
+      for (let col = 0; col < line.length; ++col) {
+        const cell = line.getCell(col);
+        const width = cell ? cell.getWidth() : 1;
+        if (width === 0) {
+          continue;
+        }
+        const chars = cell ? cell.getChars() : "";
+        const empty = chars.length === 0;
+        if (!empty) {
+          lastNonEmpty = raw.length;
+        }
+        raw.push({ col, chars: empty ? " " : chars, width });
+      }
+      const entries = lastNonEmpty >= 0 ? raw.slice(0, lastNonEmpty + 1) : [];
+      let text = "";
+      const colForOffset = [];
+      let firstNonSpaceCol = 0;
+      let foundNonSpace = false;
+      for (const entry of entries) {
+        if (!foundNonSpace && /\S/.test(entry.chars)) {
+          firstNonSpaceCol = entry.col;
+          foundNonSpace = true;
+        }
+        for (let k = 0; k < entry.chars.length; ++k) {
+          colForOffset.push(entry.col);
+        }
+        text += entry.chars;
+      }
+      const lastCol = entries.length > 0 ? entries[entries.length - 1].col : 0;
+      return { entries, text, colForOffset, firstNonSpaceCol, lastCol };
+    }
+
+    function snapOffContinuationCell(buf, lineIndex, col, direction = -1) {
+      const line = buf.getLine(lineIndex);
+      if (!line || typeof line.getCell !== "function") {
+        return col;
+      }
+      const cell = line.getCell(col);
+      if (cell && cell.getWidth() === 0) {
+        if (direction > 0 && col + 1 < line.length) {
+          return col + 1;
+        }
+        if (col > 0) {
+          return col - 1;
+        }
+      }
+      return col;
     }
 
     function lineCellSlice(buf, lineIndex, startCol, endColExclusive, trimRight = true) {
@@ -62,9 +135,10 @@ std::string browser_text_selection_js() {
     }
 
     function clampCursor(terminal) {
-      const { length, cols } = bufferInfo(terminal);
+      const { buf, length, cols } = bufferInfo(terminal);
       state.cursor.line = Math.max(0, Math.min(state.cursor.line, length - 1));
       state.cursor.col = Math.max(0, Math.min(state.cursor.col, cols - 1));
+      state.cursor.col = snapOffContinuationCell(buf, state.cursor.line, state.cursor.col, -1);
       if (state.anchor !== null) {
         state.anchor.line = Math.max(0, Math.min(state.anchor.line, length - 1));
         state.anchor.col = Math.max(0, Math.min(state.anchor.col, cols - 1));
@@ -311,11 +385,12 @@ std::string browser_text_selection_js() {
       const step = backwards ? -1 : 1;
       for (let offset = 1; offset <= length; ++offset) {
         const lineIndex = (state.cursor.line + step * offset + length) % length;
-        const hay = lineText(buf, lineIndex).toLowerCase();
+        const model = lineCellModel(buf, lineIndex);
+        const hay = model.text.toLowerCase();
         const found = hay.indexOf(needle);
         if (found !== -1) {
           state.cursor.line = lineIndex;
-          state.cursor.col = found;
+          state.cursor.col = model.colForOffset[found] ?? 0;
           clampCursor(record.terminal);
           ensureCursorVisible(record.terminal);
           render();
@@ -328,27 +403,33 @@ std::string browser_text_selection_js() {
 
     function moveWord(terminal, direction) {
       const { buf } = bufferInfo(terminal);
-      const text = lineText(buf, state.cursor.line);
-      if (!text.length) {
+      const { entries } = lineCellModel(buf, state.cursor.line);
+      if (!entries.length) {
         return;
       }
-      const isWord = (ch) => /[A-Za-z0-9_]/.test(ch);
-      let col = Math.min(state.cursor.col, Math.max(0, text.length - 1));
-      if (direction === "w") {
-        while (col < text.length && isWord(text[col])) col++;
-        while (col < text.length && !isWord(text[col])) col++;
-        state.cursor.col = Math.min(col, Math.max(0, text.length - 1));
-      } else if (direction === "b") {
-        if (col > 0) col--;
-        while (col > 0 && !isWord(text[col])) col--;
-        while (col > 0 && isWord(text[col - 1])) col--;
-        state.cursor.col = col;
-      } else if (direction === "e") {
-        if (col + 1 < text.length) col++;
-        while (col < text.length && !isWord(text[col])) col++;
-        while (col + 1 < text.length && isWord(text[col + 1])) col++;
-        state.cursor.col = Math.min(col, Math.max(0, text.length - 1));
+      const isWord = (chars) => /[A-Za-z0-9_]/.test(chars);
+      let idx = entries.length - 1;
+      for (let i = 0; i < entries.length; ++i) {
+        if (entries[i].col >= state.cursor.col) {
+          idx = i;
+          break;
+        }
       }
+      if (direction === "w") {
+        while (idx < entries.length && isWord(entries[idx].chars)) idx++;
+        while (idx < entries.length && !isWord(entries[idx].chars)) idx++;
+        idx = Math.min(idx, entries.length - 1);
+      } else if (direction === "b") {
+        if (idx > 0) idx--;
+        while (idx > 0 && !isWord(entries[idx].chars)) idx--;
+        while (idx > 0 && isWord(entries[idx - 1].chars)) idx--;
+      } else if (direction === "e") {
+        if (idx + 1 < entries.length) idx++;
+        while (idx < entries.length && !isWord(entries[idx].chars)) idx++;
+        while (idx + 1 < entries.length && isWord(entries[idx + 1].chars)) idx++;
+        idx = Math.min(idx, entries.length - 1);
+      }
+      state.cursor.col = entries[idx].col;
     }
 
     function handleKey(event) {
@@ -429,7 +510,12 @@ std::string browser_text_selection_js() {
       if (key === "h" || key === "ArrowLeft") {
         state.cursor.col = Math.max(0, state.cursor.col - 1);
       } else if (key === "l" || key === "ArrowRight") {
-        state.cursor.col = Math.min(cols - 1, state.cursor.col + 1);
+        state.cursor.col = snapOffContinuationCell(
+          buf,
+          state.cursor.line,
+          Math.min(cols - 1, state.cursor.col + 1),
+          1,
+        );
       } else if (key === "k" || key === "ArrowUp") {
         state.cursor.line = Math.max(0, state.cursor.line - 1);
       } else if (key === "j" || key === "ArrowDown") {
@@ -441,12 +527,9 @@ std::string browser_text_selection_js() {
       } else if (key === "0" || key === "Home") {
         state.cursor.col = 0;
       } else if (key === "^") {
-        const text = lineText(buf, state.cursor.line);
-        const match = text.search(/\S/);
-        state.cursor.col = match >= 0 ? match : 0;
+        state.cursor.col = lineCellModel(buf, state.cursor.line).firstNonSpaceCol;
       } else if (key === "$" || key === "End") {
-        const text = lineText(buf, state.cursor.line);
-        state.cursor.col = Math.max(0, Math.min(cols - 1, text.length > 0 ? text.length - 1 : 0));
+        state.cursor.col = Math.max(0, Math.min(cols - 1, lineCellModel(buf, state.cursor.line).lastCol));
       } else if (key === "g") {
         state.pendingG = true;
         return true;

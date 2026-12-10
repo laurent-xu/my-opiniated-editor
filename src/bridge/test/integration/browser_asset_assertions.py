@@ -227,6 +227,13 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('action: "quoteToExisting"', client_js)
     test_case.assertIn('action: "injectPrompt"', client_js)
     test_case.assertIn("createPaneTextSelectionController", client_js)
+    test_case.assertIn("createSidePanelsController", client_js)
+    test_case.assertIn("function lineCellModel(", client_js)
+    test_case.assertIn("function snapOffContinuationCell(", client_js)
+    test_case.assertIn(
+        "if (paneTextSelection.enter(action.shape)) {\n        focusActiveTerminal();",
+        client_js,
+    )
     test_case.assertIn("function renderAgentSidePane()", client_js)
     test_case.assertIn("let sidePaneWasOpen = true", client_js)
     test_case.assertIn('prompt.className = "agent-row-prompt"', client_js)

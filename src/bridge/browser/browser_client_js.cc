@@ -1515,7 +1515,9 @@ std::string browser_client_js() {
     } else if (action.type === KeyActionType.FILE_SEARCH_ACTION) {
       sendFileSearchAction(action.payload);
     } else if (action.type === KeyActionType.ENTER_TEXT_SELECTION) {
-      paneTextSelection.enter(action.shape);
+      if (paneTextSelection.enter(action.shape)) {
+        focusActiveTerminal();
+      }
     } else if (action.type === KeyActionType.TERMINAL_INPUT) {
       sendCommand(BrowserToBridgeDiscriminator.TERMINAL_INPUT, action.data);
     }
