@@ -590,7 +590,7 @@ EditorOpenTabResult WorkspaceIpcChannel::request_open_tab(std::string_view const
                                                           int const timeout_ms) {
   ClientConnection* const client = find_editor_connection(tray_key, pane_id);
   if (client == nullptr) {
-    return {.ok = false, .error = "No connected editor in pane"};
+    return {.ok = false, .error = "No connected editor in pane", .timed_out = false};
   }
   std::uint64_t const req_id = next_request_id++;
   ipc_wire::IpcEnvelope req;
@@ -607,13 +607,13 @@ EditorOpenTabResult WorkspaceIpcChannel::request_open_tab(std::string_view const
                                                 .timeout = std::chrono::milliseconds(timeout_ms)});
   prune_closed_clients();
   if (!raw.has_value()) {
-    return {.ok = false, .error = "Editor did not respond in time"};
+    return {.ok = false, .error = "Editor did not respond in time", .timed_out = true};
   }
   ipc_wire::IpcEnvelope reply;
   if (!parse_envelope(*raw, reply)) {
-    return {.ok = false, .error = "Invalid editor reply"};
+    return {.ok = false, .error = "Invalid editor reply", .timed_out = false};
   }
-  return {.ok = reply.ok(), .error = reply.error()};
+  return {.ok = reply.ok(), .error = reply.error(), .timed_out = false};
 }
 
 void WorkspaceIpcChannel::broadcast_clipboard_update(

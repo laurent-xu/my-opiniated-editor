@@ -27,6 +27,7 @@ struct EditorVisualSelection {
 struct EditorOpenTabResult {
   bool ok = false;
   std::string error;
+  bool timed_out = false;
 };
 
 struct EditorPaneIdentity {

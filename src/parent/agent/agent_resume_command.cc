@@ -6,8 +6,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -22,15 +24,25 @@ namespace {
 
 constexpr mode_t PROMPT_DIR_MODE = 0700;
 constexpr mode_t PROMPT_FILE_MODE = 0600;
+constexpr std::string_view PROMPT_FILE_PREFIX = "prompt-";
 
 bool has_non_empty_env(char const* const value) { return value != nullptr && value[0] != '\0'; }
+
+bool is_user_owned_directory(std::filesystem::path const& path) {
+  struct stat info{};
+  return ::lstat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::getuid();
+}
 
 std::filesystem::path default_prompt_directory() {
   std::filesystem::path base;
   if (char const* const runtime_dir = std::getenv("XDG_RUNTIME_DIR");
       has_non_empty_env(runtime_dir)) {
-    base = runtime_dir;
-  } else {
+    std::filesystem::path const candidate(runtime_dir);
+    if (is_user_owned_directory(candidate)) {
+      base = candidate;
+    }
+  }
+  if (base.empty()) {
     std::error_code error;
     base = std::filesystem::temp_directory_path(error);
     if (error != std::error_code{} || base.empty()) {
@@ -43,6 +55,10 @@ std::filesystem::path default_prompt_directory() {
 std::filesystem::path write_private_prompt_file(std::filesystem::path const& directory,
                                                 std::string_view bytes) {
   std::filesystem::create_directories(directory);
+  if (!is_user_owned_directory(directory)) {
+    throw std::runtime_error("prompt directory is not owned by current user: " +
+                             directory.string());
+  }
   static_cast<void>(::chmod(directory.c_str(), PROMPT_DIR_MODE));
   std::string temp_template = (directory / "prompt-XXXXXX").string();
   int const fd = ::mkostemp(temp_template.data(), O_CLOEXEC);
@@ -172,6 +188,67 @@ std::optional<std::vector<std::string>> agent_resume_command(
   }
   command.push_back(session.provider_session_id->value());
   return command;
+}
+
+std::size_t cleanup_stale_prompt_files(
+    std::chrono::seconds const max_age,
+    std::optional<std::filesystem::path> const& prompt_directory) {
+  std::filesystem::path const dir =
+      prompt_directory.has_value() ? *prompt_directory : default_prompt_directory();
+  if (!is_user_owned_directory(dir)) {
+    return 0U;
+  }
+  std::time_t const now = std::time(nullptr);
+  std::size_t removed = 0U;
+  std::error_code iter_error;
+  for (std::filesystem::directory_entry const& entry :
+       std::filesystem::directory_iterator(dir, iter_error)) {
+    if (iter_error != std::error_code{}) {
+      break;
+    }
+    std::string const filename = entry.path().filename().string();
+    if (!filename.starts_with(PROMPT_FILE_PREFIX)) {
+      continue;
+    }
+    struct stat info{};
+    if (::lstat(entry.path().c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_uid != ::getuid()) {
+      continue;
+    }
+    std::int64_t const age_seconds =
+        static_cast<std::int64_t>(now) - static_cast<std::int64_t>(info.st_mtime);
+    if (age_seconds >= max_age.count()) {
+      std::error_code remove_error;
+      if (std::filesystem::remove(entry.path(), remove_error) &&
+          remove_error == std::error_code{}) {
+        ++removed;
+      }
+    }
+  }
+  return removed;
+}
+
+void cleanup_prompt_file_from_command(std::vector<std::string> const& command) {
+  if (command.size() >= 5U && command[0] == "sh" && command[1] == "-c" && command[3] == "_") {
+    std::filesystem::path const path(command[4]);
+    if (path.filename().string().starts_with(PROMPT_FILE_PREFIX)) {
+      std::error_code remove_error;
+      std::filesystem::remove(path, remove_error);
+    }
+    return;
+  }
+  if (!command.empty()) {
+    constexpr std::string_view REF_PREFIX =
+        "Read and respond to the full quoted prompt stored in: ";
+    std::string_view const last = command.back();
+    if (last.starts_with(REF_PREFIX)) {
+      std::filesystem::path const path(last.substr(REF_PREFIX.size()));
+      if (path.filename().string().starts_with(PROMPT_FILE_PREFIX)) {
+        std::error_code remove_error;
+        std::filesystem::remove(path, remove_error);
+      }
+    }
+  }
 }
 
 }  // namespace moe::parent

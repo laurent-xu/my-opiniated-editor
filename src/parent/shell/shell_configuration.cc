@@ -484,6 +484,27 @@ std::optional<EditorIntegrationPaths> ensure_editor_integration_scripts() {
   return EditorIntegrationPaths{.nvim_script = nvim_path, .vim_script = vim_path};
 }
 
+std::vector<std::string> editor_open_file_command(
+    std::string_view const editor_executable, std::filesystem::path const& target_path,
+    std::optional<int> const line, std::optional<EditorIntegrationPaths> const& scripts) {
+  std::vector<std::string> cmd{std::string(editor_executable)};
+  if (scripts.has_value()) {
+    std::string const base = std::filesystem::path(editor_executable).filename().string();
+    if (base == "nvim" && !scripts->nvim_script.empty()) {
+      cmd.emplace_back("--cmd");
+      cmd.push_back("silent! luafile " + scripts->nvim_script.string());
+    } else if ((base == "vim" || base == "gvim") && !scripts->vim_script.empty()) {
+      cmd.emplace_back("--cmd");
+      cmd.push_back("silent! source " + scripts->vim_script.string());
+    }
+  }
+  if (line.has_value() && *line > 0) {
+    cmd.push_back("+" + std::to_string(*line));
+  }
+  cmd.push_back(target_path.string());
+  return cmd;
+}
+
 std::filesystem::path configured_home_directory() {
   passwd const* const user = getpwuid(getuid());
   if (user != nullptr && has_value(user->pw_dir)) {
@@ -544,6 +565,7 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
           "    command vim \"$@\"\n"
           "  fi\n"
           "}\n"
+          "export -f nvim vim 2>/dev/null || true\n"
           "if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n"
           "  PROMPT_COMMAND=(_moe_prompt_ready \"${PROMPT_COMMAND[@]}\")\n"
           "elif [ -n \"${PROMPT_COMMAND:-}\" ]; then\n"

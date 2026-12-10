@@ -33,6 +33,7 @@
 #include "src/parent/agent/agent_provider_event_channel.h"
 #include "src/parent/agent/agent_provider_event_forwarder.h"
 #include "src/parent/agent/agent_provider_event_router.h"
+#include "src/parent/agent/agent_resume_command.h"
 #include "src/parent/agent/agent_session.h"
 #include "src/parent/agent/agent_session_id.h"
 #include "src/parent/agent/agent_session_overlay.h"
@@ -79,6 +80,10 @@ namespace {
 constexpr TerminalSize DEFAULT_TERMINAL_SIZE{.rows = 24, .cols = 80};
 constexpr int POLL_TIMEOUT_MILLISECONDS = 50;
 constexpr std::int64_t MAINTENANCE_INTERVAL_MS = 60000;
+constexpr std::chrono::milliseconds CLIPBOARD_SYNC_POLL_INTERVAL{1500};
+constexpr std::chrono::milliseconds PASTE_STALL_TIMEOUT{5000};
+constexpr std::size_t MAX_QUEUED_PASTE_BYTES_PER_PANE =
+    static_cast<std::size_t>(20U) * 1024U * 1024U;
 constexpr std::chrono::milliseconds ARCHIVE_STOP_GRACE_PERIOD{2500};
 constexpr char const* PARENT_STATUS_DESCRIPTOR_ENVIRONMENT = "MOE_PARENT_STATUS_FD";
 constexpr char const* PARENT_VIEW_DESCRIPTOR_ENVIRONMENT = "MOE_PARENT_VIEW_FD";
@@ -126,6 +131,7 @@ struct WorkspaceServices {
   ClipboardContext clipboard;
   FileSearchContext file_search;
   std::unique_ptr<WorkspaceIpcChannel> ipc;
+  std::optional<EditorIntegrationPaths> editor_scripts;
 };
 
 struct QuotedPromptContext {
@@ -152,6 +158,7 @@ struct PendingPanePaste {
   std::string payload;
   std::size_t offset = 0U;
   bool submit_enter_after = false;
+  std::chrono::steady_clock::time_point last_progress_at;
 };
 
 struct AgentContext {
@@ -1278,16 +1285,20 @@ void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent) {
   agent.pending_delayed_writes = std::move(remaining);
 }
 
-void process_pending_pane_pastes(TrayManager& trays, AgentContext& agent) {
+bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
+                                 ClipboardContext& clipboard) {
   if (agent.pending_pane_pastes.empty()) {
-    return;
+    return false;
   }
+  auto const now = std::chrono::steady_clock::now();
+  bool any_stalled = false;
   std::vector<PendingPanePaste> remaining;
   remaining.reserve(agent.pending_pane_pastes.size());
   std::vector<std::pair<std::string, PaneId>> busy_panes;
   for (PendingPanePaste& paste : agent.pending_pane_pastes) {
     std::pair<std::string, PaneId> const key{paste.tray_key, paste.pane_id};
     if (std::ranges::find(busy_panes, key) != busy_panes.end()) {
+      paste.last_progress_at = now;
       remaining.push_back(std::move(paste));
       continue;
     }
@@ -1300,7 +1311,14 @@ void process_pending_pane_pastes(TrayManager& trays, AgentContext& agent) {
         // Target pane exited or errored; drop this paste without blocking.
         continue;
       }
-      paste.offset += *written;
+      if (*written > 0U) {
+        paste.offset += *written;
+        paste.last_progress_at = now;
+      } else if ((now - paste.last_progress_at) >= PASTE_STALL_TIMEOUT) {
+        any_stalled = true;
+        clipboard.manager.set_notice("Paste timed out: pane stopped reading input");
+        continue;
+      }
     }
     if (paste.offset < paste.payload.size()) {
       busy_panes.push_back(key);
@@ -1312,11 +1330,12 @@ void process_pending_pane_pastes(TrayManager& trays, AgentContext& agent) {
           .tray_key = std::move(paste.tray_key),
           .pane_id = paste.pane_id,
           .bytes = "\r",
-          .send_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(60),
+          .send_at = now + std::chrono::milliseconds(60),
       });
     }
   }
   agent.pending_pane_pastes = std::move(remaining);
+  return any_stalled;
 }
 
 struct PanePasteRequest {
@@ -1326,10 +1345,23 @@ struct PanePasteRequest {
   bool submit_enter_after = false;
 };
 
-bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, PanePasteRequest const request) {
+bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, ClipboardContext& clipboard,
+                        PanePasteRequest const request) {
   std::optional<std::string> payload =
       trays.build_pane_paste_payload(request.tray_key, request.pane_id, request.text);
   if (!payload.has_value()) {
+    return false;
+  }
+  std::size_t queued_bytes = 0U;
+  for (PendingPanePaste const& pending : agent.pending_pane_pastes) {
+    if (pending.tray_key == request.tray_key && pending.pane_id == request.pane_id &&
+        pending.offset < pending.payload.size()) {
+      queued_bytes += pending.payload.size() - pending.offset;
+    }
+  }
+  if (payload->size() > MAX_QUEUED_PASTE_BYTES_PER_PANE ||
+      queued_bytes > MAX_QUEUED_PASTE_BYTES_PER_PANE - payload->size()) {
+    clipboard.manager.set_notice("Paste queue full for target pane");
     return false;
   }
   agent.pending_pane_pastes.push_back(PendingPanePaste{
@@ -1338,8 +1370,9 @@ bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, PanePasteReques
       .payload = std::move(*payload),
       .offset = 0U,
       .submit_enter_after = request.submit_enter_after,
+      .last_progress_at = std::chrono::steady_clock::now(),
   });
-  process_pending_pane_pastes(trays, agent);
+  static_cast<void>(process_pending_pane_pastes(trays, agent, clipboard));
   return true;
 }
 
@@ -1413,6 +1446,7 @@ AgentLaunchResult launch_agent_in_active_tray(
       *agent.event_channel, now, std::move(initial_prompt));
   if (plan.session_id.has_value()) {
     if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, plan.command)) {
+      cleanup_prompt_file_from_command(plan.command);
       agent.runtime.rollback_launch(*plan.session_id);
       agent.runtime.set_status_notice("Pane is busy or shell prompt is not ready");
       return result;
@@ -1548,12 +1582,14 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
       std::string const tray_key = trays.active_id().key();
       PaneId const pane_id = trays.active_focused_pane_id();
       if (enqueue_pane_paste(
-              trays, agent,
+              trays, agent, clipboard,
               PanePasteRequest{.tray_key = tray_key, .pane_id = pane_id, .text = top->text})) {
         clipboard.manager.clear_notice();
         if (trays.pane_has_foreground_process(tray_key, pane_id)) {
           agent.runtime.record_pane_activity(tray_key, pane_id, current_agent_timestamp());
         }
+      } else {
+        publish = true;
       }
     } else {
       clipboard.manager.set_notice("Clipboard is empty");
@@ -1767,33 +1803,40 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
       PaneId const focused_pane = trays.active_focused_pane_id();
 
       bool opened_in_tab = false;
+      bool editor_timed_out = false;
+      std::optional<std::string> editor_error;
       if (!action.force_new_pane() && services.ipc != nullptr) {
-        std::optional<PaneId> editor_pane;
+        std::vector<PaneId> candidate_panes;
         if (services.ipc->has_editor_in_pane(active_tray_key, focused_pane)) {
-          editor_pane = focused_pane;
-        } else {
-          for (PaneId const candidate : services.ipc->editor_panes_in_tray(active_tray_key)) {
-            if (trays.has_pane(active_tray_key, candidate)) {
-              editor_pane = candidate;
-              break;
-            }
+          candidate_panes.push_back(focused_pane);
+        }
+        for (PaneId const candidate : services.ipc->editor_panes_in_tray(active_tray_key)) {
+          if (candidate != focused_pane && trays.has_pane(active_tray_key, candidate)) {
+            candidate_panes.push_back(candidate);
           }
         }
-        if (editor_pane.has_value()) {
-          if (*editor_pane != focused_pane) {
-            static_cast<void>(trays.focus_active_pane(*editor_pane));
-            redraw = true;
-          }
+        for (PaneId const editor_pane : candidate_panes) {
           EditorOpenTabResult const tab_result = services.ipc->request_open_tab(
-              active_tray_key, *editor_pane, target_path.string(), line);
+              active_tray_key, editor_pane, target_path.string(), line);
           if (tab_result.ok) {
+            if (editor_pane != focused_pane) {
+              static_cast<void>(trays.focus_active_pane(editor_pane));
+              redraw = true;
+            }
             opened_in_tab = true;
             publish = true;
-          } else {
-            fs.notice = "Editor tab failed: " + tab_result.error;
-            publish = true;
-            opened_in_tab = true;
+            break;
           }
+          if (tab_result.timed_out) {
+            editor_timed_out = true;
+          } else if (!editor_error.has_value()) {
+            editor_error = tab_result.error;
+          }
+        }
+        if (!opened_in_tab && editor_error.has_value()) {
+          fs.notice = "Editor tab failed: " + *editor_error;
+          publish = true;
+          opened_in_tab = true;
         }
       }
 
@@ -1811,13 +1854,12 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
           static_cast<void>(
               wait_for_pane_prompt_ready(trays, trays.active_id(), target_pane, channels.view));
         }
-        std::vector<std::string> cmd{configured_editor_executable()};
-        if (line.has_value()) {
-          cmd.push_back("+" + std::to_string(*line));
-        }
-        cmd.push_back(target_path.string());
+        std::vector<std::string> const cmd = editor_open_file_command(
+            configured_editor_executable(), target_path, line, services.editor_scripts);
         if (!trays.launch_command_in_pane(active_tray_key, target_pane, cmd)) {
           fs.notice = "Pane is busy or shell prompt is not ready";
+        } else if (editor_timed_out) {
+          fs.notice = "Existing editor unresponsive; opened in new pane";
         }
         publish = true;
       }
@@ -1934,7 +1976,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         if (trays.has_pane(session.location.tray_key, session.location.pane_id)) {
           static_cast<void>(
               trays.focus_tray_pane(session.location.tray_key, session.location.pane_id));
-          if (enqueue_pane_paste(trays, agent,
+          if (enqueue_pane_paste(trays, agent, clipboard,
                                  PanePasteRequest{
                                      .tray_key = session.location.tray_key,
                                      .pane_id = session.location.pane_id,
@@ -2433,6 +2475,7 @@ int run_workspace_parent() {
       .last_preview_redraw_at = {},
       .preview_redraw_dirty = false,
   };
+  static_cast<void>(cleanup_stale_prompt_files());
   std::unique_ptr<WorkspaceIpcChannel> ipc_channel = WorkspaceIpcChannel::start();
   std::optional<EditorIntegrationPaths> const editor_scripts = ensure_editor_integration_scripts();
   std::vector<std::string> shell_env{
@@ -2456,8 +2499,10 @@ int run_workspace_parent() {
           },
       .file_search = {},
       .ipc = std::move(ipc_channel),
+      .editor_scripts = editor_scripts,
   };
   ClipboardContext& clipboard = services.clipboard;
+  auto last_clipboard_poll_at = std::chrono::steady_clock::now();
 
   std::unique_ptr<TrayManager> trays = TrayManager::start(TrayConfig{
       .command = interactive_shell_command(configured_login_shell()),
@@ -2479,7 +2524,9 @@ int run_workspace_parent() {
 
   while (stop_requested == 0) {
     process_pending_kills(*trays, agent);
-    process_pending_pane_pastes(*trays, agent);
+    if (process_pending_pane_pastes(*trays, agent, clipboard)) {
+      publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
+    }
     process_pending_delayed_writes(*trays, agent);
     if (agent.preview_redraw_dirty && clipboard.overlay == nullptr) {
       maybe_redraw_agent_picker_preview(*trays, agent, /*force=*/false);
@@ -2491,18 +2538,10 @@ int run_workspace_parent() {
       redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
     }
 
-    AgentSessionTimestamp const loop_now = current_agent_timestamp();
-    if (loop_now.milliseconds_since_epoch() -
-            agent.last_maintenance_at.milliseconds_since_epoch() >=
-        MAINTENANCE_INTERVAL_MS) {
-      agent.last_maintenance_at = loop_now;
-      std::size_t const maintained = agent.runtime.run_periodic_maintenance(loop_now);
-      if (maintained > 0U) {
-        reload_agent_overlay_if_open(agent);
-      }
-      bool external_clipboard_changed = false;
+    auto const steady_now = std::chrono::steady_clock::now();
+    if ((steady_now - last_clipboard_poll_at) >= CLIPBOARD_SYNC_POLL_INTERVAL) {
+      last_clipboard_poll_at = steady_now;
       if (clipboard.manager.reload_if_changed()) {
-        external_clipboard_changed = true;
         if (std::optional<ClipboardEntry> const top = clipboard.manager.latest(); top.has_value()) {
           broadcast_clipboard_change(services, parent_view_descriptor, *top,
                                      {.source_label = "external", .sync_browser = true});
@@ -2515,9 +2554,22 @@ int run_workspace_parent() {
                                     std::nullopt, clipboard_preview_command(clipboard));
           redraw_active_surface(*trays, agent, clipboard, browser_pane_view);
         }
+        publish_parent_status(*trays, command_dispatcher, agent, services,
+                              parent_status_descriptor);
       }
-      if (maintained > 0U || external_clipboard_changed ||
-          !agent.runtime.ordered_active_sessions().empty()) {
+    }
+
+    AgentSessionTimestamp const loop_now = current_agent_timestamp();
+    if (loop_now.milliseconds_since_epoch() -
+            agent.last_maintenance_at.milliseconds_since_epoch() >=
+        MAINTENANCE_INTERVAL_MS) {
+      agent.last_maintenance_at = loop_now;
+      static_cast<void>(cleanup_stale_prompt_files());
+      std::size_t const maintained = agent.runtime.run_periodic_maintenance(loop_now);
+      if (maintained > 0U) {
+        reload_agent_overlay_if_open(agent);
+      }
+      if (maintained > 0U || !agent.runtime.ordered_active_sessions().empty()) {
         publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
       }
@@ -2749,7 +2801,7 @@ int run_workspace_parent() {
               std::string const tray_key = trays->active_id().key();
               PaneId const pane_id = trays->active_focused_pane_id();
               static_cast<void>(enqueue_pane_paste(
-                  *trays, agent,
+                  *trays, agent, clipboard,
                   PanePasteRequest{
                       .tray_key = tray_key, .pane_id = pane_id, .text = promoted->text}));
               if (trays->pane_has_foreground_process(tray_key, pane_id)) {

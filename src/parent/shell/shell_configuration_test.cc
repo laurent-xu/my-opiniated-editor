@@ -75,6 +75,22 @@ TEST(ShellConfigurationTest, MaterializesNeovimAndVimIntegrationScripts) {
   EXPECT_NE(vim_src.find("v:event.operator !=# 'y'"), std::string::npos);
   EXPECT_NE(vim_src.find("clipboard_updated"), std::string::npos);
   EXPECT_NE(vim_src.find("mode(1)"), std::string::npos);
+
+  std::vector<std::string> const nvim_cmd = moe::parent::editor_open_file_command(
+      "/usr/local/bin/nvim", std::filesystem::path("/repo/a.cc"), 42, paths);
+  ASSERT_EQ(nvim_cmd.size(), 5U);
+  EXPECT_EQ(nvim_cmd[0], "/usr/local/bin/nvim");
+  EXPECT_EQ(nvim_cmd[1], "--cmd");
+  EXPECT_EQ(nvim_cmd[2], "silent! luafile " + paths->nvim_script.string());
+  EXPECT_EQ(nvim_cmd[3], "+42");
+  EXPECT_EQ(nvim_cmd[4], "/repo/a.cc");
+
+  std::vector<std::string> const vim_cmd = moe::parent::editor_open_file_command(
+      "vim", std::filesystem::path("/repo/b.cc"), std::nullopt, paths);
+  ASSERT_EQ(vim_cmd.size(), 4U);
+  EXPECT_EQ(vim_cmd[1], "--cmd");
+  EXPECT_EQ(vim_cmd[2], "silent! source " + paths->vim_script.string());
+  EXPECT_EQ(vim_cmd[3], "/repo/b.cc");
 }
 
 }  // namespace

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <optional>
@@ -13,6 +14,7 @@ namespace moe::parent {
 
 inline constexpr std::size_t MAX_INLINE_AGENT_PROMPT_BYTES = 256U;
 inline constexpr std::size_t MAX_EXECVE_AGENT_PROMPT_BYTES = std::size_t{120U} * 1024U;
+inline constexpr std::chrono::seconds DEFAULT_STALE_PROMPT_FILE_AGE = std::chrono::hours(24);
 
 struct AgentProviderCommands {
   std::vector<std::string> codex{"codex"};
@@ -30,5 +32,11 @@ struct AgentProviderCommands {
 
 [[nodiscard]] std::optional<std::vector<std::string>> agent_resume_command(
     AgentSession const& session, AgentProviderCommands const& commands);
+
+std::size_t cleanup_stale_prompt_files(
+    std::chrono::seconds max_age = DEFAULT_STALE_PROMPT_FILE_AGE,
+    std::optional<std::filesystem::path> const& prompt_directory = std::nullopt);
+
+void cleanup_prompt_file_from_command(std::vector<std::string> const& command);
 
 }  // namespace moe::parent

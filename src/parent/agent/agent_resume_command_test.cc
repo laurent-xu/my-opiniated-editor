@@ -101,6 +101,21 @@ TEST(AgentResumeCommandTest, AttachesInlineTempFileAndLargeReferencePromptsSafel
   EXPECT_EQ(giant_cmd[1], "--");
   EXPECT_NE(giant_cmd[2].find(temp_dir.string()), std::string::npos);
 
+  // Rolling back a failed launch removes its temporary prompt file cleanly.
+  cleanup_prompt_file_from_command(multiline_cmd);
+  EXPECT_FALSE(std::filesystem::exists(multiline_cmd[4]));
+  cleanup_prompt_file_from_command(giant_cmd);
+
+  // Stale prompt file GC removes aged prompt-* files while leaving unrelated files alone.
+  std::vector<std::string> const leftover =
+      attach_agent_initial_prompt({"claude"}, AgentProvider::CLAUDE_CODE, "line1\nline2", temp_dir);
+  ASSERT_GE(leftover.size(), 5U);
+  ASSERT_TRUE(std::filesystem::exists(leftover[4]));
+  EXPECT_EQ(cleanup_stale_prompt_files(std::chrono::seconds(3600), temp_dir), 0U);
+  EXPECT_TRUE(std::filesystem::exists(leftover[4]));
+  EXPECT_EQ(cleanup_stale_prompt_files(std::chrono::seconds(0), temp_dir), 1U);
+  EXPECT_FALSE(std::filesystem::exists(leftover[4]));
+
   std::filesystem::remove_all(temp_dir);
 }
 
