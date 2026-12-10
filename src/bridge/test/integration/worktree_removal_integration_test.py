@@ -57,7 +57,13 @@ class WorktreeRemovalIntegrationTest(unittest.TestCase):
             client.read_parent_status_until({"commandMode": False})
             client.read_terminal_output_until("Worktree> ")
             client.send_worktree_overlay_navigation("down")
-            client.read_terminal_output_until(worktree.name)
+            client.read_parent_status_where(
+                lambda status: (
+                    status.get("overlay") == "worktreeManagement"
+                    and bool((status.get("worktreeControls") or {}).get("canRemove"))
+                ),
+                "worktree highlighted in picker",
+            )
             client.toggle_command_mode()
             client.read_parent_status_until({"commandMode": True})
 
