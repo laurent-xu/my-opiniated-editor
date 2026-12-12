@@ -203,7 +203,7 @@ std::string browser_client_js() {
     } else if (activeOverlay === "clipboardPicker") {
       parts.push(
         "Clipboard",
-        "Enter paste; Hold Esc + Y promote to top; Hold Esc + A/G/O/I quote; Esc close",
+        "Enter paste; Hold Esc + Y promote to top; Hold Esc + G/O/L/I quote; Esc close",
       );
     } else if (activeOverlay === "agentPicker") {
       const isArchive = agentQueue?.pickerView === "archive";
@@ -414,7 +414,9 @@ std::string browser_client_js() {
       sidePaneWasOpen = isOpen;
       requestAnimationFrame(() => {
         fitAndSendSize();
-        focusActiveTerminal();
+        if (shouldAutoFocusTerminal()) {
+          focusActiveTerminal();
+        }
       });
     }
   }
@@ -811,7 +813,9 @@ std::string browser_client_js() {
       updatePaneNodeInPlace(paneRootElement.firstElementChild, renderedRoot, paneView, decorations);
       requestAnimationFrame(() => {
         fitVisiblePaneTerminals();
-        focusActiveTerminal();
+        if (shouldAutoFocusTerminal()) {
+          focusActiveTerminal();
+        }
       });
       return;
     }
@@ -829,7 +833,9 @@ std::string browser_client_js() {
     requestAnimationFrame(() => {
       fitVisiblePaneTerminals();
       restorePaneScrollTops(savedScrollTops);
-      focusActiveTerminal();
+      if (shouldAutoFocusTerminal()) {
+        focusActiveTerminal();
+      }
     });
   }
 
@@ -1042,6 +1048,10 @@ std::string browser_client_js() {
 
   function focusInFileSearchPane() {
     return sidePanels.focusInFileSearchPane();
+  }
+
+  function shouldAutoFocusTerminal() {
+    return !focusInFileSearchPane() && !sidePanels.isComposerOpen() && !shortcutReference.open;
   }
 
   function terminalShouldReceiveKey() {
@@ -1279,8 +1289,15 @@ std::string browser_client_js() {
       if (lower === "q") {
         return { type: KeyActionType.AGENT_ACTION, payload: { action: "toggleSidePane" } };
       }
-      if (lower === "f") {
+      if (lower === "a") {
         return { type: KeyActionType.AGENT_ACTION, payload: { action: "togglePicker" } };
+      }
+      if (lower === "f") {
+        if (sidePanels.isFileSearchOpen() && !focusInFileSearchPane()) {
+          sidePanels.focusFileSearchInput();
+          return { type: KeyActionType.CONSUME };
+        }
+        return { type: KeyActionType.FILE_SEARCH_ACTION, payload: { action: "toggle" } };
       }
       if (lower === "j" || event.code === "Space" || event.key === " ") {
         return { type: KeyActionType.AGENT_ACTION, payload: { action: "quickJump" } };
@@ -1293,6 +1310,21 @@ std::string browser_client_js() {
           };
         }
         if (activeOverlay === "none") {
+          if (focusInFileSearchPane()) {
+            const quote = sidePanels.selectedFileSearchQuoteContext();
+            if (quote !== null) {
+              return {
+                type: KeyActionType.AGENT_ACTION,
+                payload: {
+                  action: "quoteToExisting",
+                  quotedText: quote.text,
+                  quotedSource: quote.sourceLabel,
+                  quotedLanguage: quote.language,
+                },
+              };
+            }
+            return { type: KeyActionType.CONSUME };
+          }
           if (paneTextSelection.isActive()) {
             if (!paneTextSelection.hasSelection()) {
               paneTextSelection.showAnchorHint();
@@ -1330,7 +1362,7 @@ std::string browser_client_js() {
         }
       }
       const providerForKey = (k) => {
-        if (k === "a") return "claude";
+        if (k === "l") return "claude";
         if (k === "o") return "codex";
         if (k === "g") return "antigravity";
         return null;
@@ -1344,6 +1376,20 @@ std::string browser_client_js() {
           };
         }
         if (activeOverlay === "none") {
+          if (focusInFileSearchPane()) {
+            const quote = sidePanels.selectedFileSearchQuoteContext();
+            if (quote !== null) {
+              sidePanels.openPromptComposer({
+                provider: agentProvider,
+                trayKey: activeTrayKey,
+                trayLabel: activeTrayLabel,
+                text: quote.text,
+                sourceLabel: quote.sourceLabel,
+                language: quote.language,
+              });
+            }
+            return { type: KeyActionType.CONSUME };
+          }
           if (paneTextSelection.isActive()) {
             if (!paneTextSelection.hasSelection()) {
               paneTextSelection.showAnchorHint();
@@ -1383,17 +1429,10 @@ std::string browser_client_js() {
     }
     if (event.shiftKey) {
       const lower = event.key?.toLowerCase();
-      if (lower === "f") {
-        if (sidePanels.isFileSearchOpen() && !focusInFileSearchPane()) {
-          sidePanels.focusFileSearchInput();
-          return { type: KeyActionType.CONSUME };
-        }
-        return { type: KeyActionType.FILE_SEARCH_ACTION, payload: { action: "toggle" } };
-      }
       if (lower === "y" && focusInFileSearchPane()) {
         return { type: KeyActionType.FILE_SEARCH_ACTION, payload: { action: "copyAllPaths" } };
       }
-      const shiftProvider = lower === "a" ? "claude" : lower === "o" ? "codex" : lower === "g" ? "antigravity" : null;
+      const shiftProvider = lower === "l" ? "claude" : lower === "o" ? "codex" : lower === "g" ? "antigravity" : null;
       if (shiftProvider !== null) {
         if (activeOverlay === "clipboardPicker") {
           return {
@@ -1402,6 +1441,23 @@ std::string browser_client_js() {
           };
         }
         if (activeOverlay === "none") {
+          if (focusInFileSearchPane()) {
+            const quote = sidePanels.selectedFileSearchQuoteContext();
+            if (quote !== null) {
+              return {
+                type: KeyActionType.AGENT_ACTION,
+                payload: {
+                  action: "launch",
+                  provider: shiftProvider,
+                  pickTray: true,
+                  quotedText: quote.text,
+                  quotedSource: quote.sourceLabel,
+                  quotedLanguage: quote.language,
+                },
+              };
+            }
+            return { type: KeyActionType.CONSUME };
+          }
           let quotedText = "";
           if (paneTextSelection.isActive()) {
             if (!paneTextSelection.hasSelection()) {

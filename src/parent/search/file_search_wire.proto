@@ -3,7 +3,7 @@ syntax = "proto3";
 package moe.parent.search_wire;
 
 message BrowserFileSearchAction {
-  // "toggle", "query", "resetFolder", "copySelectedPath", "copyAllPaths", "openFile"
+  // "toggle", "query", "resetFolder", "copySelectedPath", "copyAllPaths", "openFile", "previewFile"
   string action = 1;
   string folder = 2;
   string file_query = 3;

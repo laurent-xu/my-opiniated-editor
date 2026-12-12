@@ -29,6 +29,8 @@ std::string browser_side_panels_js() {
     const fileSearchError = document.getElementById("file-search-error");
     const fileSearchNotice = document.getElementById("file-search-notice");
     const fileSearchResults = document.getElementById("file-search-results");
+    const fileSearchPreviewHeader = document.getElementById("file-search-preview-header");
+    const fileSearchPreviewBody = document.getElementById("file-search-preview-body");
     const agentPromptComposer = document.getElementById("agent-prompt-composer");
     const agentComposerProviders = document.getElementById("agent-composer-providers");
     const agentComposerTarget = document.getElementById("agent-composer-target");
@@ -47,6 +49,9 @@ std::string browser_side_panels_js() {
     let fileSearchTruncated = false;
     let fileSearchSelectedIndex = 0;
     let fileSearchDebounceTimer = null;
+    let fileSearchPreviewTimer = null;
+    let fileSearchPreviewSeq = 0;
+    let fileSearchLastPreviewKey = "";
     let composerState = {
       mode: "newAgent",
       sessionId: "",
@@ -98,6 +103,162 @@ std::string browser_side_panels_js() {
       return item.relativePath;
     }
 
+    function inferLanguageFromPath(path) {
+      const lower = String(path || "").toLowerCase();
+      const dot = lower.lastIndexOf(".");
+      if (dot < 0) {
+        return "";
+      }
+      const ext = lower.slice(dot + 1);
+      const map = {
+        c: "c",
+        cc: "cpp",
+        cpp: "cpp",
+        cxx: "cpp",
+        h: "cpp",
+        hh: "cpp",
+        hpp: "cpp",
+        py: "python",
+        js: "javascript",
+        mjs: "javascript",
+        cjs: "javascript",
+        ts: "typescript",
+        tsx: "tsx",
+        jsx: "jsx",
+        rs: "rust",
+        go: "go",
+        nix: "nix",
+        sh: "sh",
+        bash: "bash",
+        zsh: "zsh",
+        fish: "fish",
+        json: "json",
+        yaml: "yaml",
+        yml: "yaml",
+        toml: "toml",
+        md: "markdown",
+        proto: "protobuf",
+        lua: "lua",
+        vim: "vim",
+        css: "css",
+        html: "html",
+        bzl: "python",
+      };
+      return map[ext] || "";
+    }
+
+    function selectedFileSearchQuoteContext() {
+      const item = selectedFileSearchItem();
+      if (!item) {
+        return null;
+      }
+      const displayPath = copyPathForSearchItem(item);
+      if (item.firstLine > 0) {
+        return {
+          text: item.firstSnippet || "",
+          sourceLabel: `${displayPath}:${item.firstLine}`,
+          language: inferLanguageFromPath(displayPath),
+        };
+      }
+      return {
+        text: displayPath,
+        sourceLabel: "File path",
+        language: "",
+      };
+    }
+
+    function clearFileSearchPreview(message = "Select a file to preview") {
+      fileSearchLastPreviewKey = "";
+      fileSearchPreviewHeader.textContent = "Preview";
+      fileSearchPreviewHeader.title = "";
+      fileSearchPreviewBody.replaceChildren();
+      const empty = document.createElement("div");
+      empty.className = "file-search-preview-empty";
+      empty.textContent = message;
+      fileSearchPreviewBody.append(empty);
+    }
+
+    function requestSelectedFilePreview() {
+      if (fileSearchPreviewTimer !== null) {
+        clearTimeout(fileSearchPreviewTimer);
+        fileSearchPreviewTimer = null;
+      }
+      const item = selectedFileSearchItem();
+      if (!item) {
+        clearFileSearchPreview(fileSearchStatus?.searching ? "Searching..." : "No file selected.");
+        return;
+      }
+      const path = item.absolutePath || item.relativePath;
+      const line = item.firstLine > 0 ? item.firstLine : 0;
+      const previewKey = `${path}\u0000${line}`;
+      if (previewKey === fileSearchLastPreviewKey) {
+        return;
+      }
+      fileSearchLastPreviewKey = previewKey;
+      fileSearchPreviewHeader.textContent = line > 0
+        ? `${item.relativePath}:${line}`
+        : item.relativePath;
+      fileSearchPreviewHeader.title = path;
+      const seq = ++fileSearchPreviewSeq;
+      fileSearchPreviewTimer = setTimeout(() => {
+        fileSearchPreviewTimer = null;
+        sendFileSearchAction({
+          action: "previewFile",
+          path,
+          line,
+          searchId: seq,
+        });
+      }, 30);
+    }
+
+    function renderFileSearchPreview(detail) {
+      if (Number(detail.previewId || 0) !== fileSearchPreviewSeq) {
+        return;
+      }
+      fileSearchPreviewBody.replaceChildren();
+      if (detail.error) {
+        const empty = document.createElement("div");
+        empty.className = "file-search-preview-empty";
+        empty.textContent = detail.error;
+        fileSearchPreviewBody.append(empty);
+        return;
+      }
+      const lines = Array.isArray(detail.lines) ? detail.lines : [];
+      if (lines.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "file-search-preview-empty";
+        empty.textContent = "(empty file)";
+        fileSearchPreviewBody.append(empty);
+        return;
+      }
+      const startLine = Number(detail.startLine || 1);
+      const highlightLine = Number(detail.highlightLine || 0);
+      let highlightedEl = null;
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < lines.length; ++i) {
+        const lineNo = startLine + i;
+        const row = document.createElement("div");
+        row.className = "file-search-preview-line" + (lineNo === highlightLine ? " highlighted" : "");
+        const gutter = document.createElement("span");
+        gutter.className = "file-search-preview-lineno";
+        gutter.textContent = String(lineNo);
+        const text = document.createElement("span");
+        text.className = "file-search-preview-text";
+        text.textContent = lines[i] || " ";
+        row.append(gutter, text);
+        frag.append(row);
+        if (lineNo === highlightLine) {
+          highlightedEl = row;
+        }
+      }
+      fileSearchPreviewBody.append(frag);
+      if (highlightedEl && highlightedEl.scrollIntoView) {
+        highlightedEl.scrollIntoView({ block: "center" });
+      } else {
+        fileSearchPreviewBody.scrollTop = 0;
+      }
+    }
+
     function openSelectedSearchFile(forceNewPane = false) {
       const item = selectedFileSearchItem();
       if (!item) {
@@ -120,6 +281,7 @@ std::string browser_side_panels_js() {
         empty.textContent = fileSearchStatus?.searching ? "Searching..." : "No matching files.";
         fileSearchResults.append(empty);
         fileSearchSummary.textContent = fileSearchStatus?.searching ? "..." : "0";
+        clearFileSearchPreview(fileSearchStatus?.searching ? "Searching..." : "No matching files.");
         return;
       }
       fileSearchSelectedIndex = Math.max(0, Math.min(fileSearchSelectedIndex, fileSearchItems.length - 1));
@@ -134,6 +296,10 @@ std::string browser_side_panels_js() {
         row.addEventListener("click", () => {
           fileSearchSelectedIndex = idx;
           renderFileSearchResults();
+          if (!focusInFileSearchPane()) {
+            fileSearchSidePane.tabIndex = -1;
+            fileSearchSidePane.focus({ preventScroll: true });
+          }
         });
         row.addEventListener("dblclick", () => {
           fileSearchSelectedIndex = idx;
@@ -144,10 +310,12 @@ std::string browser_side_panels_js() {
         top.className = "file-search-item-top";
         const pathEl = document.createElement("span");
         pathEl.className = "file-search-item-path";
-        pathEl.textContent = item.relativePath;
+        pathEl.textContent = item.firstLine > 0
+          ? `${item.relativePath}:${item.firstLine}`
+          : item.relativePath;
         pathEl.title = item.absolutePath || item.relativePath;
         top.append(pathEl);
-        if (item.matchCount > 0) {
+        if (item.matchCount > 1 && item.firstLine <= 0) {
           const badge = document.createElement("span");
           badge.className = "file-search-item-count";
           badge.textContent = `${item.matchCount}`;
@@ -157,9 +325,7 @@ std::string browser_side_panels_js() {
         if (item.firstSnippet) {
           const snip = document.createElement("div");
           snip.className = "file-search-item-snippet";
-          snip.textContent = item.firstLine > 0
-            ? `L${item.firstLine}: ${item.firstSnippet}`
-            : item.firstSnippet;
+          snip.textContent = item.firstSnippet;
           row.append(snip);
         }
         fileSearchResults.append(row);
@@ -168,6 +334,7 @@ std::string browser_side_panels_js() {
       if (selectedEl && selectedEl.scrollIntoView) {
         selectedEl.scrollIntoView({ block: "nearest" });
       }
+      requestSelectedFilePreview();
     }
 
     function applyFileSearchStatus(status) {
@@ -261,6 +428,15 @@ std::string browser_side_panels_js() {
       if (isEscapeHeld()) {
         return;
       }
+      if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+        event.preventDefault();
+        const target = document.activeElement === fileSearchFileInput
+          ? fileSearchContentInput
+          : fileSearchFileInput;
+        target.focus();
+        target.select();
+        return;
+      }
       if ((event.key === "ArrowDown") || (event.ctrlKey && event.key.toLowerCase() === "j")) {
         event.preventDefault();
         if (fileSearchItems.length > 0) {
@@ -284,8 +460,12 @@ std::string browser_side_panels_js() {
     });
 
     function formatQuotedMarkdown(text, language = "", sourceLabel = "") {
+      const body = String(text || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
+      if (sourceLabel === "File path") {
+        return `${body}\n\n`;
+      }
       let maxRun = 2;
-      const matches = String(text || "").match(/`+/g) || [];
+      const matches = body.match(/`+/g) || [];
       for (const run of matches) {
         if (run.length > maxRun) {
           maxRun = run.length;
@@ -293,7 +473,6 @@ std::string browser_side_panels_js() {
       }
       const fence = "`".repeat(maxRun + 1);
       const header = sourceLabel && sourceLabel.includes(":") ? `${sourceLabel}\n` : "";
-      const body = String(text || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
       return `${header}${fence}${language || ""}\n${body}\n${fence}\n\n`;
     }
 
@@ -422,7 +601,10 @@ std::string browser_side_panels_js() {
         fileSearchTotalMatches = Number(detail.totalMatches || fileSearchItems.length);
         fileSearchTruncated = Boolean(detail.truncated);
         fileSearchSelectedIndex = 0;
+        fileSearchLastPreviewKey = "";
         renderFileSearchResults();
+      } else if (detail.event === "fileSearchPreview") {
+        renderFileSearchPreview(detail);
       }
     });
 
@@ -439,6 +621,7 @@ std::string browser_side_panels_js() {
         const item = selectedFileSearchItem();
         return item ? copyPathForSearchItem(item) : null;
       },
+      selectedFileSearchQuoteContext,
       openPromptComposer,
     };
   }

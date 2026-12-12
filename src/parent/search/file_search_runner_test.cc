@@ -93,8 +93,11 @@ TEST(FileSearchRunnerTest, CapsPerFileMatchesAndSupportsRapidAsyncCancellation) 
   FileSearchResponse const capped =
       execute_file_search(make_request(1, root, "", false, "needle_line_", false));
   ASSERT_FALSE(capped.error.has_value()) << capped.error.value_or("");
-  ASSERT_EQ(capped.items.size(), 1U);
-  EXPECT_LE(capped.items[0].match_count, 50);
+  ASSERT_EQ(capped.items.size(), 50U);
+  EXPECT_EQ(capped.items[0].first_line, 1);
+  EXPECT_EQ(capped.items[1].first_line, 2);
+  EXPECT_EQ(capped.items[0].match_count, 50);
+  EXPECT_EQ(capped.all_matched_paths, (std::vector<std::string>{"many.txt"}));
 
   // Rapidly start multiple searches on AsyncFileSearchRunner; only the final search result
   // should be delivered without blocking or deadlocking.
@@ -115,7 +118,52 @@ TEST(FileSearchRunnerTest, CapsPerFileMatchesAndSupportsRapidAsyncCancellation) 
     return;
   }
   EXPECT_EQ(final_response->search_id, 8U);
-  EXPECT_EQ(final_response->items.size(), 1U);
+  EXPECT_EQ(final_response->items.size(), 50U);
+}
+
+TEST(FileSearchRunnerTest, ReadsBoundedFilePreviewCenteredAroundTargetLine) {
+  std::filesystem::path const root =
+      test_support::required_environment_path("TEST_TMPDIR") / "file_search_preview_repo";
+  std::filesystem::remove_all(root);
+  std::string content;
+  for (int i = 1; i <= 100; ++i) {
+    content.append("line_" + std::to_string(i) + "\n");
+  }
+  write_file(root / "sample.cc", content);
+
+  FilePreviewResponse const centered = read_file_preview(FilePreviewRequest{
+      .file_path = root / "sample.cc",
+      .target_line = 50,
+      .context_lines = 5,
+  });
+  ASSERT_FALSE(centered.error.has_value()) << centered.error.value_or("");
+  EXPECT_EQ(centered.start_line, 45);
+  EXPECT_EQ(centered.highlight_line, 50);
+  ASSERT_EQ(centered.lines.size(), 11U);
+  EXPECT_EQ(centered.lines.front(), "line_45");
+  EXPECT_EQ(centered.lines[5], "line_50");
+  EXPECT_EQ(centered.lines.back(), "line_55");
+
+  FilePreviewResponse const from_top = read_file_preview(FilePreviewRequest{
+      .file_path = root / "sample.cc",
+      .target_line = 0,
+      .context_lines = 5,
+  });
+  ASSERT_FALSE(from_top.error.has_value());
+  EXPECT_EQ(from_top.start_line, 1);
+  EXPECT_EQ(from_top.highlight_line, 0);
+  ASSERT_EQ(from_top.lines.size(), 10U);
+  EXPECT_EQ(from_top.lines.front(), "line_1");
+
+  // Binary file returns a clear preview error instead of garbage bytes.
+  write_file(root / "blob.bin", std::string_view("abc\0def", 7));
+  FilePreviewResponse const binary = read_file_preview(FilePreviewRequest{
+      .file_path = root / "blob.bin",
+      .target_line = 1,
+      .context_lines = 5,
+  });
+  EXPECT_TRUE(binary.error.has_value());
+  EXPECT_TRUE(binary.lines.empty());
 }
 
 TEST(FileSearchRunnerTest, PrefiltersFilenamesBeforeContentSearchIncludingDashedNames) {

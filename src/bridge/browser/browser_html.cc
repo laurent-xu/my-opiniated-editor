@@ -29,35 +29,39 @@ std::string browser_html() {
               <span id="file-search-title">Files</span>
               <span id="file-search-summary"></span>
             </div>
-            <button id="file-search-close" type="button" title="Close File Search (Hold Esc + Shift + F)">&times;</button>
+            <button id="file-search-close" type="button" title="Close File Search (Hold Esc + F)">&times;</button>
           </header>
           <div id="file-search-controls">
             <div class="file-search-row">
               <input id="file-search-folder" type="text" placeholder="Search folder (defaults to tray)"
                 spellcheck="false" autocomplete="off">
-              <button id="file-search-reset-folder" type="button" title="Reset to active tray folder">Tray</button>
+              <button id="file-search-reset-folder" type="button" tabindex="-1" title="Reset to active tray folder">Tray</button>
             </div>
             <div class="file-search-row">
               <input id="file-search-file-query" type="text" placeholder="File name (fuzzy)..."
                 spellcheck="false" autocomplete="off">
-              <button id="file-search-file-regex" type="button" class="regex-toggle"
+              <button id="file-search-file-regex" type="button" tabindex="-1" class="regex-toggle"
                 aria-pressed="false" title="Toggle filename Regex mode">.*</button>
             </div>
             <div class="file-search-row">
               <input id="file-search-content-query" type="text" placeholder="File content (literal)..."
                 spellcheck="false" autocomplete="off">
-              <button id="file-search-content-regex" type="button" class="regex-toggle"
+              <button id="file-search-content-regex" type="button" tabindex="-1" class="regex-toggle"
                 aria-pressed="false" title="Toggle content Regex mode">.*</button>
             </div>
             <div id="file-search-actions">
-              <button id="file-search-open-btn" type="button" title="Open in Neovim (Enter = tab, Shift+Enter = new pane)">Open</button>
-              <button id="file-search-copy-one-btn" type="button" title="Copy selected path (Hold Esc + Y)">Copy Path</button>
-              <button id="file-search-copy-all-btn" type="button" title="Copy all matching paths (Hold Esc + Shift + Y)">Copy All</button>
+              <button id="file-search-open-btn" type="button" tabindex="-1" title="Open in Neovim (Enter = tab, Shift+Enter = new pane)">Open</button>
+              <button id="file-search-copy-one-btn" type="button" tabindex="-1" title="Copy selected path (Hold Esc + Y)">Copy Path</button>
+              <button id="file-search-copy-all-btn" type="button" tabindex="-1" title="Copy all matching paths (Hold Esc + Shift + Y)">Copy All</button>
             </div>
           </div>
           <div id="file-search-error" role="alert" hidden></div>
           <div id="file-search-notice" role="status" aria-live="polite" hidden></div>
           <div id="file-search-results" role="list"></div>
+          <section id="file-search-preview" aria-label="File preview">
+            <div id="file-search-preview-header">Preview</div>
+            <div id="file-search-preview-body"></div>
+          </section>
         </aside>
         <div id="surface">
           <div id="pane-root" aria-label="workspace panes"></div>
@@ -72,13 +76,13 @@ std::string browser_html() {
               <span id="agent-side-summary"></span>
             </div>
             <div id="agent-side-header-actions">
-              <button id="agent-open-picker" type="button" title="Open Recent/Archive picker (Hold Esc + F)">Picker</button>
+              <button id="agent-open-picker" type="button" title="Open Recent/Archive picker (Hold Esc + A)">Picker</button>
               <button id="agent-close-side-pane" type="button" title="Close Agent Queue (Hold Esc + Q)">&times;</button>
             </div>
           </header>
           <div id="agent-side-launch-bar" aria-label="Start agent in focused pane">
             <button type="button" class="agent-launch-button" data-provider="codex" title="Hold Esc + O">Codex</button>
-            <button type="button" class="agent-launch-button" data-provider="claude" title="Hold Esc + A">Claude</button>
+            <button type="button" class="agent-launch-button" data-provider="claude" title="Hold Esc + L">Claude</button>
             <button type="button" class="agent-launch-button" data-provider="antigravity" title="Hold Esc + G">Agy</button>
           </div>
           <div id="agent-side-notice" role="status" aria-live="polite" hidden></div>
@@ -96,7 +100,7 @@ std::string browser_html() {
         <div id="status" aria-live="polite">connecting</div>
         <div id="footer-actions">
           <button id="file-search-toggle" type="button" aria-controls="file-search-side-pane"
-            aria-expanded="false" title="Hold Escape + Shift + F">Files</button>
+            aria-expanded="false" title="Hold Escape and press F">Files</button>
           <button id="agent-queue-toggle" type="button" aria-controls="agent-side-pane"
             aria-expanded="true" title="Hold Escape and press Q">Queue</button>
           <button id="shortcut-help" type="button" aria-haspopup="dialog"
@@ -120,8 +124,8 @@ std::string browser_html() {
                 <dt><kbd>Esc+1</kbd>&ndash;<kbd>9</kbd></dt><dd>Switch to numbered tray</dd>
                 <dt><kbd>Esc+Y</kbd> / <kbd>Esc+P</kbd></dt><dd>Copy selection / Paste top clipboard entry</dd>
                 <dt><kbd>Esc+T</kbd></dt><dd>Enter Pane Text Selection (see section below)</dd>
-                <dt><kbd>Esc+C</kbd></dt><dd>Open Clipboard Manager (Enter paste, Esc+Y promote, Esc+A/G/O/I quote)</dd>
-                <dt><kbd>Esc+Shift+F</kbd></dt><dd>Toggle File Search side pane (Enter open in Neovim tab, Shift+Enter new pane, Esc+Y / Esc+Shift+Y copy path / all)</dd>
+                <dt><kbd>Esc+C</kbd></dt><dd>Open Clipboard Manager (Enter paste, Esc+Y promote, Esc+G/O/L/I quote)</dd>
+                <dt><kbd>Esc+F</kbd></dt><dd>Toggle File Search side pane (Tab switch file/content, Up/Down browse matches &amp; preview, Enter Neovim tab, Shift+Enter new pane, Esc+Y / Esc+Shift+Y copy path / all, Esc+G/O/L/I quote)</dd>
                 <dt><kbd>Esc+?</kbd></dt><dd>Open keyboard shortcuts</dd>
                 <dt><kbd>Esc</kbd></dt><dd>Cancel mode or confirmation, close overlay, or send Escape</dd>
               </dl>
@@ -167,7 +171,7 @@ std::string browser_html() {
                 <dt><kbd>Esc+E</kbd></dt><dd>Edit <kbd>/</kbd> search query in Neovim/Vim (<kbd>:wq</kbd> apply, <kbd>:cq</kbd> cancel)</dd>
                 <dt><kbd>Esc+R</kbd></dt><dd>Fuzzy-search <kbd>/</kbd> history with fzf (<kbd>Enter</kbd> jump to match)</dd>
                 <dt><kbd>Esc+Y</kbd></dt><dd>Copy selection and exit text selection</dd>
-                <dt><kbd>Esc+A</kbd>/<kbd>G</kbd>/<kbd>O</kbd>/<kbd>I</kbd></dt><dd>Quote selection into new or existing agent (<kbd>+Shift</kbd> picks tray)</dd>
+                <dt><kbd>Esc+G</kbd>/<kbd>O</kbd>/<kbd>L</kbd>/<kbd>I</kbd></dt><dd>Quote selection into new or existing agent (<kbd>+Shift</kbd> picks tray)</dd>
                 <dt><kbd>Esc</kbd></dt><dd>Cancel <kbd>/</kbd> search or exit text selection</dd>
               </dl>
             </section>
@@ -175,13 +179,13 @@ std::string browser_html() {
               <h3 id="shortcuts-agents">Agents</h3>
               <dl>
                 <dt><kbd>Esc+Q</kbd></dt><dd>Toggle Agent Queue side pane</dd>
-                <dt><kbd>Esc+F</kbd></dt><dd>Toggle Agent Picker (Recent / Archive)</dd>
+                <dt><kbd>Esc+A</kbd></dt><dd>Toggle Agent Picker (Recent / Archive)</dd>
                 <dt><kbd>Esc+J</kbd> / <kbd>Esc+Space</kbd></dt><dd>Acknowledge focused Unread or jump to next agent (working last)</dd>
-                <dt><kbd>Esc+O</kbd></dt><dd>Start Codex in focused pane (or quote active selection)</dd>
-                <dt><kbd>Esc+A</kbd></dt><dd>Start Claude Code in focused pane (or quote active selection)</dd>
-                <dt><kbd>Esc+G</kbd></dt><dd>Start Antigravity (Agy) in focused pane (or quote active selection)</dd>
-                <dt><kbd>Esc+Shift+O</kbd>/<kbd>A</kbd>/<kbd>G</kbd></dt><dd>Pick a tray first, then launch or quote into Codex / Claude / Agy</dd>
-                <dt><kbd>Esc+I</kbd></dt><dd>Pick an existing agent session and quote active selection or clipboard entry into it</dd>
+                <dt><kbd>Esc+O</kbd></dt><dd>Start Codex in focused pane (or quote active selection / file match)</dd>
+                <dt><kbd>Esc+G</kbd></dt><dd>Start Antigravity (Agy) in focused pane (or quote active selection / file match)</dd>
+                <dt><kbd>Esc+L</kbd></dt><dd>Start Claude Code in focused pane (or quote active selection / file match)</dd>
+                <dt><kbd>Esc+Shift+O</kbd>/<kbd>G</kbd>/<kbd>L</kbd></dt><dd>Pick a tray first, then launch or quote into Codex / Agy / Claude</dd>
+                <dt><kbd>Esc+I</kbd></dt><dd>Pick an existing agent session and quote active selection, file match, or clipboard entry into it</dd>
               </dl>
             </section>
             <section class="shortcut-group" aria-labelledby="shortcuts-agent-picker">

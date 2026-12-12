@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -349,7 +350,7 @@ std::optional<std::string> extract_rg_text_field(google::protobuf::Struct const&
 
 void parse_rg_json_matches(std::string_view const stdout_bytes,
                            std::filesystem::path const& root_directory,
-                           std::map<std::string, FileSearchItem>& by_path,
+                           std::map<std::string, std::vector<FileSearchItem>>& by_path,
                            std::vector<std::string>& order) {
   google::protobuf::json::ParseOptions parse_opts;
   parse_opts.ignore_unknown_fields = true;
@@ -396,20 +397,30 @@ void parse_rg_json_matches(std::string_view const stdout_bytes,
       snippet = sanitize_snippet(*raw_line);
     }
 
-    auto [it, inserted] = by_path.emplace(
-        *rel_path, FileSearchItem{
-                       .relative_path = *rel_path,
-                       .absolute_path = (root_directory / *rel_path).lexically_normal().string(),
-                       .match_count = 1,
-                       .first_line = line_number,
-                       .first_snippet = std::move(snippet),
-                       .fuzzy_score = 0,
-                   });
+    auto [it, inserted] = by_path.emplace(*rel_path, std::vector<FileSearchItem>{});
     if (inserted) {
       order.push_back(*rel_path);
-    } else {
-      ++it->second.match_count;
     }
+    if (static_cast<int>(it->second.size()) < MAX_CONTENT_MATCHES_PER_FILE) {
+      it->second.push_back(FileSearchItem{
+          .relative_path = *rel_path,
+          .absolute_path = (root_directory / *rel_path).lexically_normal().string(),
+          .match_count = 1,
+          .first_line = line_number,
+          .first_snippet = std::move(snippet),
+          .fuzzy_score = 0,
+      });
+    }
+  }
+}
+
+void append_file_match_group(std::vector<FileSearchItem>& out, int const fuzzy_score,
+                             std::vector<FileSearchItem>&& group) {
+  int const total_in_file = static_cast<int>(group.size());
+  for (FileSearchItem& item : group) {
+    item.match_count = total_in_file;
+    item.fuzzy_score = fuzzy_score;
+    out.push_back(std::move(item));
   }
 }
 
@@ -619,7 +630,7 @@ FileSearchResponse execute_file_search(FileSearchRequest const& request,
     // query cannot hit the ripgrep stdout cap before reaching the matching files.
     bool ran_prefiltered = false;
     std::map<std::string, int> prefiltered_fuzzy_scores;
-    std::map<std::string, FileSearchItem> by_path;
+    std::map<std::string, std::vector<FileSearchItem>> by_path;
     std::vector<std::string> order;
 
     if (!request.file_query.empty()) {
@@ -701,22 +712,25 @@ FileSearchResponse execute_file_search(FileSearchRequest const& request,
 
     if (ran_prefiltered && !request.file_regex) {
       for (std::string const& rel : order) {
-        FileSearchItem item = std::move(by_path.at(rel));
+        int score = 0;
         if (auto const score_it = prefiltered_fuzzy_scores.find(rel);
             score_it != prefiltered_fuzzy_scores.end()) {
-          item.fuzzy_score = score_it->second;
+          score = score_it->second;
         }
-        matched_items.push_back(std::move(item));
+        append_file_match_group(matched_items, score, std::move(by_path.at(rel)));
       }
       std::ranges::sort(matched_items, [](FileSearchItem const& a, FileSearchItem const& b) {
         if (a.fuzzy_score != b.fuzzy_score) {
           return a.fuzzy_score > b.fuzzy_score;
         }
-        return a.relative_path < b.relative_path;
+        if (a.relative_path != b.relative_path) {
+          return a.relative_path < b.relative_path;
+        }
+        return a.first_line < b.first_line;
       });
     } else if (ran_prefiltered) {
       for (std::string const& rel : order) {
-        matched_items.push_back(std::move(by_path.at(rel)));
+        append_file_match_group(matched_items, 0, std::move(by_path.at(rel)));
       }
     } else if (!request.file_query.empty() && request.file_regex) {
       std::optional<std::vector<std::string>> const allowed = filter_paths_by_file_regex(order);
@@ -725,42 +739,119 @@ FileSearchResponse execute_file_search(FileSearchRequest const& request,
       }
       for (std::string const& rel : *allowed) {
         if (auto const it = by_path.find(rel); it != by_path.end()) {
-          matched_items.push_back(std::move(it->second));
+          append_file_match_group(matched_items, 0, std::move(it->second));
         }
       }
     } else if (!request.file_query.empty()) {
       for (std::string const& rel : order) {
         if (std::optional<int> const score = fuzzy_match_path_score(request.file_query, rel);
             score.has_value()) {
-          FileSearchItem item = std::move(by_path.at(rel));
-          item.fuzzy_score = *score;
-          matched_items.push_back(std::move(item));
+          append_file_match_group(matched_items, *score, std::move(by_path.at(rel)));
         }
       }
       std::ranges::sort(matched_items, [](FileSearchItem const& a, FileSearchItem const& b) {
         if (a.fuzzy_score != b.fuzzy_score) {
           return a.fuzzy_score > b.fuzzy_score;
         }
-        return a.relative_path < b.relative_path;
+        if (a.relative_path != b.relative_path) {
+          return a.relative_path < b.relative_path;
+        }
+        return a.first_line < b.first_line;
       });
     } else {
       for (std::string const& rel : order) {
-        matched_items.push_back(std::move(by_path.at(rel)));
+        append_file_match_group(matched_items, 0, std::move(by_path.at(rel)));
       }
     }
   }
 
   response.total_matches = matched_items.size();
   response.all_matched_paths.reserve(std::min(matched_items.size(), MAX_COPY_ALL_FILE_PATHS + 1U));
-  for (std::size_t index = 0U; index < matched_items.size() && index < MAX_COPY_ALL_FILE_PATHS + 1U;
-       ++index) {
-    response.all_matched_paths.push_back(matched_items[index].relative_path);
+  for (FileSearchItem const& item : matched_items) {
+    if (response.all_matched_paths.size() >= MAX_COPY_ALL_FILE_PATHS + 1U) {
+      break;
+    }
+    if (response.all_matched_paths.empty() ||
+        response.all_matched_paths.back() != item.relative_path) {
+      response.all_matched_paths.push_back(item.relative_path);
+    }
   }
   if (matched_items.size() > MAX_DISPLAYED_FILE_SEARCH_RESULTS) {
     response.truncated = true;
     matched_items.resize(MAX_DISPLAYED_FILE_SEARCH_RESULTS);
   }
   response.items = std::move(matched_items);
+  return response;
+}
+
+FilePreviewResponse read_file_preview(FilePreviewRequest const& request) {
+  constexpr std::size_t MAX_PREVIEW_LINE_CHARS = 500U;
+  constexpr std::size_t MAX_PREVIEW_TOTAL_BYTES = std::size_t{64} * std::size_t{1024};
+
+  std::filesystem::path const& file_path = request.file_path;
+  int const target_line = request.target_line;
+  int const context_lines = request.context_lines;
+
+  FilePreviewResponse response;
+  response.path = file_path.string();
+  response.highlight_line = target_line > 0 ? target_line : 0;
+
+  std::error_code fs_err;
+  if (file_path.empty() || !std::filesystem::exists(file_path, fs_err) ||
+      !std::filesystem::is_regular_file(file_path, fs_err)) {
+    response.error = "File not readable: " + file_path.string();
+    return response;
+  }
+
+  std::ifstream input(file_path, std::ios::binary);
+  if (!input.is_open()) {
+    response.error = "Unable to open file: " + file_path.string();
+    return response;
+  }
+
+  int const clamped_context = std::clamp(context_lines, 5, 120);
+  int const start_line = target_line > 0 ? std::max(1, target_line - clamped_context) : 1;
+  int const end_line = target_line > 0 ? (target_line + clamped_context) : (clamped_context * 2);
+  response.start_line = start_line;
+
+  std::string raw_line;
+  int current_line = 0;
+  std::size_t total_bytes = 0U;
+  while (std::getline(input, raw_line)) {
+    ++current_line;
+    if (raw_line.find('\0') != std::string::npos) {
+      response.lines.clear();
+      response.error = "Binary file preview unavailable";
+      return response;
+    }
+    if (current_line < start_line) {
+      continue;
+    }
+    if (current_line > end_line) {
+      break;
+    }
+    if (!raw_line.empty() && raw_line.back() == '\r') {
+      raw_line.pop_back();
+    }
+    std::string cleaned;
+    cleaned.reserve(std::min(raw_line.size(), MAX_PREVIEW_LINE_CHARS + 3U));
+    for (unsigned char const c : raw_line) {
+      if (cleaned.size() >= MAX_PREVIEW_LINE_CHARS) {
+        cleaned.append("...");
+        break;
+      }
+      if (c == '\t') {
+        cleaned.append("  ");
+      } else if (c >= 0x20U && c != 0x7fU) {
+        cleaned.push_back(static_cast<char>(c));
+      }
+    }
+    if (total_bytes + cleaned.size() > MAX_PREVIEW_TOTAL_BYTES) {
+      break;
+    }
+    total_bytes += cleaned.size();
+    response.lines.push_back(std::move(cleaned));
+  }
   return response;
 }
 

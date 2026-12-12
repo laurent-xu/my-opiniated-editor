@@ -917,7 +917,7 @@ std::string browser_text_selection_js() {
       }
       const modeLabel = state.shape.toUpperCase();
       const lineCount = Math.abs(state.cursor.line - state.anchor.line) + 1;
-      return `${prefix}Text Select [${modeLabel} | ${lineCount} line(s) selected]${searchSegment} | v/V/Ctrl+V shape; Esc+Y copy; Esc+A/G/O/I quote; Esc exit`;
+      return `${prefix}Text Select [${modeLabel} | ${lineCount} line(s) selected]${searchSegment} | v/V/Ctrl+V shape; Esc+Y copy; Esc+G/O/L/I quote; Esc exit`;
     }
 
     function hasSelection() {

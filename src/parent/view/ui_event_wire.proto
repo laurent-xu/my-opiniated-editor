@@ -35,6 +35,16 @@ message FileSearchResultsEvent {
   repeated FileSearchItemEvent items = 7;
 }
 
+message FileSearchPreviewEvent {
+  string event = 1;
+  uint64 preview_id = 2;
+  string path = 3;
+  int32 start_line = 4;
+  int32 highlight_line = 5;
+  repeated string lines = 6;
+  optional string error = 7;
+}
+
 message SelectionSearchPasteEvent {
   string event = 1;
   string text = 2;

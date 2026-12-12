@@ -47,11 +47,26 @@ struct FileSearchResponse {
   std::optional<std::string> error;
 };
 
+struct FilePreviewRequest {
+  std::filesystem::path file_path;
+  int target_line = 0;
+  int context_lines = 40;
+};
+
+struct FilePreviewResponse {
+  std::string path;
+  int start_line = 1;
+  int highlight_line = 0;
+  std::vector<std::string> lines;
+  std::optional<std::string> error;
+};
+
 [[nodiscard]] std::string configured_rg_executable();
 [[nodiscard]] std::filesystem::path expand_search_folder(
     std::string_view raw_folder, std::filesystem::path const& fallback_root);
 [[nodiscard]] FileSearchResponse execute_file_search(FileSearchRequest const& request,
                                                      std::atomic<bool> const* cancelled = nullptr);
+[[nodiscard]] FilePreviewResponse read_file_preview(FilePreviewRequest const& request);
 
 class AsyncFileSearchRunner {
  public:

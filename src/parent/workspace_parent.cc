@@ -541,6 +541,24 @@ void send_file_search_results_event(std::optional<base::FileDescriptor> const vi
   send_ui_proto_event(view_descriptor, message);
 }
 
+void send_file_search_preview_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                    std::uint64_t const preview_id,
+                                    FilePreviewResponse const& preview) {
+  view_wire::FileSearchPreviewEvent message;
+  message.set_event("fileSearchPreview");
+  message.set_preview_id(preview_id);
+  message.set_path(preview.path);
+  message.set_start_line(preview.start_line);
+  message.set_highlight_line(preview.highlight_line);
+  if (preview.error.has_value()) {
+    message.set_error(*preview.error);
+  }
+  for (std::string const& line : preview.lines) {
+    message.add_lines(line);
+  }
+  send_ui_proto_event(view_descriptor, message);
+}
+
 void send_selection_search_paste_event(std::optional<base::FileDescriptor> const view_descriptor,
                                        std::string_view text) {
   constexpr std::size_t MAX_SELECTION_SEARCH_PASTE_BYTES = 4096U;
@@ -2044,9 +2062,8 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
       fs.notice = "No matching files to copy";
       publish = true;
     } else {
-      std::size_t const total = fs.last_response->total_matches;
-      std::size_t const count =
-          std::min(fs.last_response->all_matched_paths.size(), MAX_COPY_ALL_FILE_PATHS);
+      std::size_t const total_paths = fs.last_response->all_matched_paths.size();
+      std::size_t const count = std::min(total_paths, MAX_COPY_ALL_FILE_PATHS);
       std::filesystem::path const resp_root(fs.last_response->root_directory);
       bool const copy_absolute = fs.folder_override.has_value() && !resp_root.empty();
       std::string joined;
@@ -2066,14 +2083,27 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
       if (pushed.accepted && pushed.entry.has_value()) {
         broadcast_clipboard_change(services, channels.view, *pushed.entry,
                                    {.source_label = "fileSearch", .sync_browser = true});
-        if (total > MAX_COPY_ALL_FILE_PATHS) {
+        if (total_paths > MAX_COPY_ALL_FILE_PATHS) {
           fs.notice = "Copied first " + std::to_string(MAX_COPY_ALL_FILE_PATHS) + " of " +
-                      std::to_string(total) + " matching paths (capped)";
+                      std::to_string(total_paths) + " matching paths (capped)";
         } else {
           fs.notice = "Copied " + std::to_string(count) + " file path" + (count == 1U ? "" : "s");
         }
       }
       publish = true;
+    }
+  } else if (kind == "previewFile") {
+    if (!action.path().empty()) {
+      std::filesystem::path target_path(action.path());
+      if (target_path.is_relative()) {
+        target_path = (effective_file_search_root(trays, fs) / target_path).lexically_normal();
+      }
+      FilePreviewResponse const preview = read_file_preview(FilePreviewRequest{
+          .file_path = target_path,
+          .target_line = action.line(),
+          .context_lines = 40,
+      });
+      send_file_search_preview_event(channels.view, action.search_id(), preview);
     }
   } else if (kind == "openFile") {
     if (!action.path().empty()) {
