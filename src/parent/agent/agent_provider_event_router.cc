@@ -114,7 +114,8 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
         registry.attach_provider_session_id(session_id, *extracted_provider_id) || state_changed;
   }
 
-  // If a known session was manually resumed in a different live pane, relocate it there.
+  // If a known session was manually resumed in a different live pane (or revived from Archive),
+  // relocate and un-archive it there immediately.
   if (!matched_by_launch_id && context.resolve_pane_location && !envelope.tray_key().empty()) {
     if (std::optional<PaneId> const live_pane = PaneId::from_value(envelope.pane_id());
         live_pane.has_value()) {
@@ -124,6 +125,9 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
         state_changed = registry.relocate(session_id, *live_location) || state_changed;
       }
     }
+  }
+  if (!matched_by_launch_id && target->state == AgentSessionState::ARCHIVED) {
+    state_changed = registry.resume(session_id, context.received_at) || state_changed;
   }
 
   target = registry.find(session_id);

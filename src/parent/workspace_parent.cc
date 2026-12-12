@@ -2432,6 +2432,74 @@ void synchronize_active_tray_size_if_changed(
   last_size = current_size;
 }
 
+int run_exec_agent_command(std::span<char*> const arguments) {
+  if (arguments.size() < 3U) {
+    std::cerr << "usage: workspace_parent --exec-agent <claude|codex|antigravity> [-- args...]\n";
+    return 2;
+  }
+  std::string_view const raw_provider(arguments[2]);
+  std::optional<AgentProvider> provider = parse_agent_provider_wire_name(raw_provider);
+  if (!provider.has_value() && raw_provider == "agy") {
+    provider = AgentProvider::ANTIGRAVITY;
+  }
+  if (!provider.has_value()) {
+    std::cerr << "workspace_parent: unknown agent provider: " << raw_provider << '\n';
+    return 2;
+  }
+
+  std::size_t arg_index = 3U;
+  if (arg_index < arguments.size() && std::string_view(arguments[arg_index]) == "--") {
+    ++arg_index;
+  }
+  std::vector<std::string> user_args;
+  user_args.reserve(arguments.size() - arg_index);
+  for (; arg_index < arguments.size(); ++arg_index) {
+    user_args.emplace_back(arguments[arg_index]);
+  }
+
+  std::string const provider_name(agent_provider_wire_name(*provider));
+  if (setenv("MOE_AGENT_PROVIDER", provider_name.c_str(), 1) != 0) {
+    std::cerr << "workspace_parent: failed to set MOE_AGENT_PROVIDER: " << std::strerror(errno)
+              << '\n';
+    return 126;
+  }
+  if (*provider == AgentProvider::ANTIGRAVITY) {
+    static_cast<void>(setenv("AGY_CLI_OSC7501", "on", 1));
+  }
+
+  std::filesystem::path forwarder;
+  if (has_value(std::getenv("MOE_AGENT_EVENT_SOCKET"))) {
+    if (char const* const env_forwarder = std::getenv("MOE_AGENT_HOOK_FORWARDER");
+        has_value(env_forwarder)) {
+      forwarder = env_forwarder;
+    } else {
+      forwarder = current_parent_executable();
+    }
+  }
+
+  AgentProviderCommands const commands = configured_agent_provider_commands();
+  std::vector<std::string> const exec_command =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = *provider,
+          .configured_command = agent_launch_command(*provider, commands),
+          .user_args = std::move(user_args),
+          .event_forwarder_executable = std::move(forwarder),
+          .codex_hook_mode = configured_codex_hook_injection_mode(),
+      });
+
+  std::vector<char*> argv;
+  argv.reserve(exec_command.size() + 1U);
+  for (std::string const& part : exec_command) {
+    argv.push_back(const_cast<char*>(part.c_str()));
+  }
+  argv.push_back(nullptr);
+
+  ::execvp(argv[0], argv.data());
+  std::cerr << "workspace_parent: failed to exec " << exec_command.front() << ": "
+            << std::strerror(errno) << '\n';
+  return 127;
+}
+
 }  // namespace
 
 int run_workspace_parent() {
@@ -3016,6 +3084,9 @@ int run_workspace_parent_command(std::span<char*> const arguments) {
   }
   if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--editor-bridge") {
     return run_editor_bridge_command();
+  }
+  if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--exec-agent") {
+    return run_exec_agent_command(arguments);
   }
   if (arguments.size() != 1) {
     std::cerr << "usage: workspace_parent\n";

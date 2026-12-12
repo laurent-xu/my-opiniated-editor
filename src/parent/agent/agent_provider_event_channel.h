@@ -28,6 +28,17 @@ struct AgentCommandInstrumentation {
   PaneId pane_id;
 };
 
+struct CliAgentExecCommandRequest {
+  AgentProvider provider;
+  std::vector<std::string> configured_command;
+  std::vector<std::string> user_args;
+  std::filesystem::path event_forwarder_executable;
+  CodexHookInjectionMode codex_hook_mode = CodexHookInjectionMode::INLINE_CONFIG;
+};
+
+[[nodiscard]] std::vector<std::string> build_cli_agent_exec_command(
+    CliAgentExecCommandRequest const& request);
+
 class AgentProviderEventChannel {
  public:
   [[nodiscard]] static std::unique_ptr<AgentProviderEventChannel> start(

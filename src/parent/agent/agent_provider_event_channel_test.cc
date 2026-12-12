@@ -243,6 +243,118 @@ TEST(AgentProviderEventChannelTest, IgnoresSubagentLifecycleTransitionsAndSepara
   EXPECT_TRUE(relocated.state_changed);
   EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->location.tray_key, "anonymous:2");
   EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->location.pane_id, pane(7));
+
+  // Manual CLI resume of an archived session revives it immediately on SessionStart.
+  ASSERT_TRUE(registry.archive(AgentSessionId("launch-top"), AgentArchiveReason::EXPLICIT,
+                               AgentSessionTimestamp(450)));
+  ASSERT_EQ(registry.find(AgentSessionId("launch-top"))->state, AgentSessionState::ARCHIVED);
+  ctx.received_at = AgentSessionTimestamp(500);
+  AgentProviderEventRouteResult const revived = route_forwarded_provider_event(
+      registry,
+      R"({"provider":"antigravity","trayKey":"anonymous:2","paneId":9,"payload":"{\"conversationId\":\"conv-top\",\"hookEventName\":\"SessionStart\"}"})",
+      ctx);
+  EXPECT_TRUE(revived.state_changed);
+  EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->state, AgentSessionState::SEEN_IDLE);
+  EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->location.pane_id, pane(9));
+}
+
+TEST(AgentProviderEventChannelTest, BuildsCliAgentExecCommandsSafely) {
+  std::filesystem::path const forwarder("/usr/bin/workspace_parent");
+
+  // Claude injects --settings unless user already supplied --settings or info/subcommand flags.
+  std::vector<std::string> const claude_default =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::CLAUDE_CODE,
+          .configured_command = {"claude"},
+          .user_args = {"--resume", "cl-1"},
+          .event_forwarder_executable = forwarder,
+      });
+  ASSERT_GE(claude_default.size(), 5U);
+  EXPECT_EQ(claude_default[0], "claude");
+  EXPECT_EQ(claude_default[1], "--settings");
+  EXPECT_NE(claude_default[2].find("--forward-agent-hook-event"), std::string::npos);
+  EXPECT_EQ(claude_default[3], "--resume");
+  EXPECT_EQ(claude_default[4], "cl-1");
+
+  std::vector<std::string> const claude_user_settings =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::CLAUDE_CODE,
+          .configured_command = {"claude"},
+          .user_args = {"--settings", "/tmp/custom.json"},
+          .event_forwarder_executable = forwarder,
+      });
+  EXPECT_EQ(claude_user_settings,
+            (std::vector<std::string>{"claude", "--settings", "/tmp/custom.json"}));
+
+  std::vector<std::string> const claude_version =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::CLAUDE_CODE,
+          .configured_command = {"claude"},
+          .user_args = {"--version"},
+          .event_forwarder_executable = forwarder,
+      });
+  EXPECT_EQ(claude_version, (std::vector<std::string>{"claude", "--version"}));
+
+  // Codex inline mode injects -c hooks.*; external hooks mode passes args cleanly.
+  std::vector<std::string> const codex_inline =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::CODEX,
+          .configured_command = {"codex"},
+          .user_args = {"resume", "cx-1"},
+          .event_forwarder_executable = forwarder,
+          .codex_hook_mode = CodexHookInjectionMode::INLINE_CONFIG,
+      });
+  EXPECT_NE(std::ranges::find(codex_inline, "--dangerously-bypass-hook-trust"), codex_inline.end());
+  EXPECT_EQ(codex_inline[codex_inline.size() - 2U], "resume");
+  EXPECT_EQ(codex_inline.back(), "cx-1");
+
+  std::vector<std::string> const codex_external =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::CODEX,
+          .configured_command = {"codex"},
+          .user_args = {"resume", "cx-1"},
+          .event_forwarder_executable = forwarder,
+          .codex_hook_mode = CodexHookInjectionMode::EXTERNAL_HOOKS,
+      });
+  EXPECT_EQ(codex_external, (std::vector<std::string>{"codex", "resume", "cx-1"}));
+
+  std::vector<std::string> const codex_login =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::CODEX,
+          .configured_command = {"codex"},
+          .user_args = {"login"},
+          .event_forwarder_executable = forwarder,
+          .codex_hook_mode = CodexHookInjectionMode::INLINE_CONFIG,
+      });
+  EXPECT_EQ(codex_login, (std::vector<std::string>{"codex", "login"}));
+
+  // Antigravity adds --remote-control by default but respects explicit flags and --help.
+  std::vector<std::string> const agy_default =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::ANTIGRAVITY,
+          .configured_command = {"agy", "--remote-control"},
+          .user_args = {"--resume", "conv-1"},
+          .event_forwarder_executable = forwarder,
+      });
+  EXPECT_EQ(agy_default,
+            (std::vector<std::string>{"agy", "--remote-control", "--resume", "conv-1"}));
+
+  std::vector<std::string> const agy_no_rc =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::ANTIGRAVITY,
+          .configured_command = {"agy", "--remote-control"},
+          .user_args = {"--no-remote-control"},
+          .event_forwarder_executable = forwarder,
+      });
+  EXPECT_EQ(agy_no_rc, (std::vector<std::string>{"agy", "--no-remote-control"}));
+
+  std::vector<std::string> const agy_help = build_cli_agent_exec_command(CliAgentExecCommandRequest{
+      .provider = AgentProvider::ANTIGRAVITY,
+      .configured_command = {"agy", "--remote-control"},
+      .user_args = {"--help"},
+      .event_forwarder_executable = forwarder,
+  });
+  EXPECT_EQ(agy_help, (std::vector<std::string>{"agy", "--help"}));
 }
 
 }  // namespace

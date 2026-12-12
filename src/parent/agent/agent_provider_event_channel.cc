@@ -5,6 +5,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstdlib>
@@ -198,7 +199,93 @@ std::vector<std::string> instrument_provider_command(
   return result;
 }
 
+constexpr std::array<std::string_view, 18> NON_SESSION_SUBCOMMANDS = {
+    "help",       "version", "login",   "logout",  "auth",       "mcp",
+    "mcp-server", "doctor",  "update",  "upgrade", "completion", "completions",
+    "config",     "plugin",  "plugins", "install", "uninstall",  "migrate-installer",
+};
+
+constexpr std::array<std::string_view, 5> CODEX_EXTRA_NON_SESSION_SUBCOMMANDS = {
+    "features", "cloud", "execpolicy", "sandbox", "app-server",
+};
+
+constexpr std::array<std::string_view, 2> CLAUDE_EXTRA_NON_SESSION_SUBCOMMANDS = {
+    "setup-token",
+    "debug",
+};
+
+bool is_info_flag(std::string_view const arg) {
+  return arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V" || arg == "-v";
+}
+
+bool is_non_session_cli_invocation(AgentProvider const provider,
+                                   std::vector<std::string> const& user_args) {
+  if (std::ranges::any_of(user_args, is_info_flag)) {
+    return true;
+  }
+  if (user_args.empty()) {
+    return false;
+  }
+  std::string_view const first = user_args.front();
+  if (std::ranges::find(NON_SESSION_SUBCOMMANDS, first) != NON_SESSION_SUBCOMMANDS.end()) {
+    return true;
+  }
+  if (provider == AgentProvider::CODEX &&
+      std::ranges::find(CODEX_EXTRA_NON_SESSION_SUBCOMMANDS, first) !=
+          CODEX_EXTRA_NON_SESSION_SUBCOMMANDS.end()) {
+    return true;
+  }
+  if (provider == AgentProvider::CLAUDE_CODE &&
+      std::ranges::find(CLAUDE_EXTRA_NON_SESSION_SUBCOMMANDS, first) !=
+          CLAUDE_EXTRA_NON_SESSION_SUBCOMMANDS.end()) {
+    return true;
+  }
+  return false;
+}
+
+bool has_claude_settings_arg(std::vector<std::string> const& user_args) {
+  return std::ranges::any_of(user_args, [](std::string_view const arg) {
+    return arg == "--settings" || arg.starts_with("--settings=");
+  });
+}
+
+bool has_remote_control_arg(std::vector<std::string> const& user_args) {
+  return std::ranges::any_of(user_args, [](std::string_view const arg) {
+    return arg == "--remote-control" || arg == "--no-remote-control" ||
+           arg.starts_with("--remote-control=");
+  });
+}
+
 }  // namespace
+
+std::vector<std::string> build_cli_agent_exec_command(CliAgentExecCommandRequest const& request) {
+  if (request.configured_command.empty() || request.configured_command.front().empty()) {
+    throw std::invalid_argument("configured agent command must not be empty");
+  }
+  if (is_non_session_cli_invocation(request.provider, request.user_args)) {
+    std::vector<std::string> passthrough{request.configured_command.front()};
+    passthrough.insert(passthrough.end(), request.user_args.begin(), request.user_args.end());
+    return passthrough;
+  }
+
+  std::vector<std::string> base_command;
+  if (request.provider == AgentProvider::ANTIGRAVITY && has_remote_control_arg(request.user_args)) {
+    base_command.push_back(request.configured_command.front());
+  } else {
+    base_command = request.configured_command;
+  }
+  base_command.insert(base_command.end(), request.user_args.begin(), request.user_args.end());
+
+  if (request.provider == AgentProvider::CLAUDE_CODE &&
+      has_claude_settings_arg(request.user_args)) {
+    return base_command;
+  }
+  if (request.event_forwarder_executable.empty()) {
+    return base_command;
+  }
+  return instrument_provider_command(base_command, request.provider,
+                                     request.event_forwarder_executable, request.codex_hook_mode);
+}
 
 CodexHookInjectionMode configured_codex_hook_injection_mode() {
   char const* const raw = std::getenv("MOE_CODEX_USE_EXTERNAL_HOOKS");
