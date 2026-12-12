@@ -16,7 +16,13 @@ class ChromeExtensionTest(unittest.TestCase):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
         self.assertEqual(manifest["manifest_version"], 3)
-        for permission in ("clipboardRead", "clipboardWrite", "offscreen", "storage"):
+        for permission in (
+            "activeTab",
+            "clipboardRead",
+            "clipboardWrite",
+            "offscreen",
+            "storage",
+        ):
             self.assertIn(permission, manifest["permissions"])
 
         service_worker = manifest["background"]["service_worker"]
@@ -60,10 +66,13 @@ class ChromeExtensionTest(unittest.TestCase):
         self.assertIn("bridgeDisconnected", content_js)
         self.assertIn("bridgePing", content_js)
         self.assertIn("scheduleCopyHint", content_js)
+        self.assertIn("TRUST_STATE", content_js)
+        self.assertIn("portTrusted", content_js)
 
     def test_background_tracks_last_hash_for_loop_prevention(self) -> None:
         background_js = (EXTENSION_DIR / "background.js").read_text(encoding="utf-8")
         offscreen_js = (EXTENSION_DIR / "offscreen.js").read_text(encoding="utf-8")
+        popup_js = (EXTENSION_DIR / "popup.js").read_text(encoding="utf-8")
         self.assertIn("lastSyncedHash", background_js)
         self.assertIn("chrome.storage?.session", background_js)
         self.assertIn("normalizeClipboardText", background_js)
@@ -71,7 +80,12 @@ class ChromeExtensionTest(unittest.TestCase):
         self.assertIn("EDITOR_CLIPBOARD_UPDATE", background_js)
         self.assertIn("sendToDistinctOrigins", background_js)
         self.assertIn("portOrigin", background_js)
+        self.assertIn("trustedOrigins", background_js)
+        self.assertIn("isOriginTrusted", background_js)
+        self.assertIn("POPUP_SET_ORIGIN_TRUST", background_js)
+        self.assertIn("TRUST_STATE", background_js)
         self.assertIn("response.ok === false", background_js)
+        self.assertIn("POPUP_SET_ORIGIN_TRUST", popup_js)
         self.assertIn("normalizeText", offscreen_js)
         self.assertIn("sendResponse({ ok })", offscreen_js)
 

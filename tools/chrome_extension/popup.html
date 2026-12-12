@@ -11,16 +11,36 @@
         font-size: 13px;
         margin: 0;
         padding: 12px;
-        width: 260px;
+        width: 280px;
       }
       h1 {
         font-size: 14px;
         margin: 0 0 8px;
       }
+      h2 {
+        color: #8fa39c;
+        font-size: 11px;
+        letter-spacing: 0.04em;
+        margin: 12px 0 6px;
+        text-transform: uppercase;
+      }
       .meta {
         color: #8fa39c;
         font-size: 12px;
-        margin: 4px 0 10px;
+        margin: 4px 0 8px;
+      }
+      .card {
+        background: #151b1c;
+        border: 1px solid #26312f;
+        border-radius: 5px;
+        margin: 8px 0;
+        padding: 8px;
+      }
+      .origin-label {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        margin-bottom: 6px;
+        overflow-wrap: anywhere;
       }
       button {
         background: #234239;
@@ -37,16 +57,55 @@
         background: #421d21;
         border-color: #a34750;
       }
+      button.trust {
+        background: #3d3115;
+        border-color: #c59b3c;
+        color: #f9e6b3;
+      }
+      button.revoke {
+        background: #2a2122;
+        border-color: #7d4a50;
+        color: #e6c6ca;
+        font-size: 12px;
+        padding: 4px 8px;
+      }
       label {
         align-items: center;
         display: flex;
         gap: 8px;
         margin-top: 10px;
       }
+      .trusted-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        max-height: 110px;
+        overflow-y: auto;
+      }
+      .trusted-row {
+        align-items: center;
+        background: #151b1c;
+        border: 1px solid #26312f;
+        border-radius: 4px;
+        display: flex;
+        gap: 6px;
+        justify-content: space-between;
+        padding: 4px 6px;
+      }
+      .trusted-row span {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        overflow-wrap: anywhere;
+      }
+      .trusted-row button {
+        flex-shrink: 0;
+        padding: 1px 6px;
+        width: auto;
+      }
       .warn {
         color: #d9ba7b;
         font-size: 11px;
-        margin-top: 10px;
+        margin: 10px 0 0;
       }
     </style>
   </head>
@@ -54,12 +113,18 @@
     <h1>Editor Clipboard Sync</h1>
     <div id="status" class="meta">Loading...</div>
     <div id="last-sync" class="meta"></div>
+    <div id="origin-card" class="card" hidden>
+      <div id="active-origin" class="origin-label"></div>
+      <button id="toggle-trust" type="button">Trust This Origin</button>
+    </div>
     <button id="toggle-pause" type="button">Pause Sync</button>
     <label>
       <input id="focus-only" type="checkbox">
       Sync client clipboard only on editor focus
     </label>
-    <p class="warn">Tip: Pause before copying passwords from a password manager.</p>
+    <h2>Trusted Origins</h2>
+    <div id="trusted-list" class="trusted-list"></div>
+    <p class="warn">Only explicitly trusted origins can sync with your OS clipboard. Pause before copying passwords.</p>
     <script src="popup.js"></script>
   </body>
 </html>

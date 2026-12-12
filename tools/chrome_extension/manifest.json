@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "description": "Two-way clipboard sync between Chrome and my-opiniated-editor over the active editor tab.",
   "permissions": [
+    "activeTab",
     "clipboardRead",
     "clipboardWrite",
     "offscreen",

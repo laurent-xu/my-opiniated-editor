@@ -2,13 +2,74 @@ const OFFSCREEN_PATH = "offscreen.html";
 const DEFAULT_SETTINGS = {
   paused: false,
   mode: "continuous", // "continuous" | "onFocus"
+  trustedOrigins: [],
 };
 
 const connectedPorts = new Set();
-let settings = { ...DEFAULT_SETTINGS };
+let settings = { ...DEFAULT_SETTINGS, trustedOrigins: [] };
 let lastSyncedHash = "";
 let lastSyncSummary = "Idle";
 let offscreenCreating = null;
+
+function canonicalOrigin(rawUrl) {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    return parsed.origin;
+  } catch (_error) {
+    return null;
+  }
+}
+
+function sanitizeTrustedOrigins(entries) {
+  if (!Array.isArray(entries)) {
+    return [];
+  }
+  const unique = new Set();
+  for (const item of entries) {
+    const origin = canonicalOrigin(item);
+    if (origin !== null) {
+      unique.add(origin);
+    }
+  }
+  return Array.from(unique).sort();
+}
+
+function isOriginTrusted(origin) {
+  return typeof origin === "string" && settings.trustedOrigins.includes(origin);
+}
+
+function portOrigin(port) {
+  return canonicalOrigin(port?.sender?.tab?.url || port?.sender?.url || "");
+}
+
+function trustedPorts() {
+  const result = [];
+  for (const port of Array.from(connectedPorts)) {
+    if (isOriginTrusted(portOrigin(port))) {
+      result.push(port);
+    }
+  }
+  return result;
+}
+
+function notifyAllPortsTrustState() {
+  for (const port of Array.from(connectedPorts)) {
+    try {
+      port.postMessage({
+        type: "TRUST_STATE",
+        trusted: isOriginTrusted(portOrigin(port)),
+      });
+    } catch (_error) {
+      connectedPorts.delete(port);
+    }
+  }
+}
 
 function normalizeClipboardText(text) {
   return typeof text === "string" ? text.replace(/\r\n/g, "\n") : "";
@@ -38,6 +99,7 @@ async function loadSettings() {
   settings = {
     paused: Boolean(stored.paused),
     mode: stored.mode === "onFocus" ? "onFocus" : "continuous",
+    trustedOrigins: sanitizeTrustedOrigins(stored.trustedOrigins),
   };
   if (chrome.storage?.session) {
     try {
@@ -60,9 +122,13 @@ async function updateBadge() {
     await chrome.action.setBadgeBackgroundColor({ color: "#7d363d" });
     return;
   }
-  if (connectedPorts.size > 0) {
+  const activeTrusted = trustedPorts().length;
+  if (activeTrusted > 0) {
     await chrome.action.setBadgeText({ text: "ON" });
     await chrome.action.setBadgeBackgroundColor({ color: "#2d6b58" });
+  } else if (connectedPorts.size > 0) {
+    await chrome.action.setBadgeText({ text: "?" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#9a6f1f" });
   } else {
     await chrome.action.setBadgeText({ text: "" });
   }
@@ -93,7 +159,7 @@ async function ensureOffscreenDocument() {
 }
 
 async function configureOffscreenPolling() {
-  if (connectedPorts.size === 0 || settings.paused) {
+  if (trustedPorts().length === 0 || settings.paused) {
     try {
       await chrome.runtime.sendMessage({
         target: "offscreen",
@@ -135,7 +201,7 @@ async function writeToOsClipboard(text, hash) {
 }
 
 async function pollOsClipboardOnce() {
-  if (settings.paused || connectedPorts.size === 0) {
+  if (settings.paused || trustedPorts().length === 0) {
     return;
   }
   await ensureOffscreenDocument();
@@ -145,23 +211,11 @@ async function pollOsClipboardOnce() {
   });
 }
 
-function portOrigin(port) {
-  const rawUrl = port?.sender?.tab?.url || port?.sender?.url || "";
-  if (rawUrl) {
-    try {
-      return new URL(rawUrl).origin;
-    } catch (_error) {
-      // Fallback below.
-    }
-  }
-  return `port:${port?.sender?.tab?.id ?? "unknown"}`;
-}
-
 function sendToDistinctOrigins(message, excludeOrigin = null) {
   const sentOrigins = new Set();
-  for (const port of Array.from(connectedPorts)) {
+  for (const port of trustedPorts()) {
     const origin = portOrigin(port);
-    if (excludeOrigin !== null && origin === excludeOrigin) {
+    if (!origin || (excludeOrigin !== null && origin === excludeOrigin)) {
       continue;
     }
     if (sentOrigins.has(origin)) {
@@ -177,7 +231,7 @@ function sendToDistinctOrigins(message, excludeOrigin = null) {
 }
 
 async function forwardClientClipboardToEditors(text, hash) {
-  if (settings.paused || !text || connectedPorts.size === 0) {
+  if (settings.paused || !text || trustedPorts().length === 0) {
     return;
   }
   if (hash === lastSyncedHash) {
@@ -185,7 +239,7 @@ async function forwardClientClipboardToEditors(text, hash) {
   }
   await setLastSyncedHash(hash);
   lastSyncSummary = `Client -> Editor (${new Date().toLocaleTimeString()})`;
-  // Send to one active tab per distinct editor origin (each parent broadcasts to its own tabs).
+  // Send to one active trusted tab per distinct editor origin.
   sendToDistinctOrigins({
     type: "CLIENT_CLIPBOARD_UPDATE",
     text,
@@ -199,6 +253,14 @@ chrome.runtime.onConnect.addListener((port) => {
   }
   connectedPorts.add(port);
   stateReady.then(() => {
+    try {
+      port.postMessage({
+        type: "TRUST_STATE",
+        trusted: isOriginTrusted(portOrigin(port)),
+      });
+    } catch (_error) {
+      connectedPorts.delete(port);
+    }
     updateBadge();
     configureOffscreenPolling();
   });
@@ -206,6 +268,10 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener(async (message) => {
     await stateReady;
     if (!message || typeof message.type !== "string") {
+      return;
+    }
+    const senderOrigin = portOrigin(port);
+    if (!isOriginTrusted(senderOrigin)) {
       return;
     }
     if (message.type === "EDITOR_CLIPBOARD_UPDATE") {
@@ -218,14 +284,14 @@ chrome.runtime.onConnect.addListener((port) => {
         return;
       }
       await writeToOsClipboard(normalized, digest);
-      // Relay to any other connected editor instances (distinct origins) as well.
+      // Relay to any other connected trusted editor instances (distinct origins).
       sendToDistinctOrigins(
         {
           type: "CLIENT_CLIPBOARD_UPDATE",
           text: normalized,
           hash: digest,
         },
-        portOrigin(port),
+        senderOrigin,
       );
     } else if (message.type === "TAB_FOCUS" || message.type === "CLIENT_COPY_HINT") {
       await pollOsClipboardOnce();
@@ -258,10 +324,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "POPUP_GET_STATE") {
     (async () => {
       await stateReady;
+      const connectedOrigins = Array.from(
+        new Set(Array.from(connectedPorts).map(portOrigin).filter(Boolean)),
+      ).sort();
       sendResponse({
         paused: settings.paused,
         mode: settings.mode,
-        connectedTabs: connectedPorts.size,
+        trustedOrigins: settings.trustedOrigins,
+        connectedTabs: trustedPorts().length,
+        untrustedTabs: connectedPorts.size - trustedPorts().length,
+        connectedOrigins,
         lastSyncSummary,
       });
     })();
@@ -271,6 +343,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     (async () => {
       await stateReady;
       settings = {
+        ...settings,
         paused: Boolean(message.paused),
         mode: message.mode === "onFocus" ? "onFocus" : "continuous",
       };
@@ -278,6 +351,35 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       await updateBadge();
       await configureOffscreenPolling();
       sendResponse({ ok: true });
+    })();
+    return true;
+  }
+  if (message.type === "POPUP_SET_ORIGIN_TRUST") {
+    (async () => {
+      await stateReady;
+      const origin = canonicalOrigin(message.origin);
+      if (!origin) {
+        sendResponse({ ok: false });
+        return;
+      }
+      const next = new Set(settings.trustedOrigins);
+      if (message.trusted) {
+        next.add(origin);
+      } else {
+        next.delete(origin);
+      }
+      settings = {
+        ...settings,
+        trustedOrigins: Array.from(next).sort(),
+      };
+      await chrome.storage.local.set(settings);
+      notifyAllPortsTrustState();
+      await updateBadge();
+      await configureOffscreenPolling();
+      if (message.trusted && !settings.paused) {
+        await pollOsClipboardOnce();
+      }
+      sendResponse({ ok: true, trustedOrigins: settings.trustedOrigins });
     })();
     return true;
   }
