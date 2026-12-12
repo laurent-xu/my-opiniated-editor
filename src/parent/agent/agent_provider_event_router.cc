@@ -55,6 +55,19 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
 
   bool state_changed = false;
   bool activity_updated = false;
+  if (matched_by_launch_id && target != nullptr && !target->provider_session_id.has_value() &&
+      extracted_provider_id.has_value()) {
+    if (AgentSession const* const existing = registry.find(provider, *extracted_provider_id);
+        existing != nullptr && existing->id != target->id) {
+      AgentSessionId const placeholder_id = target->id;
+      AgentSessionId const existing_id = existing->id;
+      if (registry.discard_unidentified_launch(placeholder_id)) {
+        state_changed = true;
+      }
+      target = registry.find(existing_id);
+      matched_by_launch_id = false;
+    }
+  }
   if (target == nullptr) {
     // Best-effort adoption for manually started agents when tray & pane identity are available.
     std::optional<PaneId> const pane_id = PaneId::from_value(envelope.pane_id());

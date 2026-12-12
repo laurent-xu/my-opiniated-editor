@@ -46,6 +46,7 @@ TEST(WorkspaceIpcChannelTest, HandlesClipboardCopyPasteAndEditorRpc) {
           },
       .on_clipboard_paste = [&]() { return std::optional<std::string>(stored_clip); },
       .on_editor_registered = [&](EditorPaneIdentity const& editor) { last_registered = editor; },
+      .on_register_cli_agent = {},
   };
 
   // 1. Clipboard copy & paste RPC.
@@ -267,6 +268,62 @@ TEST(WorkspaceIpcChannelTest, QueuesLargeOutboundClipboardPushWithoutCorruptingS
   EXPECT_TRUE(tab_res.ok) << tab_res.error;
   EXPECT_EQ(received_clip_text, large_text);
   ::close(editor_fd);
+}
+
+TEST(WorkspaceIpcChannelTest, RegistersCliAgentLaunchAndRepliesWithLaunchId) {
+  std::filesystem::path const tmp =
+      test_support::required_environment_path("TEST_TMPDIR") / "ipc_cli_agent_test";
+  std::filesystem::remove_all(tmp);
+  std::unique_ptr<WorkspaceIpcChannel> channel = WorkspaceIpcChannel::start(tmp);
+
+  std::string registered_provider;
+  std::string registered_tray;
+  std::optional<PaneId> registered_pane;
+  WorkspaceIpcCallbacks callbacks{
+      .on_clipboard_copy = {},
+      .on_clipboard_paste = {},
+      .on_editor_registered = {},
+      .on_register_cli_agent =
+          [&](CliAgentRegistrationRequest const& request) -> std::optional<std::string> {
+        registered_provider = std::string(request.provider);
+        registered_tray = std::string(request.tray_key);
+        registered_pane = request.pane_id;
+        return std::string("agent-42");
+      },
+  };
+
+  int const client = connect_unix(channel->socket_path());
+  std::string const req =
+      R"({"op":"register_cli_agent","reqId":1,"source":"antigravity","trayKey":"anonymous:2","paneId":5})"
+      "\n";
+  ASSERT_EQ(::write(client, req.data(), req.size()), static_cast<ssize_t>(req.size()));
+  for (int i = 0; i < 10 && registered_provider.empty(); ++i) {
+    channel->process_readable(callbacks);
+    ::usleep(10000);
+  }
+  EXPECT_EQ(registered_provider, "antigravity");
+  EXPECT_EQ(registered_tray, "anonymous:2");
+  if (!registered_pane.has_value()) {
+    FAIL() << "expected registered pane id";
+    ::close(client);
+    return;
+  }
+  EXPECT_EQ(registered_pane->value(), 5U);
+
+  std::array<char, 512> buf{};
+  ssize_t const n = ::read(client, buf.data(), buf.size());
+  ASSERT_GT(n, 0);
+  std::string reply_line(buf.data(), static_cast<std::size_t>(n));
+  if (auto const nl = reply_line.find('\n'); nl != std::string::npos) {
+    reply_line.resize(nl);
+  }
+  ipc_wire::IpcEnvelope reply;
+  google::protobuf::json::ParseOptions opts;
+  opts.ignore_unknown_fields = true;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(reply_line, &reply, opts).ok());
+  EXPECT_TRUE(reply.ok());
+  EXPECT_EQ(reply.text(), "agent-42");
+  ::close(client);
 }
 
 }  // namespace

@@ -111,14 +111,15 @@ TEST(ShellConfigurationTest, MaterializesSelfContainedPaneInitScriptsForZshBashA
   std::string const fish_src = read_all(scripts->fish_script);
 
   for (std::string_view const token :
-       {"_moe_prompt_ready", "nvim()", "vim()", "claude()", "codex()", "agy()",
-        "--exec-agent claude", "--exec-agent codex", "--exec-agent antigravity",
+       {"_moe_prompt_ready", "nvim()", "vim()", "if command -v nvim", "claude()", "codex()",
+        "agy()", "--exec-agent claude", "--exec-agent codex", "--exec-agent antigravity",
         "MOE_AGENT_EVENT_SOCKET", "MOE_AGENT_LAUNCH_ID"}) {
     EXPECT_NE(posix_src.find(token), std::string::npos) << token;
   }
   for (std::string_view const token :
-       {"__moe_prompt_ready", "function nvim", "function vim", "function claude", "function codex",
-        "function agy", "--exec-agent claude", "--exec-agent codex", "--exec-agent antigravity"}) {
+       {"__moe_prompt_ready", "function nvim", "function vim --wraps nvim", "if type -q nvim",
+        "function claude", "function codex", "function agy", "--exec-agent claude",
+        "--exec-agent codex", "--exec-agent antigravity"}) {
     EXPECT_NE(fish_src.find(token), std::string::npos) << token;
   }
 

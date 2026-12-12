@@ -23,6 +23,7 @@ std::filesystem::path configured_login_shell();
 std::vector<std::string> interactive_shell_command(std::filesystem::path const& shell_path);
 std::optional<EditorIntegrationPaths> ensure_editor_integration_scripts();
 std::optional<PaneInitScriptPaths> ensure_pane_init_scripts();
+void cleanup_shell_integration_dir();
 std::vector<std::string> editor_open_file_command(
     std::string_view editor_executable, std::filesystem::path const& target_path,
     std::optional<int> line, std::optional<EditorIntegrationPaths> const& scripts);

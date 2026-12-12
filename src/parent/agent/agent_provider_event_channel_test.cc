@@ -355,6 +355,14 @@ TEST(AgentProviderEventChannelTest, BuildsCliAgentExecCommandsSafely) {
       .event_forwarder_executable = forwarder,
   });
   EXPECT_EQ(agy_help, (std::vector<std::string>{"agy", "--help"}));
+
+  EXPECT_TRUE(should_register_cli_agent_launch(AgentProvider::CODEX, {}));
+  EXPECT_TRUE(should_register_cli_agent_launch(AgentProvider::ANTIGRAVITY, {}));
+  EXPECT_FALSE(should_register_cli_agent_launch(AgentProvider::CODEX, {"--version"}));
+  EXPECT_FALSE(should_register_cli_agent_launch(AgentProvider::CODEX, {"login"}));
+  EXPECT_FALSE(should_register_cli_agent_launch(AgentProvider::CODEX, {"resume", "cx-1"}));
+  EXPECT_FALSE(should_register_cli_agent_launch(AgentProvider::CLAUDE_CODE, {"--resume", "cl-1"}));
+  EXPECT_FALSE(should_register_cli_agent_launch(AgentProvider::ANTIGRAVITY, {"--continue"}));
 }
 
 }  // namespace

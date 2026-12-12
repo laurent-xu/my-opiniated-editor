@@ -38,6 +38,8 @@ struct CliAgentExecCommandRequest {
 
 [[nodiscard]] std::vector<std::string> build_cli_agent_exec_command(
     CliAgentExecCommandRequest const& request);
+[[nodiscard]] bool should_register_cli_agent_launch(AgentProvider provider,
+                                                    std::vector<std::string> const& user_args);
 
 class AgentProviderEventChannel {
  public:

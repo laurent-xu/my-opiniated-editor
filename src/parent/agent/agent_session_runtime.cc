@@ -214,6 +214,23 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
   return {.session_id = session_id, .command = std::move(instrumented), .error = std::nullopt};
 }
 
+AgentSessionId AgentSessionRuntime::register_cli_launch(AgentProvider const provider,
+                                                        AgentSessionLocation const& location,
+                                                        AgentSessionTimestamp const now) {
+  AgentSessionId const session_id = allocate_session_id();
+  registry.add(
+      AgentSessionRegistration{
+          .id = session_id,
+          .provider = provider,
+          .provider_session_id = std::nullopt,
+          .location = location,
+      },
+      now);
+  navigator.invalidate();
+  persist();
+  return session_id;
+}
+
 void AgentSessionRuntime::rollback_launch(AgentSessionId const& id) {
   if (registry.discard_unidentified_launch(id)) {
     navigator.invalidate();

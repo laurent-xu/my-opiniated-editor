@@ -930,15 +930,18 @@ printf '{{"session_id":"cli-codex-1","hook_event_name":"Stop","prompt":"Manual c
         fake_agy = write_executable_script(
             tmp_dir / "fake-cli-agy.sh",
             f"""#!/bin/sh
-printf 'agy|provider=%s|osc=%s|tray=%s|pane=%s|args=%s\\n' "$MOE_AGENT_PROVIDER" "$AGY_CLI_OSC7501" "$MOE_TRAY_KEY" "$MOE_PANE_ID" "$*" >> "{arg_log}"
+printf 'agy|provider=%s|launch=%s|osc=%s|tray=%s|pane=%s|args=%s\\n' "$MOE_AGENT_PROVIDER" "$MOE_AGENT_LAUNCH_ID" "$AGY_CLI_OSC7501" "$MOE_TRAY_KEY" "$MOE_PANE_ID" "$*" >> "{arg_log}"
 printf '{{"conversationId":"cli-agy-1","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"lastUserInput":"Manual agy"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
 """,
         )
 
+        # Simulate launching moe from inside an outer moe agent pane with stale env vars.
         process = start_bridge(
             port,
             extra_environment={
                 "HOME": str(tmp_dir),
+                "MOE_AGENT_LAUNCH_ID": "stale-outer-agent-99",
+                "MOE_AGENT_PROVIDER": "antigravity",
                 "MOE_CLAUDE_COMMAND": fake_claude,
                 "MOE_CODEX_COMMAND": fake_codex,
                 "MOE_AGY_COMMAND": f"{fake_agy} --remote-control",
@@ -1003,8 +1006,36 @@ printf '{{"conversationId":"cli-agy-1","hookEventName":"Stop","terminationReason
                 logged,
             )
             self.assertIn(
-                f"agy|provider=antigravity|osc=on|tray=anonymous:1|pane={first_pane}|args=--remote-control",
+                f"agy|provider=antigravity|launch=agent-",
                 logged,
+            )
+            self.assertNotIn("stale-outer-agent-99", logged)
+            self.assertIn(
+                f"|osc=on|tray=anonymous:1|pane={first_pane}|args=--remote-control",
+                logged,
+            )
+
+            # Starting a CLI agent that has not emitted any hook yet still appears immediately in
+            # the Agent Queue via register_cli_agent IPC.
+            silent_agy = write_executable_script(
+                tmp_dir / "fake-silent-agy.sh",
+                """#!/bin/sh
+sleep 30
+""",
+            )
+            client.send_pane_input(
+                "anonymous:1",
+                first_pane,
+                f'MOE_AGY_COMMAND="{silent_agy}" agy\n'.encode("utf-8"),
+            )
+            client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "antigravity"
+                    and item["paneId"] == str(first_pane)
+                    and item["state"] == "idle"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "CLI agy appears immediately in Agent Queue before any hook fires",
             )
         finally:
             if client is not None:

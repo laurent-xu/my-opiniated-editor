@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -166,6 +167,61 @@ int run_clipboard_paste_command() {
     static_cast<void>(write_all(STDOUT_FILENO, reply.text()));
   }
   return 0;
+}
+
+std::optional<std::string> register_cli_agent_launch(std::string_view const provider) {
+  if (provider.empty()) {
+    return std::nullopt;
+  }
+  char const* const tray_key = std::getenv("MOE_TRAY_KEY");
+  char const* const pane_id_raw = std::getenv("MOE_PANE_ID");
+  if (!has_env(tray_key) || !has_env(pane_id_raw)) {
+    return std::nullopt;
+  }
+  std::uint64_t pane_id = 0U;
+  std::string_view const pane_view(pane_id_raw);
+  auto const [ptr, ec] =
+      std::from_chars(pane_view.data(), pane_view.data() + pane_view.size(), pane_id);
+  if (ec != std::errc{} || ptr != pane_view.data() + pane_view.size() || pane_id == 0U) {
+    return std::nullopt;
+  }
+
+  std::optional<base::OwnedFileDescriptor> sock = connect_workspace_socket();
+  if (!sock.has_value()) {
+    return std::nullopt;
+  }
+  timeval timeout{.tv_sec = 0, .tv_usec = 250000};
+  static_cast<void>(
+      ::setsockopt(sock->get().value(), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
+  static_cast<void>(
+      ::setsockopt(sock->get().value(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+
+  ipc_wire::IpcEnvelope req;
+  req.set_op("register_cli_agent");
+  req.set_req_id(1U);
+  req.set_source(std::string(provider));
+  req.set_tray_key(tray_key);
+  req.set_pane_id(pane_id);
+  std::string json;
+  if (!google::protobuf::json::MessageToJsonString(req, &json).ok()) {
+    return std::nullopt;
+  }
+  json.push_back('\n');
+  if (!write_all(sock->get().value(), json)) {
+    return std::nullopt;
+  }
+  std::optional<std::string> const raw = read_line(sock->get().value());
+  if (!raw.has_value()) {
+    return std::nullopt;
+  }
+  ipc_wire::IpcEnvelope reply;
+  google::protobuf::json::ParseOptions options;
+  options.ignore_unknown_fields = true;
+  if (!google::protobuf::json::JsonStringToMessage(*raw, &reply, options).ok() || !reply.ok() ||
+      reply.text().empty()) {
+    return std::nullopt;
+  }
+  return reply.text();
 }
 
 int run_editor_bridge_command() {

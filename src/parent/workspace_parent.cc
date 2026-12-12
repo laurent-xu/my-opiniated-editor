@@ -2772,6 +2772,14 @@ int run_exec_agent_command(std::span<char*> const arguments) {
     }
   }
 
+  if (should_register_cli_agent_launch(*provider, user_args) &&
+      !has_value(std::getenv("MOE_AGENT_LAUNCH_ID"))) {
+    if (std::optional<std::string> const launch_id = register_cli_agent_launch(provider_name);
+        launch_id.has_value()) {
+      static_cast<void>(setenv("MOE_AGENT_LAUNCH_ID", launch_id->c_str(), 1));
+    }
+  }
+
   AgentProviderCommands const commands = configured_agent_provider_commands();
   std::vector<std::string> const exec_command =
       build_cli_agent_exec_command(CliAgentExecCommandRequest{
@@ -2801,6 +2809,19 @@ int run_workspace_parent() {
   stop_requested = 0;
   std::signal(SIGTERM, handle_stop_signal);
   std::signal(SIGINT, handle_stop_signal);
+
+  // Clear per-pane / per-agent env vars inherited when launching moe from inside another moe
+  // instance or agent shell so panes in this instance always wire cleanly to this server.
+  static_cast<void>(::unsetenv("MOE_AGENT_LAUNCH_ID"));
+  static_cast<void>(::unsetenv("MOE_AGENT_PROVIDER"));
+  static_cast<void>(::unsetenv("MOE_TRAY_KEY"));
+  static_cast<void>(::unsetenv("MOE_PANE_ID"));
+  static_cast<void>(::unsetenv("MOE_ORIG_ZDOTDIR"));
+
+  struct ShellIntegrationCleanupGuard {
+    ~ShellIntegrationCleanupGuard() { cleanup_shell_integration_dir(); }
+  };
+  ShellIntegrationCleanupGuard const shell_integration_cleanup;
 
   if (!configure_terminal_environment()) {
     return 126;
@@ -3146,6 +3167,7 @@ int run_workspace_parent() {
     }
     if (ipc_ready && services.ipc != nullptr) {
       bool clipboard_updated = false;
+      bool agent_registered = false;
       services.ipc->process_readable(WorkspaceIpcCallbacks{
           .on_clipboard_copy =
               [&](std::string_view const text, std::string_view const source_str,
@@ -3179,14 +3201,36 @@ int run_workspace_parent() {
                   services.ipc->send_clipboard_update(editor, top->text);
                 }
               },
+          .on_register_cli_agent =
+              [&](CliAgentRegistrationRequest const& request) -> std::optional<std::string> {
+            std::optional<AgentProvider> const provider =
+                parse_agent_provider_wire_name(request.provider);
+            if (!provider.has_value()) {
+              return std::nullopt;
+            }
+            std::optional<AgentSessionLocation> const location =
+                resolve_pane_location(*trays, request.tray_key, request.pane_id);
+            if (!location.has_value()) {
+              return std::nullopt;
+            }
+            AgentSessionId const session_id =
+                agent.runtime.register_cli_launch(*provider, *location, current_agent_timestamp());
+            agent_registered = true;
+            return session_id.value();
+          },
       });
-      if (clipboard_updated) {
-        if (clipboard.overlay != nullptr) {
+      if (agent_registered) {
+        reload_agent_overlay_if_open(agent);
+      }
+      if (clipboard_updated || agent_registered) {
+        if (clipboard_updated && clipboard.overlay != nullptr) {
           ClipboardView const view = clipboard.overlay->view();
           clipboard.overlay->reload(view,
                                     build_clipboard_picker_rows(clipboard.manager, view,
                                                                 current_clipboard_timestamp_ms()),
                                     std::nullopt, clipboard_preview_command(clipboard));
+          redraw_active_surface(*trays, agent, services, browser_pane_view);
+        } else if (agent_registered && agent.overlay != nullptr) {
           redraw_active_surface(*trays, agent, services, browser_pane_view);
         }
         publish_parent_status(*trays, command_dispatcher, agent, services,

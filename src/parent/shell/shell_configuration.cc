@@ -34,7 +34,7 @@ bool is_user_owned_directory(std::filesystem::path const& path) {
   return ::lstat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::getuid();
 }
 
-std::optional<std::filesystem::path> ensure_shell_integration_dir() {
+std::optional<std::filesystem::path> shell_integration_dir_path() {
   std::filesystem::path base;
   if (char const* const runtime_dir = std::getenv("XDG_RUNTIME_DIR"); has_value(runtime_dir)) {
     std::filesystem::path const candidate(runtime_dir);
@@ -49,13 +49,20 @@ std::optional<std::filesystem::path> ensure_shell_integration_dir() {
       return std::nullopt;
     }
   }
-  std::filesystem::path dir = base / ("moe-shell-" + std::to_string(::getuid()));
-  std::error_code error;
-  std::filesystem::create_directories(dir, error);
-  if (error != std::error_code{} || !is_user_owned_directory(dir)) {
+  return base / ("moe-shell-" + std::to_string(::getuid()) + "-" + std::to_string(::getpid()));
+}
+
+std::optional<std::filesystem::path> ensure_shell_integration_dir() {
+  std::optional<std::filesystem::path> dir = shell_integration_dir_path();
+  if (!dir.has_value()) {
     return std::nullopt;
   }
-  static_cast<void>(::chmod(dir.c_str(), INTEGRATION_DIR_MODE));
+  std::error_code error;
+  std::filesystem::create_directories(*dir, error);
+  if (error != std::error_code{} || !is_user_owned_directory(*dir)) {
+    return std::nullopt;
+  }
+  static_cast<void>(::chmod(dir->c_str(), INTEGRATION_DIR_MODE));
   return dir;
 }
 
@@ -476,7 +483,10 @@ constexpr std::string_view MOE_PANE_INIT_POSIX_CONTENT = R"SH(
 
 _moe_prompt_ready() { printf '\033]7337;moe-prompt-ready\007'; }
 
-unalias nvim vim claude codex agy 2>/dev/null || true
+for _moe_cmd in nvim vim claude codex agy; do
+  unalias "$_moe_cmd" 2>/dev/null || true
+done
+unset _moe_cmd
 
 nvim() {
   if [ -n "${MOE_WORKSPACE_SOCKET:-}" ] && [ -r "${MOE_NVIM_INTEGRATION:-}" ]; then
@@ -496,7 +506,9 @@ nvim() {
 }
 
 vim() {
-  if [ -n "${MOE_WORKSPACE_SOCKET:-}" ] && [ -r "${MOE_VIM_INTEGRATION:-}" ]; then
+  if command -v nvim >/dev/null 2>&1; then
+    nvim "$@"
+  elif [ -n "${MOE_WORKSPACE_SOCKET:-}" ] && [ -r "${MOE_VIM_INTEGRATION:-}" ]; then
     local _moe_arg
     for _moe_arg in "$@"; do
       case "$_moe_arg" in
@@ -558,8 +570,10 @@ function nvim --wraps nvim
   end
 end
 
-function vim --wraps vim
-  if test -n "$MOE_WORKSPACE_SOCKET"; and test -r "$MOE_VIM_INTEGRATION"
+function vim --wraps nvim
+  if type -q nvim
+    nvim $argv
+  else if test -n "$MOE_WORKSPACE_SOCKET"; and test -r "$MOE_VIM_INTEGRATION"
     for _moe_arg in $argv
       switch $_moe_arg
         case --version --help -h -e -s
@@ -639,6 +653,15 @@ std::optional<PaneInitScriptPaths> ensure_pane_init_scripts() {
     return std::nullopt;
   }
   return PaneInitScriptPaths{.posix_script = posix_path, .fish_script = fish_path};
+}
+
+void cleanup_shell_integration_dir() {
+  std::optional<std::filesystem::path> const dir = shell_integration_dir_path();
+  if (!dir.has_value() || !is_user_owned_directory(*dir)) {
+    return;
+  }
+  std::error_code error;
+  std::filesystem::remove_all(*dir, error);
 }
 
 std::vector<std::string> editor_open_file_command(

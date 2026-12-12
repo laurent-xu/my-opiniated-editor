@@ -256,7 +256,27 @@ bool has_remote_control_arg(std::vector<std::string> const& user_args) {
   });
 }
 
+bool is_resume_cli_invocation(AgentProvider const provider,
+                              std::vector<std::string> const& user_args) {
+  if (user_args.empty()) {
+    return false;
+  }
+  if (provider == AgentProvider::CODEX && user_args.front() == "resume") {
+    return true;
+  }
+  return std::ranges::any_of(user_args, [](std::string_view const arg) {
+    return arg == "--resume" || arg.starts_with("--resume=") || arg == "-r" ||
+           arg == "--continue" || arg == "-c";
+  });
+}
+
 }  // namespace
+
+bool should_register_cli_agent_launch(AgentProvider const provider,
+                                      std::vector<std::string> const& user_args) {
+  return !is_non_session_cli_invocation(provider, user_args) &&
+         !is_resume_cli_invocation(provider, user_args);
+}
 
 std::vector<std::string> build_cli_agent_exec_command(CliAgentExecCommandRequest const& request) {
   if (request.configured_command.empty() || request.configured_command.front().empty()) {

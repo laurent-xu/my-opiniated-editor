@@ -370,6 +370,32 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
           newly_registered_editors.push_back(
               EditorPaneIdentity{.tray_key = client.tray_key, .pane_id = *pane});
         }
+        continue;
+      }
+      if (op == "register_cli_agent") {
+        std::optional<std::string> launch_id;
+        if (std::optional<PaneId> const pane = PaneId::from_value(msg.pane_id());
+            pane.has_value() && !msg.tray_key().empty() && callbacks.on_register_cli_agent) {
+          launch_id = callbacks.on_register_cli_agent(CliAgentRegistrationRequest{
+              .provider = msg.source(),
+              .tray_key = msg.tray_key(),
+              .pane_id = *pane,
+          });
+        }
+        ipc_wire::IpcEnvelope reply;
+        reply.set_op("reply");
+        reply.set_req_id(msg.req_id());
+        reply.set_ok(launch_id.has_value());
+        if (launch_id.has_value()) {
+          reply.set_text(*launch_id);
+        }
+        static_cast<void>(queue_client_line(client, serialize_envelope_line(reply),
+                                            MAX_ONE_SHOT_REPLY_QUEUE_BYTES));
+        if (!client.is_editor) {
+          client.close_after_write = true;
+          break;
+        }
+        continue;
       }
     }
 
