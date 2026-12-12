@@ -1422,7 +1422,7 @@ std::string browser_client_js() {
         }
         return { type: KeyActionType.FILE_SEARCH_ACTION, payload: { action: "toggle" } };
       }
-      if (lower === "j" || event.code === "Space" || event.key === " ") {
+      if (lower === "j") {
         return { type: KeyActionType.AGENT_ACTION, payload: { action: "quickJump" } };
       }
       if (lower === "i") {
@@ -1703,12 +1703,20 @@ std::string browser_client_js() {
       }
     }
     if (isTabKey(event) && !event.altKey && !event.ctrlKey && !event.metaKey) {
-      if (activeOverlay === "worktreeManagement" || activeOverlay === "agentPicker") {
+      if (activeOverlay === "worktreeManagement") {
         return event.repeat
           ? { type: KeyActionType.CONSUME }
           : {
             type: KeyActionType.WORKTREE_OVERLAY_NAVIGATION,
             navigation: event.shiftKey ? "backtab" : "tab",
+          };
+      }
+      if (activeOverlay === "agentPicker") {
+        return (event.repeat || event.shiftKey)
+          ? { type: KeyActionType.CONSUME }
+          : {
+            type: KeyActionType.WORKTREE_OVERLAY_NAVIGATION,
+            navigation: "tab",
           };
       }
       return {

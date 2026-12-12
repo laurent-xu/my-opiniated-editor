@@ -308,6 +308,21 @@ sleep 30
                 and s["worktreeOverlayStartRow"] > 0,
                 "Tab switches agentPicker to archive view",
             )
+            client.send_worktree_overlay_navigation("backtab")
+            client.send_agent_action({"action": "toggleSidePane"})
+            after_backtab = client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("sidePaneOpen") is False,
+                "sync status after Shift+Tab in agentPicker",
+            )
+            self.assertEqual(after_backtab.get("overlay"), "agentPicker")
+            self.assertEqual(
+                after_backtab.get("agentQueue", {}).get("pickerView"), "archive"
+            )
+            client.send_agent_action({"action": "toggleSidePane"})
+            client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("sidePaneOpen") is True,
+                "restore sidePaneOpen=True",
+            )
             client.send_escape()
             client.read_parent_status_until({"overlay": "none"})
         finally:

@@ -180,7 +180,7 @@ std::string browser_html() {
               <dl>
                 <dt><kbd>Esc+Q</kbd></dt><dd>Toggle Agent Queue side pane</dd>
                 <dt><kbd>Esc+A</kbd></dt><dd>Toggle Agent Picker (Recent / Archive)</dd>
-                <dt><kbd>Esc+J</kbd> / <kbd>Esc+Space</kbd></dt><dd>Acknowledge focused Unread or jump to next agent (working last)</dd>
+                <dt><kbd>Esc+J</kbd></dt><dd>Acknowledge focused Unread or jump to next agent (working last)</dd>
                 <dt><kbd>Esc+O</kbd></dt><dd>Start Codex in focused pane (or quote active selection / file match)</dd>
                 <dt><kbd>Esc+G</kbd></dt><dd>Start Antigravity (Agy) in focused pane (or quote active selection / file match)</dd>
                 <dt><kbd>Esc+L</kbd></dt><dd>Start Claude Code in focused pane (or quote active selection / file match)</dd>
@@ -191,7 +191,7 @@ std::string browser_html() {
             <section class="shortcut-group" aria-labelledby="shortcuts-agent-picker">
               <h3 id="shortcuts-agent-picker">Agent Picker</h3>
               <dl>
-                <dt><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></dt><dd>Switch Recent / Archive views</dd>
+                <dt><kbd>Tab</kbd></dt><dd>Switch Recent / Archive views</dd>
                 <dt><kbd>Up</kbd> / <kbd>Down</kbd>, <kbd>Enter</kbd></dt><dd>Navigate and focus or resume session</dd>
                 <dt><kbd>Esc+S</kbd></dt><dd>Toggle priority on highlighted session (Recent)</dd>
                 <dt><kbd>Esc+Up</kbd> / <kbd>Esc+Down</kbd></dt><dd>Move agent priority up / down (Recent)</dd>

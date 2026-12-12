@@ -447,7 +447,7 @@ std::string browser_side_panels_js() {
         target.select();
         return;
       }
-      if ((event.key === "ArrowDown") || (event.ctrlKey && event.key.toLowerCase() === "j")) {
+      if (event.key === "ArrowDown") {
         event.preventDefault();
         fileSearchBrowsingResults = true;
         if (fileSearchItems.length > 0) {
@@ -456,7 +456,7 @@ std::string browser_side_panels_js() {
         }
         return;
       }
-      if ((event.key === "ArrowUp") || (event.ctrlKey && event.key.toLowerCase() === "k")) {
+      if (event.key === "ArrowUp") {
         event.preventDefault();
         fileSearchBrowsingResults = true;
         if (fileSearchItems.length > 0) {

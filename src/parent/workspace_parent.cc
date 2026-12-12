@@ -1413,8 +1413,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
       return closed_overlay;
     }
     if (auto const* const nav = std::get_if<NavigateOverlayCommand>(&command); nav != nullptr) {
-      if (nav->navigation == OverlayNavigation::TAB ||
-          nav->navigation == OverlayNavigation::BACKTAB) {
+      if (nav->navigation == OverlayNavigation::TAB) {
         agent.runtime.cancel_archive_confirmation();
         AgentPickerView const next_view = agent.overlay->view() == AgentPickerView::RECENT
                                               ? AgentPickerView::ARCHIVE

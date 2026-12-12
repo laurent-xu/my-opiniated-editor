@@ -166,7 +166,7 @@ Hold Esc + O   start Codex in the focused pane (OpenAI)
 Hold Esc + G   start Antigravity (agy) in the focused pane (Google)
 Hold Esc + Q   toggle the Agent Queue side pane
 Hold Esc + F   toggle the fzf Recent/Archive agent switcher
-Hold Esc + J   quick-jump to the next active session, working last (also Hold Esc + Space)
+Hold Esc + J   quick-jump to the next active session, working last
 ```
 
 ### Start Agents
@@ -184,7 +184,7 @@ socket.
 
 ### Quick Jump
 
-`Hold Esc + J` (and `Hold Esc + Space`) jumps among active sessions:
+`Hold Esc + J` jumps among active sessions:
 
 - Eligible: A, B, D, then C (Working sessions are visited last).
 - Skipped: Archived.
@@ -226,7 +226,7 @@ management. It has two views:
 - **Archive**: explicitly archived sessions, sessions whose tray was removed,
   and eligible idle sessions older than 14 days.
 
-`Tab` and `Shift+Tab` move between Recent and Archive. Typing filters the
+`Tab` moves between Recent and Archive. Typing filters the
 current view. `Esc` closes the overlay from either view.
 
 Controls:

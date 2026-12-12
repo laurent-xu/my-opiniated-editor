@@ -61,7 +61,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "<kbd>Esc+[</kbd> / <kbd>Esc+]</kbd>",
         "<kbd>Esc+Q</kbd>",
         "<kbd>Esc+F</kbd>",
-        "<kbd>Esc+J</kbd> / <kbd>Esc+Space</kbd>",
+        "<kbd>Esc+J</kbd>",
         "<kbd>Esc+O</kbd>",
         "<kbd>Esc+A</kbd>",
         "<kbd>Esc+G</kbd>",
@@ -71,6 +71,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     )
     for entry in expected_shortcut_entries:
         test_case.assertIn(entry, html)
+    test_case.assertNotIn("Esc+Space", html)
+    test_case.assertIn(
+        "<dt><kbd>Tab</kbd></dt><dd>Switch Recent / Archive views</dd>", html
+    )
     test_case.assertIn("@xterm/xterm@6.0.0/css/xterm.css", html)
     test_case.assertIn("@xterm/xterm@6.0.0/lib/xterm.js", html)
     test_case.assertIn("@xterm/addon-fit@0.11.0/lib/addon-fit.js", html)
@@ -294,6 +298,14 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('payload: { action: "toggleSidePane" }', client_js)
     test_case.assertIn('payload: { action: "togglePicker" }', client_js)
     test_case.assertIn('payload: { action: "quickJump" }', client_js)
+    test_case.assertNotIn('event.code === "Space"', client_js)
+    test_case.assertNotIn('event.ctrlKey && event.key.toLowerCase() === "j"', client_js)
+    test_case.assertNotIn('event.ctrlKey && event.key.toLowerCase() === "k"', client_js)
+    test_case.assertIn(
+        'if (activeOverlay === "agentPicker") {\n'
+        "        return (event.repeat || event.shiftKey)",
+        client_js,
+    )
     test_case.assertIn('if (k === "g") return "antigravity";', client_js)
     test_case.assertIn(
         'payload: { action: "launch", provider: agentProvider }', client_js
