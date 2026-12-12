@@ -259,7 +259,9 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
                                        std::string_view payload, ParentChannels channels);
 
 // Agent lifecycle, paste queues, and agent browser actions (workspace_parent_agent.cc).
-bool reconcile_closed_or_missing_panes(TrayManager& trays, AgentContext& agent);
+bool reconcile_closed_or_missing_panes(
+    TrayManager& trays, AgentContext& agent,
+    std::optional<std::string_view> extra_removed_tray_key = std::nullopt);
 std::optional<AgentSessionLocation> resolve_pane_location(TrayManager const& trays,
                                                           std::string_view tray_key,
                                                           PaneId pane_id);

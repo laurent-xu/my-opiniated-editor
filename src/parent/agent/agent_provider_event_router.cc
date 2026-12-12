@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 #include "google/protobuf/json/json.h"
 #include "src/parent/agent/agent_lifecycle_reducer.h"
@@ -55,8 +56,8 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
 
   bool state_changed = false;
   bool activity_updated = false;
-  if (matched_by_launch_id && target != nullptr && !target->provider_session_id.has_value() &&
-      extracted_provider_id.has_value()) {
+  if (matched_by_launch_id && target != nullptr && target->state != AgentSessionState::ARCHIVED &&
+      !target->provider_session_id.has_value() && extracted_provider_id.has_value()) {
     if (AgentSession const* const existing = registry.find(provider, *extracted_provider_id);
         existing != nullptr && existing->id != target->id) {
       AgentSessionId const placeholder_id = target->id;
@@ -122,39 +123,20 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
   std::optional<AgentNeedsActionReason> const before_reason = target->needs_action_reason;
   AgentSessionTimestamp const before_activity = target->last_activity_at;
 
-  if (extracted_provider_id.has_value()) {
-    state_changed =
-        registry.attach_provider_session_id(session_id, *extracted_provider_id) || state_changed;
-  }
-
-  // If a known session was manually resumed in a different live pane (or revived from Archive),
-  // relocate and un-archive it there immediately.
+  std::optional<AgentSessionLocation> live_location;
   if (!matched_by_launch_id && context.resolve_pane_location && !envelope.tray_key().empty()) {
     if (std::optional<PaneId> const live_pane = PaneId::from_value(envelope.pane_id());
         live_pane.has_value()) {
-      if (std::optional<AgentSessionLocation> const live_location =
-              context.resolve_pane_location(envelope.tray_key(), *live_pane);
-          live_location.has_value()) {
-        state_changed = registry.relocate(session_id, *live_location) || state_changed;
-      }
+      live_location = context.resolve_pane_location(envelope.tray_key(), *live_pane);
     }
   }
-  if (!matched_by_launch_id && (target->state == AgentSessionState::ARCHIVED ||
-                                target->state == AgentSessionState::CLOSED)) {
-    state_changed = registry.resume(session_id, context.received_at) || state_changed;
-  }
+  bool const has_live_source_pane = !context.resolve_pane_location || live_location.has_value();
 
-  target = registry.find(session_id);
-  if (target == nullptr) {
-    return {.state_changed = state_changed,
-            .activity_updated = activity_updated,
-            .session_id = std::nullopt,
-            .error = std::nullopt};
-  }
-
+  AgentSessionLocation const& effective_location =
+      live_location.has_value() ? *live_location : target->location;
   bool const pane_visible =
       context.is_pane_visible &&
-      context.is_pane_visible(target->location.tray_key, target->location.pane_id);
+      context.is_pane_visible(effective_location.tray_key, effective_location.pane_id);
   ProviderHookParseResult const parsed = parse_provider_hook_payload(
       ProviderHookParseContext{
           .session_id = session_id,
@@ -170,6 +152,34 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
             .session_id = session_id,
             .error = parsed.error};
   }
+
+  bool const is_session_ended =
+      parsed.event.has_value() && std::holds_alternative<AgentSessionEnded>(*parsed.event);
+  bool const can_revive =
+      !matched_by_launch_id && has_live_source_pane && !is_session_ended &&
+      (target->state == AgentSessionState::ARCHIVED || target->state == AgentSessionState::CLOSED);
+  if ((target->state == AgentSessionState::ARCHIVED && !can_revive) ||
+      (target->state == AgentSessionState::CLOSED && !matched_by_launch_id && !can_revive)) {
+    return {.state_changed = state_changed,
+            .activity_updated = activity_updated,
+            .session_id = session_id,
+            .error = std::nullopt};
+  }
+
+  if (extracted_provider_id.has_value()) {
+    state_changed =
+        registry.attach_provider_session_id(session_id, *extracted_provider_id) || state_changed;
+  }
+
+  // If a known session was manually resumed in a different live pane (or revived from Archive),
+  // relocate and un-archive it there immediately.
+  if (!matched_by_launch_id && live_location.has_value()) {
+    state_changed = registry.relocate(session_id, *live_location) || state_changed;
+  }
+  if (can_revive) {
+    state_changed = registry.resume(session_id, context.received_at) || state_changed;
+  }
+
   if (parsed.prompt_snippet.has_value()) {
     state_changed =
         registry.update_prompt_snippet(session_id, *parsed.prompt_snippet) || state_changed;

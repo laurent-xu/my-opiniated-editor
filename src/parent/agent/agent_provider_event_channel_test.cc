@@ -258,6 +258,76 @@ TEST(AgentProviderEventChannelTest, IgnoresSubagentLifecycleTransitionsAndSepara
   EXPECT_EQ(registry.find(AgentSessionId("launch-top"))->location.pane_id, pane(9));
 }
 
+TEST(AgentProviderEventChannelTest, LateEventsFromDeletedTrayDoNotReviveArchivedSessions) {
+  AgentSessionRegistry registry;
+  registry.add(
+      AgentSessionRegistration{
+          .id = AgentSessionId("launch-wt"),
+          .provider = AgentProvider::CLAUDE_CODE,
+          .provider_session_id = ProviderSessionId("claude-wt-1"),
+          .location =
+              AgentSessionLocation{
+                  .tray_key = "worktree:/repo/topic",
+                  .tray_label = "worktree /repo/topic",
+                  .workspace_path = std::filesystem::path("/repo/topic"),
+                  .pane_id = pane(4),
+              },
+      },
+      AgentSessionTimestamp(100));
+  ASSERT_EQ(registry.archive_tray_sessions("worktree:/repo/topic", AgentSessionTimestamp(200)), 1U);
+  ASSERT_EQ(registry.find(AgentSessionId("launch-wt"))->state, AgentSessionState::ARCHIVED);
+
+  // Deleted tray/pane resolves to std::nullopt.
+  AgentProviderEventRouteContext dead_pane_ctx{
+      .received_at = AgentSessionTimestamp(250),
+      .is_pane_visible = [](std::string_view, PaneId) { return false; },
+      .resolve_pane_location = [](std::string_view, PaneId) -> std::optional<AgentSessionLocation> {
+        return std::nullopt;
+      },
+      .allocate_session_id = []() { return AgentSessionId("unused"); },
+  };
+
+  // Late UserPromptSubmit with launchId must not revive the archived session.
+  AgentProviderEventRouteResult const late_turn_with_launch = route_forwarded_provider_event(
+      registry,
+      R"({"launchId":"launch-wt","provider":"claude","trayKey":"worktree:/repo/topic","paneId":4,"payload":"{\"session_id\":\"claude-wt-1\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"stale\"}"})",
+      dead_pane_ctx);
+  EXPECT_FALSE(late_turn_with_launch.state_changed);
+  EXPECT_EQ(registry.find(AgentSessionId("launch-wt"))->state, AgentSessionState::ARCHIVED);
+
+  // Late SessionEnd / Stop / UserPromptSubmit matched by provider session ID from the deleted pane
+  // must not revive the archived session either.
+  for (
+      std::string_view const payload : {
+          R"({"provider":"claude","trayKey":"worktree:/repo/topic","paneId":4,"payload":"{\"session_id\":\"claude-wt-1\",\"hook_event_name\":\"SessionEnd\"}"})",
+          R"({"provider":"claude","trayKey":"worktree:/repo/topic","paneId":4,"payload":"{\"session_id\":\"claude-wt-1\",\"hook_event_name\":\"Stop\"}"})",
+          R"({"provider":"claude","trayKey":"worktree:/repo/topic","paneId":4,"payload":"{\"session_id\":\"claude-wt-1\",\"hook_event_name\":\"UserPromptSubmit\"}"})",
+      }) {
+    AgentProviderEventRouteResult const late =
+        route_forwarded_provider_event(registry, payload, dead_pane_ctx);
+    EXPECT_FALSE(late.state_changed);
+    EXPECT_EQ(registry.find(AgentSessionId("launch-wt"))->state, AgentSessionState::ARCHIVED);
+  }
+
+  // Even from a still-live pane (e.g. explicit archive on a single-pane tray), SessionEnd must not
+  // revive an archived session back into CLOSED.
+  AgentProviderEventRouteContext live_pane_ctx = dead_pane_ctx;
+  live_pane_ctx.resolve_pane_location = [](std::string_view const tray_key, PaneId const pane_id) {
+    return AgentSessionLocation{
+        .tray_key = std::string(tray_key),
+        .tray_label = "tray 1",
+        .workspace_path = std::filesystem::path("/repo"),
+        .pane_id = pane_id,
+    };
+  };
+  AgentProviderEventRouteResult const live_session_end = route_forwarded_provider_event(
+      registry,
+      R"({"provider":"claude","trayKey":"anonymous:1","paneId":1,"payload":"{\"session_id\":\"claude-wt-1\",\"hook_event_name\":\"SessionEnd\"}"})",
+      live_pane_ctx);
+  EXPECT_FALSE(live_session_end.state_changed);
+  EXPECT_EQ(registry.find(AgentSessionId("launch-wt"))->state, AgentSessionState::ARCHIVED);
+}
+
 TEST(AgentProviderEventChannelTest, BuildsCliAgentExecCommandsSafely) {
   std::filesystem::path const forwarder("/usr/bin/workspace_parent");
 

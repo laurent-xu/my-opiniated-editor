@@ -1,3 +1,5 @@
+#include <poll.h>
+
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -6,6 +8,8 @@
 #include "gtest/gtest.h"
 #include "src/parent/input/command/begin_tray_action_command.h"
 #include "src/parent/input/command/confirmation_decision.h"
+#include "src/parent/input/command/navigate_overlay_command.h"
+#include "src/parent/input/command/overlay_navigation.h"
 #include "src/parent/input/command/resolve_tray_action_command.h"
 #include "src/parent/input/command/toggle_command_mode_command.h"
 #include "src/parent/input/command/toggle_worktree_overlay_command.h"
@@ -113,6 +117,8 @@ TEST(ParentCommandDispatcherRemovalTest, UnregistersWorktreeAlreadyAbsentFromGit
   EXPECT_TRUE(effects.publish_status);
   EXPECT_TRUE(effects.redraw);
   EXPECT_TRUE(effects.trays_destroyed);
+  EXPECT_EQ(effects.removed_tray_key,
+            "worktree:" + std::filesystem::weakly_canonical(worktree_path(config)).string());
 }
 
 TEST(ParentCommandDispatcherRemovalTest, FailedGitRemovalPreservesRegistryAndTray) {
@@ -146,6 +152,7 @@ TEST(ParentCommandDispatcherRemovalTest, FailedGitRemovalPreservesRegistryAndTra
   EXPECT_TRUE(effects.publish_status);
   EXPECT_TRUE(effects.redraw);
   EXPECT_FALSE(effects.trays_destroyed);
+  EXPECT_FALSE(effects.removed_tray_key.has_value());
 }
 
 TEST(ParentCommandDispatcherRemovalTest,
@@ -175,6 +182,75 @@ TEST(ParentCommandDispatcherRemovalTest,
   ASSERT_EQ(registry.repositories_size(), 1);
   EXPECT_EQ(registry.repositories(0).worktrees_size(), 0);
   EXPECT_TRUE(effects.trays_destroyed);
+  EXPECT_EQ(effects.removed_tray_key,
+            "worktree:" + std::filesystem::weakly_canonical(worktree).string());
+}
+
+TEST(ParentCommandDispatcherRemovalTest, RemovesNonLiveWorktreeAndReportsRemovedTrayKey) {
+  std::unique_ptr<moe::parent::TrayManager> trays = moe::parent::test_support::start_manager();
+  moe::parent::ParentCommandDispatcherConfig config =
+      command_dispatcher_test_config("remove-non-live-worktree");
+  save_tracked_worktree(config, false);
+  std::filesystem::path const worktree = std::filesystem::weakly_canonical(worktree_path(config));
+  moe::parent::TrayId const worktree_tray = moe::parent::TrayId::worktree(worktree);
+  ASSERT_FALSE(trays->has_tray(worktree_tray));
+
+  moe::parent::ParentCommandDispatcher dispatcher(*trays, config);
+  static_cast<void>(dispatcher.dispatch(moe::parent::ToggleWorktreeOverlayCommand{},
+                                        COMMAND_DISPATCHER_TEST_SIZE));
+  ASSERT_NE(trays->active_worktree_management_overlay(), nullptr);
+  auto drain_overlay = [&trays](int const timeout_ms) {
+    moe::parent::WorktreeManagementOverlay* const overlay =
+        trays->active_worktree_management_overlay();
+    if (overlay == nullptr) {
+      return;
+    }
+    std::optional<moe::base::FileDescriptor> const descriptor = overlay->process_file_descriptor();
+    if (!descriptor.has_value()) {
+      return;
+    }
+    pollfd readable{.fd = descriptor->value(), .events = POLLIN, .revents = 0};
+    if (::poll(&readable, 1, timeout_ms) == 1 && (readable.revents & POLLIN) != 0) {
+      static_cast<void>(overlay->read_process_output());
+    }
+    static_cast<void>(overlay->refresh_process_state());
+  };
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    drain_overlay(50);
+    if (trays->active_worktree_management_overlay()->redraw_output().find("Worktree> ") !=
+        std::string::npos) {
+      break;
+    }
+  }
+  ASSERT_TRUE(trays->active_worktree_management_overlay()->highlighted_tray_id().has_value());
+  if (trays->active_worktree_management_overlay()->highlighted_tray_id() != worktree_tray) {
+    static_cast<void>(dispatcher.dispatch(
+        moe::parent::NavigateOverlayCommand{.navigation = moe::parent::OverlayNavigation::DOWN},
+        COMMAND_DISPATCHER_TEST_SIZE));
+    for (int attempt = 0; attempt < 50; ++attempt) {
+      drain_overlay(50);
+      if (trays->active_worktree_management_overlay()->highlighted_tray_id() == worktree_tray) {
+        break;
+      }
+    }
+  }
+  ASSERT_EQ(trays->active_worktree_management_overlay()->highlighted_tray_id(), worktree_tray);
+
+  static_cast<void>(
+      dispatcher.dispatch(moe::parent::ToggleCommandModeCommand{}, COMMAND_DISPATCHER_TEST_SIZE));
+  static_cast<void>(dispatcher.dispatch(
+      moe::parent::BeginTrayActionCommand{.action = moe::parent::TrayActionIntent::REMOVE},
+      COMMAND_DISPATCHER_TEST_SIZE));
+
+  moe::parent::ParentCommandDispatchEffects const effects = confirm_removal(dispatcher);
+
+  EXPECT_FALSE(effects.trays_destroyed);
+  EXPECT_TRUE(effects.output_sources_invalidated);
+  EXPECT_EQ(effects.removed_tray_key, worktree_tray.key());
+  moe::parent::persistence::WorktreeRegistry const registry =
+      moe::parent::WorktreeRegistryStore(config.worktree_registry_path).load();
+  ASSERT_EQ(registry.repositories_size(), 1);
+  EXPECT_EQ(registry.repositories(0).worktrees_size(), 0);
 }
 
 }  // namespace

@@ -183,13 +183,14 @@ ParentCommandDispatchEffects ParentCommandDispatcher::dispatch(ParentInputComman
     if (overlay == nullptr || !overlay->has_tray_action_confirmation()) {
       return {};
     }
-    bool const trays_destroyed =
+    TrayActionResolution resolved =
         resolve_tray_action_confirmation(resolve_action->decision == ConfirmationDecision::CONFIRM);
     return {
         .publish_status = true,
         .redraw = true,
-        .trays_destroyed = trays_destroyed,
-        .output_sources_invalidated = trays_destroyed,
+        .trays_destroyed = resolved.trays_destroyed,
+        .output_sources_invalidated = resolved.output_sources_invalidated,
+        .removed_tray_key = std::move(resolved.removed_tray_key),
     };
   }
   if (PaneCommand const* const pane_command = std::get_if<PaneCommand>(&command);
@@ -335,15 +336,16 @@ bool ParentCommandDispatcher::toggle_worktree_management_overlay(base::TerminalS
   return false;
 }
 
-bool ParentCommandDispatcher::resolve_tray_action_confirmation(bool const confirmed) {
+ParentCommandDispatcher::TrayActionResolution
+ParentCommandDispatcher::resolve_tray_action_confirmation(bool const confirmed) {
   WorktreeManagementOverlay* overlay = trays.active_worktree_management_overlay();
   if (overlay == nullptr || !overlay->has_tray_action_confirmation()) {
-    return false;
+    return {};
   }
   std::optional<TrayActionRequest> const request =
       overlay->resolve_tray_action_confirmation(confirmed);
   if (!request.has_value()) {
-    return false;
+    return {};
   }
 
   bool const target_is_active = request->tray_id == trays.active_id();
@@ -362,7 +364,7 @@ bool ParentCommandDispatcher::resolve_tray_action_confirmation(bool const confir
           std::filesystem::exists(request->tray_id.worktree_root(), exists_error);
       if (still_exists || exists_error != std::error_code{}) {
         overlay->set_picker_action_error("Remove failed: " + std::string(error.what()));
-        return false;
+        return {};
       }
       post_purge_error = "Remove failed: " + std::string(error.what());
     }
@@ -371,18 +373,26 @@ bool ParentCommandDispatcher::resolve_tray_action_confirmation(bool const confir
   bool const destroyed = trays.destroy_tray(request->tray_id);
   if (!destroyed && request->kind == TrayActionKind::CLEAR) {
     overlay->set_picker_action_error("Tray has no in-session content");
-    return false;
+    return {};
   }
+  bool refreshed_overlay = false;
   if (!target_is_active) {
     overlay = trays.active_worktree_management_overlay();
     if (overlay != nullptr) {
       overlay->refresh_worktree_picker();
+      refreshed_overlay = true;
       if (post_purge_error.has_value()) {
         overlay->set_picker_action_error(*post_purge_error);
       }
     }
   }
-  return destroyed;
+  return {
+      .trays_destroyed = destroyed,
+      .output_sources_invalidated = destroyed || refreshed_overlay,
+      .removed_tray_key = (destroyed || request->kind == TrayActionKind::REMOVE)
+                              ? std::optional<std::string>(request->tray_id.key())
+                              : std::nullopt,
+  };
 }
 
 }  // namespace moe::parent

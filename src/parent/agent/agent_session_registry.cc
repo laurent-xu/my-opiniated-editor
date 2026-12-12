@@ -217,7 +217,7 @@ bool AgentSessionRegistry::discard_unidentified_launch(AgentSessionId const& id)
 
 bool AgentSessionRegistry::turn_started(AgentSessionId const& id, AgentSessionTimestamp const now) {
   AgentSession* const session = mutable_session(id);
-  if (session == nullptr) {
+  if (session == nullptr || session->state == AgentSessionState::ARCHIVED) {
     return false;
   }
   if (session->state == AgentSessionState::WORKING) {

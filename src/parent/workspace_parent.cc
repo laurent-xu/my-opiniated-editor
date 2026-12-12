@@ -707,7 +707,9 @@ int run_workspace_parent() {
     }
 
     if (trays->destroy_exited_trays()) {
-      static_cast<void>(reconcile_closed_or_missing_panes(*trays, agent));
+      if (reconcile_closed_or_missing_panes(*trays, agent)) {
+        reload_agent_overlay_if_open(agent);
+      }
       publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
       redraw_active_surface(*trays, agent, services, browser_pane_view);
     }

@@ -228,7 +228,14 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
   std::string const before_tray_key = trays.active_id().key();
   PaneId const before_focused_pane = trays.active_focused_pane_id();
   ParentCommandDispatchEffects const effects = command_dispatcher.dispatch(command, size);
-  bool const reconciled = reconcile_closed_or_missing_panes(trays, agent);
+  if (effects.removed_tray_key.has_value()) {
+    refresh_known_worktrees_if_changed(services);
+  }
+  bool const reconciled = reconcile_closed_or_missing_panes(
+      trays, agent,
+      effects.removed_tray_key.has_value()
+          ? std::optional<std::string_view>(*effects.removed_tray_key)
+          : std::nullopt);
   std::string const after_tray_key = trays.active_id().key();
   PaneId const after_focused_pane = trays.active_focused_pane_id();
   bool const focused_onto_pane =

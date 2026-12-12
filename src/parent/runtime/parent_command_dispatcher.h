@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <string>
 
 #include "src/base/terminal_size.h"
 #include "src/parent/input/command/parent_input_command.h"
@@ -27,11 +28,17 @@ class ParentCommandDispatcher {
                                                       base::TerminalSize size);
 
  private:
+  struct TrayActionResolution {
+    bool trays_destroyed = false;
+    bool output_sources_invalidated = false;
+    std::optional<std::string> removed_tray_key = std::nullopt;
+  };
+
   [[nodiscard]] bool dispatch_pane_command(PaneCommandAction action);
   [[nodiscard]] ParentCommandDispatchEffects dispatch_pane_direction(PaneFocusDirection direction);
   [[nodiscard]] bool dispatch_pane_edit_direction(PaneFocusDirection direction);
   [[nodiscard]] bool toggle_worktree_management_overlay(base::TerminalSize size);
-  [[nodiscard]] bool resolve_tray_action_confirmation(bool confirmed);
+  [[nodiscard]] TrayActionResolution resolve_tray_action_confirmation(bool confirmed);
 
   TrayManager& trays;
   ParentCommandDispatcherConfig config;

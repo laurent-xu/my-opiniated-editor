@@ -174,6 +174,10 @@ TEST(AgentSessionRegistryTest, IdleExpiryAndTrayRemovalAndRestartReconciliation)
   EXPECT_EQ(registry.find(AgentSessionId("c"))->state, AgentSessionState::ARCHIVED);
   EXPECT_EQ(registry.find(AgentSessionId("c"))->archive_reason, AgentArchiveReason::TRAY_REMOVED);
 
+  // Stale turn_started on an archived session must not un-archive it.
+  EXPECT_FALSE(registry.turn_started(AgentSessionId("c"), AgentSessionTimestamp(3500)));
+  EXPECT_EQ(registry.find(AgentSessionId("c"))->state, AgentSessionState::ARCHIVED);
+
   // Resuming puts session into SEEN_IDLE (D).
   EXPECT_TRUE(registry.resume(AgentSessionId("c"), AgentSessionTimestamp(4000)));
   EXPECT_EQ(registry.find(AgentSessionId("c"))->state, AgentSessionState::SEEN_IDLE);
@@ -276,6 +280,15 @@ TEST(AgentSessionRegistryTest, ClosedSessionsSortBelowIdleExcludeCountsAndResume
             2U);
   EXPECT_EQ(registry.find(AgentSessionId("s_closed_new"))->state, AgentSessionState::ARCHIVED);
   EXPECT_EQ(registry.find(AgentSessionId("s_idle"))->state, AgentSessionState::ARCHIVED);
+
+  // Removing a tray archives CLOSED sessions in that tray too.
+  registry.add(make_registration("s_closed_tray", AgentProvider::CODEX, "worktree:/repo/wt", 9),
+               AgentSessionTimestamp(600));
+  EXPECT_TRUE(registry.mark_closed(AgentSessionId("s_closed_tray"), AgentSessionTimestamp(650)));
+  EXPECT_EQ(registry.archive_tray_sessions("worktree:/repo/wt", AgentSessionTimestamp(700)), 1U);
+  EXPECT_EQ(registry.find(AgentSessionId("s_closed_tray"))->state, AgentSessionState::ARCHIVED);
+  EXPECT_EQ(registry.find(AgentSessionId("s_closed_tray"))->archive_reason,
+            AgentArchiveReason::TRAY_REMOVED);
 }
 
 }  // namespace

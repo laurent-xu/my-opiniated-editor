@@ -177,12 +177,17 @@ bool is_mobile_pane_visible(AgentContext const& agent, std::string_view const tr
 
 }  // namespace
 
-bool reconcile_closed_or_missing_panes(TrayManager& trays, AgentContext& agent) {
+bool reconcile_closed_or_missing_panes(
+    TrayManager& trays, AgentContext& agent,
+    std::optional<std::string_view> const extra_removed_tray_key) {
   AgentSessionTimestamp const now = current_agent_timestamp();
   bool changed = false;
   std::vector<std::string> const destroyed = trays.take_destroyed_tray_keys();
   for (std::string const& tray_key : destroyed) {
     changed = agent.runtime.archive_tray(tray_key, now) > 0U || changed;
+  }
+  if (extra_removed_tray_key.has_value() && !extra_removed_tray_key->empty()) {
+    changed = agent.runtime.archive_tray(*extra_removed_tray_key, now) > 0U || changed;
   }
   std::size_t const reconciled_missing = agent.runtime.reconcile_missing_panes(
       [&trays](std::string_view const tray_key) {
@@ -386,6 +391,12 @@ FocusOrResumeResult focus_or_resume_session(
       sources_invalidated = true;
     }
 
+    if (!trays.pane_is_prompt_ready(trays.active_id().key(), trays.active_focused_pane_id()) &&
+        trays.pane_prompt_generation(trays.active_id().key(), trays.active_focused_pane_id()) ==
+            0U) {
+      static_cast<void>(wait_for_pane_prompt_ready(
+          trays, trays.active_id(), trays.active_focused_pane_id(), view_descriptor));
+    }
     if (!pane_available_for_resume(trays, agent, trays.active_id().key(),
                                    trays.active_focused_pane_id(), session_id)) {
       PaneSplitAxis const axis =
