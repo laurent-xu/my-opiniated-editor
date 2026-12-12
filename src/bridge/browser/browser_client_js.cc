@@ -1087,7 +1087,7 @@ std::string browser_client_js() {
   });
 
   function paneTerminalOwnsInput() {
-    return activeOverlay === "none";
+    return activeOverlay === "none" && !paneTextSelection.isActive();
   }
 
   function primaryTerminalOwnsInput() {
@@ -1178,7 +1178,7 @@ std::string browser_client_js() {
         return { type: KeyActionType.CLIPBOARD_ACTION, payload: { action: "togglePicker" } };
       }
       if (lower === "t" && activeOverlay === "none") {
-        return { type: KeyActionType.ENTER_TEXT_SELECTION, shape: "char" };
+        return { type: KeyActionType.ENTER_TEXT_SELECTION };
       }
       if (lower === "y") {
         if (focusInFileSearchPane()) {
@@ -1225,6 +1225,15 @@ std::string browser_client_js() {
         }
       }
       if (lower === "p" && activeOverlay === "none") {
+        if (paneTextSelection.isActive()) {
+          if (paneTextSelection.isSearching()) {
+            return {
+              type: KeyActionType.CLIPBOARD_ACTION,
+              payload: { action: "pasteToSelectionSearch" },
+            };
+          }
+          return { type: KeyActionType.CONSUME };
+        }
         return { type: KeyActionType.CLIPBOARD_ACTION, payload: { action: "paste" } };
       }
       if (lower === "q") {
@@ -1344,9 +1353,6 @@ std::string browser_client_js() {
       if (lower === "y" && focusInFileSearchPane()) {
         return { type: KeyActionType.FILE_SEARCH_ACTION, payload: { action: "copyAllPaths" } };
       }
-      if (activeOverlay === "none" && lower === "t") {
-        return { type: KeyActionType.ENTER_TEXT_SELECTION, shape: "line" };
-      }
       const shiftProvider = lower === "a" ? "claude" : lower === "o" ? "codex" : lower === "g" ? "antigravity" : null;
       if (shiftProvider !== null) {
         if (activeOverlay === "clipboardPicker") {
@@ -1426,6 +1432,11 @@ std::string browser_client_js() {
 
   function classifyTerminalKey(event) {
     if (paneTextSelection.isActive()) {
+      if (paneTextSelection.isSearching() &&
+          (event.ctrlKey || event.metaKey) && !event.altKey &&
+          (event.key || "").toLowerCase() === "v") {
+        return { type: KeyActionType.PASS_TO_XTERM };
+      }
       paneTextSelection.handleKey(event);
       return { type: KeyActionType.CONSUME };
     }
@@ -1515,7 +1526,7 @@ std::string browser_client_js() {
     } else if (action.type === KeyActionType.FILE_SEARCH_ACTION) {
       sendFileSearchAction(action.payload);
     } else if (action.type === KeyActionType.ENTER_TEXT_SELECTION) {
-      if (paneTextSelection.enter(action.shape)) {
+      if (paneTextSelection.enter()) {
         focusActiveTerminal();
       }
     } else if (action.type === KeyActionType.TERMINAL_INPUT) {
@@ -1565,6 +1576,18 @@ std::string browser_client_js() {
   document.addEventListener("keydown", (event) => {
     if ((terminalShouldReceiveKey() || focusInFileSearchPane()) && handleTerminalKey(event)) {
       event.stopImmediatePropagation();
+    }
+  }, true);
+
+  document.addEventListener("paste", (event) => {
+    if (!paneTextSelection.isActive()) {
+      return;
+    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (paneTextSelection.isSearching()) {
+      const pasted = event.clipboardData ? event.clipboardData.getData("text/plain") : "";
+      paneTextSelection.appendSearchText(pasted);
     }
   }, true);
 
@@ -1678,6 +1701,10 @@ std::string browser_client_js() {
     if (command === BridgeToBrowserDiscriminator.UI_EVENT) {
       try {
         const uiEvent = JSON.parse(statusDecoder.decode(bytes.slice(1)));
+        if (uiEvent && uiEvent.event === "selectionSearchPaste") {
+          paneTextSelection.appendSearchText(uiEvent.text || "");
+          return;
+        }
         window.dispatchEvent(new CustomEvent("moe-ui-event", { detail: uiEvent }));
       } catch (error) {
         console.warn("Invalid ui event", error);

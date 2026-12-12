@@ -198,7 +198,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("terminal.attachCustomKeyEventHandler", client_js)
     test_case.assertIn("PANE_INPUT:", client_js)
     test_case.assertIn("sendPaneInput(record, data)", client_js)
-    test_case.assertIn('return activeOverlay === "none"', client_js)
+    test_case.assertIn(
+        'return activeOverlay === "none" && !paneTextSelection.isActive()',
+        client_js,
+    )
     test_case.assertIn(
         'return activeOverlay !== "none" || activePaneView === null',
         client_js,
@@ -230,8 +233,15 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("createSidePanelsController", client_js)
     test_case.assertIn("function lineCellModel(", client_js)
     test_case.assertIn("function snapOffContinuationCell(", client_js)
+    test_case.assertIn("function toggleSelectionShape(", client_js)
+    test_case.assertIn("function appendSearchText(", client_js)
+    test_case.assertIn('action: "pasteToSelectionSearch"', client_js)
+    test_case.assertIn('uiEvent.event === "selectionSearchPaste"', client_js)
+    test_case.assertIn('document.addEventListener("paste"', client_js)
+    test_case.assertNotIn("Esc+Shift+T", html)
+    test_case.assertNotIn("Space to anchor", client_js)
     test_case.assertIn(
-        "if (paneTextSelection.enter(action.shape)) {\n        focusActiveTerminal();",
+        "if (paneTextSelection.enter()) {\n        focusActiveTerminal();",
         client_js,
     )
     test_case.assertIn("function renderAgentSidePane()", client_js)

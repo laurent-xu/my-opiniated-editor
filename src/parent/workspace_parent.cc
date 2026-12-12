@@ -497,6 +497,22 @@ void send_file_search_results_event(std::optional<base::FileDescriptor> const vi
   send_ui_proto_event(view_descriptor, message);
 }
 
+void send_selection_search_paste_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                       std::string_view text) {
+  constexpr std::size_t MAX_SELECTION_SEARCH_PASTE_BYTES = 4096U;
+  if (text.size() > MAX_SELECTION_SEARCH_PASTE_BYTES) {
+    std::size_t limit = MAX_SELECTION_SEARCH_PASTE_BYTES;
+    while (limit > 0U && (static_cast<unsigned char>(text[limit]) & 0xC0U) == 0x80U) {
+      --limit;
+    }
+    text = text.substr(0U, limit);
+  }
+  view_wire::SelectionSearchPasteEvent message;
+  message.set_event("selectionSearchPaste");
+  message.set_text(std::string(text));
+  send_ui_proto_event(view_descriptor, message);
+}
+
 void trigger_file_search(TrayManager const& trays, FileSearchContext& fs) {
   std::uint64_t const id = fs.next_search_id++;
   fs.latest_search_id = id;
@@ -1596,6 +1612,15 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
       } else {
         publish = true;
       }
+    } else {
+      clipboard.manager.set_notice("Clipboard is empty");
+      publish = true;
+    }
+  } else if (kind == "pasteToSelectionSearch") {
+    clipboard.manager.reload_if_changed();
+    std::optional<ClipboardEntry> const top = clipboard.manager.latest();
+    if (top.has_value()) {
+      send_selection_search_paste_event(channels.view, top->text);
     } else {
       clipboard.manager.set_notice("Clipboard is empty");
       publish = true;

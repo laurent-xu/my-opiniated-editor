@@ -422,6 +422,36 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
+    def test_clipboard_paste_to_selection_search_emits_ui_event(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            client.send_clipboard_action(
+                {
+                    "action": "copy",
+                    "text": "needle-token\nsecond-line",
+                    "source": "paneSelection",
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: (s.get("clipboard") or {}).get("shortCount", 0) >= 1,
+                "clipboard entry recorded",
+            )
+
+            client.send_clipboard_action({"action": "pasteToSelectionSearch"})
+            ui_event = client.read_ui_event_until("selectionSearchPaste")
+            self.assertEqual(ui_event.get("text"), "needle-token\nsecond-line")
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()

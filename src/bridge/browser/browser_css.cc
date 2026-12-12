@@ -602,11 +602,6 @@ body {
   position: absolute;
 }
 
-.pane-text-selection-line-guide {
-  background: rgba(97, 175, 239, 0.16);
-  position: absolute;
-}
-
 .pane-text-selection-cursor {
   background: rgba(245, 208, 111, 0.78);
   box-shadow: inset 0 0 0 1px #0b0d0e;

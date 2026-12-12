@@ -122,6 +122,9 @@ class WebSocketClient:
     def send_shell_marker(self, marker: str):
         self.send_terminal_input(shell_marker_command(marker))
 
+    def send_clipboard_action(self, payload: dict):
+        self.send_binary(b"D" + json.dumps(payload).encode())
+
     def _send_frame(self, opcode: int, payload: bytes):
         mask = os.urandom(4)
         first_byte = 0x80 | opcode
@@ -289,4 +292,31 @@ class WebSocketClient:
         raise AssertionError(
             f"timed out waiting for parent status ({description}); "
             f"statuses were {statuses[-5:]!r}"
+        )
+
+    def read_ui_event_until(
+        self, expected_event: str, timeout_seconds: float = 5.0
+    ) -> dict:
+        deadline = time.monotonic() + timeout_seconds
+        events = []
+
+        while time.monotonic() < deadline:
+            self.sock.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                opcode, payload = self.read_frame()
+            except TimeoutError:
+                break
+            if opcode == 0x8:
+                break
+            if opcode not in (0x1, 0x2) or not payload or payload[:1] != b"4":
+                continue
+
+            event = json.loads(payload[1:].decode())
+            events.append(event)
+            if event.get("event") == expected_event:
+                return event
+
+        raise AssertionError(
+            f"timed out waiting for ui event {expected_event!r}; "
+            f"events were {events!r}"
         )

@@ -167,7 +167,7 @@ std::string browser_text_selection_js() {
 
     function extractText() {
       const record = currentRecord();
-      if (!record) {
+      if (!record || state.anchor === null) {
         return "";
       }
       const terminal = record.terminal;
@@ -175,8 +175,8 @@ std::string browser_text_selection_js() {
       clampCursor(terminal);
 
       if (state.shape === "line") {
-        const startLine = state.anchor ? Math.min(state.anchor.line, state.cursor.line) : state.cursor.line;
-        const endLine = state.anchor ? Math.max(state.anchor.line, state.cursor.line) : state.cursor.line;
+        const startLine = Math.min(state.anchor.line, state.cursor.line);
+        const endLine = Math.max(state.anchor.line, state.cursor.line);
         const chunks = [];
         for (let lineIndex = startLine; lineIndex <= endLine; ++lineIndex) {
           const lineObj = buf.getLine(lineIndex);
@@ -191,10 +191,10 @@ std::string browser_text_selection_js() {
       }
 
       if (state.shape === "block") {
-        const startLine = state.anchor ? Math.min(state.anchor.line, state.cursor.line) : state.cursor.line;
-        const endLine = state.anchor ? Math.max(state.anchor.line, state.cursor.line) : state.cursor.line;
-        const minCol = state.anchor ? Math.min(state.anchor.col, state.cursor.col) : state.cursor.col;
-        const maxCol = state.anchor ? Math.max(state.anchor.col, state.cursor.col) : state.cursor.col;
+        const startLine = Math.min(state.anchor.line, state.cursor.line);
+        const endLine = Math.max(state.anchor.line, state.cursor.line);
+        const minCol = Math.min(state.anchor.col, state.cursor.col);
+        const maxCol = Math.max(state.anchor.col, state.cursor.col);
         const lines = [];
         for (let lineIndex = startLine; lineIndex <= endLine; ++lineIndex) {
           lines.push(lineCellSlice(buf, lineIndex, minCol, Math.min(cols, maxCol + 1), true));
@@ -289,9 +289,6 @@ std::string browser_text_selection_js() {
             addBox("pane-text-selection-range", lineIndex - viewportY, c0, c1);
           }
         }
-      } else if (state.shape === "line" &&
-                 state.cursor.line >= viewportY && state.cursor.line <= viewportBottom) {
-        addBox("pane-text-selection-line-guide", state.cursor.line - viewportY, 0, cols - 1);
       }
 
       if (state.cursor.line >= viewportY && state.cursor.line <= viewportBottom) {
@@ -299,7 +296,7 @@ std::string browser_text_selection_js() {
       }
     }
 
-    function enter(shape = "char") {
+    function enter() {
       const record = getFocusedPaneRecord();
       if (!record || !record.terminal) {
         return false;
@@ -310,7 +307,7 @@ std::string browser_text_selection_js() {
       state.active = true;
       state.trayKey = record.trayKey;
       state.paneId = record.paneId;
-      state.shape = shape;
+      state.shape = "char";
       state.anchor = null;
       state.pendingG = false;
       state.searching = false;
@@ -432,6 +429,32 @@ std::string browser_text_selection_js() {
       state.cursor.col = entries[idx].col;
     }
 
+    function toggleSelectionShape(targetShape) {
+      if (state.anchor === null) {
+        state.anchor = { ...state.cursor };
+        state.shape = targetShape;
+      } else if (state.shape === targetShape) {
+        state.anchor = null;
+        state.shape = "char";
+      } else {
+        state.shape = targetShape;
+      }
+    }
+
+    function appendSearchText(text) {
+      if (!state.active || !state.searching || typeof text !== "string" || text.length === 0) {
+        return false;
+      }
+      const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      const line = normalized.split("\n").find((part) => part.length > 0) || "";
+      if (line.length === 0) {
+        return false;
+      }
+      state.searchInput += line;
+      onStatusChange();
+      return true;
+    }
+
     function handleKey(event) {
       const record = currentRecord();
       if (!record) {
@@ -465,10 +488,7 @@ std::string browser_text_selection_js() {
       if (event.ctrlKey && !event.altKey && !event.metaKey) {
         const lower = (event.key || "").toLowerCase();
         if (lower === "v") {
-          if (state.anchor === null) {
-            state.anchor = { ...state.cursor };
-          }
-          state.shape = "block";
+          toggleSelectionShape("block");
           render();
           onStatusChange();
           return true;
@@ -537,18 +557,10 @@ std::string browser_text_selection_js() {
         state.cursor.line = length - 1;
       } else if (key === "w" || key === "b" || key === "e") {
         moveWord(terminal, key);
-      } else if (key === " ") {
-        state.anchor = state.anchor === null ? { ...state.cursor } : null;
       } else if (key === "v") {
-        if (state.anchor === null) {
-          state.anchor = { ...state.cursor };
-        }
-        state.shape = "char";
+        toggleSelectionShape("char");
       } else if (key === "V") {
-        if (state.anchor === null) {
-          state.anchor = { ...state.cursor };
-        }
-        state.shape = "line";
+        toggleSelectionShape("line");
       } else if (key === "o") {
         if (state.anchor !== null) {
           const prev = state.anchor;
@@ -580,32 +592,35 @@ std::string browser_text_selection_js() {
         return null;
       }
       if (state.searching) {
-        return `Text Select search: /${state.searchInput} (Enter search; Esc cancel)`;
+        return `Text Select search: /${state.searchInput} (Enter search; Esc+P paste; Esc cancel)`;
+      }
+      const prefix = state.hint ? `${state.hint} | ` : "";
+      if (state.anchor === null) {
+        return `${prefix}Text Select [CURSOR | v/V/Ctrl+V select] | / search; Esc exit`;
       }
       const modeLabel = state.shape.toUpperCase();
-      const anchorLabel = state.anchor === null
-        ? (state.shape === "line" ? "Current line (Space to extend)" : "Move cursor, Space to anchor")
-        : `${Math.abs(state.cursor.line - state.anchor.line) + 1} line(s) selected`;
-      const prefix = state.hint ? `${state.hint} | ` : "";
-      return `${prefix}Text Select [${modeLabel} | ${anchorLabel}] | v/V/Ctrl+V shape; Esc+Y copy; Esc+A/G/O/I quote; Esc exit`;
+      const lineCount = Math.abs(state.cursor.line - state.anchor.line) + 1;
+      return `${prefix}Text Select [${modeLabel} | ${lineCount} line(s) selected] | v/V/Ctrl+V shape; Esc+Y copy; Esc+A/G/O/I quote; Esc exit`;
     }
 
     function hasSelection() {
-      return state.active && (state.shape === "line" || state.anchor !== null);
+      return state.active && state.anchor !== null;
     }
 
     function showAnchorHint() {
       if (!state.active) {
         return;
       }
-      state.hint = "Press Space first to set selection anchor";
+      state.hint = "Press v, V, or Ctrl+V first to select";
       onStatusChange();
     }
 
     return {
       isActive: () => state.active,
+      isSearching: () => state.active && state.searching,
       hasSelection,
       showAnchorHint,
+      appendSearchText,
       enter,
       exit,
       handleKey,

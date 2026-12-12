@@ -34,3 +34,8 @@ message FileSearchResultsEvent {
   optional string error = 6;
   repeated FileSearchItemEvent items = 7;
 }
+
+message SelectionSearchPasteEvent {
+  string event = 1;
+  string text = 2;
+}
