@@ -367,12 +367,11 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     css = fetch_text(port, "/style.css")
     test_case.assertIn("#terminal", css)
     test_case.assertIn("#workspace-body.agent-side-pane-open", css)
-    test_case.assertNotIn("#workspace-body.file-search-side-pane-open {", css)
-    test_case.assertIn("#file-search-side-pane {\n", css)
+    test_case.assertIn("#workspace-body.file-search-side-pane-open {", css)
     test_case.assertIn(
-        "  position: absolute;\n  top: 0;\n  width: clamp(360px, 34vw, 520px);\n  z-index: 2;",
-        css,
+        "#workspace-body.file-search-side-pane-open.agent-side-pane-open {", css
     )
+    test_case.assertIn("#file-search-side-pane {\n", css)
     test_case.assertIn("#agent-side-pane", css)
     test_case.assertIn(".agent-row-prompt", css)
     test_case.assertIn("#shortcut-reference-grid", css)

@@ -819,21 +819,27 @@ std::string browser_client_js() {
     for (const [key, record] of paneTerminals) {
       const viewport = record.element.querySelector(".xterm-viewport");
       if (viewport !== null) {
-        scrollTops.set(key, viewport.scrollTop);
+        const atBottom =
+          viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 2;
+        scrollTops.set(key, { scrollTop: viewport.scrollTop, atBottom });
       }
     }
     return scrollTops;
   }
 
   function restorePaneScrollTops(scrollTops) {
-    for (const [key, scrollTop] of scrollTops) {
+    for (const [key, state] of scrollTops) {
       const record = paneTerminals.get(key);
       if (record === undefined) {
         continue;
       }
+      if (state.atBottom && record.terminal !== null) {
+        record.terminal.scrollToBottom();
+        continue;
+      }
       const viewport = record.element.querySelector(".xterm-viewport");
       if (viewport !== null) {
-        viewport.scrollTop = scrollTop;
+        viewport.scrollTop = state.scrollTop;
       }
     }
   }
@@ -1153,6 +1159,7 @@ std::string browser_client_js() {
     getActiveTray: () => ({ key: activeTrayKey, label: activeTrayLabel }),
     sendFileSearchAction,
     sendAgentAction,
+    fitAndSendSize,
     focusActiveTerminal,
   });
 

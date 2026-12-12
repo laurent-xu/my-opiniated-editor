@@ -10,6 +10,7 @@ std::string browser_side_panels_js() {
     getActiveTray,
     sendFileSearchAction,
     sendAgentAction,
+    fitAndSendSize,
     focusActiveTerminal,
   }) {
     const fileSearchSidePane = document.getElementById("file-search-side-pane");
@@ -384,6 +385,7 @@ std::string browser_side_panels_js() {
       if (isOpen !== fileSearchWasOpen) {
         fileSearchWasOpen = isOpen;
         requestAnimationFrame(() => {
+          fitAndSendSize();
           if (isOpen) {
             fileSearchFileInput.focus();
             fileSearchFileInput.select();
