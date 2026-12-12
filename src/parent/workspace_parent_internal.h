@@ -37,6 +37,7 @@
 #include "src/parent/search/file_search_runner.h"
 #include "src/parent/search/selection_search_history.h"
 #include "src/parent/shell/shell_configuration.h"
+#include "src/parent/status/host_resource_sampler.h"
 #include "src/parent/tray/tray_manager.h"
 #include "src/parent/workspace_parent_wire.h"
 
@@ -98,6 +99,7 @@ struct WorkspaceServices {
   std::string git_executable;
   std::optional<std::filesystem::file_time_type> known_worktrees_mtime;
   std::vector<std::filesystem::path> known_worktrees;
+  HostResourceSampler host_resources;
 };
 
 struct PendingTrayAgentLaunch {
@@ -213,6 +215,8 @@ void send_selection_search_history_event(std::optional<base::FileDescriptor> vie
                                          std::vector<std::string> const& entries);
 void send_selection_search_history_picked_event(std::optional<base::FileDescriptor> view_descriptor,
                                                 std::string_view text);
+void send_host_resources_event(std::optional<base::FileDescriptor> view_descriptor,
+                               HostResourcesStatus const& usage);
 void broadcast_clipboard_change(WorkspaceServices& services,
                                 std::optional<base::FileDescriptor> view_descriptor,
                                 ClipboardEntry const& entry,

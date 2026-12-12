@@ -9,6 +9,7 @@ cc_library(
         "//src/parent/clipboard:clipboard_wire_cc_proto",
         "//src/parent/search:file_search_runner",
         "//src/parent/search:file_search_wire_cc_proto",
+        "//src/parent/status:host_resources",
         "//src/parent/tray:tray_identity",
         "//src/parent/view:ui_event_wire_cc_proto",
         "@protobuf//src/google/protobuf/json",
@@ -71,6 +72,8 @@ cc_library(
         "//src/parent/search:file_search_runner",
         "//src/parent/search:selection_search_history",
         "//src/parent/shell:shell_configuration",
+        "//src/parent/status:host_resource_sampler",
+        "//src/parent/status:host_resources",
         "//src/parent/status:parent_status",
         "//src/parent/status:parent_status_serializer",
         "//src/parent/tray:tray_contracts",
@@ -107,7 +110,10 @@ test_suite(
 
 test_suite(
     name = "parent_status_test",
-    tests = ["//src/parent/status:parent_status_serializer_test"],
+    tests = [
+        "//src/parent/status:host_resource_sampler_test",
+        "//src/parent/status:parent_status_serializer_test",
+    ],
 )
 
 test_suite(

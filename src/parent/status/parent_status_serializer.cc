@@ -534,6 +534,24 @@ std::string serialize_parent_status(ParentStatus const& status) {
     }
     output.push_back(']');
   }
+  if (status.host_resources.has_value() && status.host_resources->has_any()) {
+    HostResourcesStatus const& resources = *status.host_resources;
+    output.append(R"(,"hostResources":{)");
+    bool has_field = false;
+    if (resources.cpu_percent.has_value()) {
+      output.append(R"("cpuPercent":)");
+      output.append(std::to_string(resources.cpu_percent->value()));
+      has_field = true;
+    }
+    if (resources.memory_percent.has_value()) {
+      if (has_field) {
+        output.push_back(',');
+      }
+      output.append(R"("memoryPercent":)");
+      output.append(std::to_string(resources.memory_percent->value()));
+    }
+    output.push_back('}');
+  }
   output.push_back('}');
   return output;
 }

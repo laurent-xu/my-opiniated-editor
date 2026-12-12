@@ -791,10 +791,96 @@ body {
   color: #9fb2ab;
   display: grid;
   font-size: 12px;
-  gap: 12px;
-  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   padding: 0 10px;
   position: relative;
+}
+
+#host-resources {
+  align-items: center;
+  display: inline-flex;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  gap: 6px;
+  transition: opacity 160ms ease;
+}
+
+#host-resources.stale {
+  opacity: 0.55;
+}
+
+.host-metric {
+  align-items: center;
+  background: #141a1b;
+  border: 1px solid #27302d;
+  border-radius: 3px;
+  display: inline-flex;
+  gap: 5px;
+  height: 18px;
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+.host-metric-label {
+  color: #7d908a;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.host-metric-value {
+  color: #d9e2df;
+  min-width: 3.2ch;
+  text-align: right;
+}
+
+.host-metric-track {
+  background: #1d2624;
+  border-radius: 2px;
+  display: inline-block;
+  height: 4px;
+  overflow: hidden;
+  width: 26px;
+}
+
+.host-metric-bar {
+  background: #5ea38c;
+  border-radius: 2px;
+  display: block;
+  height: 100%;
+  transition: width 240ms ease, background-color 240ms ease;
+  width: 0%;
+}
+
+.host-metric.load-warm {
+  border-color: #6b5626;
+}
+
+.host-metric.load-warm .host-metric-value {
+  color: #f5d06f;
+}
+
+.host-metric.load-warm .host-metric-bar {
+  background: #f5d06f;
+}
+
+.host-metric.load-high {
+  border-color: #7d363d;
+}
+
+.host-metric.load-high .host-metric-value {
+  color: #f49da4;
+}
+
+.host-metric.load-high .host-metric-bar {
+  background: #e06c75;
+}
+
+@media (max-width: 720px) {
+  .host-metric-track {
+    display: none;
+  }
 }
 
 #footer-actions {

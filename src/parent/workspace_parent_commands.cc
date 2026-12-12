@@ -315,6 +315,7 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
         for (TrayPaneOutputSource const& source : trays.output_sources()) {
           send_pane_snapshot(trays, view_descriptor, source.tray_id.key(), source.pane_id);
         }
+        send_host_resources_event(view_descriptor, services.host_resources.latest());
         if (services.search_editor_overlay != nullptr ||
             services.search_history_overlay != nullptr || agent.overlay != nullptr ||
             clipboard.overlay != nullptr || trays.active_worktree_management_overlay() != nullptr) {

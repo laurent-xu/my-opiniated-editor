@@ -42,6 +42,22 @@ std::string mobile_html() {
         </div>
       </header>
 
+      <div id="mobile-host-bar" role="status" aria-label="Host CPU and memory usage">
+        <span class="host-bar-title">Host</span>
+        <div class="host-bar-metrics">
+          <span class="mobile-host-metric" data-metric="cpu">
+            <span class="mobile-host-label">CPU</span>
+            <span id="mobile-host-cpu-value" class="mobile-host-value">--%</span>
+            <span class="mobile-host-track" aria-hidden="true"><span id="mobile-host-cpu-bar" class="mobile-host-bar-fill"></span></span>
+          </span>
+          <span class="mobile-host-metric" data-metric="memory">
+            <span class="mobile-host-label">MEM</span>
+            <span id="mobile-host-mem-value" class="mobile-host-value">--%</span>
+            <span class="mobile-host-track" aria-hidden="true"><span id="mobile-host-mem-bar" class="mobile-host-bar-fill"></span></span>
+          </span>
+        </div>
+      </div>
+
       <div id="mobile-notice-bar" role="status" aria-live="polite" hidden></div>
 
       <main id="mobile-stage">
@@ -91,6 +107,7 @@ std::string mobile_html() {
             <button id="mobile-queue-close-btn" type="button" class="btn-ghost btn-sm">Done</button>
           </div>
         </div>
+        <div id="mobile-queue-host-bar" class="mobile-queue-host-bar" aria-label="Host CPU and memory usage">Host &middot; CPU --% &middot; MEM --%</div>
         <div id="mobile-queue-tabs" class="sheet-tabs" role="tablist" aria-label="List view">
           <button id="mobile-tab-agents" type="button" class="seg-btn active" role="tab" aria-selected="true" data-tab="agents">Agents</button>
           <button id="mobile-tab-panes" type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="panes">All Panes</button>

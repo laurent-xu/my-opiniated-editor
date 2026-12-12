@@ -65,3 +65,9 @@ message SelectionSearchHistoryPickedEvent {
   string event = 1;
   string text = 2;
 }
+
+message HostResourcesEvent {
+  string event = 1;
+  optional int32 cpu_percent = 2;
+  optional int32 memory_percent = 3;
+}

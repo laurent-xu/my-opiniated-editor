@@ -14,6 +14,13 @@ std::string browser_client_js() {
     document.getElementById("worktree-overlay-background");
   const surfaceElement = document.getElementById("surface");
   const statusElement = document.getElementById("status");
+  const hostResourcesElement = document.getElementById("host-resources");
+  const hostCpuValueElement = document.getElementById("host-cpu-value");
+  const hostCpuBarElement = document.getElementById("host-cpu-bar");
+  const hostMemValueElement = document.getElementById("host-mem-value");
+  const hostMemBarElement = document.getElementById("host-mem-bar");
+  const hostCpuMetricElement = hostResourcesElement?.querySelector('[data-metric="cpu"]') || null;
+  const hostMemMetricElement = hostResourcesElement?.querySelector('[data-metric="memory"]') || null;
   const agentSidePaneElement = document.getElementById("agent-side-pane");
   const agentSideSummaryElement = document.getElementById("agent-side-summary");
   const agentQueueListElement = document.getElementById("agent-queue-list");
@@ -90,6 +97,7 @@ std::string browser_client_js() {
   let paneSelectedNodes = 0;
   let agentQueue = null;
   let clipboardStatus = null;
+  let hostResources = { cpuPercent: null, memoryPercent: null };
   let clipboardExtensionConnected = false;
   let worktreeLaunchProvider = null;
   let sidePaneWasOpen = true;
@@ -421,9 +429,65 @@ std::string browser_client_js() {
     }
   }
 
+  function normalizeUsagePercent(value) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      return null;
+    }
+    return Math.min(100, Math.max(0, Math.round(value)));
+  }
+
+  function updateHostMetric(metricEl, valueEl, barEl, percent) {
+    if (!metricEl || !valueEl || !barEl) {
+      return;
+    }
+    const hasValue = percent !== null;
+    valueEl.textContent = hasValue ? `${percent}%` : "--%";
+    barEl.style.width = hasValue ? `${percent}%` : "0%";
+    metricEl.classList.toggle("load-warm", hasValue && percent >= 70 && percent < 90);
+    metricEl.classList.toggle("load-high", hasValue && percent >= 90);
+  }
+
+  function renderHostResources() {
+    if (!hostResourcesElement) {
+      return;
+    }
+    updateHostMetric(
+      hostCpuMetricElement,
+      hostCpuValueElement,
+      hostCpuBarElement,
+      hostResources.cpuPercent,
+    );
+    updateHostMetric(
+      hostMemMetricElement,
+      hostMemValueElement,
+      hostMemBarElement,
+      hostResources.memoryPercent,
+    );
+    hostResourcesElement.classList.toggle("stale", connectionState !== "connected");
+    const cpuText = hostResources.cpuPercent !== null ? `${hostResources.cpuPercent}%` : "--%";
+    const memText = hostResources.memoryPercent !== null ? `${hostResources.memoryPercent}%` : "--%";
+    hostResourcesElement.title = `Host CPU: ${cpuText} | Host Memory: ${memText}`;
+  }
+
+  function applyHostResources(resources) {
+    if (!resources || typeof resources !== "object") {
+      return;
+    }
+    const nextCpu = normalizeUsagePercent(resources.cpuPercent);
+    const nextMem = normalizeUsagePercent(resources.memoryPercent);
+    if (nextCpu !== null) {
+      hostResources.cpuPercent = nextCpu;
+    }
+    if (nextMem !== null) {
+      hostResources.memoryPercent = nextMem;
+    }
+    renderHostResources();
+  }
+
   function setConnectionState(text) {
     connectionState = text;
     renderStatus();
+    renderHostResources();
   }
 
   function paneTerminalKey(trayKey, paneId) {
@@ -1034,6 +1098,9 @@ std::string browser_client_js() {
     worktreeControls = status.worktreeControls || null;
     agentQueue = status.agentQueue || null;
     clipboardStatus = status.clipboard || null;
+    if (status.hostResources) {
+      applyHostResources(status.hostResources);
+    }
     worktreeLaunchProvider = typeof status.worktreeLaunchProvider === "string"
       ? status.worktreeLaunchProvider
       : null;
@@ -1952,6 +2019,10 @@ std::string browser_client_js() {
           paneTextSelection.applyPickedSearch(uiEvent.text || "");
           return;
         }
+        if (uiEvent && uiEvent.event === "hostResources") {
+          applyHostResources(uiEvent);
+          return;
+        }
         window.dispatchEvent(new CustomEvent("moe-ui-event", { detail: uiEvent }));
       } catch (error) {
         console.warn("Invalid ui event", error);
@@ -2016,6 +2087,7 @@ std::string browser_client_js() {
   });
 
   renderStatus();
+  renderHostResources();
 })();
 )JS";
 }

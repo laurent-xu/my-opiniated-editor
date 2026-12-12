@@ -559,6 +559,14 @@ void send_selection_search_history_picked_event(
   send_optional_ui_event(view_descriptor, serialize_selection_search_history_picked_event(text));
 }
 
+void send_host_resources_event(std::optional<base::FileDescriptor> const view_descriptor,
+                               HostResourcesStatus const& usage) {
+  if (!view_descriptor.has_value() || !usage.has_any()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_host_resources_event(usage));
+}
+
 void broadcast_clipboard_change(WorkspaceServices& services,
                                 std::optional<base::FileDescriptor> const view_descriptor,
                                 ClipboardEntry const& entry,
@@ -626,6 +634,9 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
   }
   AgentQueueStatus queue_status = build_agent_queue_status(agent);
   std::vector<LivePaneStatus> live_panes = build_live_panes(trays, queue_status);
+  HostResourcesStatus const& host_usage = services.host_resources.latest();
+  std::optional<HostResourcesStatus> const host_resources =
+      host_usage.has_any() ? std::optional<HostResourcesStatus>(host_usage) : std::nullopt;
   ParentStatus const status{
       .command_mode = dispatcher.command_mode(),
       .active_tray = trays.active_id(),
@@ -645,6 +656,7 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
       .file_search = build_file_search_status(trays, services.file_search),
       .trays = build_available_trays(trays, services),
       .panes = std::move(live_panes),
+      .host_resources = host_resources,
   };
 
   TrayId displayed_tray_id = trays.active_id();

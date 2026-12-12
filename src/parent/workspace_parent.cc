@@ -65,6 +65,8 @@ constexpr int POLL_TIMEOUT_MILLISECONDS = 50;
 constexpr std::int64_t MAINTENANCE_INTERVAL_MS = 60000;
 constexpr std::chrono::milliseconds AGENT_PROCESS_POLL_INTERVAL{500};
 constexpr std::chrono::milliseconds CLIPBOARD_SYNC_POLL_INTERVAL{1500};
+constexpr std::chrono::milliseconds HOST_RESOURCES_INITIAL_POLL_INTERVAL{500};
+constexpr std::chrono::milliseconds HOST_RESOURCES_POLL_INTERVAL{2000};
 constexpr char const* PARENT_STATUS_DESCRIPTOR_ENVIRONMENT = "MOE_PARENT_STATUS_FD";
 constexpr char const* PARENT_VIEW_DESCRIPTOR_ENVIRONMENT = "MOE_PARENT_VIEW_FD";
 
@@ -671,11 +673,15 @@ int run_workspace_parent() {
       .git_executable = git_executable,
       .known_worktrees_mtime = std::nullopt,
       .known_worktrees = {},
+      .host_resources = HostResourceSampler(),
   };
   refresh_known_worktrees_if_changed(services);
+  static_cast<void>(services.host_resources.sample());
   ClipboardContext& clipboard = services.clipboard;
   auto last_clipboard_poll_at = std::chrono::steady_clock::now();
   auto last_agent_process_poll_at = last_clipboard_poll_at;
+  auto last_host_resources_poll_at = last_clipboard_poll_at;
+  bool host_cpu_baseline_pending = !services.host_resources.latest().cpu_percent.has_value();
 
   std::unique_ptr<TrayManager> trays = TrayManager::start(TrayConfig{
       .command = interactive_shell_command(login_shell),
@@ -751,6 +757,26 @@ int run_workspace_parent() {
         }
         publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
+      }
+    }
+
+    auto const host_resources_interval = host_cpu_baseline_pending
+                                             ? HOST_RESOURCES_INITIAL_POLL_INTERVAL
+                                             : HOST_RESOURCES_POLL_INTERVAL;
+    if ((steady_now - last_host_resources_poll_at) >= host_resources_interval) {
+      last_host_resources_poll_at = steady_now;
+      HostResourcesStatus const previous_usage = services.host_resources.latest();
+      HostResourcesStatus const current_usage = services.host_resources.sample();
+      bool const cpu_just_became_available =
+          host_cpu_baseline_pending && current_usage.cpu_percent.has_value();
+      if (cpu_just_became_available) {
+        host_cpu_baseline_pending = false;
+      }
+      if (cpu_just_became_available) {
+        publish_parent_status(*trays, command_dispatcher, agent, services,
+                              parent_status_descriptor);
+      } else if (current_usage != previous_usage) {
+        send_host_resources_event(parent_view_descriptor, current_usage);
       }
     }
 

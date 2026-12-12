@@ -218,6 +218,21 @@ std::optional<std::string> serialize_selection_search_history_picked_event(
   return serialize_ui_proto(message);
 }
 
+std::optional<std::string> serialize_host_resources_event(HostResourcesStatus const& usage) {
+  if (!usage.has_any()) {
+    return std::nullopt;
+  }
+  view_wire::HostResourcesEvent message;
+  message.set_event("hostResources");
+  if (usage.cpu_percent.has_value()) {
+    message.set_cpu_percent(usage.cpu_percent->value());
+  }
+  if (usage.memory_percent.has_value()) {
+    message.set_memory_percent(usage.memory_percent->value());
+  }
+  return serialize_ui_proto(message);
+}
+
 std::optional<std::string> serialize_clipboard_sync_payload(ClipboardEntry const& entry,
                                                             std::string_view const source_label) {
   clipboard_wire::ClipboardSyncPayload message;

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "src/parent/agent/agent_session.h"
+#include "src/parent/status/host_resources.h"
 #include "src/parent/status/parent_overlay_kind.h"
 #include "src/parent/tray/tray_id.h"
 
@@ -107,6 +108,7 @@ struct ParentStatus {
   std::optional<FileSearchSidePaneStatus> file_search = std::nullopt;
   std::vector<TrayChoiceStatus> trays;
   std::vector<LivePaneStatus> panes;
+  std::optional<HostResourcesStatus> host_resources = std::nullopt;
 };
 
 }  // namespace moe::parent

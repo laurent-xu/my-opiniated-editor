@@ -402,4 +402,42 @@ TEST(ParentStatusTest, SerializesLivePanesList) {
       << serialized;
 }
 
+TEST(ParentStatusTest, SerializesHostResourcesWhenPresent) {
+  moe::parent::ParentStatus const both{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .trays = {},
+      .panes = {},
+      .host_resources =
+          moe::parent::HostResourcesStatus{
+              .cpu_percent = moe::parent::UsagePercent::from_int(37),
+              .memory_percent = moe::parent::UsagePercent::from_int(68),
+          },
+  };
+  EXPECT_NE(moe::parent::serialize_parent_status(both).find(
+                R"("hostResources":{"cpuPercent":37,"memoryPercent":68})"),
+            std::string::npos);
+
+  moe::parent::ParentStatus const memory_only{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .trays = {},
+      .panes = {},
+      .host_resources =
+          moe::parent::HostResourcesStatus{
+              .cpu_percent = std::nullopt,
+              .memory_percent = moe::parent::UsagePercent::from_int(52),
+          },
+  };
+  EXPECT_NE(moe::parent::serialize_parent_status(memory_only)
+                .find(R"("hostResources":{"memoryPercent":52})"),
+            std::string::npos);
+}
+
 }  // namespace

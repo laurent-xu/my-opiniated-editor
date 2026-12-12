@@ -91,5 +91,33 @@ TEST(WorkspaceParentWireTest, SerializesClipboardSyncPayload) {
   EXPECT_NE(json->find("\"text\":\"hello\""), std::string::npos);
 }
 
+TEST(WorkspaceParentWireTest, SerializesHostResourcesEventWithOptionalFields) {
+  EXPECT_FALSE(serialize_host_resources_event(HostResourcesStatus{}).has_value());
+
+  std::optional<std::string> const memory_only = serialize_host_resources_event(HostResourcesStatus{
+      .cpu_percent = std::nullopt,
+      .memory_percent = UsagePercent::from_int(48),
+  });
+  if (!memory_only.has_value()) {
+    FAIL() << "expected memory-only host resources event JSON";
+    return;
+  }
+  EXPECT_NE(memory_only->find("\"event\":\"hostResources\""), std::string::npos);
+  EXPECT_EQ(memory_only->find("\"cpuPercent\""), std::string::npos);
+  EXPECT_NE(memory_only->find("\"memoryPercent\":48"), std::string::npos);
+
+  std::optional<std::string> const both = serialize_host_resources_event(HostResourcesStatus{
+      .cpu_percent = UsagePercent::from_int(22),
+      .memory_percent = UsagePercent::from_int(61),
+  });
+  if (!both.has_value()) {
+    FAIL() << "expected full host resources event JSON";
+    return;
+  }
+  EXPECT_NE(both->find("\"event\":\"hostResources\""), std::string::npos);
+  EXPECT_NE(both->find("\"cpuPercent\":22"), std::string::npos);
+  EXPECT_NE(both->find("\"memoryPercent\":61"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace moe::parent

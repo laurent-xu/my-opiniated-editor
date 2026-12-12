@@ -98,6 +98,18 @@ std::string browser_html() {
       </div>
       <footer id="workspace-footer">
         <div id="status" aria-live="polite">connecting</div>
+        <div id="host-resources" role="status" aria-label="Host CPU and memory usage" title="Host CPU and memory usage">
+          <span class="host-metric" data-metric="cpu">
+            <span class="host-metric-label">CPU</span>
+            <span id="host-cpu-value" class="host-metric-value">--%</span>
+            <span class="host-metric-track" aria-hidden="true"><span id="host-cpu-bar" class="host-metric-bar"></span></span>
+          </span>
+          <span class="host-metric" data-metric="memory">
+            <span class="host-metric-label">MEM</span>
+            <span id="host-mem-value" class="host-metric-value">--%</span>
+            <span class="host-metric-track" aria-hidden="true"><span id="host-mem-bar" class="host-metric-bar"></span></span>
+          </span>
+        </div>
         <div id="footer-actions">
           <button id="file-search-toggle" type="button" aria-controls="file-search-side-pane"
             aria-expanded="false" title="Hold Escape and press F">Files</button>

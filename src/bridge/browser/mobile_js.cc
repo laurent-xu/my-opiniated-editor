@@ -21,6 +21,8 @@ std::string mobile_js() {
          protocol::bridge_to_browser_discriminator::PARENT_STATUS + R"JS(",
     PANE_OUTPUT: ")JS" +
          protocol::bridge_to_browser_discriminator::PANE_OUTPUT + R"JS(",
+    UI_EVENT: ")JS" +
+         protocol::bridge_to_browser_discriminator::UI_EVENT + R"JS(",
   });
 
   const MOBILE_NERD_FONT = '"Moe Mobile Nerd Font"';
@@ -35,6 +37,14 @@ std::string mobile_js() {
   const activeSubEl = document.getElementById("mobile-active-sub");
   const notifyBtn = document.getElementById("mobile-notify-btn");
   const newBtn = document.getElementById("mobile-new-btn");
+  const hostBarEl = document.getElementById("mobile-host-bar");
+  const hostCpuValueEl = document.getElementById("mobile-host-cpu-value");
+  const hostCpuBarEl = document.getElementById("mobile-host-cpu-bar");
+  const hostMemValueEl = document.getElementById("mobile-host-mem-value");
+  const hostMemBarEl = document.getElementById("mobile-host-mem-bar");
+  const hostCpuMetricEl = hostBarEl?.querySelector('[data-metric="cpu"]') || null;
+  const hostMemMetricEl = hostBarEl?.querySelector('[data-metric="memory"]') || null;
+  const queueHostBarEl = document.getElementById("mobile-queue-host-bar");
   const noticeBarEl = document.getElementById("mobile-notice-bar");
   const terminalSlotEl = document.getElementById("mobile-terminal-slot");
   const scrollBottomBtn = document.getElementById("mobile-scroll-bottom-btn");
@@ -86,6 +96,7 @@ std::string mobile_js() {
   let reconnectDelayMs = 600;
   let connectionState = "connecting";
   let latestStatus = null;
+  let hostResources = { cpuPercent: null, memoryPercent: null };
   let selectedSessionId = null;
   let selectedPaneRef = null;
   let queueSheetTab = "agents";
@@ -462,7 +473,54 @@ std::string mobile_js() {
     }
   }
 
+  function normalizeUsagePercent(value) {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      return null;
+    }
+    return Math.min(100, Math.max(0, Math.round(value)));
+  }
+
+  function updateMobileHostMetric(metricEl, valueEl, barEl, percent) {
+    if (!metricEl || !valueEl || !barEl) {
+      return;
+    }
+    const hasValue = percent !== null;
+    valueEl.textContent = hasValue ? `${percent}%` : "--%";
+    barEl.style.width = hasValue ? `${percent}%` : "0%";
+    metricEl.classList.toggle("load-warm", hasValue && percent >= 70 && percent < 90);
+    metricEl.classList.toggle("load-high", hasValue && percent >= 90);
+  }
+
+  function renderHostResources() {
+    if (hostBarEl) {
+      updateMobileHostMetric(hostCpuMetricEl, hostCpuValueEl, hostCpuBarEl, hostResources.cpuPercent);
+      updateMobileHostMetric(hostMemMetricEl, hostMemValueEl, hostMemBarEl, hostResources.memoryPercent);
+      hostBarEl.classList.toggle("stale", connectionState !== "connected");
+    }
+    const cpuText = hostResources.cpuPercent !== null ? `${hostResources.cpuPercent}%` : "--%";
+    const memText = hostResources.memoryPercent !== null ? `${hostResources.memoryPercent}%` : "--%";
+    if (queueHostBarEl) {
+      queueHostBarEl.textContent = `Host \u00b7 CPU ${cpuText} \u00b7 MEM ${memText}`;
+    }
+  }
+
+  function applyHostResources(resources) {
+    if (!resources || typeof resources !== "object") {
+      return;
+    }
+    const nextCpu = normalizeUsagePercent(resources.cpuPercent);
+    const nextMem = normalizeUsagePercent(resources.memoryPercent);
+    if (nextCpu !== null) {
+      hostResources.cpuPercent = nextCpu;
+    }
+    if (nextMem !== null) {
+      hostResources.memoryPercent = nextMem;
+    }
+    renderHostResources();
+  }
+
   function renderHeader() {
+    renderHostResources();
     const counts = latestStatus?.agentQueue?.counts || { agents: 0, working: 0, action: 0, unread: 0 };
     const panes = panesList();
     queueBadgesEl.replaceChildren();
@@ -747,6 +805,9 @@ std::string mobile_js() {
 
   function applyParentStatus(status) {
     latestStatus = status;
+    if (status.hostResources) {
+      applyHostResources(status.hostResources);
+    }
     const sessions = sessionsList();
     const panes = panesList();
 
@@ -883,6 +944,13 @@ std::string mobile_js() {
         } catch (_) {}
       } else if (kind === BridgeToBrowserDiscriminator.PANE_OUTPUT) {
         consumePaneOutput(bytes.slice(1));
+      } else if (kind === BridgeToBrowserDiscriminator.UI_EVENT) {
+        try {
+          const uiEvent = JSON.parse(statusDecoder.decode(bytes.slice(1)));
+          if (uiEvent && uiEvent.event === "hostResources") {
+            applyHostResources(uiEvent);
+          }
+        } catch (_) {}
       }
     });
 

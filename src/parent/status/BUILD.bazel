@@ -1,4 +1,28 @@
 cc_library(
+    name = "host_resources",
+    hdrs = ["host_resources.h"],
+    visibility = ["//src/parent:__pkg__"],
+)
+
+cc_library(
+    name = "host_resource_sampler",
+    srcs = ["host_resource_sampler.cc"],
+    hdrs = ["host_resource_sampler.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [":host_resources"],
+)
+
+cc_test(
+    name = "host_resource_sampler_test",
+    srcs = ["host_resource_sampler_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":host_resource_sampler",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "parent_overlay_kind",
     hdrs = ["parent_overlay_kind.h"],
     visibility = ["//src/parent:__pkg__"],
@@ -9,6 +33,7 @@ cc_library(
     hdrs = ["parent_status.h"],
     visibility = ["//src/parent:__pkg__"],
     deps = [
+        ":host_resources",
         ":parent_overlay_kind",
         "//src/parent/agent:agent_session",
         "//src/parent/tray:tray_identity",

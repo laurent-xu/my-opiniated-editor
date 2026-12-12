@@ -94,6 +94,45 @@ class BrowserParentStatusIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
+    def test_publishes_host_cpu_and_memory_percentages_and_syncs_on_reconnect(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        first_client = None
+        reconnected_client = None
+        try:
+            wait_for_health(port, process)
+            first_client = WebSocketClient(port)
+            status = first_client.read_parent_status_where(
+                lambda payload: isinstance(payload.get("hostResources"), dict)
+                and isinstance(payload["hostResources"].get("cpuPercent"), int)
+                and isinstance(payload["hostResources"].get("memoryPercent"), int),
+                "hostResources with cpuPercent and memoryPercent",
+                timeout_seconds=5.0,
+            )
+            resources = status["hostResources"]
+            self.assertGreaterEqual(resources["cpuPercent"], 0)
+            self.assertLessEqual(resources["cpuPercent"], 100)
+            self.assertGreaterEqual(resources["memoryPercent"], 0)
+            self.assertLessEqual(resources["memoryPercent"], 100)
+
+            reconnected_client = WebSocketClient(port)
+            ui_event = reconnected_client.read_ui_event_until(
+                "hostResources", timeout_seconds=5.0
+            )
+            self.assertIsInstance(ui_event.get("cpuPercent"), int)
+            self.assertIsInstance(ui_event.get("memoryPercent"), int)
+            self.assertGreaterEqual(ui_event["cpuPercent"], 0)
+            self.assertLessEqual(ui_event["cpuPercent"], 100)
+            self.assertGreaterEqual(ui_event["memoryPercent"], 0)
+            self.assertLessEqual(ui_event["memoryPercent"], 100)
+        finally:
+            if first_client is not None:
+                first_client.close()
+            if reconnected_client is not None:
+                reconnected_client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()

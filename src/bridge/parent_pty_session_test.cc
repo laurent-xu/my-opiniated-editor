@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -144,9 +146,26 @@ TEST(ParentPtySessionTest, StartsParentAndExchangesBytes) {
   } else if (char const* const home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
     expected_folder = home;
   }
-  EXPECT_EQ(
-      read_parent_status(*session),
-      std::string(R"({"type":"parent.status","commandMode":false,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"none","paneMode":"none","paneSelectedNodes":0,"agentQueue":{"sidePaneOpen":true,"counts":{"agents":0,"working":0,"action":0,"unread":0},"archivedCount":0,"sessions":[]},"clipboard":{"shortCount":0,"longCount":0,"longTotalBytes":0},"fileSearch":{"open":false,"folder":")") + expected_folder + R"(","folderOverridden":false,"fileQuery":"","fileRegex":false,"contentQuery":"","contentRegex":false,"searching":false},"trays":[{"key":"anonymous:1","label":"tray 1","kind":"anonymous","active":true,"live":true},{"key":"anonymous:2","label":"tray 2","kind":"anonymous","active":false,"live":false},{"key":"anonymous:3","label":"tray 3","kind":"anonymous","active":false,"live":false},{"key":"anonymous:4","label":"tray 4","kind":"anonymous","active":false,"live":false},{"key":"anonymous:5","label":"tray 5","kind":"anonymous","active":false,"live":false},{"key":"anonymous:6","label":"tray 6","kind":"anonymous","active":false,"live":false},{"key":"anonymous:7","label":"tray 7","kind":"anonymous","active":false,"live":false},{"key":"anonymous:8","label":"tray 8","kind":"anonymous","active":false,"live":false},{"key":"anonymous:9","label":"tray 9","kind":"anonymous","active":false,"live":false}],"panes":[{"trayKey":"anonymous:1","trayLabel":"tray 1","paneId":"1","activeTray":true,"focused":true,"busy":false}],"paneView":{"focusedPane":"1","maximized":false,"layout":{"id":"1","pane":"1"},"selection":null,"move":null}})");
+  std::string const status = read_parent_status(*session);
+  std::string const expected_prefix =
+      std::string(
+          R"({"type":"parent.status","commandMode":false,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"none","paneMode":"none","paneSelectedNodes":0,"agentQueue":{"sidePaneOpen":true,"counts":{"agents":0,"working":0,"action":0,"unread":0},"archivedCount":0,"sessions":[]},"clipboard":{"shortCount":0,"longCount":0,"longTotalBytes":0},"fileSearch":{"open":false,"folder":")") +
+      expected_folder +
+      R"(","folderOverridden":false,"fileQuery":"","fileRegex":false,"contentQuery":"","contentRegex":false,"searching":false},"trays":[{"key":"anonymous:1","label":"tray 1","kind":"anonymous","active":true,"live":true},{"key":"anonymous:2","label":"tray 2","kind":"anonymous","active":false,"live":false},{"key":"anonymous:3","label":"tray 3","kind":"anonymous","active":false,"live":false},{"key":"anonymous:4","label":"tray 4","kind":"anonymous","active":false,"live":false},{"key":"anonymous:5","label":"tray 5","kind":"anonymous","active":false,"live":false},{"key":"anonymous:6","label":"tray 6","kind":"anonymous","active":false,"live":false},{"key":"anonymous:7","label":"tray 7","kind":"anonymous","active":false,"live":false},{"key":"anonymous:8","label":"tray 8","kind":"anonymous","active":false,"live":false},{"key":"anonymous:9","label":"tray 9","kind":"anonymous","active":false,"live":false}],"panes":[{"trayKey":"anonymous:1","trayLabel":"tray 1","paneId":"1","activeTray":true,"focused":true,"busy":false}],"hostResources":{"memoryPercent":)";
+  std::string const expected_suffix =
+      R"(},"paneView":{"focusedPane":"1","maximized":false,"layout":{"id":"1","pane":"1"},"selection":null,"move":null}})";
+  ASSERT_TRUE(status.starts_with(expected_prefix)) << status;
+  ASSERT_TRUE(status.ends_with(expected_suffix)) << status;
+  std::string_view const memory_percent_text = std::string_view(status).substr(
+      expected_prefix.size(), status.size() - expected_prefix.size() - expected_suffix.size());
+  int memory_percent = -1;
+  std::from_chars_result const parsed =
+      std::from_chars(memory_percent_text.data(),
+                      memory_percent_text.data() + memory_percent_text.size(), memory_percent);
+  EXPECT_EQ(parsed.ec, std::errc{});
+  EXPECT_EQ(parsed.ptr, memory_percent_text.data() + memory_percent_text.size());
+  EXPECT_GE(memory_percent, 0);
+  EXPECT_LE(memory_percent, 100);
 }
 
 TEST(ParentPtySessionTest, InvalidSizeReportsBoundsAndActualValues) {
