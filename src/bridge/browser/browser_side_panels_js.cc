@@ -52,6 +52,7 @@ std::string browser_side_panels_js() {
     let fileSearchPreviewTimer = null;
     let fileSearchPreviewSeq = 0;
     let fileSearchLastPreviewKey = "";
+    let fileSearchBrowsingResults = false;
     let composerState = {
       mode: "newAgent",
       sessionId: "",
@@ -252,6 +253,7 @@ std::string browser_side_panels_js() {
         }
       }
       fileSearchPreviewBody.append(frag);
+      fileSearchPreviewBody.scrollLeft = 0;
       if (highlightedEl && highlightedEl.scrollIntoView) {
         highlightedEl.scrollIntoView({ block: "center" });
       } else {
@@ -295,6 +297,7 @@ std::string browser_side_panels_js() {
         row.setAttribute("role", "listitem");
         row.addEventListener("click", () => {
           fileSearchSelectedIndex = idx;
+          fileSearchBrowsingResults = true;
           renderFileSearchResults();
           if (!focusInFileSearchPane()) {
             fileSearchSidePane.tabIndex = -1;
@@ -402,9 +405,15 @@ std::string browser_side_panels_js() {
     fileSearchResetFolderButton.addEventListener("click", () => {
       sendFileSearchAction({ action: "resetFolder" });
     });
-    fileSearchFolderInput.addEventListener("input", scheduleFileSearchQuery);
-    fileSearchFileInput.addEventListener("input", scheduleFileSearchQuery);
-    fileSearchContentInput.addEventListener("input", scheduleFileSearchQuery);
+    for (const input of [fileSearchFolderInput, fileSearchFileInput, fileSearchContentInput]) {
+      input.addEventListener("input", () => {
+        fileSearchBrowsingResults = false;
+        scheduleFileSearchQuery();
+      });
+      input.addEventListener("pointerdown", () => {
+        fileSearchBrowsingResults = false;
+      });
+    }
     fileSearchFileRegexButton.addEventListener("click", () => {
       fileSearchFileRegexButton.classList.toggle("active");
       dispatchFileSearchQuery();
@@ -430,6 +439,7 @@ std::string browser_side_panels_js() {
       }
       if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
         event.preventDefault();
+        fileSearchBrowsingResults = false;
         const target = document.activeElement === fileSearchFileInput
           ? fileSearchContentInput
           : fileSearchFileInput;
@@ -439,6 +449,7 @@ std::string browser_side_panels_js() {
       }
       if ((event.key === "ArrowDown") || (event.ctrlKey && event.key.toLowerCase() === "j")) {
         event.preventDefault();
+        fileSearchBrowsingResults = true;
         if (fileSearchItems.length > 0) {
           fileSearchSelectedIndex = Math.min(fileSearchItems.length - 1, fileSearchSelectedIndex + 1);
           renderFileSearchResults();
@@ -447,11 +458,31 @@ std::string browser_side_panels_js() {
       }
       if ((event.key === "ArrowUp") || (event.ctrlKey && event.key.toLowerCase() === "k")) {
         event.preventDefault();
+        fileSearchBrowsingResults = true;
         if (fileSearchItems.length > 0) {
           fileSearchSelectedIndex = Math.max(0, fileSearchSelectedIndex - 1);
           renderFileSearchResults();
         }
         return;
+      }
+      if ((event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+          !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
+        const active = document.activeElement;
+        const inInput = active === fileSearchFolderInput ||
+          active === fileSearchFileInput || active === fileSearchContentInput;
+        const atRightEdge = inInput &&
+          active.selectionStart === active.selectionEnd &&
+          active.selectionEnd === active.value.length;
+        const shouldScroll = !inInput ||
+          fileSearchBrowsingResults ||
+          (event.key === "ArrowRight" && atRightEdge) ||
+          (event.key === "ArrowLeft" && fileSearchPreviewBody.scrollLeft > 0);
+        if (shouldScroll) {
+          event.preventDefault();
+          const delta = event.key === "ArrowRight" ? 80 : -80;
+          fileSearchPreviewBody.scrollLeft = Math.max(0, fileSearchPreviewBody.scrollLeft + delta);
+          return;
+        }
       }
       if (event.key === "Enter" && !event.ctrlKey && !event.altKey && !event.metaKey) {
         event.preventDefault();

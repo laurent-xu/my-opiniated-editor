@@ -238,6 +238,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("selectedFileSearchQuoteContext", client_js)
     test_case.assertIn('detail.event === "fileSearchPreview"', client_js)
     test_case.assertIn('action: "previewFile"', client_js)
+    test_case.assertIn("fileSearchPreviewBody.scrollLeft", client_js)
     test_case.assertIn('<dialog id="agent-prompt-composer"', html)
     test_case.assertIn("<kbd>Esc+I</kbd>", html)
     test_case.assertIn('action: "quoteToExisting"', client_js)
