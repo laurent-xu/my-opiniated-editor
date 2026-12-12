@@ -1,0 +1,169 @@
+#include "src/bridge/browser/browser_assets.h"
+
+namespace moe::bridge {
+namespace {
+
+constexpr char const* XTERM_VERSION = "6.0.0";
+constexpr char const* XTERM_ADDON_FIT_VERSION = "0.11.0";
+
+}  // namespace
+
+std::string mobile_html() {
+  return std::string(R"HTML(<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="MOE">
+    <meta name="theme-color" content="#0b1110">
+    <title>MOE Mobile</title>
+    <link rel="manifest" href="/m/manifest.webmanifest">
+    <link rel="apple-touch-icon" href="/m/apple-touch-icon.png">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@)HTML") +
+         XTERM_VERSION + R"HTML(/css/xterm.css">
+    <link rel="stylesheet" href="/m/app.css">
+  </head>
+  <body>
+    <div id="mobile-app">
+      <header id="mobile-header">
+        <button id="mobile-queue-btn" type="button" class="hdr-btn hdr-queue" aria-label="Open agent queue">
+          <span class="hdr-queue-label">Agents</span>
+          <span id="mobile-queue-badges" class="hdr-badges"></span>
+        </button>
+        <button id="mobile-active-btn" type="button" class="hdr-active" aria-label="Active session">
+          <span id="mobile-active-title" class="hdr-active-title">No agent selected</span>
+          <span id="mobile-active-sub" class="hdr-active-sub">connecting</span>
+        </button>
+        <div class="hdr-actions">
+          <button id="mobile-notify-btn" type="button" class="hdr-btn hdr-icon" aria-label="Notifications" title="Notifications">&#128276;</button>
+          <button id="mobile-new-btn" type="button" class="hdr-btn hdr-primary" aria-label="New agent" title="New agent">+ New</button>
+        </div>
+      </header>
+
+      <div id="mobile-notice-bar" role="status" aria-live="polite" hidden></div>
+
+      <main id="mobile-stage">
+        <div id="mobile-terminal-slot" aria-label="Agent terminal"></div>
+        <button id="mobile-scroll-bottom-btn" type="button" class="scroll-bottom-btn" aria-label="Jump to bottom" hidden>&#8595; Bottom</button>
+        <div id="mobile-pane-staging" aria-hidden="true"></div>
+        <div id="mobile-empty-stage">
+          <div class="empty-card">
+            <h2>MOE Mobile</h2>
+            <p id="mobile-empty-copy">Choose an agent from the queue or start a new one in any tray.</p>
+            <div class="empty-actions">
+              <button id="mobile-empty-queue-btn" type="button" class="btn-secondary">Open Queue</button>
+              <button id="mobile-empty-new-btn" type="button" class="btn-primary">+ New Agent</button>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <section id="mobile-controls" aria-label="Agent controls">
+        <div id="mobile-keybar" role="toolbar" aria-label="Terminal keys">
+          <button type="button" class="key-btn" data-key="up" aria-label="Up arrow">&#8593;</button>
+          <button type="button" class="key-btn" data-key="down" aria-label="Down arrow">&#8595;</button>
+          <button type="button" class="key-btn" data-key="left" aria-label="Left arrow">&#8592;</button>
+          <button type="button" class="key-btn" data-key="right" aria-label="Right arrow">&#8594;</button>
+          <button type="button" class="key-btn key-wide" data-key="enter">Enter</button>
+          <button type="button" class="key-btn" data-key="tab">Tab</button>
+          <button type="button" class="key-btn" data-key="esc">Esc</button>
+          <button type="button" class="key-btn key-danger" data-key="ctrlc">^C</button>
+          <button type="button" id="mobile-kbd-mode-btn" class="key-btn key-toggle" aria-pressed="false" title="Toggle direct terminal typing">Raw</button>
+        </div>
+
+        <form id="mobile-compose-form" autocomplete="off">
+          <textarea id="mobile-compose-input" rows="1" placeholder="Message agent..." enterkeyhint="send"></textarea>
+          <button id="mobile-compose-send" type="submit" class="send-btn" aria-label="Send message">Send</button>
+        </form>
+      </section>
+
+      <section id="mobile-queue-sheet" class="sheet" aria-label="Agents and panes" hidden>
+        <div class="sheet-header">
+          <div>
+            <h2>Agents &amp; Panes</h2>
+            <p id="mobile-queue-summary" class="sheet-sub">0 active</p>
+          </div>
+          <div class="sheet-header-actions">
+            <button id="mobile-reload-btn" type="button" class="btn-ghost btn-sm" title="Reload app">Reload</button>
+            <button id="mobile-queue-new-btn" type="button" class="btn-primary btn-sm">+ New</button>
+            <button id="mobile-queue-close-btn" type="button" class="btn-ghost btn-sm">Done</button>
+          </div>
+        </div>
+        <div id="mobile-queue-tabs" class="sheet-tabs" role="tablist" aria-label="List view">
+          <button id="mobile-tab-agents" type="button" class="seg-btn active" role="tab" aria-selected="true" data-tab="agents">Agents</button>
+          <button id="mobile-tab-panes" type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="panes">All Panes</button>
+        </div>
+        <div id="mobile-archive-confirm" class="confirm-banner" hidden>
+          <span>Stop working agent and archive?</span>
+          <div class="confirm-actions">
+            <button id="mobile-archive-yes" type="button" class="btn-danger btn-sm">Stop &amp; Archive</button>
+            <button id="mobile-archive-no" type="button" class="btn-ghost btn-sm">Cancel</button>
+          </div>
+        </div>
+        <div id="mobile-queue-list" class="sheet-body" role="list"></div>
+      </section>
+
+      <section id="mobile-new-sheet" class="sheet" aria-label="Start new session" hidden>
+        <div class="sheet-header">
+          <div>
+            <h2>Start New</h2>
+            <p class="sheet-sub">Choose agent or shell and tray</p>
+          </div>
+          <button id="mobile-new-close-btn" type="button" class="btn-ghost btn-sm">Close</button>
+        </div>
+        <div class="sheet-body new-agent-body">
+          <div class="field-group">
+            <label class="field-label">Type</label>
+            <div id="mobile-provider-picker" class="segmented" role="radiogroup" aria-label="Session type">
+              <button type="button" class="seg-btn active" data-provider="codex">Codex</button>
+              <button type="button" class="seg-btn" data-provider="claude">Claude</button>
+              <button type="button" class="seg-btn" data-provider="antigravity">Agy</button>
+              <button type="button" class="seg-btn" data-provider="zsh">Zsh</button>
+            </div>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="mobile-tray-filter">Tray / Worktree</label>
+            <input id="mobile-tray-filter" type="search" class="text-input" placeholder="Filter trays or worktrees..." autocomplete="off">
+            <div id="mobile-tray-list" class="tray-list" role="radiogroup" aria-label="Target tray"></div>
+          </div>
+          <div class="field-group">
+            <label id="mobile-initial-prompt-label" class="field-label" for="mobile-initial-prompt">Initial prompt (optional)</label>
+            <textarea id="mobile-initial-prompt" rows="3" class="text-input" placeholder="Optional first instruction..."></textarea>
+          </div>
+          <button id="mobile-launch-btn" type="button" class="btn-primary btn-block">Start Agent</button>
+        </div>
+      </section>
+
+      <section id="mobile-notify-sheet" class="sheet" aria-label="Notifications" hidden>
+        <div class="sheet-header">
+          <div>
+            <h2>Push Notifications</h2>
+            <p class="sheet-sub">Alerts when agents finish or need action</p>
+          </div>
+          <button id="mobile-notify-close-btn" type="button" class="btn-ghost btn-sm">Done</button>
+        </div>
+        <div class="sheet-body notify-body">
+          <p id="mobile-notify-status" class="notify-status"></p>
+          <p id="mobile-notify-help" class="notify-help" hidden></p>
+          <div class="notify-actions">
+            <button id="mobile-notify-enable-btn" type="button" class="btn-primary btn-block">Enable Notifications</button>
+            <button id="mobile-notify-test-btn" type="button" class="btn-secondary btn-block" hidden>Send Test Notification</button>
+            <button id="mobile-notify-disable-btn" type="button" class="btn-ghost btn-block" hidden>Disable Notifications</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@)HTML" +
+         XTERM_VERSION + R"HTML(/lib/xterm.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@)HTML" +
+         XTERM_ADDON_FIT_VERSION + R"HTML(/lib/addon-fit.js"></script>
+    <script src="/m/app.js"></script>
+  </body>
+</html>
+)HTML";
+}
+
+}  // namespace moe::bridge

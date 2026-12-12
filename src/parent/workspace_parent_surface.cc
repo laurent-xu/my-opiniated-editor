@@ -12,7 +12,9 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -41,6 +43,7 @@
 #include "src/parent/workspace_parent_internal.h"
 #include "src/parent/workspace_parent_wire.h"
 #include "src/parent/worktree/overlay/worktree_management_overlay.h"
+#include "src/parent/worktree/worktree_candidate_finder.h"
 
 namespace moe::parent {
 
@@ -202,6 +205,111 @@ ClipboardStatus build_clipboard_status(ClipboardContext const& clipboard) {
               : std::optional<std::string>(clipboard_view_wire_name(clipboard.overlay->view())),
       .notice = clipboard.manager.notice(),
   };
+}
+
+std::vector<TrayChoiceStatus> build_available_trays(TrayManager const& trays,
+                                                    WorkspaceServices const& services) {
+  std::vector<TrayChoiceStatus> result;
+  std::set<std::string> seen;
+  TrayId const active_id = trays.active_id();
+
+  for (TraySnapshot const& snapshot : trays.tray_snapshots()) {
+    std::string const key = snapshot.id.key();
+    if (!seen.insert(key).second) {
+      continue;
+    }
+    result.push_back(TrayChoiceStatus{
+        .key = key,
+        .label = snapshot.id.label(),
+        .kind = snapshot.id.kind() == TrayIdKind::WORKTREE ? "worktree" : "anonymous",
+        .active = snapshot.id == active_id,
+        .live = true,
+    });
+  }
+
+  for (std::filesystem::path const& worktree_path : services.known_worktrees) {
+    TrayId const tray_id = TrayId::worktree(worktree_path);
+    std::string const key = tray_id.key();
+    if (!seen.insert(key).second) {
+      continue;
+    }
+    result.push_back(TrayChoiceStatus{
+        .key = key,
+        .label = tray_id.label(),
+        .kind = "worktree",
+        .active = tray_id == active_id,
+        .live = false,
+    });
+  }
+
+  for (int index = 1; index <= TrayNumber::MAX_VALUE; ++index) {
+    std::optional<TrayNumber> const number = TrayNumber::from_int(index);
+    if (!number.has_value()) {
+      continue;
+    }
+    TrayId const tray_id = TrayId::anonymous(*number);
+    std::string const key = tray_id.key();
+    if (!seen.insert(key).second) {
+      continue;
+    }
+    result.push_back(TrayChoiceStatus{
+        .key = key,
+        .label = tray_id.label(),
+        .kind = "anonymous",
+        .active = tray_id == active_id,
+        .live = false,
+    });
+  }
+  return result;
+}
+
+std::vector<LivePaneStatus> build_live_panes(TrayManager const& trays,
+                                             AgentQueueStatus const& queue_status) {
+  std::vector<LivePaneStatus> result;
+  TrayId const active_id = trays.active_id();
+  PaneId const active_focused = trays.active_focused_pane_id();
+  std::map<std::string, std::size_t> tray_rank;
+  std::vector<TraySnapshot> const snapshots = trays.tray_snapshots();
+  for (std::size_t index = 0U; index < snapshots.size(); ++index) {
+    tray_rank.emplace(snapshots[index].id.key(), index);
+  }
+
+  for (TrayPaneOutputSource const& source : trays.output_sources()) {
+    std::string const tray_key = source.tray_id.key();
+    bool const is_active_tray = source.tray_id == active_id;
+    std::optional<std::string> agent_session_id;
+    for (AgentQueueStatusItem const& item : queue_status.sessions) {
+      if (item.state != AgentSessionState::CLOSED && item.state != AgentSessionState::ARCHIVED &&
+          item.tray_key == tray_key && item.pane_id == source.pane_id) {
+        agent_session_id = item.id;
+        break;
+      }
+    }
+    result.push_back(LivePaneStatus{
+        .tray_key = tray_key,
+        .tray_label = source.tray_id.label(),
+        .pane_id = source.pane_id,
+        .active_tray = is_active_tray,
+        .focused = is_active_tray && source.pane_id == active_focused,
+        .busy = trays.pane_has_foreground_process(tray_key, source.pane_id),
+        .agent_session_id = std::move(agent_session_id),
+    });
+  }
+
+  std::ranges::sort(result, [&tray_rank](LivePaneStatus const& lhs, LivePaneStatus const& rhs) {
+    if (lhs.active_tray != rhs.active_tray) {
+      return lhs.active_tray;
+    }
+    auto const lhs_it = tray_rank.find(lhs.tray_key);
+    auto const rhs_it = tray_rank.find(rhs.tray_key);
+    std::size_t const lhs_rank = lhs_it == tray_rank.end() ? tray_rank.size() : lhs_it->second;
+    std::size_t const rhs_rank = rhs_it == tray_rank.end() ? tray_rank.size() : rhs_it->second;
+    if (lhs_rank != rhs_rank) {
+      return lhs_rank < rhs_rank;
+    }
+    return lhs.pane_id.value() < rhs.pane_id.value();
+  });
+  return result;
 }
 
 FileSearchSidePaneStatus build_file_search_status(TrayManager const& trays,
@@ -469,6 +577,30 @@ void broadcast_clipboard_change(WorkspaceServices& services,
   }
 }
 
+void refresh_known_worktrees_if_changed(WorkspaceServices& services) {
+  if (services.worktree_registry_path.empty() || services.git_executable.empty()) {
+    return;
+  }
+  std::error_code error;
+  std::filesystem::file_time_type const mtime =
+      std::filesystem::last_write_time(services.worktree_registry_path, error);
+  if (error != std::error_code{}) {
+    services.known_worktrees_mtime.reset();
+    services.known_worktrees.clear();
+    return;
+  }
+  if (services.known_worktrees_mtime.has_value() && *services.known_worktrees_mtime == mtime) {
+    return;
+  }
+  services.known_worktrees_mtime = mtime;
+  try {
+    WorktreeCandidateFinder const finder(services.git_executable);
+    services.known_worktrees = finder.find_available(services.worktree_registry_path);
+  } catch (std::exception const&) {
+    services.known_worktrees.clear();
+  }
+}
+
 void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,
                            AgentContext const& agent, WorkspaceServices const& services,
                            std::optional<base::FileDescriptor> const status_descriptor) {
@@ -492,6 +624,8 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
   } else if (worktree_overlay != nullptr) {
     overlay_start_row = worktree_overlay->opaque_region_start_row();
   }
+  AgentQueueStatus queue_status = build_agent_queue_status(agent);
+  std::vector<LivePaneStatus> live_panes = build_live_panes(trays, queue_status);
   ParentStatus const status{
       .command_mode = dispatcher.command_mode(),
       .active_tray = trays.active_id(),
@@ -501,7 +635,7 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
       .pane_mode =
           dispatcher.pane_close_pending() ? ParentPaneMode::CLOSE_CONFIRM : active_pane_mode(trays),
       .pane_selected_nodes = active_pane_selected_nodes(trays),
-      .agent_queue = build_agent_queue_status(agent),
+      .agent_queue = std::move(queue_status),
       .clipboard = build_clipboard_status(clipboard),
       .worktree_launch_provider =
           (worktree_overlay != nullptr && agent.pending_tray_launch.has_value())
@@ -509,6 +643,8 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
                     agent_provider_display_name(agent.pending_tray_launch->provider))
               : std::nullopt,
       .file_search = build_file_search_status(trays, services.file_search),
+      .trays = build_available_trays(trays, services),
+      .panes = std::move(live_panes),
   };
 
   TrayId displayed_tray_id = trays.active_id();

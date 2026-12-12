@@ -37,6 +37,8 @@ TEST(ParentStatusTest, SerializesAnonymousTrayStatus) {
           },
       .pane_mode = moe::parent::ParentPaneMode::MOVE_DROP,
       .pane_selected_nodes = 2,
+      .trays = {},
+      .panes = {},
   };
 
   EXPECT_EQ(
@@ -52,6 +54,8 @@ TEST(ParentStatusTest, EscapesWorktreeStatusStrings) {
       .worktree_overlay_start_row = 16,
       .pane_mode = moe::parent::ParentPaneMode::SELECTION,
       .pane_selected_nodes = 1,
+      .trays = {},
+      .panes = {},
   };
 
   EXPECT_EQ(
@@ -80,6 +84,8 @@ TEST(ParentStatusTest, SerializesEveryPaneModeName) {
         .overlay = moe::parent::ParentOverlayKind::NONE,
         .pane_mode = test_case.mode,
         .pane_selected_nodes = 3,
+        .trays = {},
+        .panes = {},
     };
     std::string const serialized = moe::parent::serialize_parent_status(status);
     EXPECT_NE(serialized.find("\"paneMode\":\"" + std::string(test_case.name) + "\""),
@@ -101,6 +107,8 @@ TEST(ParentStatusTest, SerializesBrowserPaneViewAsAnNAryTree) {
       .overlay = moe::parent::ParentOverlayKind::NONE,
       .pane_mode = moe::parent::ParentPaneMode::NONE,
       .pane_selected_nodes = 0,
+      .trays = {},
+      .panes = {},
   };
 
   std::string const serialized =
@@ -129,6 +137,8 @@ TEST(ParentStatusTest, SerializesLivePanePreviewGeometryAndLayout) {
       .overlay = moe::parent::ParentOverlayKind::WORKTREE_MANAGEMENT,
       .pane_mode = moe::parent::ParentPaneMode::NONE,
       .pane_selected_nodes = 0,
+      .trays = {},
+      .panes = {},
   };
 
   std::string const serialized =
@@ -192,6 +202,8 @@ TEST(ParentStatusTest, MapsMovePreviewSourceAndTargetNodesIntoRenderedLayout) {
       .overlay = moe::parent::ParentOverlayKind::NONE,
       .pane_mode = moe::parent::ParentPaneMode::MOVE_DROP,
       .pane_selected_nodes = 1,
+      .trays = {},
+      .panes = {},
   };
 
   std::string const serialized =
@@ -270,6 +282,8 @@ TEST(ParentStatusTest, SerializesAgentQueueSidePaneAndSessions) {
                       },
                   },
           },
+      .trays = {},
+      .panes = {},
   };
 
   std::string const serialized = moe::parent::serialize_parent_status(status);
@@ -293,6 +307,8 @@ TEST(ParentStatusTest, SerializesPaneViewTrayKeyOverrideWhenPreviewingAnotherTra
       .worktree_overlay_start_row = 12,
       .pane_mode = moe::parent::ParentPaneMode::NONE,
       .pane_selected_nodes = 0,
+      .trays = {},
+      .panes = {},
   };
   moe::parent::PaneLayout const layout = moe::parent::PaneLayout::single(pane_id(5));
   std::optional<moe::parent::PaneSelection> const no_selection;
@@ -310,6 +326,80 @@ TEST(ParentStatusTest, SerializesPaneViewTrayKeyOverrideWhenPreviewingAnotherTra
   EXPECT_NE(serialized.find(R"("worktreeOverlayStartRow":12)"), std::string::npos);
   EXPECT_NE(serialized.find(R"("paneView":{"focusedPane":"5","trayKey":"anonymous:2")"),
             std::string::npos);
+}
+
+TEST(ParentStatusTest, SerializesAvailableTraysList) {
+  moe::parent::ParentStatus const status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .trays =
+          {
+              moe::parent::TrayChoiceStatus{
+                  .key = "anonymous:1",
+                  .label = "tray 1",
+                  .kind = "anonymous",
+                  .active = true,
+                  .live = true,
+              },
+              moe::parent::TrayChoiceStatus{
+                  .key = "worktree:/tmp/repo/main",
+                  .label = "worktree /tmp/repo/main",
+                  .kind = "worktree",
+                  .active = false,
+                  .live = false,
+              },
+          },
+      .panes = {},
+  };
+
+  std::string const serialized = moe::parent::serialize_parent_status(status);
+  EXPECT_NE(
+      serialized.find(
+          R"("trays":[{"key":"anonymous:1","label":"tray 1","kind":"anonymous","active":true,"live":true},{"key":"worktree:/tmp/repo/main","label":"worktree /tmp/repo/main","kind":"worktree","active":false,"live":false}])"),
+      std::string::npos)
+      << serialized;
+}
+
+TEST(ParentStatusTest, SerializesLivePanesList) {
+  moe::parent::ParentStatus const status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .trays = {},
+      .panes =
+          {
+              moe::parent::LivePaneStatus{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "tray 1",
+                  .pane_id = pane_id(1),
+                  .active_tray = true,
+                  .focused = true,
+                  .busy = true,
+                  .agent_session_id = "agent-1",
+              },
+              moe::parent::LivePaneStatus{
+                  .tray_key = "anonymous:2",
+                  .tray_label = "tray 2",
+                  .pane_id = pane_id(3),
+                  .active_tray = false,
+                  .focused = false,
+                  .busy = false,
+                  .agent_session_id = std::nullopt,
+              },
+          },
+  };
+
+  std::string const serialized = moe::parent::serialize_parent_status(status);
+  EXPECT_NE(
+      serialized.find(
+          R"("panes":[{"trayKey":"anonymous:1","trayLabel":"tray 1","paneId":"1","activeTray":true,"focused":true,"busy":true,"agentSessionId":"agent-1"},{"trayKey":"anonymous:2","trayLabel":"tray 2","paneId":"3","activeTray":false,"focused":false,"busy":false}])"),
+      std::string::npos)
+      << serialized;
 }
 
 }  // namespace

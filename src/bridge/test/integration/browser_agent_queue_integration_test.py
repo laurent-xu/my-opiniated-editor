@@ -126,6 +126,9 @@ sleep 30
             initial_status = client.read_parent_status_until({"trayKey": "anonymous:1"})
             self.assertTrue(initial_status["agentQueue"]["sidePaneOpen"])
             self.assertEqual(initial_status["agentQueue"]["counts"]["agents"], 0)
+            tray_keys = [tray["key"] for tray in initial_status.get("trays", [])]
+            self.assertIn("anonymous:1", tray_keys)
+            self.assertIn("anonymous:3", tray_keys)
 
             # Toggle side pane closed, verify state persists across browser reconnect,
             # then toggle it back open.
@@ -1192,6 +1195,233 @@ done
                 "clicking Closed agent after pane close reopens it in remaining pane",
             )
             self.assertEqual(reopened_after_close["agentQueue"]["counts"]["agents"], 1)
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_mobile_visibility_clears_unread_only_for_focused_conversation(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"mobile-unread-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        trigger_two = tmp_dir / "trigger-two"
+        trigger_three = tmp_dir / "trigger-three"
+
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-claude-mobile-unread.sh",
+            f"""#!/bin/sh
+printf '{{"session_id":"claude-mobile-1","hook_event_name":"Stop"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+while [ ! -f "{trigger_two}" ]; do sleep 0.05; done
+printf '{{"session_id":"claude-mobile-1","hook_event_name":"UserPromptSubmit","prompt":"Turn 2"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 0.1
+printf '{{"session_id":"claude-mobile-1","hook_event_name":"Stop"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+while [ ! -f "{trigger_three}" ]; do sleep 0.05; done
+printf '{{"session_id":"claude-mobile-1","hook_event_name":"UserPromptSubmit","prompt":"Turn 3"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 0.1
+printf '{{"session_id":"claude-mobile-1","hook_event_name":"Stop"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
+""",
+        )
+
+        process = start_bridge(
+            port,
+            extra_environment={"HOME": str(tmp_dir), "MOE_CLAUDE_COMMAND": fake_claude},
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            unread_status = launch_when_prompt_ready(
+                client,
+                "claude",
+                lambda s: any(
+                    item["provider"] == "claude" and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude enters unread when mobile app is not focused on it",
+            )
+            claude_item = next(
+                item
+                for item in unread_status["agentQueue"]["sessions"]
+                if item["provider"] == "claude"
+            )
+            claude_id = claude_item["id"]
+            claude_pane = int(claude_item["paneId"])
+
+            # Focusing a different pane on mobile does not clear unread.
+            client.send_agent_action(
+                {
+                    "action": "mobileVisibility",
+                    "visible": True,
+                    "trayKey": "anonymous:2",
+                    "panes": [999],
+                }
+            )
+            # Focusing the actual conversation on mobile clears unread immediately.
+            client.send_agent_action(
+                {
+                    "action": "mobileVisibility",
+                    "visible": True,
+                    "trayKey": claude_item["trayKey"],
+                    "panes": [claude_pane],
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: any(
+                    item["id"] == claude_id and item["state"] == "idle"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "mobileVisibility on the unread pane clears unread to idle",
+            )
+
+            # While mobile remains focused on that pane, the next completion stays idle.
+            trigger_two.write_text("go", encoding="utf-8")
+            turn_two = client.read_parent_status_where(
+                lambda s: any(
+                    item["id"] == claude_id
+                    and item.get("prompt") == "Turn 2"
+                    and item["state"] == "idle"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "completion while mobile app is focused on pane stays idle",
+            )
+            self.assertEqual(turn_two["agentQueue"]["counts"]["unread"], 0)
+
+            # Once mobile loses focus, the next completion enters unread again.
+            client.send_agent_action(
+                {
+                    "action": "mobileVisibility",
+                    "visible": False,
+                    "trayKey": "",
+                    "panes": [],
+                }
+            )
+            trigger_three.write_text("go", encoding="utf-8")
+            client.read_parent_status_where(
+                lambda s: any(
+                    item["id"] == claude_id
+                    and item.get("prompt") == "Turn 3"
+                    and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "completion after mobile loses focus enters unread",
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_mobile_launch_agent_on_unused_tray_and_vanilla_shell_panes(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"mobile-unused-tray-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        marker_file = tmp_dir / "zsh-ran.txt"
+
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-claude-unused-tray.sh",
+            """#!/bin/sh
+printf '{"session_id":"claude-unused-tray","hook_event_name":"Stop"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
+""",
+        )
+
+        process = start_bridge(
+            port,
+            extra_environment={"HOME": str(tmp_dir), "MOE_CLAUDE_COMMAND": fake_claude},
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            self.assertEqual(len(initial.get("panes", [])), 1)
+            self.assertEqual(initial["panes"][0]["trayKey"], "anonymous:1")
+
+            # Launch an agent directly onto unused tray anonymous:3 without opening it first.
+            client.send_agent_action(
+                {
+                    "action": "launch",
+                    "provider": "claude",
+                    "targetTrayKey": "anonymous:3",
+                }
+            )
+            launched = client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "claude"
+                    and item["trayKey"] == "anonymous:3"
+                    and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude launches on previously unused anonymous:3 tray",
+            )
+            self.assertTrue(
+                any(
+                    p["trayKey"] == "anonymous:3" and p.get("agentSessionId")
+                    for p in launched.get("panes", [])
+                )
+            )
+
+            # Start a vanilla zsh pane on unused tray anonymous:4 with an initial command.
+            client.send_agent_action(
+                {
+                    "action": "launchShell",
+                    "targetTrayKey": "anonymous:4",
+                    "initialPrompt": f"printf ok > {marker_file}",
+                }
+            )
+            with_shell = client.read_parent_status_where(
+                lambda s: any(
+                    p["trayKey"] == "anonymous:4" and not p.get("agentSessionId")
+                    for p in s.get("panes", [])
+                ),
+                "launchShell opens unused tray anonymous:4 as vanilla zsh",
+            )
+            deadline = time.monotonic() + 5.0
+            while not marker_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker_file.exists(), "launchShell initial command ran")
+            self.assertEqual(marker_file.read_text(encoding="utf-8"), "ok")
+            tray4_panes = [
+                p for p in with_shell["panes"] if p["trayKey"] == "anonymous:4"
+            ]
+            self.assertEqual(len(tray4_panes), 1)
+
+            # Starting another vanilla zsh pane on already-live anonymous:4 splits to a second pane.
+            client.send_agent_action(
+                {"action": "launchShell", "targetTrayKey": "anonymous:4"}
+            )
+            split_shell = client.read_parent_status_where(
+                lambda s: len(
+                    [p for p in s.get("panes", []) if p["trayKey"] == "anonymous:4"]
+                )
+                == 2,
+                "second launchShell on live tray creates a second vanilla zsh pane",
+            )
+
+            # All live panes across trays 1, 3, and 4 are visible, and focusPane jumps back to tray 1.
+            tray_keys = {p["trayKey"] for p in split_shell["panes"]}
+            self.assertTrue({"anonymous:1", "anonymous:3", "anonymous:4"} <= tray_keys)
+            tray1_pane = next(
+                p for p in split_shell["panes"] if p["trayKey"] == "anonymous:1"
+            )
+            client.send_agent_action(
+                {
+                    "action": "focusPane",
+                    "trayKey": "anonymous:1",
+                    "panes": [int(tray1_pane["paneId"])],
+                }
+            )
+            focused_back = client.read_parent_status_where(
+                lambda s: s.get("trayKey") == "anonymous:1"
+                and any(
+                    p["trayKey"] == "anonymous:1" and p["focused"] is True
+                    for p in s.get("panes", [])
+                ),
+                "focusPane switches focus back to desktop pane on anonymous:1",
+            )
+            self.assertEqual(focused_back["trayKey"], "anonymous:1")
         finally:
             if client is not None:
                 client.close()

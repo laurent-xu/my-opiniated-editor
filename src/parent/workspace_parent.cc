@@ -612,6 +612,10 @@ int run_workspace_parent() {
       .browser_document_visible = false,
       .visible_tray_key = {},
       .visible_panes = {},
+      .mobile_document_visible = false,
+      .mobile_visible_tray_key = {},
+      .mobile_visible_pane = std::nullopt,
+      .mobile_visibility_expires_at = {},
       .pane_status_parsers = {},
       .pending_kills = {},
       .pending_delayed_writes = {},
@@ -644,6 +648,9 @@ int run_workspace_parent() {
                                                    : pane_init_scripts->posix_script;
     shell_env.push_back("MOE_PANE_INIT_SCRIPT=" + init_script.string());
   }
+  std::filesystem::path const worktree_registry_path =
+      WorktreeRegistryStore::default_registry_path();
+  std::string const git_executable = configured_git_executable();
   WorkspaceServices services{
       .clipboard =
           ClipboardContext{
@@ -660,7 +667,12 @@ int run_workspace_parent() {
           SelectionSearchHistory::load_or_recover(SelectionSearchHistory::default_store_path()),
       .search_history_overlay = nullptr,
       .search_history_overlay_queries = {},
+      .worktree_registry_path = worktree_registry_path,
+      .git_executable = git_executable,
+      .known_worktrees_mtime = std::nullopt,
+      .known_worktrees = {},
   };
+  refresh_known_worktrees_if_changed(services);
   ClipboardContext& clipboard = services.clipboard;
   auto last_clipboard_poll_at = std::chrono::steady_clock::now();
   auto last_agent_process_poll_at = last_clipboard_poll_at;
@@ -672,15 +684,15 @@ int run_workspace_parent() {
       .estimate_layout_sizes = !parent_view_descriptor.has_value(),
       .shell_environment = std::move(shell_env),
   });
-  ParentCommandDispatcher command_dispatcher(
-      *trays, ParentCommandDispatcherConfig{
-                  .parent_executable = parent_executable,
-                  .protected_worktree_path = protected_worktree_path,
-                  .worktree_registry_path = WorktreeRegistryStore::default_registry_path(),
-                  .git_executable = configured_git_executable(),
-                  .fzf_executable = fzf_executable,
-                  .confirm_last_pane_close = browser_pane_view,
-              });
+  ParentCommandDispatcher command_dispatcher(*trays,
+                                             ParentCommandDispatcherConfig{
+                                                 .parent_executable = parent_executable,
+                                                 .protected_worktree_path = protected_worktree_path,
+                                                 .worktree_registry_path = worktree_registry_path,
+                                                 .git_executable = git_executable,
+                                                 .fzf_executable = fzf_executable,
+                                                 .confirm_last_pane_close = browser_pane_view,
+                                             });
   publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
 
   while (stop_requested == 0) {
@@ -703,6 +715,7 @@ int run_workspace_parent() {
     auto const steady_now = std::chrono::steady_clock::now();
     if ((steady_now - last_agent_process_poll_at) >= AGENT_PROCESS_POLL_INTERVAL) {
       last_agent_process_poll_at = steady_now;
+      refresh_known_worktrees_if_changed(services);
       bool const any_process_changed = drain_agent_provider_events(*trays, agent);
       std::size_t const exited = agent.runtime.reconcile_exited_pane_processes(
           [&trays](std::string_view const tray_key, PaneId const pane_id) {

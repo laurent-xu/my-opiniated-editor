@@ -94,6 +94,10 @@ struct WorkspaceServices {
   SelectionSearchHistory search_history;
   std::unique_ptr<PathPickerOverlay> search_history_overlay;
   std::vector<std::string> search_history_overlay_queries;
+  std::filesystem::path worktree_registry_path;
+  std::string git_executable;
+  std::optional<std::filesystem::file_time_type> known_worktrees_mtime;
+  std::vector<std::filesystem::path> known_worktrees;
 };
 
 struct PendingTrayAgentLaunch {
@@ -125,6 +129,10 @@ struct AgentContext {
   bool browser_document_visible = false;
   std::string visible_tray_key;
   std::vector<PaneId> visible_panes;
+  bool mobile_document_visible = false;
+  std::string mobile_visible_tray_key;
+  std::optional<PaneId> mobile_visible_pane;
+  std::chrono::steady_clock::time_point mobile_visibility_expires_at;
   std::map<std::pair<std::string, PaneId>, OscProgramStatusParser> pane_status_parsers;
   std::vector<PendingProcessKill> pending_kills;
   std::vector<PendingDelayedWrite> pending_delayed_writes;
@@ -210,6 +218,7 @@ void broadcast_clipboard_change(WorkspaceServices& services,
                                 ClipboardEntry const& entry,
                                 ClipboardBroadcastOptions const& options);
 
+void refresh_known_worktrees_if_changed(WorkspaceServices& services);
 void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,
                            AgentContext const& agent, WorkspaceServices const& services,
                            std::optional<base::FileDescriptor> status_descriptor);

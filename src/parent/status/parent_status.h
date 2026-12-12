@@ -75,6 +75,24 @@ struct FileSearchSidePaneStatus {
   std::optional<std::string> notice;
 };
 
+struct TrayChoiceStatus {
+  std::string key;
+  std::string label;
+  std::string kind;
+  bool active = false;
+  bool live = false;
+};
+
+struct LivePaneStatus {
+  std::string tray_key;
+  std::string tray_label;
+  PaneId pane_id;
+  bool active_tray = false;
+  bool focused = false;
+  bool busy = false;
+  std::optional<std::string> agent_session_id = std::nullopt;
+};
+
 struct ParentStatus {
   bool command_mode;
   TrayId active_tray;
@@ -87,6 +105,8 @@ struct ParentStatus {
   std::optional<ClipboardStatus> clipboard = std::nullopt;
   std::optional<std::string> worktree_launch_provider = std::nullopt;
   std::optional<FileSearchSidePaneStatus> file_search = std::nullopt;
+  std::vector<TrayChoiceStatus> trays;
+  std::vector<LivePaneStatus> panes;
 };
 
 }  // namespace moe::parent

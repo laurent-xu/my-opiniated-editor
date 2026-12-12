@@ -1,6 +1,7 @@
 #include <poll.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <csignal>
@@ -167,6 +168,13 @@ std::optional<QuotedPromptContext> resolve_editor_quoted_context(
   };
 }
 
+bool is_mobile_pane_visible(AgentContext const& agent, std::string_view const tray_key,
+                            PaneId const pane_id) {
+  return agent.mobile_document_visible && agent.mobile_visible_pane.has_value() &&
+         std::chrono::steady_clock::now() <= agent.mobile_visibility_expires_at &&
+         agent.mobile_visible_tray_key == tray_key && *agent.mobile_visible_pane == pane_id;
+}
+
 }  // namespace
 
 bool reconcile_closed_or_missing_panes(TrayManager& trays, AgentContext& agent) {
@@ -220,7 +228,7 @@ void reload_agent_overlay_if_open(AgentContext& agent,
 
 bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneId const pane_id,
                                 std::optional<base::FileDescriptor> const view_descriptor) {
-  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
   while (std::chrono::steady_clock::now() < deadline) {
     if (trays.pane_is_prompt_ready(tray_id.key(), pane_id)) {
       return true;
@@ -258,9 +266,12 @@ bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent) 
     AgentProviderEventRouteResult const routed = agent.runtime.handle_provider_event(
         message, AgentProviderEventRouteContext{
                      .received_at = event_now,
-                     // Completions always enter Unread until the user focuses onto the pane or
-                     // explicitly acknowledges it with Hold Esc + J.
-                     .is_pane_visible = [](std::string_view, PaneId) { return false; },
+                     // Completions enter Unread on desktop until acknowledged, but clear
+                     // immediately if the mobile app is actively focused on that pane.
+                     .is_pane_visible =
+                         [&agent](std::string_view const tray_key, PaneId const pane_id) {
+                           return is_mobile_pane_visible(agent, tray_key, pane_id);
+                         },
                      .resolve_pane_location =
                          [&trays](std::string_view const tray_key, PaneId const pane_id) {
                            return resolve_pane_location(trays, tray_key, pane_id);
@@ -570,6 +581,12 @@ AgentLaunchResult launch_agent_in_active_tray(
     publish_parent_status(trays, dispatcher, agent, services, channels.status);
     static_cast<void>(
         wait_for_pane_prompt_ready(trays, trays.active_id(), target_pane, channels.view));
+  } else if (!trays.pane_is_prompt_ready(active_tray_key, target_pane) &&
+             trays.pane_prompt_generation(active_tray_key, target_pane) == 0U) {
+    // Freshly opened unused tray whose shell is still starting up: wait for its first prompt.
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
+    static_cast<void>(
+        wait_for_pane_prompt_ready(trays, trays.active_id(), target_pane, channels.view));
   }
   std::optional<AgentSessionLocation> const loc =
       resolve_pane_location(trays, active_tray_key, target_pane);
@@ -751,25 +768,95 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         redraw = true;
         sources_invalidated = true;
       } else {
+        bool switched_ok = true;
         if (!action.target_tray_key.empty() && action.target_tray_key != trays.active_id().key()) {
           if (switch_to_tray_by_key(trays, action.target_tray_key)) {
             sources_invalidated = true;
             redraw = true;
+          } else {
+            agent.runtime.set_status_notice("Target tray is unavailable");
+            switched_ok = false;
           }
         }
-        if (resolved_quoted.has_value() && action.initial_prompt.empty()) {
-          send_open_prompt_composer_event(channels.view, *provider, trays.active_id(),
-                                          *resolved_quoted);
-        } else {
-          std::optional<std::string> prompt =
-              action.initial_prompt.empty() ? std::nullopt
-                                            : std::optional<std::string>(action.initial_prompt);
-          AgentLaunchResult const launched = launch_agent_in_active_tray(
-              trays, dispatcher, agent, services, *provider, std::move(prompt), channels);
-          sources_invalidated = launched.sources_invalidated || sources_invalidated;
-          redraw = launched.redraw || redraw;
+        if (switched_ok) {
+          if (resolved_quoted.has_value() && action.initial_prompt.empty()) {
+            send_open_prompt_composer_event(channels.view, *provider, trays.active_id(),
+                                            *resolved_quoted);
+          } else {
+            std::optional<std::string> prompt =
+                action.initial_prompt.empty() ? std::nullopt
+                                              : std::optional<std::string>(action.initial_prompt);
+            AgentLaunchResult const launched = launch_agent_in_active_tray(
+                trays, dispatcher, agent, services, *provider, std::move(prompt), channels);
+            sources_invalidated = launched.sources_invalidated || sources_invalidated;
+            redraw = launched.redraw || redraw;
+          }
         }
         publish = true;
+      }
+    }
+  } else if (kind == "launchShell") {
+    agent.runtime.cancel_archive_confirmation();
+    dispatcher.cancel_pending_pane_close();
+    if (clipboard.overlay != nullptr) {
+      clipboard.overlay.reset();
+      sources_invalidated = true;
+      redraw = true;
+    }
+    if (agent.overlay != nullptr) {
+      agent.overlay.reset();
+      sources_invalidated = true;
+      redraw = true;
+    }
+    bool const target_was_live =
+        action.target_tray_key.empty() || trays.tray_snapshot(action.target_tray_key).has_value();
+    bool switched_ok = true;
+    if (!action.target_tray_key.empty() && action.target_tray_key != trays.active_id().key()) {
+      if (switch_to_tray_by_key(trays, action.target_tray_key)) {
+        sources_invalidated = true;
+        redraw = true;
+      } else {
+        agent.runtime.set_status_notice("Target tray is unavailable");
+        switched_ok = false;
+      }
+    }
+    if (switched_ok) {
+      std::string const active_tray_key = trays.active_id().key();
+      PaneId target_pane = trays.active_focused_pane_id();
+      if (target_was_live) {
+        PaneSplitAxis const axis = auto_split_axis_for_pane(trays, active_tray_key, target_pane);
+        target_pane = trays.split_active_focused_pane(axis, PaneInsertion::AFTER);
+      }
+      sources_invalidated = true;
+      redraw = true;
+      if (!action.initial_prompt.empty()) {
+        publish_parent_status(trays, dispatcher, agent, services, channels.status);
+        if (wait_for_pane_prompt_ready(trays, trays.active_id(), target_pane, channels.view)) {
+          static_cast<void>(
+              trays.write_pane_input(active_tray_key, target_pane, action.initial_prompt + "\r"));
+        }
+      }
+    }
+    publish = true;
+  } else if (kind == "focusPane") {
+    if (!action.tray_key.empty() && !action.panes.empty()) {
+      if (std::optional<PaneId> const pane_id = PaneId::from_value(action.panes.front());
+          pane_id.has_value()) {
+        agent.runtime.cancel_archive_confirmation();
+        dispatcher.cancel_pending_pane_close();
+        if (clipboard.overlay != nullptr) {
+          clipboard.overlay.reset();
+          sources_invalidated = true;
+        }
+        if (agent.overlay != nullptr) {
+          agent.overlay.reset();
+          sources_invalidated = true;
+        }
+        if (trays.focus_tray_pane(action.tray_key, *pane_id)) {
+          static_cast<void>(agent.runtime.acknowledge_focused_pane(action.tray_key, *pane_id, now));
+          publish = true;
+          redraw = true;
+        }
       }
     }
   } else if (kind == "focus") {
@@ -858,6 +945,33 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       if (std::optional<PaneId> const pane_id = PaneId::from_value(raw_pane); pane_id.has_value()) {
         agent.visible_panes.push_back(*pane_id);
       }
+    }
+    if (!action.visible && action.tray_key.empty() && action.panes.empty()) {
+      agent.mobile_document_visible = false;
+      agent.mobile_visible_tray_key.clear();
+      agent.mobile_visible_pane.reset();
+    }
+  } else if (kind == "mobileVisibility") {
+    std::optional<PaneId> focused_pane;
+    if (action.visible && !action.tray_key.empty() && !action.panes.empty()) {
+      focused_pane = PaneId::from_value(action.panes.front());
+    }
+    if (focused_pane.has_value()) {
+      agent.mobile_document_visible = true;
+      agent.mobile_visible_tray_key = action.tray_key;
+      agent.mobile_visible_pane = *focused_pane;
+      agent.mobile_visibility_expires_at =
+          std::chrono::steady_clock::now() + std::chrono::seconds(35);
+      std::array<PaneId, 1> const panes{*focused_pane};
+      if (agent.runtime.report_visible_panes(action.tray_key, panes, now) > 0U) {
+        reload_agent_overlay_if_open(agent);
+        redraw = agent.overlay != nullptr;
+        publish = true;
+      }
+    } else {
+      agent.mobile_document_visible = false;
+      agent.mobile_visible_tray_key.clear();
+      agent.mobile_visible_pane.reset();
     }
   }
 

@@ -79,6 +79,7 @@ cc_library(
         "//src/parent/view:pane_view_protocol",
         "//src/parent/worktree/overlay:worktree_management_overlay",
         "//src/parent/worktree/registration:worktree_repository_registrar",
+        "//src/parent/worktree:worktree_candidate_finder",
         "//src/parent/worktree:worktree_helper_commands",
         "//src/parent/worktree/registry:worktree_registry_store",
     ],

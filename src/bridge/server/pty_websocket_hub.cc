@@ -41,6 +41,11 @@ PtyWebsocketHub::~PtyWebsocketHub() {
 
 bool PtyWebsocketHub::reader_finished() const noexcept { return pty_reader_finished.load(); }
 
+std::string PtyWebsocketHub::latest_status() const {
+  std::scoped_lock const lock(state_mutex);
+  return latest_parent_status;
+}
+
 void PtyWebsocketHub::serve_client(base::OwnedFileDescriptor client_descriptor) {
   auto client = std::make_shared<WebsocketClientConnection>(std::move(client_descriptor));
   add_client(client);

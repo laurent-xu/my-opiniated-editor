@@ -1,3 +1,5 @@
+import http.client
+import json
 import os
 import sys
 import unittest
@@ -412,3 +414,73 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('content: "\\2195"', css)
     test_case.assertNotIn('@font-face {\n  font-family: "Moe Terminal Nerd Font"', css)
     test_case.assertIn(f"font-family: {expected_font_stack};", css)
+
+    mobile_html = fetch_text(port, "/m?session=agent-1")
+    test_case.assertIn(
+        '<link rel="manifest" href="/m/manifest.webmanifest">', mobile_html
+    )
+    test_case.assertIn('name="apple-mobile-web-app-capable" content="yes"', mobile_html)
+    test_case.assertIn('id="mobile-keybar"', mobile_html)
+    test_case.assertIn('id="mobile-compose-input"', mobile_html)
+    test_case.assertIn('id="mobile-queue-sheet"', mobile_html)
+    test_case.assertIn('id="mobile-tab-panes"', mobile_html)
+    test_case.assertIn('id="mobile-new-sheet"', mobile_html)
+    test_case.assertIn('data-provider="zsh"', mobile_html)
+    test_case.assertIn('id="mobile-notify-sheet"', mobile_html)
+    test_case.assertIn('id="mobile-scroll-bottom-btn"', mobile_html)
+    test_case.assertIn("/m/app.js", mobile_html)
+
+    mobile_css = fetch_text(port, "/m/app.css")
+    test_case.assertIn("--vv-height", mobile_css)
+    test_case.assertIn("#mobile-keybar", mobile_css)
+    test_case.assertIn("touch-action: none;", mobile_css)
+
+    mobile_js = fetch_text(port, "/m/app.js")
+    test_case.assertIn(
+        'new WebSocket(`${protocol}//${window.location.host}/ws`, "workspace-pty")',
+        mobile_js,
+    )
+    test_case.assertIn("function scrollTerminalLines(", mobile_js)
+    test_case.assertIn('action: "mobileVisibility"', mobile_js)
+    test_case.assertIn('action: "launchShell"', mobile_js)
+    test_case.assertIn('action: "focusPane"', mobile_js)
+    test_case.assertIn('action: "injectPrompt"', mobile_js)
+    test_case.assertIn("/push/subscribe", mobile_js)
+    test_case.assertIn("visualViewport", mobile_js)
+
+    manifest = json.loads(fetch_text(port, "/m/manifest.webmanifest"))
+    test_case.assertEqual(manifest.get("start_url"), "/m")
+    test_case.assertEqual(manifest.get("display"), "standalone")
+
+    sw_js = fetch_text(port, "/sw.js")
+    test_case.assertIn("showNotification", sw_js)
+    test_case.assertIn("notificationclick", sw_js)
+
+    for icon_path in ("/m/icon-192.png", "/m/icon-512.png", "/m/apple-touch-icon.png"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", icon_path)
+            resp = conn.getresponse()
+            body = resp.read()
+        finally:
+            conn.close()
+        test_case.assertEqual(resp.status, 200, icon_path)
+        test_case.assertEqual(resp.getheader("Content-Type"), "image/png", icon_path)
+        test_case.assertTrue(body.startswith(b"\x89PNG\r\n\x1a\n"), icon_path)
+
+    status_json = json.loads(fetch_text(port, "/api/status"))
+    test_case.assertIn("trayKey", status_json)
+    test_case.assertIsInstance(status_json.get("trays"), list)
+    test_case.assertIsInstance(status_json.get("panes"), list)
+    test_case.assertTrue(
+        any(
+            t.get("key") == "anonymous:1" and t.get("active") is True
+            for t in status_json["trays"]
+        )
+    )
+    test_case.assertTrue(
+        any(
+            p.get("trayKey") == "anonymous:1" and p.get("focused") is True
+            for p in status_json["panes"]
+        )
+    )

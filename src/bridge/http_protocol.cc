@@ -124,10 +124,15 @@ std::optional<std::string> header_value(HttpRequest const& request,
 }
 
 void send_http_response(base::FileDescriptor const file_descriptor, std::string const& status,
-                        std::string const& content_type, std::string const& body) {
+                        std::string const& content_type, std::string const& body,
+                        std::string_view const extra_headers) {
   std::string response = "HTTP/1.1 " + status + "\r\nContent-Type: " + content_type +
-                         "\r\nContent-Length: " + std::to_string(body.size()) +
-                         "\r\nConnection: close\r\n\r\n" + body;
+                         "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+  if (!extra_headers.empty()) {
+    response.append(extra_headers);
+  }
+  response.append("Connection: close\r\n\r\n");
+  response.append(body);
   send_all(file_descriptor, response);
 }
 

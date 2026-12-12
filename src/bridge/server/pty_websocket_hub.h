@@ -39,6 +39,7 @@ class PtyWebsocketHub {
 
   void serve_client(base::OwnedFileDescriptor client_descriptor);
   [[nodiscard]] bool reader_finished() const noexcept;
+  [[nodiscard]] std::string latest_status() const;
 
  private:
   static constexpr std::size_t MAX_PARENT_STATUS_BUFFER = static_cast<std::size_t>(64U) * 1024U;
@@ -65,7 +66,7 @@ class PtyWebsocketHub {
   std::atomic<bool> stopping{false};
   std::atomic<bool> pty_reader_finished{false};
   std::mutex parent_input_mutex;
-  std::mutex state_mutex;
+  mutable std::mutex state_mutex;
   std::vector<std::shared_ptr<WebsocketClientConnection>> clients;
   std::string latest_parent_status;
   std::string parent_status_buffer;

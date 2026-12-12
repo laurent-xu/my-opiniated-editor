@@ -15,15 +15,32 @@ py_test(
     tags = ["unit"],
 )
 
+py_library(
+    name = "web_push",
+    srcs = ["web_push.py"],
+)
+
+py_test(
+    name = "web_push_test",
+    srcs = ["web_push_test.py"],
+    deps = [":web_push"],
+    tags = ["unit"],
+)
+
 py_binary(
     name = "https_proxy",
     srcs = ["https_proxy.py"],
     main = "https_proxy.py",
+    deps = [":web_push"],
 )
 
 py_test(
     name = "https_proxy_test",
     srcs = ["https_proxy_test.py"],
-    data = ["https_proxy.py"],
+    data = [
+        "https_proxy.py",
+        "web_push.py",
+    ],
+    deps = [":web_push"],
     tags = ["integration"],
 )

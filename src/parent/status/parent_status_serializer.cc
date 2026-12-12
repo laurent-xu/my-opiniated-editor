@@ -486,6 +486,54 @@ std::string serialize_parent_status(ParentStatus const& status) {
     }
     output.push_back('}');
   }
+  if (!status.trays.empty()) {
+    output.append(R"(,"trays":[)");
+    for (std::size_t index = 0U; index < status.trays.size(); ++index) {
+      if (index > 0U) {
+        output.push_back(',');
+      }
+      TrayChoiceStatus const& tray = status.trays[index];
+      output.append(R"({"key":)");
+      append_json_string(output, tray.key);
+      output.append(R"(,"label":)");
+      append_json_string(output, tray.label);
+      output.append(R"(,"kind":)");
+      append_json_string(output, tray.kind);
+      output.append(R"(,"active":)");
+      output.append(tray.active ? "true" : "false");
+      output.append(R"(,"live":)");
+      output.append(tray.live ? "true" : "false");
+      output.push_back('}');
+    }
+    output.push_back(']');
+  }
+  if (!status.panes.empty()) {
+    output.append(R"(,"panes":[)");
+    for (std::size_t index = 0U; index < status.panes.size(); ++index) {
+      if (index > 0U) {
+        output.push_back(',');
+      }
+      LivePaneStatus const& pane = status.panes[index];
+      output.append(R"({"trayKey":)");
+      append_json_string(output, pane.tray_key);
+      output.append(R"(,"trayLabel":)");
+      append_json_string(output, pane.tray_label);
+      output.append(R"(,"paneId":")");
+      output.append(std::to_string(pane.pane_id.value()));
+      output.append(R"(","activeTray":)");
+      output.append(pane.active_tray ? "true" : "false");
+      output.append(R"(,"focused":)");
+      output.append(pane.focused ? "true" : "false");
+      output.append(R"(,"busy":)");
+      output.append(pane.busy ? "true" : "false");
+      if (pane.agent_session_id.has_value()) {
+        output.append(R"(,"agentSessionId":)");
+        append_json_string(output, *pane.agent_session_id);
+      }
+      output.push_back('}');
+    }
+    output.push_back(']');
+  }
   output.push_back('}');
   return output;
 }

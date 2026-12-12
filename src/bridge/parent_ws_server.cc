@@ -128,6 +128,52 @@ void handle_client(OwnedFileDescriptor client, ParentPtySession const& session,
     send_http_response(client.get(), "200 OK", "text/css; charset=utf-8", browser_css());
     return;
   }
+  if (request.path == "/m" || request.path == "/m/") {
+    send_http_response(client.get(), "200 OK", "text/html; charset=utf-8", mobile_html(),
+                       "Cache-Control: no-store\r\n");
+    return;
+  }
+  if (request.path == "/m/app.css") {
+    send_http_response(client.get(), "200 OK", "text/css; charset=utf-8", mobile_css(),
+                       "Cache-Control: no-store\r\n");
+    return;
+  }
+  if (request.path == "/m/app.js") {
+    send_http_response(client.get(), "200 OK", "application/javascript; charset=utf-8", mobile_js(),
+                       "Cache-Control: no-store\r\n");
+    return;
+  }
+  if (request.path == "/m/manifest.webmanifest") {
+    send_http_response(client.get(), "200 OK", "application/manifest+json; charset=utf-8",
+                       mobile_manifest());
+    return;
+  }
+  if (request.path == "/sw.js") {
+    send_http_response(client.get(), "200 OK", "application/javascript; charset=utf-8",
+                       mobile_service_worker_js(),
+                       "Service-Worker-Allowed: /\r\nCache-Control: no-cache\r\n");
+    return;
+  }
+  if (request.path == "/m/icon-192.png" || request.path == "/m/apple-touch-icon.png") {
+    send_http_response(client.get(), "200 OK", "image/png", mobile_icon_png(192),
+                       "Cache-Control: public, max-age=86400\r\n");
+    return;
+  }
+  if (request.path == "/m/icon-512.png") {
+    send_http_response(client.get(), "200 OK", "image/png", mobile_icon_png(512),
+                       "Cache-Control: public, max-age=86400\r\n");
+    return;
+  }
+  if (request.path == "/api/status") {
+    std::string body = hub.latest_status();
+    if (body.empty()) {
+      body = "{}";
+    }
+    body.push_back('\n');
+    send_http_response(client.get(), "200 OK", "application/json; charset=utf-8", body,
+                       "Cache-Control: no-store\r\n");
+    return;
+  }
   if (request.path == "/health") {
     send_health(client, session);
     return;

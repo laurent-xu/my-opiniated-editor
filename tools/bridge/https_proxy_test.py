@@ -1,5 +1,6 @@
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import socket
@@ -32,6 +33,7 @@ from https_proxy import (
     validate_allowed_origins,
     verify_credentials,
 )
+import web_push
 
 
 USERNAME = "notmyfoo"
@@ -902,6 +904,251 @@ class HttpsProxyTest(unittest.TestCase):
                 upstream_proxy,
             ):
                 sock.close()
+
+    def test_mobile_login_preserves_next_redirect_and_allows_public_pwa_assets(self):
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+        proxy = self.proxy_server(upstream.server_port)
+        self.start(upstream, proxy)
+        try:
+            for public_path in ("/m/manifest.webmanifest", "/m/icon-192.png"):
+                status, _headers, body = self.request(
+                    proxy.server_port, "GET", public_path
+                )
+                self.assertEqual(status, 200)
+                self.assertIn(f"upstream path={public_path}".encode(), body)
+
+            status, headers, _body = self.request(
+                proxy.server_port, "GET", "/m?session=agent-42"
+            )
+            self.assertEqual(status, 303)
+            self.assertEqual(
+                headers.get("Location"), "/login?next=%2Fm%3Fsession%3Dagent-42"
+            )
+
+            form_body = urlencode(
+                {
+                    "username": USERNAME,
+                    "password": PASSWORD,
+                    "next": "/m?session=agent-42",
+                }
+            ).encode()
+            status, headers, _body = self.request(
+                proxy.server_port,
+                "POST",
+                "/auth/login",
+                body=form_body,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Content-Length": str(len(form_body)),
+                },
+            )
+            self.assertEqual(status, 303)
+            self.assertEqual(headers.get("Location"), "/m?session=agent-42")
+
+            evil_body = urlencode(
+                {
+                    "username": USERNAME,
+                    "password": PASSWORD,
+                    "next": "//evil.example/steal",
+                }
+            ).encode()
+            status, headers, _body = self.request(
+                proxy.server_port,
+                "POST",
+                "/auth/login",
+                body=evil_body,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Content-Length": str(len(evil_body)),
+                },
+            )
+            self.assertEqual(status, 303)
+            self.assertEqual(headers.get("Location"), "/")
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_push_subscription_lifecycle_and_agent_status_watcher(self):
+        current_status: list[dict[str, object]] = [
+            {
+                "trayKey": "anonymous:1",
+                "agentQueue": {
+                    "sessions": [
+                        {
+                            "id": "agent-9",
+                            "provider": "claude",
+                            "providerLabel": "Claude",
+                            "state": "working",
+                            "trayKey": "anonymous:1",
+                            "trayLabel": "tray 1",
+                            "paneId": "1",
+                            "prompt": "Check mobile push",
+                        }
+                    ]
+                },
+            }
+        ]
+
+        class StatusUpstreamHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(current_status[0]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _format, *_args):
+                pass
+
+        sent_pushes: list[tuple[web_push.PushSubscription, dict[str, object]]] = []
+        expire_next = [False]
+
+        def fake_sender(
+            sub: web_push.PushSubscription,
+            payload: dict[str, object],
+            _keys: web_push.VapidKeys,
+        ) -> web_push.PushSendResult:
+            sent_pushes.append((sub, payload))
+            if expire_next[0]:
+                return web_push.PushSendResult(
+                    ok=False, status_code=410, expired=True, error="HTTP 410"
+                )
+            return web_push.PushSendResult(ok=True, status_code=201)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), StatusUpstreamHandler)
+        priv, pub = web_push.generate_p256_keypair()
+        vapid_keys = web_push.VapidKeys(private_int=priv, public_bytes=pub)
+        session_store = SessionStore(":memory:", self.record)
+        proxy = ProxyServer(
+            ("127.0.0.1", 0),
+            upstream.server_port,
+            self.record,
+            session_store,
+            vapid_keys=vapid_keys,
+            push_sender=fake_sender,
+            status_poll_interval=0.05,
+        )
+        self.start(upstream, proxy)
+        token, _expires_at = session_store.create(USERNAME, SESSION_DURATION_SECONDS)
+        cookie = f"{SESSION_COOKIE_NAME}={token}"
+        _ua_priv, ua_pub = web_push.generate_p256_keypair()
+        sub_body = json.dumps(
+            {
+                "endpoint": "https://web.push.apple.com/QTEST123",
+                "keys": {
+                    "p256dh": web_push.b64url_encode(ua_pub),
+                    "auth": web_push.b64url_encode(b"0123456789abcdef"),
+                },
+            }
+        ).encode("utf-8")
+
+        try:
+            # Unauthenticated push config returns 401.
+            status, _h, _b = self.request(proxy.server_port, "GET", "/push/config")
+            self.assertEqual(status, 401)
+
+            status, _h, body = self.request(
+                proxy.server_port,
+                "GET",
+                "/push/config",
+                headers={"Cookie": cookie},
+            )
+            self.assertEqual(status, 200)
+            config = json.loads(body)
+            self.assertEqual(config["vapidPublicKey"], vapid_keys.public_key_b64url)
+            self.assertEqual(config["subscribedCount"], 0)
+
+            status, _h, _b = self.request(
+                proxy.server_port,
+                "POST",
+                "/push/subscribe",
+                body=sub_body,
+                headers={
+                    "Cookie": cookie,
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(sub_body)),
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(session_store.push_subscription_count(), 1)
+
+            # Give watcher time to seed initial working state without alerting.
+            time.sleep(0.15)
+            self.assertEqual(len(sent_pushes), 0)
+
+            # Transition agent-9 to Needs Action -> watcher sends notification.
+            current_status[0] = {
+                "trayKey": "anonymous:1",
+                "agentQueue": {
+                    "sessions": [
+                        {
+                            "id": "agent-9",
+                            "provider": "claude",
+                            "providerLabel": "Claude",
+                            "state": "action",
+                            "reason": "Approval required",
+                            "trayKey": "anonymous:1",
+                            "trayLabel": "tray 1",
+                            "paneId": "1",
+                            "prompt": "Check mobile push",
+                        }
+                    ]
+                },
+            }
+            deadline = time.monotonic() + 2.0
+            while len(sent_pushes) < 1 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(sent_pushes), 1)
+            self.assertIn("Claude needs action", str(sent_pushes[0][1]["title"]))
+            self.assertEqual(sent_pushes[0][1]["url"], "/m?session=agent-9")
+
+            # Transition to Unread finished -> watcher sends second notification.
+            current_status[0] = {
+                "trayKey": "anonymous:1",
+                "agentQueue": {
+                    "sessions": [
+                        {
+                            "id": "agent-9",
+                            "provider": "claude",
+                            "providerLabel": "Claude",
+                            "state": "unread",
+                            "trayKey": "anonymous:1",
+                            "trayLabel": "tray 1",
+                            "paneId": "1",
+                            "prompt": "Check mobile push",
+                        }
+                    ]
+                },
+            }
+            deadline = time.monotonic() + 2.0
+            while len(sent_pushes) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(sent_pushes), 2)
+            self.assertIn("Claude finished", str(sent_pushes[1][1]["title"]))
+
+            # Test push returning 410 expired prunes subscription automatically.
+            expire_next[0] = True
+            status, _h, body = self.request(
+                proxy.server_port,
+                "POST",
+                "/push/test",
+                body=b"{}",
+                headers={
+                    "Cookie": cookie,
+                    "Content-Type": "application/json",
+                    "Content-Length": "2",
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(session_store.push_subscription_count(), 0)
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
 
 
 if __name__ == "__main__":

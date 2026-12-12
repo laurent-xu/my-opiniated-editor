@@ -17,6 +17,7 @@ import html
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
+import json
 import math
 import os
 from pathlib import Path
@@ -27,11 +28,16 @@ import socket
 import sqlite3
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from typing import Callable
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import web_push
 
 
 SCRYPT_N = 16_384
@@ -46,6 +52,15 @@ SECURITY_SUMMARY_INTERVAL_SECONDS = 24 * 60 * 60
 AUTHENTICATION_ATTEMPT_RETENTION_SECONDS = 90 * 24 * 60 * 60
 MAX_RETAINED_AUTHENTICATION_ATTEMPTS = 10_000
 MAX_LOGIN_BODY_BYTES = 8 * 1024
+MAX_PUSH_BODY_BYTES = 4 * 1024
+PUBLIC_PWA_PATHS = frozenset(
+    {
+        "/m/manifest.webmanifest",
+        "/m/icon-192.png",
+        "/m/icon-512.png",
+        "/m/apple-touch-icon.png",
+    }
+)
 HOP_BY_HOP_HEADERS = {
     "connection",
     "keep-alive",
@@ -107,6 +122,7 @@ class SecretPaths:
     password_file: Path
     certificate: Path
     certificate_key: Path
+    vapid_file: Path | None = None
 
 
 def default_secret_paths() -> SecretPaths:
@@ -130,6 +146,12 @@ def default_secret_paths() -> SecretPaths:
             os.environ.get(
                 "MOE_BRIDGE_TLS_CERTIFICATE_KEY",
                 secret_directory / "my-opiniated-editor-certificate-key.pem",
+            )
+        ),
+        vapid_file=Path(
+            os.environ.get(
+                "MOE_BRIDGE_VAPID_FILE",
+                secret_directory / "my-opiniated-editor-vapid.json",
             )
         ),
     )
@@ -277,6 +299,16 @@ class SessionStore:
                     occurred_at INTEGER NOT NULL,
                     source_ip TEXT NOT NULL,
                     outcome TEXT NOT NULL
+                )
+                """
+            )
+            self._connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS push_subscriptions (
+                    endpoint TEXT PRIMARY KEY,
+                    p256dh TEXT NOT NULL,
+                    auth TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
                 )
                 """
             )
@@ -498,6 +530,51 @@ class SessionStore:
             source_ip_visibility_limited=visibility_limited,
         )
 
+    def upsert_push_subscription(self, subscription: web_push.PushSubscription) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(endpoint) DO UPDATE SET
+                    p256dh = excluded.p256dh,
+                    auth = excluded.auth,
+                    created_at = excluded.created_at
+                """,
+                (
+                    subscription.endpoint,
+                    subscription.p256dh,
+                    subscription.auth,
+                    self._now(),
+                ),
+            )
+
+    def delete_push_subscription(self, endpoint: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint = ?",
+                (endpoint,),
+            )
+
+    def list_push_subscriptions(self) -> tuple[web_push.PushSubscription, ...]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT endpoint, p256dh, auth FROM push_subscriptions ORDER BY created_at DESC"
+            ).fetchall()
+        return tuple(
+            web_push.PushSubscription(
+                endpoint=str(row[0]), p256dh=str(row[1]), auth=str(row[2])
+            )
+            for row in rows
+        )
+
+    def push_subscription_count(self) -> int:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT COUNT(*) FROM push_subscriptions"
+            ).fetchone()
+        return 0 if row is None else int(row[0])
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
@@ -634,7 +711,21 @@ def create_secrets(username: str, paths: SecretPaths) -> None:
     print(f"HTTPS secrets ready in {paths.password_file.parent}")
 
 
-def login_page(error: str | None = None) -> bytes:
+def sanitize_next_path(value: str | None) -> str:
+    if (
+        not value
+        or len(value) > 512
+        or not value.startswith("/")
+        or value.startswith("//")
+        or "\r" in value
+        or "\n" in value
+    ):
+        return "/"
+    return value
+
+
+def login_page(error: str | None = None, next_path: str = "/") -> bytes:
+    safe_next = sanitize_next_path(next_path)
     error_markup = ""
     if error is not None:
         error_markup = f'<p class="error" role="alert">{html.escape(error)}</p>'
@@ -699,6 +790,7 @@ def login_page(error: str | None = None) -> bytes:
       <h1>Connect to the editor</h1>
       {error_markup}
       <form method="post" action="/auth/login">
+        <input type="hidden" name="next" value="{html.escape(safe_next, quote=True)}">
         <label for="username">Username</label>
         <input id="username" name="username" type="text" autocomplete="username" required autofocus>
         <label for="password">Password</label>
@@ -741,8 +833,11 @@ def _attempt_window_markup(title: str, counts: AttemptCounts) -> str:
 
 
 def security_summary_page(
-    summary: SecuritySummary, session: AuthenticatedSession
+    summary: SecuritySummary,
+    session: AuthenticatedSession,
+    continue_path: str = "/",
 ) -> bytes:
+    safe_continue = sanitize_next_path(continue_path)
     source_rows = "".join(
         f"""
           <tr>
@@ -837,7 +932,7 @@ def security_summary_page(
           </table>
         </div>
       </section>
-      <a class="continue" href="/">Continue to editor</a>
+      <a class="continue" href="{html.escape(safe_continue, quote=True)}">Continue to editor</a>
     </main>
   </body>
 </html>
@@ -861,6 +956,31 @@ def expired_session_cookie() -> str:
     )
 
 
+def _build_agent_push_payload(session: dict[str, object]) -> dict[str, object] | None:
+    session_id = str(session.get("id") or "")
+    state = str(session.get("state") or "")
+    if not session_id or state not in {"action", "unread"}:
+        return None
+    provider = str(session.get("providerLabel") or session.get("provider") or "Agent")
+    tray = str(session.get("trayLabel") or session.get("trayKey") or "workspace")
+    reason = str(session.get("reason") or "").strip()
+    prompt = str(session.get("prompt") or "").strip()
+    if state == "action":
+        title = f"{provider} needs action \u00b7 {tray}"
+        parts = [part for part in (reason, prompt) if part]
+        body = " \u2014 ".join(parts) if parts else "Input required"
+    else:
+        title = f"{provider} finished \u00b7 {tray}"
+        body = prompt or "Turn completed"
+    return {
+        "title": title,
+        "body": body[:200],
+        "url": f"/m?session={quote(session_id, safe='')}",
+        "sessionId": session_id,
+        "tag": f"moe-agent-{session_id}",
+    }
+
+
 class ProxyServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -874,6 +994,12 @@ class ProxyServer(ThreadingHTTPServer):
         allowed_origin: str | None = None,
         monotonic_time: Callable[[], float] = time.monotonic,
         wall_time: Callable[[], float] = time.time,
+        vapid_keys: web_push.VapidKeys | None = None,
+        push_sender: Callable[
+            [web_push.PushSubscription, dict[str, object], web_push.VapidKeys],
+            web_push.PushSendResult,
+        ] = web_push.send_web_push,
+        status_poll_interval: float = 1.5,
     ) -> None:
         allowed_origins = validate_allowed_origins(allowed_origin)
         super().__init__(address, ProxyHandler)
@@ -883,8 +1009,20 @@ class ProxyServer(ThreadingHTTPServer):
         self.allowed_origins = allowed_origins
         self._monotonic_time = monotonic_time
         self.wall_time = wall_time
+        self.vapid_keys = vapid_keys
+        self._push_sender = push_sender
+        self._status_poll_interval = status_poll_interval
         self._authentication_lock = threading.Lock()
         self._authentication_retry_deadline: float | None = None
+        self._stop_watcher = threading.Event()
+        self._watcher_thread: threading.Thread | None = None
+        if self.vapid_keys is not None and self._status_poll_interval > 0:
+            self._watcher_thread = threading.Thread(
+                target=self._watch_agent_status_loop,
+                name="moe-push-watcher",
+                daemon=True,
+            )
+            self._watcher_thread.start()
 
     def authenticate_credentials(
         self, username: str, password: str
@@ -902,7 +1040,87 @@ class ProxyServer(ThreadingHTTPServer):
             )
             return False, None
 
+    def broadcast_push(
+        self, payload: dict[str, object], errors: list[str] | None = None
+    ) -> tuple[int, int]:
+        if self.vapid_keys is None:
+            return 0, 0
+        subscriptions = self.session_store.list_push_subscriptions()
+        sent = 0
+        failed = 0
+        for subscription in subscriptions:
+            result = self._push_sender(subscription, payload, self.vapid_keys)
+            if result.ok:
+                sent += 1
+            else:
+                failed += 1
+                host = urlsplit(subscription.endpoint).hostname or "unknown"
+                detail = result.error or f"HTTP {result.status_code}"
+                print(
+                    f"https-proxy web-push failed host={host} "
+                    f"status={result.status_code} error={detail}",
+                    file=sys.stderr,
+                )
+                if errors is not None:
+                    errors.append(f"{host}: {detail}")
+                if result.expired:
+                    self.session_store.delete_push_subscription(subscription.endpoint)
+        return sent, failed
+
+    def _fetch_upstream_status(self) -> dict[str, object] | None:
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.upstream_port, timeout=3
+        )
+        try:
+            connection.request("GET", "/api/status")
+            response = connection.getresponse()
+            body = response.read()
+            if response.status != 200:
+                return None
+            parsed = json.loads(body.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+        finally:
+            connection.close()
+
+    def _watch_agent_status_loop(self) -> None:
+        seen_states: dict[str, tuple[str, str]] | None = None
+        while not self._stop_watcher.wait(self._status_poll_interval):
+            if self.session_store.push_subscription_count() == 0:
+                seen_states = None
+                continue
+            status = self._fetch_upstream_status()
+            if status is None:
+                continue
+            queue = status.get("agentQueue")
+            sessions = queue.get("sessions") if isinstance(queue, dict) else None
+            if not isinstance(sessions, list):
+                continue
+            current_states: dict[str, tuple[str, str]] = {}
+            for item in sessions:
+                if not isinstance(item, dict):
+                    continue
+                session_id = str(item.get("id") or "")
+                if not session_id:
+                    continue
+                state = str(item.get("state") or "")
+                reason = str(item.get("reason") or "")
+                state_key = (state, reason)
+                current_states[session_id] = state_key
+                if seen_states is None:
+                    continue
+                previous = seen_states.get(session_id)
+                if previous != state_key and state in {"action", "unread"}:
+                    payload = _build_agent_push_payload(item)
+                    if payload is not None:
+                        self.broadcast_push(payload)
+            seen_states = current_states
+
     def server_close(self) -> None:
+        self._stop_watcher.set()
+        if self._watcher_thread is not None and self._watcher_thread.is_alive():
+            self._watcher_thread.join(timeout=2.0)
         super().server_close()
         self.session_store.close()
 
@@ -928,6 +1146,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         request_path = urlsplit(self.path).path
         if request_path == "/auth/login":
             self._login()
+            return
+        if request_path in {"/push/subscribe", "/push/unsubscribe", "/push/test"}:
+            self._handle_push_post(request_path)
             return
         self._send_body(405, b"method not allowed\n", "text/plain; charset=utf-8")
 
@@ -981,12 +1202,109 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
 
+    def _send_json(self, status: int, payload: dict[str, object]) -> None:
+        body = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        self._send_body(status, body, "application/json; charset=utf-8")
+
+    def _read_json_body(self, max_bytes: int) -> dict[str, object] | None:
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return None
+        if content_length < 0 or content_length > max_bytes:
+            return None
+        if content_length == 0:
+            return {}
+        try:
+            parsed = json.loads(self.rfile.read(content_length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def _handle_push_post(self, request_path: str) -> None:
+        if (
+            self.proxy_server.allowed_origins
+            and self.headers.get("Origin") not in self.proxy_server.allowed_origins
+        ):
+            self._send_body(403, b"origin not allowed\n", "text/plain; charset=utf-8")
+            return
+        if self._authenticated_session() is None:
+            self._send_body(
+                401, b"authentication required\n", "text/plain; charset=utf-8"
+            )
+            return
+        if self.proxy_server.vapid_keys is None:
+            self._send_json(503, {"error": "web push not configured"})
+            return
+        if request_path == "/push/test":
+            errors: list[str] = []
+            sent, failed = self.proxy_server.broadcast_push(
+                {
+                    "title": "MOE Mobile",
+                    "body": "Push notifications are working!",
+                    "url": "/m",
+                    "tag": "moe-test",
+                },
+                errors=errors,
+            )
+            response_body: dict[str, object] = {
+                "ok": sent > 0,
+                "sent": sent,
+                "failed": failed,
+            }
+            if errors:
+                response_body["error"] = errors[0]
+            self._send_json(200, response_body)
+            return
+
+        data = self._read_json_body(MAX_PUSH_BODY_BYTES)
+        if data is None:
+            self._send_json(400, {"error": "invalid json body"})
+            return
+        endpoint = data.get("endpoint")
+        if not isinstance(endpoint, str) or not endpoint:
+            self._send_json(400, {"error": "missing endpoint"})
+            return
+        parsed_endpoint = urlsplit(endpoint)
+        if (
+            parsed_endpoint.scheme not in {"https", "http"}
+            or not parsed_endpoint.netloc
+        ):
+            self._send_json(400, {"error": "invalid endpoint url"})
+            return
+        if request_path == "/push/unsubscribe":
+            self.proxy_server.session_store.delete_push_subscription(endpoint)
+            self._send_json(200, {"ok": True})
+            return
+
+        keys = data.get("keys")
+        if not isinstance(keys, dict):
+            self._send_json(400, {"error": "missing subscription keys"})
+            return
+        p256dh = keys.get("p256dh")
+        auth = keys.get("auth")
+        if not isinstance(p256dh, str) or not isinstance(auth, str):
+            self._send_json(400, {"error": "invalid subscription keys"})
+            return
+        try:
+            web_push.decode_uncompressed_point(web_push.b64url_decode(p256dh))
+            if len(web_push.b64url_decode(auth)) != 16:
+                raise ValueError("auth secret must be 16 bytes")
+        except Exception as error:
+            self._send_json(400, {"error": f"invalid push keys: {error}"})
+            return
+        self.proxy_server.session_store.upsert_push_subscription(
+            web_push.PushSubscription(endpoint=endpoint, p256dh=p256dh, auth=auth)
+        )
+        self._send_json(200, {"ok": True})
+
     def _send_login_page(
         self,
         status: int = 200,
         error: str | None = None,
         retry_after: int | None = None,
         clear_cookie: bool = False,
+        next_path: str = "/",
     ) -> None:
         headers = [
             (
@@ -1003,12 +1321,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
             headers.append(("Set-Cookie", expired_session_cookie()))
         self._send_body(
             status,
-            login_page(error),
+            login_page(error, next_path=next_path),
             "text/html; charset=utf-8",
             tuple(headers),
         )
 
-    def _send_security_summary(self, session: AuthenticatedSession) -> None:
+    def _send_security_summary(
+        self, session: AuthenticatedSession, continue_path: str = "/"
+    ) -> None:
         headers = (
             (
                 "Content-Security-Policy",
@@ -1021,7 +1341,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._send_body(
             200,
             security_summary_page(
-                self.proxy_server.session_store.security_summary(), session
+                self.proxy_server.session_store.security_summary(),
+                session,
+                continue_path=continue_path,
             ),
             "text/html; charset=utf-8",
             headers,
@@ -1050,11 +1372,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._record_authentication_attempt("malformed")
             self._send_login_page(400, "Invalid login request.")
             return
+        next_path = sanitize_next_path(fields.get("next", ["/"])[0])
         usernames = fields.get("username", [])
         passwords = fields.get("password", [])
         if len(usernames) != 1 or len(passwords) != 1:
             self._record_authentication_attempt("malformed")
-            self._send_login_page(400, "Invalid login request.")
+            self._send_login_page(400, "Invalid login request.", next_path=next_path)
             return
         authenticated, retry_after = self.proxy_server.authenticate_credentials(
             usernames[0], passwords[0]
@@ -1065,11 +1388,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 429,
                 f"Try again in {retry_after} seconds.",
                 retry_after=retry_after,
+                next_path=next_path,
             )
             return
         if not authenticated:
             self._record_authentication_attempt("invalid_credentials")
-            self._send_login_page(401, "Incorrect username or password.")
+            self._send_login_page(
+                401, "Incorrect username or password.", next_path=next_path
+            )
             return
         stay_connected = fields.get("stay_connected") == ["on"]
         duration = (
@@ -1082,15 +1408,21 @@ class ProxyHandler(BaseHTTPRequestHandler):
         )
         self._record_authentication_attempt("success")
         cookie_expiration = expires_at if stay_connected else None
-        self._redirect("/", session_cookie(token, cookie_expiration))
+        self._redirect(next_path, session_cookie(token, cookie_expiration))
 
     def _proxy_request(self) -> None:
-        request_path = urlsplit(self.path).path
+        split_url = urlsplit(self.path)
+        request_path = split_url.path
         if request_path == "/login":
+            query = parse_qs(split_url.query)
+            next_path = sanitize_next_path(query.get("next", ["/"])[0])
             if self._authenticated_session() is not None:
-                self._redirect("/")
+                self._redirect(next_path)
                 return
-            self._send_login_page(clear_cookie=self._session_token() is not None)
+            self._send_login_page(
+                clear_cookie=self._session_token() is not None,
+                next_path=next_path,
+            )
             return
         if request_path == "/auth/session":
             if self._authenticated_session() is not None:
@@ -1103,6 +1435,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "text/plain; charset=utf-8",
                 headers,
             )
+            return
+        if request_path in PUBLIC_PWA_PATHS:
+            self._proxy_http()
             return
 
         websocket_upgrade = self.headers.get("Upgrade", "").lower() == "websocket"
@@ -1124,7 +1459,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         session = self._authenticated_session()
         if session is None:
-            if websocket_upgrade:
+            if websocket_upgrade or request_path.startswith("/push/"):
                 self._send_body(
                     401,
                     b"authentication required\n",
@@ -1136,7 +1471,23 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if self._session_token() is not None
                     else None
                 )
-                self._redirect("/login", cookie)
+                login_location = "/login"
+                if request_path in {"/m", "/m/"}:
+                    safe_next = sanitize_next_path(self.path)
+                    login_location = f"/login?next={quote(safe_next, safe='')}"
+                self._redirect(login_location, cookie)
+            return
+        if request_path == "/push/config":
+            if self.proxy_server.vapid_keys is None:
+                self._send_json(503, {"error": "web push not configured"})
+                return
+            self._send_json(
+                200,
+                {
+                    "vapidPublicKey": self.proxy_server.vapid_keys.public_key_b64url,
+                    "subscribedCount": self.proxy_server.session_store.push_subscription_count(),
+                },
+            )
             return
         if request_path == "/auth/security":
             if self.command == "GET":
@@ -1147,12 +1498,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
         if (
             self.command == "GET"
-            and request_path == "/"
+            and request_path in {"/", "/m", "/m/"}
             and self.proxy_server.session_store.claim_security_summary(
                 self._session_token()
             )
         ):
-            self._send_security_summary(session)
+            self._send_security_summary(session, continue_path=self.path)
             return
         if websocket_upgrade:
             print(
@@ -1424,6 +1775,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
         print(f"https-proxy client={self.client_address[0]} {format_string % args}")
 
 
+def _vapid_subject_from_allowed_origin(allowed_origin: str | None) -> str:
+    if allowed_origin:
+        for entry in allowed_origin.split(","):
+            candidate = entry.strip()
+            if not candidate.startswith("https://"):
+                continue
+            parsed = urlsplit(candidate)
+            host = parsed.hostname or ""
+            if "." in host and host != "127.0.0.1" and not host.endswith(".localhost"):
+                return f"https://{host}"
+    return web_push.DEFAULT_VAPID_SUBJECT
+
+
 def serve_https(
     interface: str,
     public_port: int,
@@ -1434,6 +1798,15 @@ def serve_https(
 ) -> None:
     password_record = read_password_record(paths.password_file)
     session_store = SessionStore(session_database, password_record)
+    vapid_path = (
+        paths.vapid_file
+        if paths.vapid_file is not None
+        else paths.password_file.parent / "my-opiniated-editor-vapid.json"
+    )
+    vapid_keys = web_push.load_or_create_vapid_keys(
+        vapid_path,
+        subject=_vapid_subject_from_allowed_origin(allowed_origin),
+    )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(paths.certificate, paths.certificate_key)
@@ -1443,6 +1816,7 @@ def serve_https(
         password_record,
         session_store,
         allowed_origin=allowed_origin,
+        vapid_keys=vapid_keys,
     )
     server.socket = context.wrap_socket(server.socket, server_side=True)
     print(

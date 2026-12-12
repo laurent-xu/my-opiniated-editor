@@ -3,6 +3,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "src/base/file_descriptor.h"
 
@@ -19,6 +20,7 @@ struct HttpRequest {
 [[nodiscard]] std::optional<std::string> header_value(HttpRequest const& request,
                                                       std::string const& header_name);
 void send_http_response(base::FileDescriptor file_descriptor, std::string const& status,
-                        std::string const& content_type, std::string const& body);
+                        std::string const& content_type, std::string const& body,
+                        std::string_view extra_headers = {});
 
 }  // namespace moe::bridge
