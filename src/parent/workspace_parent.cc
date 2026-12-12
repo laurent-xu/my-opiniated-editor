@@ -763,10 +763,10 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
     overlay_start_row = services.search_history_overlay->available_region_above().rows;
   } else if (clipboard.overlay != nullptr) {
     overlay_start_row = clipboard.overlay->opaque_region_start_row();
+  } else if (agent.overlay != nullptr) {
+    overlay_start_row = agent.overlay->available_region_above().rows;
   } else if (worktree_overlay != nullptr) {
-    overlay_start_row = worktree_overlay->preview_request().has_value()
-                            ? 0
-                            : worktree_overlay->opaque_region_start_row();
+    overlay_start_row = worktree_overlay->opaque_region_start_row();
   }
   ParentStatus const status{
       .command_mode = dispatcher.command_mode(),
@@ -786,12 +786,63 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
               : std::nullopt,
       .file_search = build_file_search_status(trays, services.file_search),
   };
+
+  TrayId displayed_tray_id = trays.active_id();
+  PaneLayout const* displayed_layout = &trays.active_pane_layout();
+  PaneId displayed_focused_pane = trays.active_focused_pane_id();
+  bool displayed_maximized = trays.active_focused_pane_is_maximized();
+  bool using_active_tray_decorations = true;
+
+  if (services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr &&
+      clipboard.overlay == nullptr) {
+    if (agent.overlay != nullptr) {
+      if (std::optional<AgentSessionId> const highlighted = agent.overlay->highlighted_session_id();
+          highlighted.has_value()) {
+        AgentSession const* const session = agent.runtime.find(*highlighted);
+        if (session != nullptr && session->state != AgentSessionState::ARCHIVED &&
+            session->state != AgentSessionState::CLOSED &&
+            trays.has_pane(session->location.tray_key, session->location.pane_id)) {
+          if (std::optional<TrayPaneViewState> const target =
+                  trays.pane_view_state(session->location.tray_key);
+              target.has_value() && target->layout != nullptr) {
+            displayed_tray_id = target->tray_id;
+            displayed_layout = target->layout;
+            displayed_focused_pane = session->location.pane_id;
+            displayed_maximized = target->maximized;
+            using_active_tray_decorations =
+                displayed_tray_id == trays.active_id() &&
+                displayed_focused_pane == trays.active_focused_pane_id();
+          }
+        }
+      }
+    } else if (worktree_overlay != nullptr) {
+      if (std::optional<TrayPreviewRequest> const preview = worktree_overlay->preview_request();
+          preview.has_value()) {
+        if (std::optional<TrayPaneViewState> const target = trays.pane_view_state(preview->tray_id);
+            target.has_value() && target->layout != nullptr) {
+          displayed_tray_id = target->tray_id;
+          displayed_layout = target->layout;
+          displayed_focused_pane = target->focused_pane;
+          displayed_maximized = target->maximized;
+          using_active_tray_decorations = displayed_tray_id == trays.active_id();
+        }
+      }
+    }
+  }
+
+  std::optional<PaneSelection> const no_selection;
+  std::optional<PaneMoveSession> const no_move;
+  std::optional<std::string> pane_view_tray_key;
+  if (displayed_tray_id != trays.active_id()) {
+    pane_view_tray_key = displayed_tray_id.key();
+  }
   ParentPaneView const pane_view{
-      .layout = trays.active_pane_layout(),
-      .focused_pane = trays.active_focused_pane_id(),
-      .maximized = trays.active_focused_pane_is_maximized(),
-      .selection = trays.active_pane_selection(),
-      .move = trays.active_pane_move_session(),
+      .layout = *displayed_layout,
+      .focused_pane = displayed_focused_pane,
+      .maximized = displayed_maximized,
+      .selection = using_active_tray_decorations ? trays.active_pane_selection() : no_selection,
+      .move = using_active_tray_decorations ? trays.active_pane_move_session() : no_move,
+      .tray_key = std::move(pane_view_tray_key),
   };
   std::string message = serialize_parent_status(status, pane_view);
   message.push_back('\n');
@@ -912,7 +963,9 @@ void redraw_active_surface(TrayManager const& trays, AgentContext const& agent,
   }
   if (agent.overlay != nullptr) {
     write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
-    write_all(PARENT_OUTPUT_DESCRIPTOR, render_agent_picker_preview(trays, agent));
+    if (!browser_pane_view) {
+      write_all(PARENT_OUTPUT_DESCRIPTOR, render_agent_picker_preview(trays, agent));
+    }
     write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
     return;
   }
@@ -920,8 +973,7 @@ void redraw_active_surface(TrayManager const& trays, AgentContext const& agent,
   if (browser_pane_view) {
     write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
     if (overlay != nullptr) {
-      write_all(PARENT_OUTPUT_DESCRIPTOR,
-                trays.active_worktree_management_overlay_redraw_output(true));
+      write_all(PARENT_OUTPUT_DESCRIPTOR, overlay->redraw_output());
     }
     return;
   }
@@ -1257,7 +1309,8 @@ void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const&
     redraw_active_surface(trays, agent, services, browser_pane_view);
   } else {
     write_all(PARENT_OUTPUT_DESCRIPTOR,
-              trays.active_worktree_management_overlay_redraw_output(true));
+              browser_pane_view ? overlay->redraw_output()
+                                : trays.active_worktree_management_overlay_redraw_output(true));
   }
 }
 
@@ -2587,17 +2640,6 @@ TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
                                       .bytes = output.value(),
                                   }));
     }
-    if (services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr &&
-        clipboard.overlay == nullptr && agent.overlay != nullptr &&
-        agent_overlay_previews_pane(agent, tray_key, source.pane_id)) {
-      maybe_redraw_agent_picker_preview(trays, agent, /*force=*/false);
-    } else if (services.search_editor_overlay == nullptr &&
-               services.search_history_overlay == nullptr && agent.overlay == nullptr &&
-               clipboard.overlay == nullptr &&
-               trays.active_worktree_management_overlay_previews(source.tray_id)) {
-      write_all(PARENT_OUTPUT_DESCRIPTOR,
-                trays.active_worktree_management_overlay_redraw_output(true));
-    }
     return draw_result;
   }
   if (services.search_editor_overlay != nullptr || services.search_history_overlay != nullptr ||
@@ -2961,7 +3003,7 @@ int run_workspace_parent() {
       publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
     }
     process_pending_delayed_writes(*trays, agent);
-    if (agent.preview_redraw_dirty && clipboard.overlay == nullptr &&
+    if (!browser_pane_view && agent.preview_redraw_dirty && clipboard.overlay == nullptr &&
         services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr) {
       maybe_redraw_agent_picker_preview(*trays, agent, /*force=*/false);
     }
@@ -3459,7 +3501,13 @@ int run_workspace_parent() {
         }
         if (changed) {
           if (agent.overlay->highlighted_session_id() != previous_highlighted) {
-            maybe_redraw_agent_picker_preview(*trays, agent, /*force=*/true);
+            if (browser_pane_view) {
+              publish_parent_status(*trays, command_dispatcher, agent, services,
+                                    parent_status_descriptor);
+              write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
+            } else {
+              maybe_redraw_agent_picker_preview(*trays, agent, /*force=*/true);
+            }
           } else {
             write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
           }
@@ -3535,7 +3583,9 @@ int run_workspace_parent() {
                    services.search_history_overlay == nullptr && agent.overlay == nullptr &&
                    clipboard.overlay == nullptr) {
           write_all(PARENT_OUTPUT_DESCRIPTOR,
-                    trays->active_worktree_management_overlay_redraw_output(true));
+                    browser_pane_view
+                        ? overlay->redraw_output()
+                        : trays->active_worktree_management_overlay_redraw_output(true));
         }
       }
     }

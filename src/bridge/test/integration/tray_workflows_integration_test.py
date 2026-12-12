@@ -203,9 +203,13 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
                 {"commandMode": False, "overlay": "worktreeManagement"}
             )
             initial_picker = client.read_terminal_output_until("Esc+2  /anonymous/2")
-            self.assertIn("Preview: /anonymous/2", initial_picker)
+            self.assertNotIn("Preview: /anonymous/2", initial_picker)
             client.send_worktree_overlay_navigation("down")
-            client.read_terminal_output_until("Preview: /anonymous/1")
+            client.read_parent_status_where(
+                lambda status: status.get("overlay") == "worktreeManagement"
+                and status.get("paneView", {}).get("trayKey") == "anonymous:1",
+                "highlighting tray 1 updates paneView trayKey to anonymous:1",
+            )
             client.toggle_command_mode()
             client.read_parent_status_until({"commandMode": True})
 

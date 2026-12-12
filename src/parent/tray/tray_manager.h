@@ -39,6 +39,13 @@ struct TrayPanePreview {
   bool maximized;
 };
 
+struct TrayPaneViewState {
+  TrayId tray_id;
+  PaneLayout const* layout;
+  PaneId focused_pane;
+  bool maximized;
+};
+
 class TrayManager {
  public:
   static std::unique_ptr<TrayManager> start(TrayConfig config);
@@ -137,6 +144,8 @@ class TrayManager {
       bool include_ansi_tray_preview = true) const;
   [[nodiscard]] bool active_worktree_management_overlay_previews(TrayId const& id) const;
   [[nodiscard]] std::optional<TrayPanePreview> active_worktree_management_pane_preview() const;
+  [[nodiscard]] std::optional<TrayPaneViewState> pane_view_state(TrayId const& id) const;
+  [[nodiscard]] std::optional<TrayPaneViewState> pane_view_state(std::string_view tray_key) const;
 
  private:
   explicit TrayManager(TrayConfig config);

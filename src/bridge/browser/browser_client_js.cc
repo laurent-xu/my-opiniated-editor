@@ -847,8 +847,8 @@ std::string browser_client_js() {
   }
 
   function overlayUsesTrayBackground(overlay) {
-    return overlay === "worktreeManagement" || overlay === "searchHistory" ||
-      overlay === "clipboardPicker";
+    return overlay === "worktreeManagement" || overlay === "agentPicker" ||
+      overlay === "searchHistory" || overlay === "clipboardPicker";
   }
 
   function renderPaneView(paneView) {
@@ -865,10 +865,14 @@ std::string browser_client_js() {
       return;
     }
 
+    const renderedTrayKey =
+      (typeof paneView.trayKey === "string" && paneView.trayKey.length > 0)
+        ? paneView.trayKey
+        : activeTrayKey;
     const currentPaneIds = new Set();
     collectPaneIds(paneView.layout, currentPaneIds);
     for (const [key, record] of paneTerminals) {
-      if (record.trayKey === activeTrayKey && !currentPaneIds.has(record.paneId)) {
+      if (record.trayKey === renderedTrayKey && !currentPaneIds.has(record.paneId)) {
         clearResizeCoalesceTimers(record);
         record.resizeChunks = null;
         record.resizeBytes = 0;
@@ -887,7 +891,7 @@ std::string browser_client_js() {
       return;
     }
     const decorations = paneDecorations(paneView);
-    const nextLayoutKey = paneLayoutStructureKey(activeTrayKey, renderedRoot);
+    const nextLayoutKey = paneLayoutStructureKey(renderedTrayKey, renderedRoot);
     if (nextLayoutKey === renderedPaneLayoutKey && paneRootElement.firstElementChild !== null) {
       updatePaneNodeInPlace(paneRootElement.firstElementChild, renderedRoot, paneView, decorations);
       requestAnimationFrame(() => {
@@ -903,7 +907,7 @@ std::string browser_client_js() {
     stagePaneTerminalsIn(paneRootElement);
     const recordsToMount = [];
     paneRootElement.replaceChildren(buildPaneNode(
-      renderedRoot, paneView, activeTrayKey, decorations, recordsToMount));
+      renderedRoot, paneView, renderedTrayKey, decorations, recordsToMount));
     renderedPaneLayoutKey = nextLayoutKey;
     for (const record of recordsToMount) {
       mountPaneTerminal(record);

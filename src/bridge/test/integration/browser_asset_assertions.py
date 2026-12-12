@@ -268,6 +268,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('activeOverlay === "searchEditor"', client_js)
     test_case.assertIn('activeOverlay === "searchHistory"', client_js)
     test_case.assertIn("function overlayUsesTrayBackground(overlay)", client_js)
+    test_case.assertIn('overlay === "agentPicker"', client_js)
+    test_case.assertIn("paneView.trayKey", client_js)
     test_case.assertIn("function setSearchText(", client_js)
     test_case.assertIn("function setSearchHistory(", client_js)
     test_case.assertIn("function applyPickedSearch(", client_js)

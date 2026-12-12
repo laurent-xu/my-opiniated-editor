@@ -591,6 +591,33 @@ std::optional<TrayPanePreview> TrayManager::active_worktree_management_pane_prev
   };
 }
 
+std::optional<TrayPaneViewState> TrayManager::pane_view_state(TrayId const& id) const {
+  Tray const* const target = find_tray(id);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return TrayPaneViewState{
+      .tray_id = target->id(),
+      .layout = &target->layout(),
+      .focused_pane = target->focused_pane_id(),
+      .maximized = target->focused_pane_is_maximized(),
+  };
+}
+
+std::optional<TrayPaneViewState> TrayManager::pane_view_state(
+    std::string_view const tray_key) const {
+  Tray const* const target = find_tray(tray_key);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return TrayPaneViewState{
+      .tray_id = target->id(),
+      .layout = &target->layout(),
+      .focused_pane = target->focused_pane_id(),
+      .maximized = target->focused_pane_is_maximized(),
+  };
+}
+
 Tray const& TrayManager::active_tray() const { return tray(active_tray_id); }
 
 Tray& TrayManager::mutable_active_tray() { return mutable_tray(active_tray_id); }

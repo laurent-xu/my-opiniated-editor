@@ -292,15 +292,20 @@ sleep 30
 
             # Open fzf Recent/Archive picker, Tab to Archive, then Esc to close.
             client.send_agent_action({"action": "togglePicker"})
-            client.read_parent_status_where(
+            picker_status = client.read_parent_status_where(
                 lambda s: s.get("overlay") == "agentPicker"
-                and s.get("agentQueue", {}).get("pickerView") == "recent",
-                "agentPicker opens in recent view",
+                and s.get("agentQueue", {}).get("pickerView") == "recent"
+                and isinstance(s.get("worktreeOverlayStartRow"), int)
+                and s["worktreeOverlayStartRow"] > 0,
+                "agentPicker opens at bottom over live panes in recent view",
             )
+            self.assertNotIn("panePreview", picker_status)
             client.send_worktree_overlay_navigation("tab")
             client.read_parent_status_where(
                 lambda s: s.get("overlay") == "agentPicker"
-                and s.get("agentQueue", {}).get("pickerView") == "archive",
+                and s.get("agentQueue", {}).get("pickerView") == "archive"
+                and isinstance(s.get("worktreeOverlayStartRow"), int)
+                and s["worktreeOverlayStartRow"] > 0,
                 "Tab switches agentPicker to archive view",
             )
             client.send_escape()

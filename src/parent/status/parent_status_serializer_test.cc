@@ -285,4 +285,31 @@ TEST(ParentStatusTest, SerializesAgentQueueSidePaneAndSessions) {
   EXPECT_NE(serialized.find(R"("state":"closed","stateLabel":"Closed")"), std::string::npos);
 }
 
+TEST(ParentStatusTest, SerializesPaneViewTrayKeyOverrideWhenPreviewingAnotherTray) {
+  moe::parent::ParentStatus const status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::WORKTREE_MANAGEMENT,
+      .worktree_overlay_start_row = 12,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+  };
+  moe::parent::PaneLayout const layout = moe::parent::PaneLayout::single(pane_id(5));
+  std::optional<moe::parent::PaneSelection> const no_selection;
+  std::optional<moe::parent::PaneMoveSession> const no_move;
+  moe::parent::ParentPaneView const pane_view{
+      .layout = layout,
+      .focused_pane = pane_id(5),
+      .maximized = false,
+      .selection = no_selection,
+      .move = no_move,
+      .tray_key = std::string("anonymous:2"),
+  };
+
+  std::string const serialized = moe::parent::serialize_parent_status(status, pane_view);
+  EXPECT_NE(serialized.find(R"("worktreeOverlayStartRow":12)"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("paneView":{"focusedPane":"5","trayKey":"anonymous:2")"),
+            std::string::npos);
+}
+
 }  // namespace

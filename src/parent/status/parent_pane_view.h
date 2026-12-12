@@ -16,6 +16,7 @@ struct ParentPaneView {
   bool maximized;
   std::optional<PaneSelection> const& selection;
   std::optional<PaneMoveSession> const& move;
+  std::optional<std::string> tray_key = std::nullopt;
 };
 
 struct ParentPanePreview {

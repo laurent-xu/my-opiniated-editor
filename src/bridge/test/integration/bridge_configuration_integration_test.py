@@ -60,14 +60,18 @@ class BridgeConfigurationIntegrationTest(unittest.TestCase):
             first_client.read_parent_status_until({"trayKey": "anonymous:1"})
             second_client.read_parent_status_until({"trayKey": "anonymous:1"})
 
+            first_client.send_resize(240, 40)
+            first_client.read_parent_status_until({"trayKey": "anonymous:1"})
             first_client.toggle_command_mode()
             first_client.read_parent_status_until({"commandMode": True})
             first_client.open_worktree_manager()
-            first_client.read_parent_status_until(
-                {"commandMode": False, "overlay": "worktreeManagement"}
+            first_client.read_parent_status_where(
+                lambda status: status.get("commandMode") is False
+                and status.get("overlay") == "worktreeManagement"
+                and isinstance(status.get("worktreeOverlayStartRow"), int)
+                and status["worktreeOverlayStartRow"] > 12,
+                "worktree overlay opens wide enough for unwrapped paths",
             )
-            first_client.read_terminal_output_until("Esc+1  /anonymous/1")
-            first_client.send_worktree_overlay_navigation("down")
             worktree_suffix = f"{repository.name}/topic"
             first_output = first_client.read_terminal_output_until(worktree_suffix)
             self.assertIn(worktree_suffix, first_output)

@@ -241,6 +241,10 @@ void append_pane_view(std::string& output, ParentPaneView const& pane_view) {
 
   output.append(R"({"focusedPane":)");
   append_pane_id(output, pane_view.focused_pane);
+  if (pane_view.tray_key.has_value()) {
+    output.append(R"(,"trayKey":)");
+    append_json_string(output, *pane_view.tray_key);
+  }
   output.append(R"(,"maximized":)");
   output.append(pane_view.maximized ? "true" : "false");
   output.append(R"(,"layout":)");

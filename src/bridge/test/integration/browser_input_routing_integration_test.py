@@ -180,13 +180,15 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.send_pane_action("splitLeftToRight")
             client.read_parent_status_until({"paneMode": "none"})
             client.open_worktree_manager()
-            client.read_parent_status_until(
+            status = client.read_parent_status_until(
                 {"commandMode": False, "overlay": "worktreeManagement"}
             )
+            self.assertIsInstance(status.get("worktreeOverlayStartRow"), int)
+            self.assertGreater(status["worktreeOverlayStartRow"], 0)
             output = client.read_terminal_output_until("/anonymous/1")
             self.assertIn("\x1b[48;5;244mWorktrees\x1b[48;5;236m", output)
-            self.assertIn("Preview: /anonymous/1", output)
-            self.assertIn("\x1b[0;48;5;240m", output)
+            self.assertNotIn("Preview: /anonymous/1", output)
+            self.assertNotIn("\x1b[0;48;5;240m", output)
 
             client.send_tray_switch(2)
             client.read_parent_status_until(
@@ -297,18 +299,25 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.read_parent_status_until({"trayKey": "anonymous:1"})
 
             client.open_worktree_manager()
-            overlay_status = client.read_parent_status_until(
-                {
-                    "commandMode": False,
-                    "overlay": "worktreeManagement",
-                    "worktreeOverlayStartRow": 0,
-                }
+            overlay_status = client.read_parent_status_where(
+                lambda status: status.get("commandMode") is False
+                and status.get("overlay") == "worktreeManagement"
+                and isinstance(status.get("worktreeOverlayStartRow"), int)
+                and status["worktreeOverlayStartRow"] > 0,
+                "worktree overlay opens at bottom over live panes",
             )
             self.assertNotIn("panePreview", overlay_status)
+            self.assertNotIn("trayKey", overlay_status.get("paneView", {}))
             client.read_terminal_output_until("/anonymous/2")
             client.send_worktree_overlay_navigation("down")
-            preview_output = client.read_terminal_output_until("Preview: /anonymous/2")
-            self.assertIn("__moe_preview_snapshot_marker__", preview_output)
+            preview_status = client.read_parent_status_where(
+                lambda status: status.get("overlay") == "worktreeManagement"
+                and status.get("paneView", {}).get("trayKey") == "anonymous:2"
+                and isinstance(status.get("worktreeOverlayStartRow"), int)
+                and status["worktreeOverlayStartRow"] > 0,
+                "worktree overlay previews tray 2 via live paneView without preview container",
+            )
+            self.assertNotIn("panePreview", preview_status)
             worktree_controls = {
                 "canClear": True,
                 "canRemove": False,
