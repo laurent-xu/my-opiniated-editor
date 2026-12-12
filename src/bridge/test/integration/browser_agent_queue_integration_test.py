@@ -888,6 +888,110 @@ printf '{"session_id":"claude-after-1","hook_event_name":"Stop"}' | "$MOE_AGENT_
                 client.close()
             stop_bridge(process)
 
+    def test_cli_launched_agents_are_wired_by_pane_init_script(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"agent-cli-wiring-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        arg_log = tmp_dir / "args.log"
+
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-cli-claude.sh",
+            f"""#!/bin/sh
+printf 'claude|provider=%s|tray=%s|pane=%s|args=%s\\n' "$MOE_AGENT_PROVIDER" "$MOE_TRAY_KEY" "$MOE_PANE_ID" "$*" >> "{arg_log}"
+printf '{{"session_id":"cli-claude-1","hook_event_name":"Stop","prompt":"Manual claude"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-cli-codex.sh",
+            f"""#!/bin/sh
+printf 'codex|provider=%s|tray=%s|pane=%s|args=%s\\n' "$MOE_AGENT_PROVIDER" "$MOE_TRAY_KEY" "$MOE_PANE_ID" "$*" >> "{arg_log}"
+printf '{{"session_id":"cli-codex-1","hook_event_name":"Stop","prompt":"Manual codex"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+""",
+        )
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-cli-agy.sh",
+            f"""#!/bin/sh
+printf 'agy|provider=%s|osc=%s|tray=%s|pane=%s|args=%s\\n' "$MOE_AGENT_PROVIDER" "$AGY_CLI_OSC7501" "$MOE_TRAY_KEY" "$MOE_PANE_ID" "$*" >> "{arg_log}"
+printf '{{"conversationId":"cli-agy-1","hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"lastUserInput":"Manual agy"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+""",
+        )
+
+        process = start_bridge(
+            port,
+            extra_environment={
+                "HOME": str(tmp_dir),
+                "MOE_CLAUDE_COMMAND": fake_claude,
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_AGY_COMMAND": f"{fake_agy} --remote-control",
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            first_pane = int(initial["paneView"]["focusedPane"])
+
+            # Wait for the pane shell to finish loading its per-pane init script.
+            client.send_pane_input(
+                "anonymous:1",
+                first_pane,
+                b'test -r "$MOE_PANE_INIT_SCRIPT" && echo MOE_CLI_READY\n',
+            )
+            client.read_pane_output_until("MOE_CLI_READY")
+
+            # Invoke claude, codex, and agy directly from the command line (no Esc+A/O/G).
+            client.send_pane_input("anonymous:1", first_pane, b"claude\n")
+            client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "claude"
+                    and item["paneId"] == str(first_pane)
+                    and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "CLI claude adopted into agent queue",
+            )
+
+            client.send_pane_input("anonymous:1", first_pane, b"codex\n")
+            client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "codex"
+                    and item["paneId"] == str(first_pane)
+                    and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "CLI codex adopted into agent queue",
+            )
+
+            client.send_pane_input("anonymous:1", first_pane, b"agy\n")
+            client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "antigravity"
+                    and item["paneId"] == str(first_pane)
+                    and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "CLI agy adopted into agent queue",
+            )
+
+            logged = arg_log.read_text(encoding="utf-8")
+            self.assertIn(
+                f"claude|provider=claude|tray=anonymous:1|pane={first_pane}|args=--settings",
+                logged,
+            )
+            self.assertIn(
+                f"codex|provider=codex|tray=anonymous:1|pane={first_pane}|args=--dangerously-bypass-hook-trust",
+                logged,
+            )
+            self.assertIn(
+                f"agy|provider=antigravity|osc=on|tray=anonymous:1|pane={first_pane}|args=--remote-control",
+                logged,
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()
