@@ -32,18 +32,11 @@ body {
   grid-template-columns: minmax(0, 1fr);
   min-height: 0;
   min-width: 0;
+  position: relative;
 }
 
 #workspace-body.agent-side-pane-open {
   grid-template-columns: minmax(0, 1fr) 310px;
-}
-
-#workspace-body.file-search-side-pane-open {
-  grid-template-columns: clamp(360px, 34vw, 520px) minmax(0, 1fr);
-}
-
-#workspace-body.file-search-side-pane-open.agent-side-pane-open {
-  grid-template-columns: clamp(360px, 34vw, 520px) minmax(0, 1fr) 310px;
 }
 
 #surface,
@@ -61,10 +54,18 @@ body {
 #file-search-side-pane {
   background: #0f1314;
   border-right: 1px solid #27302d;
+  bottom: 0;
+  box-shadow: 6px 0 24px rgba(0, 0, 0, 0.55);
   display: none;
   flex-direction: column;
   font-size: 12px;
+  left: 0;
+  max-width: calc(100% - 24px);
   overflow: hidden;
+  position: absolute;
+  top: 0;
+  width: clamp(360px, 34vw, 520px);
+  z-index: 2;
 }
 
 #workspace-body.file-search-side-pane-open #file-search-side-pane {

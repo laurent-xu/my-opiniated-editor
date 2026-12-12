@@ -430,6 +430,13 @@ std::string browser_client_js() {
     return `${trayKey}\u0000${paneId}`;
   }
 
+  const RESIZE_COALESCE_ARM_MS = 180;
+  const RESIZE_COALESCE_IDLE_MS = 45;
+  const RESIZE_COALESCE_MAX_BURST_MS = 320;
+  const RESIZE_COALESCE_MAX_BYTES = 2 * 1024 * 1024;
+  const WINDOW_RESIZE_DEBOUNCE_MS = 120;
+  let windowResizeTimer = null;
+
   function paneRecord(trayKey, paneId) {
     const key = paneTerminalKey(trayKey, paneId);
     let record = paneTerminals.get(key);
@@ -447,6 +454,11 @@ std::string browser_client_js() {
       fitAddon: null,
       lastRows: 0,
       lastCols: 0,
+      resizeArmTimer: null,
+      resizeIdleTimer: null,
+      resizeMaxTimer: null,
+      resizeChunks: null,
+      resizeBytes: 0,
     };
     element.addEventListener("pointerdown", () => {
       if (activeOverlay !== "none" || paneMode !== "none" ||
@@ -533,9 +545,69 @@ std::string browser_client_js() {
     socket.send(body);
   }
 
+  function clearResizeCoalesceTimers(record) {
+    if (record.resizeArmTimer !== null) {
+      clearTimeout(record.resizeArmTimer);
+      record.resizeArmTimer = null;
+    }
+    if (record.resizeIdleTimer !== null) {
+      clearTimeout(record.resizeIdleTimer);
+      record.resizeIdleTimer = null;
+    }
+    if (record.resizeMaxTimer !== null) {
+      clearTimeout(record.resizeMaxTimer);
+      record.resizeMaxTimer = null;
+    }
+  }
+
+  function flushResizeCoalesce(record) {
+    clearResizeCoalesceTimers(record);
+    const chunks = record.resizeChunks;
+    const totalBytes = record.resizeBytes;
+    record.resizeChunks = null;
+    record.resizeBytes = 0;
+    if (chunks === null || chunks.length === 0 || record.terminal === null) {
+      return;
+    }
+    if (chunks.length === 1) {
+      record.terminal.write(chunks[0]);
+      return;
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    record.terminal.write(merged);
+  }
+
+  function beginResizeCoalesce(record) {
+    if (record.resizeChunks === null) {
+      record.resizeChunks = [];
+      record.resizeBytes = 0;
+    }
+    clearResizeCoalesceTimers(record);
+    if (record.resizeChunks.length === 0) {
+      record.resizeArmTimer = setTimeout(() => {
+        flushResizeCoalesce(record);
+      }, RESIZE_COALESCE_ARM_MS);
+    } else {
+      record.resizeIdleTimer = setTimeout(() => {
+        flushResizeCoalesce(record);
+      }, RESIZE_COALESCE_IDLE_MS);
+      record.resizeMaxTimer = setTimeout(() => {
+        flushResizeCoalesce(record);
+      }, RESIZE_COALESCE_MAX_BURST_MS);
+    }
+  }
+
   function sendPaneInput(record, data) {
     if (socket.readyState !== WebSocket.OPEN) {
       return;
+    }
+    if (record.resizeChunks !== null) {
+      flushResizeCoalesce(record);
     }
     const trayBytes = encoder.encode(record.trayKey);
     const inputBytes = encoder.encode(data);
@@ -557,9 +629,13 @@ std::string browser_client_js() {
         continue;
       }
       record.fitAddon.fit();
+      const hadSize = record.lastRows > 0 && record.lastCols > 0;
       if (record.lastRows !== record.terminal.rows || record.lastCols !== record.terminal.cols) {
         record.lastRows = record.terminal.rows;
         record.lastCols = record.terminal.cols;
+        if (hadSize) {
+          beginResizeCoalesce(record);
+        }
         sendPaneResize(record);
       }
     }
@@ -793,6 +869,9 @@ std::string browser_client_js() {
     collectPaneIds(paneView.layout, currentPaneIds);
     for (const [key, record] of paneTerminals) {
       if (record.trayKey === activeTrayKey && !currentPaneIds.has(record.paneId)) {
+        clearResizeCoalesceTimers(record);
+        record.resizeChunks = null;
+        record.resizeBytes = 0;
         if (record.terminal !== null) {
           record.terminal.dispose();
         }
@@ -910,6 +989,30 @@ std::string browser_client_js() {
     if (record.terminal === null) {
       paneStagingElement.append(record.element);
       mountPaneTerminal(record);
+    }
+    if (record.resizeChunks !== null) {
+      if (record.resizeArmTimer !== null) {
+        clearTimeout(record.resizeArmTimer);
+        record.resizeArmTimer = null;
+      }
+      if (record.resizeMaxTimer === null) {
+        record.resizeMaxTimer = setTimeout(() => {
+          flushResizeCoalesce(record);
+        }, RESIZE_COALESCE_MAX_BURST_MS);
+      }
+      if (record.resizeIdleTimer !== null) {
+        clearTimeout(record.resizeIdleTimer);
+      }
+      record.resizeChunks.push(bytes);
+      record.resizeBytes += bytes.length;
+      if (record.resizeBytes >= RESIZE_COALESCE_MAX_BYTES) {
+        flushResizeCoalesce(record);
+        return;
+      }
+      record.resizeIdleTimer = setTimeout(() => {
+        flushResizeCoalesce(record);
+      }, RESIZE_COALESCE_IDLE_MS);
+      return;
     }
     record.terminal.write(bytes);
   }
@@ -1046,7 +1149,6 @@ std::string browser_client_js() {
     getActiveTray: () => ({ key: activeTrayKey, label: activeTrayLabel }),
     sendFileSearchAction,
     sendAgentAction,
-    fitAndSendSize,
     focusActiveTerminal,
   });
 
@@ -1867,6 +1969,9 @@ std::string browser_client_js() {
   );
 
   socket.addEventListener("close", () => {
+    for (const record of paneTerminals.values()) {
+      flushResizeCoalesce(record);
+    }
     const pendingPayload = decoder.decode();
     if (pendingPayload) {
       terminal.write(pendingPayload);
@@ -1882,7 +1987,13 @@ std::string browser_client_js() {
   });
 
   window.addEventListener("resize", () => {
-    fitAndSendSize();
+    if (windowResizeTimer !== null) {
+      clearTimeout(windowResizeTimer);
+    }
+    windowResizeTimer = setTimeout(() => {
+      windowResizeTimer = null;
+      fitAndSendSize();
+    }, WINDOW_RESIZE_DEBOUNCE_MS);
   });
 
   renderStatus();

@@ -155,6 +155,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     )
     test_case.assertIn("const paneTerminals = new Map()", client_js)
     test_case.assertIn("record.terminal.write(bytes)", client_js)
+    test_case.assertIn("function beginResizeCoalesce(record)", client_js)
+    test_case.assertIn("function flushResizeCoalesce(record)", client_js)
+    test_case.assertIn("WINDOW_RESIZE_DEBOUNCE_MS", client_js)
     test_case.assertIn("record.fitAddon.fit()", client_js)
     test_case.assertIn("renderPaneView(status.paneView || null)", client_js)
     test_case.assertIn("function paneLayoutStructureKey(", client_js)
@@ -362,6 +365,12 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     css = fetch_text(port, "/style.css")
     test_case.assertIn("#terminal", css)
     test_case.assertIn("#workspace-body.agent-side-pane-open", css)
+    test_case.assertNotIn("#workspace-body.file-search-side-pane-open {", css)
+    test_case.assertIn("#file-search-side-pane {\n", css)
+    test_case.assertIn(
+        "  position: absolute;\n  top: 0;\n  width: clamp(360px, 34vw, 520px);\n  z-index: 2;",
+        css,
+    )
     test_case.assertIn("#agent-side-pane", css)
     test_case.assertIn(".agent-row-prompt", css)
     test_case.assertIn("#shortcut-reference-grid", css)
