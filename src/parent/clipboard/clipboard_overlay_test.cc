@@ -51,6 +51,8 @@ TEST(ClipboardOverlayTest, NavigatesAndSelectsStableEntryId) {
   std::vector<ClipboardPickerRow> const rows =
       build_clipboard_picker_rows(manager, ClipboardView::ALL, 3000);
   ASSERT_EQ(rows.size(), 2U);
+  EXPECT_EQ(rows[0].display_line.find("[S]"), std::string::npos);
+  EXPECT_EQ(rows[0].display_line.find("[L]"), std::string::npos);
 
   std::unique_ptr<ClipboardOverlay> overlay = ClipboardOverlay::start(
       fake_fzf_path().string(), ClipboardView::ALL, rows, {.rows = 24, .cols = 80});

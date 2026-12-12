@@ -201,10 +201,9 @@ std::string browser_client_js() {
     } else if (agentQueue?.pendingArchiveSessionId) {
       parts.push("Archive working agent? Y confirm; N or Esc cancel");
     } else if (activeOverlay === "clipboardPicker") {
-      const view = clipboardStatus?.pickerView || "all";
       parts.push(
-        `Clipboard (${view})`,
-        "Tab All/Short/Long; Enter paste; Hold Esc + Y promote to top; Hold Esc + A/G/O/I quote; Esc close",
+        "Clipboard",
+        "Enter paste; Hold Esc + Y promote to top; Hold Esc + A/G/O/I quote; Esc close",
       );
     } else if (activeOverlay === "agentPicker") {
       const isArchive = agentQueue?.pickerView === "archive";
@@ -1519,8 +1518,7 @@ std::string browser_client_js() {
       }
     }
     if (isTabKey(event) && !event.altKey && !event.ctrlKey && !event.metaKey) {
-      if (activeOverlay === "worktreeManagement" || activeOverlay === "agentPicker" ||
-          activeOverlay === "clipboardPicker") {
+      if (activeOverlay === "worktreeManagement" || activeOverlay === "agentPicker") {
         return event.repeat
           ? { type: KeyActionType.CONSUME }
           : {

@@ -257,6 +257,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("function applyPickedSearch(", client_js)
     test_case.assertIn('document.addEventListener("paste"', client_js)
     test_case.assertNotIn("Esc+Shift+T", html)
+    test_case.assertNotIn("Tab All/Short/Long", html)
+    test_case.assertNotIn("Tab All/Short/Long", client_js)
     test_case.assertNotIn("Space to anchor", client_js)
     test_case.assertIn(
         "if (paneTextSelection.enter()) {\n"

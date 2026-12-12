@@ -1277,19 +1277,6 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
       return true;
     }
     if (auto const* const nav = std::get_if<NavigateOverlayCommand>(&command); nav != nullptr) {
-      if (nav->navigation == OverlayNavigation::TAB ||
-          nav->navigation == OverlayNavigation::BACKTAB) {
-        ClipboardView const next_view = next_clipboard_view(
-            clipboard.overlay->view(), nav->navigation == OverlayNavigation::BACKTAB);
-        clipboard.overlay->reload(next_view,
-                                  build_clipboard_picker_rows(clipboard.manager, next_view,
-                                                              current_clipboard_timestamp_ms()),
-                                  std::nullopt, clipboard_preview_command(clipboard));
-        publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
-        status_published = true;
-        redraw_active_surface(trays, agent, services, browser_pane_view);
-        return true;
-      }
       switch (nav->navigation) {
         case OverlayNavigation::UP:
           clipboard.overlay->write_input("\x1b[A");

@@ -18,30 +18,8 @@ namespace moe::parent {
 namespace {
 
 constexpr std::size_t MAX_PREVIEW_OUTPUT_BYTES = 16384U;
-
-std::string prompt_for_view(ClipboardView const view) {
-  switch (view) {
-    case ClipboardView::ALL:
-      return "Clipboard [All | Tab: Short]> ";
-    case ClipboardView::SHORT:
-      return "Clipboard [Short | Tab: Long]> ";
-    case ClipboardView::LONG:
-      return "Clipboard [Long | Tab: All]> ";
-  }
-  return "Clipboard> ";
-}
-
-std::string placeholder_for_view(ClipboardView const view) {
-  switch (view) {
-    case ClipboardView::ALL:
-      return "(clipboard is empty)";
-    case ClipboardView::SHORT:
-      return "(no short clipboard entries)";
-    case ClipboardView::LONG:
-      return "(no long clipboard entries)";
-  }
-  return "(clipboard is empty)";
-}
+constexpr char const* CLIPBOARD_PICKER_PROMPT = "Clipboard> ";
+constexpr char const* CLIPBOARD_EMPTY_PLACEHOLDER = "(clipboard is empty)";
 
 std::size_t index_for_entry(std::vector<ClipboardPickerRow> const& rows,
                             std::optional<ClipboardEntryId> const& entry_id) {
@@ -81,7 +59,6 @@ std::vector<ClipboardPickerRow> build_clipboard_picker_rows(ClipboardManager con
   rows.reserve(entries.size());
   for (ClipboardEntryMetadata const& meta : entries) {
     std::string line;
-    line.append(meta.tier == ClipboardTier::SHORT ? "[S] " : "[L] ");
     line.append(format_clipboard_byte_size(meta.byte_size));
     line.append("  ");
     line.append(format_clipboard_relative_age_ms(now_ms - meta.updated_at_ms));
@@ -156,7 +133,7 @@ void ClipboardOverlay::start_picker(std::optional<ClipboardEntryId> const& prefe
   std::vector<std::filesystem::path> candidates;
   bool const has_rows = !current_rows.empty();
   if (!has_rows) {
-    candidates.emplace_back(placeholder_for_view(current_view));
+    candidates.emplace_back(CLIPBOARD_EMPTY_PLACEHOLDER);
   } else {
     candidates.reserve(current_rows.size());
     for (ClipboardPickerRow const& row : current_rows) {
@@ -165,8 +142,8 @@ void ClipboardOverlay::start_picker(std::optional<ClipboardEntryId> const& prefe
   }
   std::size_t const initial_index = index_for_entry(current_rows, preferred_entry_id);
   std::string const preview = has_rows ? current_preview_command : std::string{};
-  picker = PathPickerOverlay::start(fzf_path, candidates, prompt_for_view(current_view),
-                                    current_size, initial_index, preview, has_rows);
+  picker = PathPickerOverlay::start(fzf_path, candidates, CLIPBOARD_PICKER_PROMPT, current_size,
+                                    initial_index, preview, has_rows);
 }
 
 void ClipboardOverlay::write_input(std::string_view const bytes) {

@@ -120,7 +120,7 @@ std::string browser_html() {
                 <dt><kbd>Esc+1</kbd>&ndash;<kbd>9</kbd></dt><dd>Switch to numbered tray</dd>
                 <dt><kbd>Esc+Y</kbd> / <kbd>Esc+P</kbd></dt><dd>Copy selection / Paste top clipboard entry</dd>
                 <dt><kbd>Esc+T</kbd></dt><dd>Enter Pane Text Selection (see section below)</dd>
-                <dt><kbd>Esc+C</kbd></dt><dd>Open Clipboard Manager (Tab All/Short/Long, Enter paste, Esc+Y promote)</dd>
+                <dt><kbd>Esc+C</kbd></dt><dd>Open Clipboard Manager (Enter paste, Esc+Y promote, Esc+A/G/O/I quote)</dd>
                 <dt><kbd>Esc+Shift+F</kbd></dt><dd>Toggle File Search side pane (Enter open in Neovim tab, Shift+Enter new pane, Esc+Y / Esc+Shift+Y copy path / all)</dd>
                 <dt><kbd>Esc+?</kbd></dt><dd>Open keyboard shortcuts</dd>
                 <dt><kbd>Esc</kbd></dt><dd>Cancel mode or confirmation, close overlay, or send Escape</dd>
