@@ -1,4 +1,6 @@
 import os
+from pathlib import Path
+import stat
 import sys
 import unittest
 
@@ -447,6 +449,54 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.send_clipboard_action({"action": "pasteToSelectionSearch"})
             ui_event = client.read_ui_event_until("selectionSearchPaste")
             self.assertEqual(ui_event.get("text"), "needle-token\nsecond-line")
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_selection_search_editor_overlay_forwards_escape_and_returns_edited_text(
+        self,
+    ):
+        port = free_loopback_port()
+        fake_editor = Path(os.environ["TEST_TMPDIR"]) / f"fake_search_editor_{port}.sh"
+        fake_editor.write_text(
+            "#!/bin/sh\n"
+            "saved_tty=$(stty -g)\n"
+            "stty -icanon -echo min 1 time 0\n"
+            'printf "__SEARCH_EDITOR_READY__:%s\\n" "$(cat "$1")"\n'
+            "byte=$(dd bs=1 count=1 2>/dev/null | od -An -tu1 | tr -d ' ')\n"
+            'stty "$saved_tty"\n'
+            'printf "__SEARCH_EDITOR_GOT_BYTE__:%s\\n" "$byte"\n'
+            'printf "alpha line\\nbeta line\\n" > "$1"\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        fake_editor.chmod(stat.S_IRWXU)
+        process = start_bridge(
+            port,
+            extra_environment={"MOE_EDITOR_COMMAND": str(fake_editor)},
+        )
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            client.send_clipboard_action(
+                {"action": "editSelectionSearch", "text": "initial query"}
+            )
+            client.read_parent_status_until({"overlay": "searchEditor"})
+            ready_output = client.read_terminal_output_until("__SEARCH_EDITOR_READY__")
+            self.assertIn("__SEARCH_EDITOR_READY__:initial query", ready_output)
+
+            # Plain Escape inside the search editor goes straight to Vim (byte 27),
+            # instead of closing the overlay.
+            client.send_escape()
+            edit_event = client.read_ui_event_until("selectionSearchEditResult")
+            self.assertTrue(edit_event.get("applied"))
+            self.assertEqual(edit_event.get("text"), "alpha line\nbeta line")
+            client.read_parent_status_until({"overlay": "none"})
         finally:
             if client is not None:
                 client.close()

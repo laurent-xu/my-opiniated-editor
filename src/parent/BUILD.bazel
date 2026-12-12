@@ -30,6 +30,7 @@ cc_library(
         "//src/parent/ipc:workspace_ipc_channel",
         "//src/parent/ipc:workspace_ipc_client",
         "//src/parent/overlay:path_picker_overlay",
+        "//src/parent/overlay:text_editor_overlay",
         "//src/parent/pane:pane_geometry",
         "//src/parent/runtime:parent_command_dispatcher",
         "//src/parent/runtime:parent_command_dispatcher_contracts",

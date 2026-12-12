@@ -20,6 +20,8 @@ std::string_view overlay_name(ParentOverlayKind const overlay) {
       return "agentPicker";
     case ParentOverlayKind::CLIPBOARD_PICKER:
       return "clipboardPicker";
+    case ParentOverlayKind::SEARCH_EDITOR:
+      return "searchEditor";
   }
   return "none";
 }

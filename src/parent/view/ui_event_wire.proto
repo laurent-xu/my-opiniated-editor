@@ -39,3 +39,9 @@ message SelectionSearchPasteEvent {
   string event = 1;
   string text = 2;
 }
+
+message SelectionSearchEditResultEvent {
+  string event = 1;
+  bool applied = 2;
+  string text = 3;
+}

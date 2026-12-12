@@ -188,7 +188,12 @@ std::string browser_client_js() {
     if (counts && counts.agents > 0) {
       parts.push(formatAgentSummary(counts));
     }
-    if (paneTextSelection.isActive()) {
+    if (activeOverlay === "searchEditor") {
+      parts.push(
+        "Search Editor (Vim)",
+        ":wq / ZZ apply to / search; :cq cancel; Hold Esc + P paste",
+      );
+    } else if (paneTextSelection.isActive()) {
       parts.push(paneTextSelection.statusText());
     } else if (agentQueue?.pendingArchiveSessionId) {
       parts.push("Archive working agent? Y confirm; N or Esc cancel");
@@ -919,7 +924,7 @@ std::string browser_client_js() {
     if (Number.isInteger(status.paneSelectedNodes) && status.paneSelectedNodes >= 0) {
       paneSelectedNodes = status.paneSelectedNodes;
     }
-    if (activeOverlay !== "none" || paneMode !== "none") {
+    if ((activeOverlay !== "none" && activeOverlay !== "searchEditor") || paneMode !== "none") {
       paneTextSelection.exit(false);
     }
     renderPaneView(status.paneView || null);
@@ -1162,6 +1167,12 @@ std::string browser_client_js() {
     if (event.altKey || event.ctrlKey || event.metaKey) {
       return null;
     }
+    if (activeOverlay === "searchEditor") {
+      if (!event.shiftKey && event.key?.toLowerCase() === "p") {
+        return { type: KeyActionType.CLIPBOARD_ACTION, payload: { action: "paste" } };
+      }
+      return null;
+    }
     if (event.key === "?") {
       return { type: KeyActionType.SHOW_SHORTCUTS };
     }
@@ -1179,6 +1190,12 @@ std::string browser_client_js() {
       }
       if (lower === "t" && activeOverlay === "none") {
         return { type: KeyActionType.ENTER_TEXT_SELECTION };
+      }
+      if (lower === "e" && activeOverlay === "none" && paneTextSelection.isActive()) {
+        return {
+          type: KeyActionType.CLIPBOARD_ACTION,
+          payload: { action: "editSelectionSearch", text: paneTextSelection.searchQuery() },
+        };
       }
       if (lower === "y") {
         if (focusInFileSearchPane()) {
@@ -1431,7 +1448,7 @@ std::string browser_client_js() {
   }
 
   function classifyTerminalKey(event) {
-    if (paneTextSelection.isActive()) {
+    if (activeOverlay === "none" && paneTextSelection.isActive()) {
       if (paneTextSelection.isSearching() &&
           (event.ctrlKey || event.metaKey) && !event.altKey &&
           (event.key || "").toLowerCase() === "v") {
@@ -1580,7 +1597,7 @@ std::string browser_client_js() {
   }, true);
 
   document.addEventListener("paste", (event) => {
-    if (!paneTextSelection.isActive()) {
+    if (activeOverlay !== "none" || !paneTextSelection.isActive()) {
       return;
     }
     event.preventDefault();
@@ -1602,7 +1619,7 @@ std::string browser_client_js() {
         if (focusInFileSearchPane()) {
           focusActiveTerminal();
         } else if (terminalShouldReceiveKey()) {
-          if (paneTextSelection.isActive()) {
+          if (activeOverlay === "none" && paneTextSelection.isActive()) {
             if (!paneTextSelection.cancelSearch()) {
               paneTextSelection.exit();
             }
@@ -1703,6 +1720,12 @@ std::string browser_client_js() {
         const uiEvent = JSON.parse(statusDecoder.decode(bytes.slice(1)));
         if (uiEvent && uiEvent.event === "selectionSearchPaste") {
           paneTextSelection.appendSearchText(uiEvent.text || "");
+          return;
+        }
+        if (uiEvent && uiEvent.event === "selectionSearchEditResult") {
+          if (uiEvent.applied) {
+            paneTextSelection.setSearchText(uiEvent.text || "");
+          }
           return;
         }
         window.dispatchEvent(new CustomEvent("moe-ui-event", { detail: uiEvent }));

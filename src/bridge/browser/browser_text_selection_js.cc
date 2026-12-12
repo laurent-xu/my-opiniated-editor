@@ -633,6 +633,19 @@ std::string browser_text_selection_js() {
       return true;
     }
 
+    function setSearchText(text) {
+      if (!state.active) {
+        return false;
+      }
+      const normalized = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      state.searching = true;
+      state.searchInput = normalized;
+      refreshSearchMatches(state.searchInput);
+      render();
+      onStatusChange();
+      return true;
+    }
+
     function handleKey(event) {
       const record = currentRecord();
       if (!record) {
@@ -793,7 +806,7 @@ std::string browser_text_selection_js() {
         const matchSummary = state.searchInput.length > 0
           ? ` [${state.searchMatches.length} match${state.searchMatches.length === 1 ? "" : "es"}]`
           : "";
-        return `Text Select search: /${display}${matchSummary} (Enter search; Shift+Enter newline; Esc+P paste; Esc cancel)`;
+        return `Text Select search: /${display}${matchSummary} (Enter search; Shift+Enter newline; Esc+E vim; Esc+P paste; Esc cancel)`;
       }
       const prefix = state.hint ? `${state.hint} | ` : "";
       let searchSegment = "";
@@ -827,9 +840,11 @@ std::string browser_text_selection_js() {
     return {
       isActive: () => state.active,
       isSearching: () => state.active && state.searching,
+      searchQuery: () => (state.searching ? state.searchInput : state.lastSearch),
       hasSelection,
       showAnchorHint,
       appendSearchText,
+      setSearchText,
       enter,
       exit,
       handleKey,
