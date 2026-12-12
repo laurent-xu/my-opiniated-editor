@@ -1,0 +1,815 @@
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "src/base/file_descriptor.h"
+#include "src/base/terminal_size.h"
+#include "src/parent/agent/agent_picker_preview.h"
+#include "src/parent/agent/agent_session.h"
+#include "src/parent/agent/agent_session_id.h"
+#include "src/parent/agent/agent_session_overlay.h"
+#include "src/parent/agent/agent_session_picker_model.h"
+#include "src/parent/agent/agent_session_runtime.h"
+#include "src/parent/agent/osc_program_status_parser.h"
+#include "src/parent/clipboard/clipboard_overlay.h"
+#include "src/parent/clipboard/clipboard_types.h"
+#include "src/parent/runtime/parent_command_dispatcher.h"
+#include "src/parent/search/file_search_runner.h"
+#include "src/parent/status/parent_status.h"
+#include "src/parent/status/parent_status_serializer.h"
+#include "src/parent/tray/tray_id_kind.h"
+#include "src/parent/tray/tray_manager.h"
+#include "src/parent/view/pane_view_protocol.h"
+#include "src/parent/workspace_parent_internal.h"
+#include "src/parent/workspace_parent_wire.h"
+#include "src/parent/worktree/overlay/worktree_management_overlay.h"
+
+namespace moe::parent {
+
+using base::TerminalSize;
+
+namespace {
+
+TerminalSize sanitized_terminal_size(winsize const window_size) {
+  if (window_size.ws_row == 0 || window_size.ws_col == 0) {
+    return DEFAULT_TERMINAL_SIZE;
+  }
+  return {.rows = static_cast<int>(window_size.ws_row),
+          .cols = static_cast<int>(window_size.ws_col)};
+}
+
+std::optional<std::string> resolve_executable_in_path_or_defaults(std::string_view const name) {
+  if (char const* const path_env = std::getenv("PATH"); path_env != nullptr) {
+    std::string_view remaining(path_env);
+    while (!remaining.empty()) {
+      std::size_t const colon = remaining.find(':');
+      std::string_view const dir =
+          colon == std::string_view::npos ? remaining : remaining.substr(0U, colon);
+      if (!dir.empty()) {
+        std::filesystem::path const candidate = std::filesystem::path(dir) / name;
+        if (::access(candidate.c_str(), X_OK) == 0) {
+          return candidate.string();
+        }
+      }
+      if (colon == std::string_view::npos) {
+        break;
+      }
+      remaining.remove_prefix(colon + 1U);
+    }
+  }
+  constexpr std::array<std::string_view, 4> FALLBACK_DIRS = {
+      "/run/current-system/sw/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+      "/bin",
+  };
+  for (std::string_view const dir : FALLBACK_DIRS) {
+    std::filesystem::path const candidate = std::filesystem::path(dir) / name;
+    if (::access(candidate.c_str(), X_OK) == 0) {
+      return candidate.string();
+    }
+  }
+  return std::nullopt;
+}
+
+ParentOverlayKind active_overlay_kind(TrayManager const& trays, AgentContext const& agent,
+                                      WorkspaceServices const& services) {
+  if (services.search_editor_overlay != nullptr) {
+    return ParentOverlayKind::SEARCH_EDITOR;
+  }
+  if (services.search_history_overlay != nullptr) {
+    return ParentOverlayKind::SEARCH_HISTORY;
+  }
+  if (services.clipboard.overlay != nullptr) {
+    return ParentOverlayKind::CLIPBOARD_PICKER;
+  }
+  if (agent.overlay != nullptr) {
+    return ParentOverlayKind::AGENT_PICKER;
+  }
+  if (trays.active_worktree_management_overlay() != nullptr) {
+    return ParentOverlayKind::WORKTREE_MANAGEMENT;
+  }
+  return ParentOverlayKind::NONE;
+}
+
+ParentPaneMode active_pane_mode(TrayManager const& trays) {
+  std::optional<PaneMoveSession> const& move = trays.active_pane_move_session();
+  if (move.has_value()) {
+    if (move->operation() == PaneMoveOperation::SWAP) {
+      return ParentPaneMode::SWAP_TARGET;
+    }
+    return move->stage() == PaneMoveStage::TARGET ? ParentPaneMode::MOVE_TARGET
+                                                  : ParentPaneMode::MOVE_DROP;
+  }
+  return trays.active_pane_selection().has_value() ? ParentPaneMode::SELECTION
+                                                   : ParentPaneMode::NONE;
+}
+
+std::size_t active_pane_selected_nodes(TrayManager const& trays) {
+  std::optional<PaneMoveSession> const& move = trays.active_pane_move_session();
+  if (move.has_value()) {
+    return move->source().nodes().size();
+  }
+  std::optional<PaneSelection> const& selection = trays.active_pane_selection();
+  return selection.has_value() ? selection->nodes().size() : 0U;
+}
+
+std::optional<WorktreeOverlayControls> worktree_controls(
+    TrayManager const& trays, WorktreeManagementOverlay const* const overlay) {
+  if (overlay == nullptr) {
+    return std::nullopt;
+  }
+  std::optional<TrayId> const target = overlay->highlighted_tray_id();
+  return WorktreeOverlayControls{
+      .can_clear = target.has_value() && trays.has_tray(*target),
+      .can_remove = target.has_value() && target->kind() == TrayIdKind::WORKTREE,
+      .confirming = overlay->has_tray_action_confirmation(),
+      .editing = overlay->is_editing(),
+      .running = overlay->is_running(),
+  };
+}
+
+AgentQueueStatus build_agent_queue_status(AgentContext const& agent) {
+  AgentSessionTimestamp const now = current_agent_timestamp();
+  AgentQueueStatus status{
+      .side_pane_open = agent.runtime.side_pane_open(),
+      .counts = agent.runtime.attention_counts(),
+      .archived_count = agent.runtime.ordered_archived_sessions().size(),
+      .notice = agent.runtime.status_notice(),
+      .pending_archive_session_id =
+          agent.runtime.pending_archive_confirmation().has_value()
+              ? std::optional<std::string>(agent.runtime.pending_archive_confirmation()->value())
+              : std::nullopt,
+      .picker_view =
+          agent.overlay == nullptr
+              ? std::nullopt
+              : std::optional<std::string>(
+                    agent.overlay->view() == AgentPickerView::RECENT ? "recent" : "archive"),
+      .picker_mode = (agent.overlay != nullptr && agent.pending_existing_session_quote.has_value())
+                         ? std::optional<std::string>("sendQuote")
+                         : std::nullopt,
+      .sessions = {},
+  };
+
+  std::vector<AgentSession const*> const ordered = agent.runtime.ordered_active_sessions();
+  status.sessions.reserve(ordered.size());
+  for (AgentSession const* const session : ordered) {
+    status.sessions.push_back(AgentQueueStatusItem{
+        .id = session->id.value(),
+        .provider = session->provider,
+        .state = session->state,
+        .needs_action_reason = session->needs_action_reason,
+        .priority_rank = agent.runtime.priority_rank(session->id),
+        .tray_key = session->location.tray_key,
+        .tray_label = session->location.tray_label,
+        .pane_id = session->location.pane_id,
+        .age_label = format_agent_relative_age_ms(
+            now.milliseconds_since_epoch() - session->last_activity_at.milliseconds_since_epoch()),
+        .resumable = session->provider_session_id.has_value(),
+        .prompt_snippet = session->prompt_snippet,
+    });
+  }
+  return status;
+}
+
+ClipboardStatus build_clipboard_status(ClipboardContext const& clipboard) {
+  ClipboardStats const stats = clipboard.manager.stats();
+  return ClipboardStatus{
+      .short_count = stats.short_count,
+      .long_count = stats.long_count,
+      .long_total_bytes = stats.long_total_bytes,
+      .picker_view =
+          clipboard.overlay == nullptr
+              ? std::nullopt
+              : std::optional<std::string>(clipboard_view_wire_name(clipboard.overlay->view())),
+      .notice = clipboard.manager.notice(),
+  };
+}
+
+FileSearchSidePaneStatus build_file_search_status(TrayManager const& trays,
+                                                  FileSearchContext const& fs) {
+  return FileSearchSidePaneStatus{
+      .open = fs.open,
+      .folder = effective_file_search_root(trays, fs).string(),
+      .folder_overridden = fs.folder_override.has_value(),
+      .file_query = fs.file_query,
+      .file_regex = fs.file_regex,
+      .content_query = fs.content_query,
+      .content_regex = fs.content_regex,
+      .searching = fs.searching,
+      .error = fs.error,
+      .notice = fs.notice,
+  };
+}
+
+void send_ui_event(std::optional<base::FileDescriptor> const view_descriptor,
+                   std::string_view const json_payload) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  if (json_payload.size() + 1U > MAX_PANE_VIEW_FRAME_SIZE) {
+    std::cerr << "workspace_parent: skipping oversized ui event (" << json_payload.size()
+              << " bytes)\n";
+    return;
+  }
+  try {
+    write_all(*view_descriptor,
+              encode_pane_view_frame(PaneViewUiEvent{.payload = std::string(json_payload)}));
+  } catch (std::invalid_argument const& error) {
+    std::cerr << "workspace_parent: failed to encode ui event: " << error.what() << '\n';
+  }
+}
+
+void send_optional_ui_event(std::optional<base::FileDescriptor> const view_descriptor,
+                            std::optional<std::string> const& json) {
+  if (json.has_value()) {
+    send_ui_event(view_descriptor, *json);
+  }
+}
+
+void send_clipboard_sync(std::optional<base::FileDescriptor> const view_descriptor,
+                         ClipboardEntry const& entry, std::string_view const source_label) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  std::optional<std::string> const json = serialize_clipboard_sync_payload(entry, source_label);
+  if (!json.has_value()) {
+    return;
+  }
+  if (json->size() + 1U > MAX_PANE_VIEW_FRAME_SIZE) {
+    std::cerr << "workspace_parent: skipping browser clipboard sync for oversized JSON payload ("
+              << json->size() << " bytes)\n";
+    return;
+  }
+  try {
+    write_all(*view_descriptor, encode_pane_view_frame(PaneViewClipboardSync{.payload = *json}));
+  } catch (std::invalid_argument const& error) {
+    std::cerr << "workspace_parent: failed to encode clipboard sync frame: " << error.what()
+              << '\n';
+  }
+}
+
+bool agent_overlay_previews_pane(AgentContext const& agent, std::string_view const tray_key,
+                                 PaneId const pane_id) {
+  if (agent.overlay == nullptr) {
+    return false;
+  }
+  std::optional<AgentSessionId> const highlighted = agent.overlay->highlighted_session_id();
+  if (!highlighted.has_value()) {
+    return false;
+  }
+  AgentSession const* const session = agent.runtime.find(*highlighted);
+  return session != nullptr && session->state != AgentSessionState::ARCHIVED &&
+         session->state != AgentSessionState::CLOSED && session->location.tray_key == tray_key &&
+         session->location.pane_id == pane_id;
+}
+
+std::string render_agent_picker_preview(TrayManager const& trays, AgentContext const& agent) {
+  if (agent.overlay == nullptr) {
+    return {};
+  }
+  base::TerminalSize const region = agent.overlay->available_region_above();
+  if (region.rows <= 0 || region.cols <= 0) {
+    return {};
+  }
+
+  std::optional<AgentSessionId> const highlighted = agent.overlay->highlighted_session_id();
+  AgentSession const* const session =
+      highlighted.has_value() ? agent.runtime.find(*highlighted) : nullptr;
+  std::optional<std::string> pane_preview;
+  if (session != nullptr && session->state != AgentSessionState::ARCHIVED &&
+      session->state != AgentSessionState::CLOSED) {
+    base::TerminalSize const content_size{
+        .rows = std::max(0, region.rows - 1),
+        .cols = region.cols,
+    };
+    pane_preview = trays.pane_preview_output(session->location.tray_key, session->location.pane_id,
+                                             TerminalPosition{.row = 1, .column = 0}, content_size);
+  }
+  return render_agent_picker_preview_surface(AgentPickerPreviewInput{
+      .region = region,
+      .session = session,
+      .pane_preview = std::move(pane_preview),
+  });
+}
+
+}  // namespace
+
+std::string shell_quote_single(std::string_view const value) {
+  std::string quoted("'");
+  for (char const c : value) {
+    if (c == '\'') {
+      quoted.append("'\\''");
+    } else {
+      quoted.push_back(c);
+    }
+  }
+  quoted.push_back('\'');
+  return quoted;
+}
+
+TerminalSize terminal_size_from(base::FileDescriptor const terminal) {
+  winsize window_size{};
+  if (terminal.is_valid() && ioctl(terminal.value(), TIOCGWINSZ, &window_size) == 0) {
+    return sanitized_terminal_size(window_size);
+  }
+  return DEFAULT_TERMINAL_SIZE;
+}
+
+bool same_size(TerminalSize const left, TerminalSize const right) {
+  return left.rows == right.rows && left.cols == right.cols;
+}
+
+pollfd readable_descriptor(base::FileDescriptor const descriptor) {
+  return {.fd = descriptor.value(), .events = POLLIN, .revents = 0};
+}
+
+void write_all(base::FileDescriptor const output, std::string_view bytes) {
+  while (!bytes.empty()) {
+    ssize_t const written = ::write(output.value(), bytes.data(), bytes.size());
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      throw std::runtime_error(std::string("write failed: ") + std::strerror(errno));
+    }
+    bytes.remove_prefix(static_cast<std::size_t>(written));
+  }
+}
+
+std::filesystem::path current_parent_executable() {
+  std::error_code error;
+  std::filesystem::path const executable = std::filesystem::read_symlink("/proc/self/exe", error);
+  if (error != std::error_code{}) {
+    throw std::filesystem::filesystem_error("resolve workspace parent executable", "/proc/self/exe",
+                                            error);
+  }
+  return executable;
+}
+
+std::string configured_editor_executable() {
+  if (char const* const env = std::getenv("MOE_EDITOR_COMMAND"); env != nullptr && env[0] != '\0') {
+    return env;
+  }
+  if (std::optional<std::string> resolved = resolve_executable_in_path_or_defaults("nvim");
+      resolved.has_value()) {
+    return *resolved;
+  }
+  if (std::optional<std::string> resolved = resolve_executable_in_path_or_defaults("vim");
+      resolved.has_value()) {
+    return *resolved;
+  }
+  return "vim";
+}
+
+void send_open_prompt_composer_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                     AgentProvider const provider, TrayId const& tray_id,
+                                     QuotedPromptContext const& quoted) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor,
+                         serialize_open_prompt_composer_event(provider, tray_id, quoted));
+}
+
+void send_open_existing_session_composer_event(
+    std::optional<base::FileDescriptor> const view_descriptor, AgentSession const& session,
+    QuotedPromptContext const& quoted, bool const resuming) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor,
+                         serialize_open_existing_session_composer_event(session, quoted, resuming));
+}
+
+void send_file_search_results_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                    FileSearchResponse const& resp) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_file_search_results_event(resp));
+}
+
+void send_file_search_preview_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                    std::uint64_t const preview_id,
+                                    FilePreviewResponse const& preview) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_file_search_preview_event(preview_id, preview));
+}
+
+void send_selection_search_paste_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                       std::string_view const text) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_selection_search_paste_event(text));
+}
+
+void send_selection_search_edit_result_event(
+    std::optional<base::FileDescriptor> const view_descriptor,
+    std::optional<std::string> const& edited_text) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor,
+                         serialize_selection_search_edit_result_event(edited_text));
+}
+
+void send_selection_search_history_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                         std::vector<std::string> const& entries) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_selection_search_history_event(entries));
+}
+
+void send_selection_search_history_picked_event(
+    std::optional<base::FileDescriptor> const view_descriptor, std::string_view const text) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_selection_search_history_picked_event(text));
+}
+
+void broadcast_clipboard_change(WorkspaceServices& services,
+                                std::optional<base::FileDescriptor> const view_descriptor,
+                                ClipboardEntry const& entry,
+                                ClipboardBroadcastOptions const& options) {
+  if (options.sync_browser) {
+    send_clipboard_sync(view_descriptor, entry, options.source_label);
+  }
+  if (services.ipc != nullptr) {
+    if (entry.text.size() > MAX_EDITOR_CLIPBOARD_PUSH_BYTES) {
+      services.clipboard.manager.set_notice("Clipboard updated (" +
+                                            format_clipboard_byte_size(entry.metadata.byte_size) +
+                                            "; use Esc+P or \"+p in Vim)");
+    } else {
+      services.ipc->broadcast_clipboard_update(entry.text, options.exclude_editor);
+    }
+  }
+}
+
+void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,
+                           AgentContext const& agent, WorkspaceServices const& services,
+                           std::optional<base::FileDescriptor> const status_descriptor) {
+  if (!status_descriptor.has_value()) {
+    return;
+  }
+
+  ClipboardContext const& clipboard = services.clipboard;
+  WorktreeManagementOverlay const* const worktree_overlay =
+      (agent.overlay == nullptr && clipboard.overlay == nullptr &&
+       services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr)
+          ? trays.active_worktree_management_overlay()
+          : nullptr;
+  std::optional<int> overlay_start_row;
+  if (services.search_history_overlay != nullptr) {
+    overlay_start_row = services.search_history_overlay->available_region_above().rows;
+  } else if (clipboard.overlay != nullptr) {
+    overlay_start_row = clipboard.overlay->opaque_region_start_row();
+  } else if (agent.overlay != nullptr) {
+    overlay_start_row = agent.overlay->available_region_above().rows;
+  } else if (worktree_overlay != nullptr) {
+    overlay_start_row = worktree_overlay->opaque_region_start_row();
+  }
+  ParentStatus const status{
+      .command_mode = dispatcher.command_mode(),
+      .active_tray = trays.active_id(),
+      .overlay = active_overlay_kind(trays, agent, services),
+      .worktree_overlay_start_row = overlay_start_row,
+      .worktree_overlay_controls = worktree_controls(trays, worktree_overlay),
+      .pane_mode =
+          dispatcher.pane_close_pending() ? ParentPaneMode::CLOSE_CONFIRM : active_pane_mode(trays),
+      .pane_selected_nodes = active_pane_selected_nodes(trays),
+      .agent_queue = build_agent_queue_status(agent),
+      .clipboard = build_clipboard_status(clipboard),
+      .worktree_launch_provider =
+          (worktree_overlay != nullptr && agent.pending_tray_launch.has_value())
+              ? std::optional<std::string>(
+                    agent_provider_display_name(agent.pending_tray_launch->provider))
+              : std::nullopt,
+      .file_search = build_file_search_status(trays, services.file_search),
+  };
+
+  TrayId displayed_tray_id = trays.active_id();
+  PaneLayout const* displayed_layout = &trays.active_pane_layout();
+  PaneId displayed_focused_pane = trays.active_focused_pane_id();
+  bool displayed_maximized = trays.active_focused_pane_is_maximized();
+  bool using_active_tray_decorations = true;
+
+  if (services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr &&
+      clipboard.overlay == nullptr) {
+    if (agent.overlay != nullptr) {
+      if (std::optional<AgentSessionId> const highlighted = agent.overlay->highlighted_session_id();
+          highlighted.has_value()) {
+        AgentSession const* const session = agent.runtime.find(*highlighted);
+        if (session != nullptr && session->state != AgentSessionState::ARCHIVED &&
+            session->state != AgentSessionState::CLOSED &&
+            trays.has_pane(session->location.tray_key, session->location.pane_id)) {
+          if (std::optional<TrayPaneViewState> const target =
+                  trays.pane_view_state(session->location.tray_key);
+              target.has_value() && target->layout != nullptr) {
+            displayed_tray_id = target->tray_id;
+            displayed_layout = target->layout;
+            displayed_focused_pane = session->location.pane_id;
+            displayed_maximized = target->maximized;
+            using_active_tray_decorations =
+                displayed_tray_id == trays.active_id() &&
+                displayed_focused_pane == trays.active_focused_pane_id();
+          }
+        }
+      }
+    } else if (worktree_overlay != nullptr) {
+      if (std::optional<TrayPreviewRequest> const preview = worktree_overlay->preview_request();
+          preview.has_value()) {
+        if (std::optional<TrayPaneViewState> const target = trays.pane_view_state(preview->tray_id);
+            target.has_value() && target->layout != nullptr) {
+          displayed_tray_id = target->tray_id;
+          displayed_layout = target->layout;
+          displayed_focused_pane = target->focused_pane;
+          displayed_maximized = target->maximized;
+          using_active_tray_decorations = displayed_tray_id == trays.active_id();
+        }
+      }
+    }
+  }
+
+  std::optional<PaneSelection> const no_selection;
+  std::optional<PaneMoveSession> const no_move;
+  std::optional<std::string> pane_view_tray_key;
+  if (displayed_tray_id != trays.active_id()) {
+    pane_view_tray_key = displayed_tray_id.key();
+  }
+  ParentPaneView const pane_view{
+      .layout = *displayed_layout,
+      .focused_pane = displayed_focused_pane,
+      .maximized = displayed_maximized,
+      .selection = using_active_tray_decorations ? trays.active_pane_selection() : no_selection,
+      .move = using_active_tray_decorations ? trays.active_pane_move_session() : no_move,
+      .tray_key = std::move(pane_view_tray_key),
+  };
+  std::string message = serialize_parent_status(status, pane_view);
+  message.push_back('\n');
+  write_all(*status_descriptor, message);
+}
+
+void write_active_surface_input(TrayManager& trays, AgentContext& agent,
+                                WorkspaceServices& services, std::string_view const bytes) {
+  if (services.search_editor_overlay != nullptr) {
+    services.search_editor_overlay->write_input(bytes);
+    return;
+  }
+  if (services.search_history_overlay != nullptr) {
+    services.search_history_overlay->write_input(bytes);
+    return;
+  }
+  if (services.clipboard.overlay != nullptr) {
+    services.clipboard.overlay->write_input(bytes);
+    return;
+  }
+  if (agent.overlay != nullptr) {
+    agent.overlay->write_input(bytes);
+    return;
+  }
+  WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+  if (overlay != nullptr) {
+    overlay->write_input(bytes);
+    return;
+  }
+  std::string const tray_key = trays.active_id().key();
+  PaneId const pane_id = trays.active_focused_pane_id();
+  bool const had_foreground = trays.pane_has_foreground_process(tray_key, pane_id);
+  trays.write_input(bytes);
+  if (had_foreground) {
+    agent.runtime.record_pane_activity(tray_key, pane_id, current_agent_timestamp());
+  }
+}
+
+void maybe_redraw_agent_picker_preview(TrayManager const& trays, AgentContext& agent,
+                                       bool const force) {
+  if (agent.overlay == nullptr) {
+    agent.preview_redraw_dirty = false;
+    return;
+  }
+  constexpr auto PREVIEW_REDRAW_INTERVAL = std::chrono::milliseconds(50);
+  auto const now = std::chrono::steady_clock::now();
+  if (!force && agent.last_preview_redraw_at != std::chrono::steady_clock::time_point{} &&
+      (now - agent.last_preview_redraw_at) < PREVIEW_REDRAW_INTERVAL) {
+    agent.preview_redraw_dirty = true;
+    return;
+  }
+  write_all(PARENT_OUTPUT_DESCRIPTOR, render_agent_picker_preview(trays, agent));
+  write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
+  agent.last_preview_redraw_at = now;
+  agent.preview_redraw_dirty = false;
+}
+
+void redraw_active_surface(TrayManager const& trays, AgentContext const& agent,
+                           WorkspaceServices const& services, bool const browser_pane_view) {
+  if (services.search_editor_overlay != nullptr) {
+    write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
+    write_all(PARENT_OUTPUT_DESCRIPTOR, services.search_editor_overlay->redraw_output());
+    return;
+  }
+  if (services.search_history_overlay != nullptr) {
+    write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
+    write_all(PARENT_OUTPUT_DESCRIPTOR, services.search_history_overlay->redraw_output());
+    return;
+  }
+  if (services.clipboard.overlay != nullptr) {
+    write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
+    write_all(PARENT_OUTPUT_DESCRIPTOR, services.clipboard.overlay->redraw_output());
+    return;
+  }
+  if (agent.overlay != nullptr) {
+    write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
+    if (!browser_pane_view) {
+      write_all(PARENT_OUTPUT_DESCRIPTOR, render_agent_picker_preview(trays, agent));
+    }
+    write_all(PARENT_OUTPUT_DESCRIPTOR, agent.overlay->redraw_output());
+    return;
+  }
+  WorktreeManagementOverlay const* const overlay = trays.active_worktree_management_overlay();
+  if (browser_pane_view) {
+    write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
+    if (overlay != nullptr) {
+      write_all(PARENT_OUTPUT_DESCRIPTOR, overlay->redraw_output());
+    }
+    return;
+  }
+  write_all(PARENT_OUTPUT_DESCRIPTOR, trays.active_redraw_output());
+  if (overlay != nullptr) {
+    write_all(PARENT_OUTPUT_DESCRIPTOR,
+              trays.active_worktree_management_overlay_redraw_output(true));
+  }
+}
+
+void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const& command_dispatcher,
+                              AgentContext const& agent, WorkspaceServices const& services,
+                              std::optional<base::FileDescriptor> const status_descriptor,
+                              bool const browser_pane_view, bool const status_published) {
+  if (services.search_editor_overlay != nullptr) {
+    return;
+  }
+  if (services.search_history_overlay != nullptr) {
+    if (!status_published) {
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+    }
+    redraw_active_surface(trays, agent, services, browser_pane_view);
+    return;
+  }
+  if (services.clipboard.overlay != nullptr) {
+    if (!status_published) {
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+    }
+    redraw_active_surface(trays, agent, services, browser_pane_view);
+    return;
+  }
+  if (agent.overlay != nullptr) {
+    if (!status_published) {
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+    }
+    redraw_active_surface(trays, agent, services, browser_pane_view);
+    return;
+  }
+  WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+  if (overlay == nullptr) {
+    return;
+  }
+  if (overlay->take_full_redraw_request()) {
+    if (!status_published) {
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+    }
+    redraw_active_surface(trays, agent, services, browser_pane_view);
+  } else {
+    write_all(PARENT_OUTPUT_DESCRIPTOR,
+              browser_pane_view ? overlay->redraw_output()
+                                : trays.active_worktree_management_overlay_redraw_output(true));
+  }
+}
+
+TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
+                                      WorkspaceServices const& services,
+                                      TrayPaneOutputSource const& source,
+                                      std::optional<base::FileDescriptor> const view_descriptor) {
+  ClipboardContext const& clipboard = services.clipboard;
+  std::string const tray_key = source.tray_id.key();
+  std::uint64_t const before_generation = trays.pane_prompt_generation(tray_key, source.pane_id);
+  std::optional<std::string> const output = trays.read_output(source.tray_id, source.pane_id);
+  if (!output.has_value()) {
+    return {};
+  }
+  std::uint64_t const after_generation = trays.pane_prompt_generation(tray_key, source.pane_id);
+  bool const returned_to_prompt =
+      after_generation > before_generation && trays.pane_is_prompt_ready(tray_key, source.pane_id);
+  bool agent_state_changed = false;
+  if (!output->empty()) {
+    AgentSessionTimestamp const now = current_agent_timestamp();
+    if (trays.pane_has_foreground_process(tray_key, source.pane_id)) {
+      agent.runtime.record_pane_activity(tray_key, source.pane_id, now);
+    }
+    OscProgramStatusParser& parser = agent.pane_status_parsers[{tray_key, source.pane_id}];
+    std::vector<OscProgramStatusEvent> const status_events = parser.feed(*output);
+    if (!status_events.empty()) {
+      for (OscProgramStatusEvent const& event : status_events) {
+        agent_state_changed = agent.runtime.handle_program_status(tray_key, source.pane_id, event,
+                                                                  /*pane_visible=*/false, now) ||
+                              agent_state_changed;
+      }
+    }
+  }
+  TrayOutputDrawResult const draw_result{
+      .returned_to_prompt = returned_to_prompt,
+      .agent_state_changed = agent_state_changed,
+  };
+  if (view_descriptor.has_value()) {
+    if (!output->empty()) {
+      write_all(*view_descriptor, encode_pane_view_frame(PaneViewOutput{
+                                      .tray_key = tray_key,
+                                      .pane_id = source.pane_id,
+                                      .bytes = output.value(),
+                                  }));
+    }
+    return draw_result;
+  }
+  if (services.search_editor_overlay != nullptr || services.search_history_overlay != nullptr ||
+      clipboard.overlay != nullptr) {
+    return draw_result;
+  }
+  if (agent.overlay != nullptr) {
+    if (agent_overlay_previews_pane(agent, tray_key, source.pane_id)) {
+      maybe_redraw_agent_picker_preview(trays, agent, /*force=*/false);
+    }
+    return draw_result;
+  }
+  if (source.tray_id == trays.active_id() &&
+      trays.active_worktree_management_overlay() == nullptr) {
+    if (trays.active_pane_output_can_passthrough(source.pane_id)) {
+      write_all(PARENT_OUTPUT_DESCRIPTOR, output.value());
+    } else {
+      write_all(PARENT_OUTPUT_DESCRIPTOR, trays.active_redraw_output());
+    }
+  }
+  return draw_result;
+}
+
+void send_pane_snapshot(TrayManager const& trays, base::FileDescriptor const view_descriptor,
+                        std::string_view const tray_key, PaneId const pane_id) {
+  std::optional<std::string> const snapshot = trays.pane_snapshot(tray_key, pane_id);
+  if (!snapshot.has_value()) {
+    return;
+  }
+  write_all(view_descriptor, encode_pane_view_frame(PaneViewOutput{
+                                 .tray_key = std::string(tray_key),
+                                 .pane_id = pane_id,
+                                 .bytes = *snapshot,
+                             }));
+}
+
+void synchronize_active_tray_size_if_changed(
+    TrayManager& trays, ParentCommandDispatcher const& command_dispatcher, AgentContext& agent,
+    WorkspaceServices& services, TerminalSize& last_size,
+    std::optional<base::FileDescriptor> const status_descriptor, bool const browser_pane_view) {
+  TerminalSize const current_size = terminal_size_from(PARENT_OUTPUT_DESCRIPTOR);
+  if (same_size(current_size, last_size)) {
+    return;
+  }
+  trays.resize_active(current_size);
+  if (agent.overlay != nullptr) {
+    agent.overlay->resize(current_size);
+  }
+  if (services.clipboard.overlay != nullptr) {
+    services.clipboard.overlay->resize(current_size);
+  }
+  if (services.search_editor_overlay != nullptr) {
+    services.search_editor_overlay->resize(current_size);
+  }
+  if (services.search_history_overlay != nullptr) {
+    services.search_history_overlay->resize(current_size);
+  }
+  publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+  redraw_active_surface(trays, agent, services, browser_pane_view);
+  last_size = current_size;
+}
+
+}  // namespace moe::parent

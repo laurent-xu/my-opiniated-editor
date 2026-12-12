@@ -1,0 +1,95 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "src/parent/agent/agent_session.h"
+#include "src/parent/clipboard/clipboard_types.h"
+#include "src/parent/search/file_search_runner.h"
+#include "src/parent/tray/tray_id.h"
+
+namespace moe::parent {
+
+struct QuotedPromptContext {
+  std::string text;
+  std::string source_label;
+  std::string language;
+};
+
+struct BrowserClipboardActionPayload {
+  std::string action;
+  std::string text;
+  std::string entry_id;
+  std::string source;
+  std::string provider;
+  bool pick_tray = false;
+};
+
+struct BrowserFileSearchActionPayload {
+  std::string action;
+  std::string folder;
+  std::string file_query;
+  bool file_regex = false;
+  std::string content_query;
+  bool content_regex = false;
+  std::string path;
+  std::int32_t line = 0;
+  bool force_new_pane = false;
+  std::uint64_t search_id = 0U;
+};
+
+struct BrowserAgentActionPayload {
+  std::string action;
+  std::string provider;
+  std::string session_id;
+  std::string direction;
+  bool confirmed = false;
+  bool visible = false;
+  std::string tray_key;
+  std::vector<std::uint64_t> panes;
+  bool pick_tray = false;
+  std::string target_tray_key;
+  std::string initial_prompt;
+  std::string quoted_text;
+  std::string quoted_source;
+  std::string quoted_language;
+  bool submit = false;
+};
+
+std::optional<BrowserClipboardActionPayload> parse_browser_clipboard_action(
+    std::string_view payload);
+
+std::optional<BrowserFileSearchActionPayload> parse_browser_file_search_action(
+    std::string_view payload);
+
+std::optional<BrowserAgentActionPayload> parse_browser_agent_action(std::string_view payload);
+
+std::optional<std::string> serialize_open_prompt_composer_event(AgentProvider provider,
+                                                                TrayId const& tray_id,
+                                                                QuotedPromptContext const& quoted);
+
+std::optional<std::string> serialize_open_existing_session_composer_event(
+    AgentSession const& session, QuotedPromptContext const& quoted, bool resuming = false);
+
+std::optional<std::string> serialize_file_search_results_event(FileSearchResponse const& response);
+
+std::optional<std::string> serialize_file_search_preview_event(std::uint64_t preview_id,
+                                                               FilePreviewResponse const& preview);
+
+std::optional<std::string> serialize_selection_search_paste_event(std::string_view text);
+
+std::optional<std::string> serialize_selection_search_edit_result_event(
+    std::optional<std::string> const& edited_text);
+
+std::optional<std::string> serialize_selection_search_history_event(
+    std::vector<std::string> const& entries);
+
+std::optional<std::string> serialize_selection_search_history_picked_event(std::string_view text);
+
+std::optional<std::string> serialize_clipboard_sync_payload(ClipboardEntry const& entry,
+                                                            std::string_view source_label);
+
+}  // namespace moe::parent

@@ -298,6 +298,67 @@ test_install_script_delegates_to_tracked_pre_commit_and_preserves_other_hooks() 
   assert_log_contains "$log_file" "commit-msg"
 }
 
+test_existing_cpp_edit_skips_compile_commands_refresh() {
+  local repository="$temp_root/skip-refresh"
+  local log_file="$repository/hook.log"
+
+  initialize_repository "$repository"
+  printf 'int existing;\n' >"$repository/src/existing.cc"
+  printf 'extern int existing;\n' >"$repository/src/existing.h"
+  commit_without_hook "$repository" "base"
+
+  printf '[{"file": "src/existing.cc", "arguments": []}]\n' \
+    >"$repository/compile_commands.json"
+  printf 'int existing = 1;\n' >"$repository/src/existing.cc"
+  printf 'extern int existing; // updated\n' >"$repository/src/existing.h"
+  git -C "$repository" add src/existing.cc src/existing.h
+  run_repository_commit "$repository" "$log_file" -q -m "edit existing"
+
+  assert_log_excludes "$log_file" "refresh"
+  assert_log_contains "$log_file" "format:src/existing.cc"
+  assert_log_contains "$log_file" "format:src/existing.h"
+  assert_log_contains "$log_file" "tidy:src/existing.cc"
+  assert_log_contains "$log_file" "tidy:src/existing.h"
+}
+
+test_build_file_change_triggers_compile_commands_refresh() {
+  local repository="$temp_root/build-refresh"
+  local log_file="$repository/hook.log"
+
+  initialize_repository "$repository"
+  printf 'int existing;\n' >"$repository/src/existing.cc"
+  printf '# build\n' >"$repository/src/BUILD.bazel"
+  commit_without_hook "$repository" "base"
+
+  printf '[{"file": "src/existing.cc", "arguments": []}]\n' \
+    >"$repository/compile_commands.json"
+  printf 'int existing = 2;\n' >"$repository/src/existing.cc"
+  printf '# build updated\n' >"$repository/src/BUILD.bazel"
+  git -C "$repository" add src/existing.cc src/BUILD.bazel
+  run_repository_commit "$repository" "$log_file" -q -m "edit build and cpp"
+
+  assert_log_contains "$log_file" "refresh"
+  assert_log_contains "$log_file" "tidy:src/existing.cc"
+}
+
+test_new_cpp_file_missing_from_compile_commands_triggers_refresh() {
+  local repository="$temp_root/new-cpp-refresh"
+  local log_file="$repository/hook.log"
+
+  initialize_repository "$repository"
+  printf 'int existing;\n' >"$repository/src/existing.cc"
+  commit_without_hook "$repository" "base"
+
+  printf '[{"file": "src/existing.cc", "arguments": []}]\n' \
+    >"$repository/compile_commands.json"
+  printf 'int added = 1;\n' >"$repository/src/added.cc"
+  git -C "$repository" add src/added.cc
+  run_repository_commit "$repository" "$log_file" -q -m "add cpp file"
+
+  assert_log_contains "$log_file" "refresh"
+  assert_log_contains "$log_file" "tidy:src/added.cc"
+}
+
 test_normal_commit_selects_only_index_diff
 test_amend_selects_complete_proposed_commit
 test_root_amend_uses_empty_base_tree
@@ -305,3 +366,6 @@ test_python_only_commit_skips_cpp_setup
 test_clang_tidy_output_does_not_invoke_cat_from_path
 test_missing_tool_message_does_not_invoke_cat_from_path
 test_install_script_delegates_to_tracked_pre_commit_and_preserves_other_hooks
+test_existing_cpp_edit_skips_compile_commands_refresh
+test_build_file_change_triggers_compile_commands_refresh
+test_new_cpp_file_missing_from_compile_commands_triggers_refresh

@@ -1,8 +1,43 @@
 cc_library(
+    name = "workspace_parent_wire",
+    srcs = ["workspace_parent_wire.cc"],
+    hdrs = ["workspace_parent_wire.h"],
+    deps = [
+        "//src/parent/agent:agent_session",
+        "//src/parent/agent:provider_event_wire_cc_proto",
+        "//src/parent/clipboard:clipboard_types",
+        "//src/parent/clipboard:clipboard_wire_cc_proto",
+        "//src/parent/search:file_search_runner",
+        "//src/parent/search:file_search_wire_cc_proto",
+        "//src/parent/tray:tray_identity",
+        "//src/parent/view:ui_event_wire_cc_proto",
+        "@protobuf//src/google/protobuf/json",
+    ],
+)
+
+cc_test(
+    name = "workspace_parent_wire_test",
+    srcs = ["workspace_parent_wire_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":workspace_parent_wire",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "parent_lib",
-    srcs = ["workspace_parent.cc"],
+    srcs = [
+        "workspace_parent.cc",
+        "workspace_parent_agent.cc",
+        "workspace_parent_clipboard_search.cc",
+        "workspace_parent_commands.cc",
+        "workspace_parent_internal.h",
+        "workspace_parent_surface.cc",
+    ],
     hdrs = ["workspace_parent.h"],
     deps = [
+        ":workspace_parent_wire",
         "//src/base:file_descriptor",
         "//src/base:process_id",
         "//src/base:terminal_size",
@@ -18,12 +53,10 @@ cc_library(
         "//src/parent/agent:agent_session_registry_store",
         "//src/parent/agent:agent_session_runtime",
         "//src/parent/agent:osc_program_status_parser",
-        "//src/parent/agent:provider_event_wire_cc_proto",
         "//src/parent/clipboard:clipboard_manager",
         "//src/parent/clipboard:clipboard_overlay",
         "//src/parent/clipboard:clipboard_store",
         "//src/parent/clipboard:clipboard_types",
-        "//src/parent/clipboard:clipboard_wire_cc_proto",
         "//src/parent/input/command:parent_input_commands",
         "//src/parent/input/event:parent_input_events",
         "//src/parent/input:parent_input_decoder",
@@ -36,7 +69,6 @@ cc_library(
         "//src/parent/runtime:parent_command_dispatcher_contracts",
         "//src/parent/runtime:raw_terminal_mode_guard",
         "//src/parent/search:file_search_runner",
-        "//src/parent/search:file_search_wire_cc_proto",
         "//src/parent/search:selection_search_history",
         "//src/parent/shell:shell_configuration",
         "//src/parent/status:parent_status",
@@ -45,12 +77,10 @@ cc_library(
         "//src/parent/tray:tray_identity",
         "//src/parent/tray:tray_manager",
         "//src/parent/view:pane_view_protocol",
-        "//src/parent/view:ui_event_wire_cc_proto",
         "//src/parent/worktree/overlay:worktree_management_overlay",
         "//src/parent/worktree/registration:worktree_repository_registrar",
         "//src/parent/worktree:worktree_helper_commands",
         "//src/parent/worktree/registry:worktree_registry_store",
-        "@protobuf//src/google/protobuf/json",
     ],
 )
 
@@ -81,7 +111,10 @@ test_suite(
 
 test_suite(
     name = "workspace_parent_test",
-    tests = ["//src/parent/shell:shell_configuration_test"],
+    tests = [
+        ":workspace_parent_wire_test",
+        "//src/parent/shell:shell_configuration_test",
+    ],
 )
 
 test_suite(

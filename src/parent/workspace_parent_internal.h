@@ -1,0 +1,307 @@
+#pragma once
+
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "src/base/file_descriptor.h"
+#include "src/base/process_id.h"
+#include "src/base/terminal_size.h"
+#include "src/parent/agent/agent_provider_event_channel.h"
+#include "src/parent/agent/agent_session.h"
+#include "src/parent/agent/agent_session_id.h"
+#include "src/parent/agent/agent_session_overlay.h"
+#include "src/parent/agent/agent_session_runtime.h"
+#include "src/parent/agent/osc_program_status_parser.h"
+#include "src/parent/clipboard/clipboard_manager.h"
+#include "src/parent/clipboard/clipboard_overlay.h"
+#include "src/parent/clipboard/clipboard_types.h"
+#include "src/parent/input/command/parent_input_command.h"
+#include "src/parent/input/parent_input_decoder.h"
+#include "src/parent/ipc/workspace_ipc_channel.h"
+#include "src/parent/overlay/path_picker_overlay.h"
+#include "src/parent/overlay/text_editor_overlay.h"
+#include "src/parent/runtime/parent_command_dispatcher.h"
+#include "src/parent/search/file_search_runner.h"
+#include "src/parent/search/selection_search_history.h"
+#include "src/parent/shell/shell_configuration.h"
+#include "src/parent/tray/tray_manager.h"
+#include "src/parent/workspace_parent_wire.h"
+
+namespace moe::parent {
+
+inline constexpr base::TerminalSize DEFAULT_TERMINAL_SIZE{.rows = 24, .cols = 80};
+inline constexpr std::chrono::milliseconds PASTE_STALL_TIMEOUT{5000};
+inline constexpr std::size_t MAX_QUEUED_PASTE_BYTES_PER_PANE =
+    static_cast<std::size_t>(20U) * 1024U * 1024U;
+inline constexpr std::chrono::milliseconds ARCHIVE_STOP_GRACE_PERIOD{2500};
+inline constexpr base::FileDescriptor PARENT_INPUT_DESCRIPTOR{STDIN_FILENO};
+inline constexpr base::FileDescriptor PARENT_OUTPUT_DESCRIPTOR{STDOUT_FILENO};
+inline constexpr std::string_view CLEAR_TERMINAL_SURFACE =
+    "\x1b[?1049l\x1b[?1l\x1b[?5l\x1b[?6l\x1b[?7h\x1b[?25h"
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?2026l"
+    "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J";
+
+struct PendingProcessKill {
+  std::string tray_key;
+  PaneId pane_id;
+  base::ProcessId process_group;
+  std::chrono::steady_clock::time_point escalate_at;
+};
+
+struct FileSearchContext {
+  AsyncFileSearchRunner runner;
+  bool open = false;
+  std::optional<std::filesystem::path> folder_override;
+  std::string file_query;
+  bool file_regex = false;
+  std::string content_query;
+  bool content_regex = false;
+  bool searching = false;
+  std::uint64_t next_search_id = 1U;
+  std::uint64_t latest_search_id = 0U;
+  std::string last_tray_key;
+  std::optional<FileSearchResponse> last_response;
+  std::optional<std::string> error;
+  std::optional<std::string> notice;
+};
+
+struct ClipboardContext {
+  ClipboardManager manager;
+  std::unique_ptr<ClipboardOverlay> overlay;
+  std::filesystem::path parent_executable;
+  std::string fzf_executable;
+};
+
+struct WorkspaceServices {
+  ClipboardContext clipboard;
+  FileSearchContext file_search;
+  std::unique_ptr<WorkspaceIpcChannel> ipc;
+  std::optional<EditorIntegrationPaths> editor_scripts;
+  std::unique_ptr<TextEditorOverlay> search_editor_overlay;
+  SelectionSearchHistory search_history;
+  std::unique_ptr<PathPickerOverlay> search_history_overlay;
+  std::vector<std::string> search_history_overlay_queries;
+};
+
+struct PendingTrayAgentLaunch {
+  AgentProvider provider;
+  std::optional<QuotedPromptContext> quoted;
+};
+
+struct PendingDelayedWrite {
+  std::string tray_key;
+  PaneId pane_id;
+  std::string bytes;
+  std::chrono::steady_clock::time_point send_at;
+};
+
+struct PendingPanePaste {
+  std::string tray_key;
+  PaneId pane_id;
+  std::string payload;
+  std::size_t offset = 0U;
+  bool submit_enter_after = false;
+  std::chrono::steady_clock::time_point last_progress_at;
+};
+
+struct AgentContext {
+  std::unique_ptr<AgentProviderEventChannel> event_channel;
+  AgentSessionRuntime runtime;
+  std::unique_ptr<AgentSessionOverlay> overlay;
+  std::string fzf_executable;
+  bool browser_document_visible = false;
+  std::string visible_tray_key;
+  std::vector<PaneId> visible_panes;
+  std::map<std::pair<std::string, PaneId>, OscProgramStatusParser> pane_status_parsers;
+  std::vector<PendingProcessKill> pending_kills;
+  std::vector<PendingDelayedWrite> pending_delayed_writes;
+  std::vector<PendingPanePaste> pending_pane_pastes;
+  AgentSessionTimestamp last_maintenance_at;
+  std::optional<PendingTrayAgentLaunch> pending_tray_launch;
+  std::optional<QuotedPromptContext> pending_existing_session_quote;
+  std::chrono::steady_clock::time_point last_preview_redraw_at;
+  bool preview_redraw_dirty = false;
+};
+
+struct ParentChannels {
+  std::optional<base::FileDescriptor> status;
+  std::optional<base::FileDescriptor> view;
+};
+
+struct ClipboardBroadcastOptions {
+  std::string_view source_label;
+  bool sync_browser = true;
+  std::optional<EditorPaneIdentity> exclude_editor = std::nullopt;
+};
+
+struct FocusOrResumeResult {
+  bool changed = false;
+  bool sources_invalidated = false;
+};
+
+struct ArchivePaneTeardownResult {
+  bool closed_pane = false;
+};
+
+struct PanePasteRequest {
+  std::string_view tray_key;
+  PaneId pane_id;
+  std::string_view text;
+  bool submit_enter_after = false;
+};
+
+struct AgentLaunchResult {
+  bool launched = false;
+  bool sources_invalidated = false;
+  bool redraw = false;
+};
+
+struct TrayOutputDrawResult {
+  bool returned_to_prompt = false;
+  bool agent_state_changed = false;
+};
+
+// Surface, status, and shared I/O helpers (workspace_parent_surface.cc).
+inline bool has_value(char const* const value) noexcept {
+  return value != nullptr && value[0] != '\0';
+}
+std::string shell_quote_single(std::string_view value);
+base::TerminalSize terminal_size_from(base::FileDescriptor terminal);
+bool same_size(base::TerminalSize left, base::TerminalSize right);
+pollfd readable_descriptor(base::FileDescriptor descriptor);
+void write_all(base::FileDescriptor output, std::string_view bytes);
+std::filesystem::path current_parent_executable();
+std::string configured_editor_executable();
+
+void send_open_prompt_composer_event(std::optional<base::FileDescriptor> view_descriptor,
+                                     AgentProvider provider, TrayId const& tray_id,
+                                     QuotedPromptContext const& quoted);
+void send_open_existing_session_composer_event(std::optional<base::FileDescriptor> view_descriptor,
+                                               AgentSession const& session,
+                                               QuotedPromptContext const& quoted,
+                                               bool resuming = false);
+void send_file_search_results_event(std::optional<base::FileDescriptor> view_descriptor,
+                                    FileSearchResponse const& resp);
+void send_file_search_preview_event(std::optional<base::FileDescriptor> view_descriptor,
+                                    std::uint64_t preview_id, FilePreviewResponse const& preview);
+void send_selection_search_paste_event(std::optional<base::FileDescriptor> view_descriptor,
+                                       std::string_view text);
+void send_selection_search_edit_result_event(std::optional<base::FileDescriptor> view_descriptor,
+                                             std::optional<std::string> const& edited_text);
+void send_selection_search_history_event(std::optional<base::FileDescriptor> view_descriptor,
+                                         std::vector<std::string> const& entries);
+void send_selection_search_history_picked_event(std::optional<base::FileDescriptor> view_descriptor,
+                                                std::string_view text);
+void broadcast_clipboard_change(WorkspaceServices& services,
+                                std::optional<base::FileDescriptor> view_descriptor,
+                                ClipboardEntry const& entry,
+                                ClipboardBroadcastOptions const& options);
+
+void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,
+                           AgentContext const& agent, WorkspaceServices const& services,
+                           std::optional<base::FileDescriptor> status_descriptor);
+void write_active_surface_input(TrayManager& trays, AgentContext& agent,
+                                WorkspaceServices& services, std::string_view bytes);
+void maybe_redraw_agent_picker_preview(TrayManager const& trays, AgentContext& agent, bool force);
+void redraw_active_surface(TrayManager const& trays, AgentContext const& agent,
+                           WorkspaceServices const& services, bool browser_pane_view);
+void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const& command_dispatcher,
+                              AgentContext const& agent, WorkspaceServices const& services,
+                              std::optional<base::FileDescriptor> status_descriptor,
+                              bool browser_pane_view, bool status_published);
+TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
+                                      WorkspaceServices const& services,
+                                      TrayPaneOutputSource const& source,
+                                      std::optional<base::FileDescriptor> view_descriptor);
+void send_pane_snapshot(TrayManager const& trays, base::FileDescriptor view_descriptor,
+                        std::string_view tray_key, PaneId pane_id);
+void synchronize_active_tray_size_if_changed(TrayManager& trays,
+                                             ParentCommandDispatcher const& command_dispatcher,
+                                             AgentContext& agent, WorkspaceServices& services,
+                                             base::TerminalSize& last_size,
+                                             std::optional<base::FileDescriptor> status_descriptor,
+                                             bool browser_pane_view);
+
+// Clipboard and file search handlers (workspace_parent_clipboard_search.cc).
+std::string clipboard_preview_command(ClipboardContext const& clipboard);
+std::filesystem::path effective_file_search_root(TrayManager const& trays,
+                                                 FileSearchContext const& fs);
+void trigger_file_search(TrayManager const& trays, FileSearchContext& fs);
+ClipboardSource parse_clipboard_source(std::string_view source);
+bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                     AgentContext& agent, WorkspaceServices& services,
+                                     std::string_view payload, base::TerminalSize size,
+                                     ParentChannels channels);
+bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                       AgentContext& agent, WorkspaceServices& services,
+                                       std::string_view payload, ParentChannels channels);
+
+// Agent lifecycle, paste queues, and agent browser actions (workspace_parent_agent.cc).
+bool reconcile_closed_or_missing_panes(TrayManager& trays, AgentContext& agent);
+std::optional<AgentSessionLocation> resolve_pane_location(TrayManager const& trays,
+                                                          std::string_view tray_key,
+                                                          PaneId pane_id);
+void reload_agent_overlay_if_open(AgentContext& agent,
+                                  std::optional<AgentSessionId> const& keep_id = std::nullopt);
+bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneId pane_id,
+                                std::optional<base::FileDescriptor> view_descriptor);
+bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent);
+PaneSplitAxis auto_split_axis_for_pane(TrayManager const& trays, std::string_view tray_key,
+                                       PaneId pane_id);
+FocusOrResumeResult focus_or_resume_session(AgentSessionId const& session_id, TrayManager& trays,
+                                            AgentContext& agent,
+                                            std::optional<base::FileDescriptor> view_descriptor);
+void process_pending_kills(TrayManager const& trays, AgentContext& agent);
+void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent);
+bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
+                                 ClipboardContext& clipboard);
+bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, ClipboardContext& clipboard,
+                        PanePasteRequest request);
+void open_agent_picker_for_quote(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                 AgentContext& agent, ClipboardContext& clipboard,
+                                 QuotedPromptContext quoted, base::TerminalSize size);
+AgentLaunchResult launch_agent_in_active_tray(
+    TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
+    WorkspaceServices const& services, AgentProvider provider,
+    std::optional<std::string> initial_prompt, ParentChannels channels);
+bool open_tray_selector_for_agent(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                  AgentContext& agent, ClipboardContext& clipboard,
+                                  AgentProvider provider, std::optional<QuotedPromptContext> quoted,
+                                  base::TerminalSize size);
+bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                 AgentContext& agent, WorkspaceServices& services,
+                                 std::string_view payload, base::TerminalSize size,
+                                 ParentChannels channels);
+
+// Input routing and parent command dispatch (workspace_parent_commands.cc).
+bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,
+                             AgentContext& agent, WorkspaceServices& services,
+                             ParentInputCommand const& command, base::TerminalSize size,
+                             std::optional<base::FileDescriptor> status_descriptor,
+                             bool browser_pane_view, bool& status_published);
+bool forward_parent_input_to_active_tray(TrayManager& trays, ParentInputDecoder& input_decoder,
+                                         ParentCommandDispatcher& command_dispatcher,
+                                         AgentContext& agent, WorkspaceServices& services,
+                                         base::TerminalSize size,
+                                         std::optional<base::FileDescriptor> status_descriptor,
+                                         bool browser_pane_view);
+bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,
+                          AgentContext& agent, WorkspaceServices& services,
+                          base::FileDescriptor view_descriptor, std::string& view_buffer,
+                          base::TerminalSize size,
+                          std::optional<base::FileDescriptor> status_descriptor);
+
+}  // namespace moe::parent

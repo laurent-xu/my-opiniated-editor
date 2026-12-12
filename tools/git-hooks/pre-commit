@@ -90,9 +90,58 @@ EOF
   exit 1
 fi
 
+compile_commands_has_file() {
+  local file="$1"
+  local database="$repo_root/compile_commands.json"
+
+  grep -Fq "\"file\": \"$file\"" "$database" ||
+    grep -Fq "\"file\":\"$file\"" "$database"
+}
+
+proposed_commit_changes_build_inputs() {
+  local changed_file
+
+  while IFS= read -r changed_file; do
+    case "$changed_file" in
+      BUILD|BUILD.bazel|*/BUILD|*/BUILD.bazel|MODULE.bazel|MODULE.bazel.lock|WORKSPACE|WORKSPACE.bazel|.bazelrc|*.bzl|*.proto|flake.nix|flake.lock|tools/bazel/refresh_compile_commands.sh)
+        return 0
+        ;;
+    esac
+  done < <(git diff --cached --name-only "$commit_base_tree")
+
+  return 1
+}
+
+needs_compile_commands_refresh() {
+  local file
+
+  if [[ ! -s "$repo_root/compile_commands.json" ]]; then
+    return 0
+  fi
+
+  if proposed_commit_changes_build_inputs; then
+    return 0
+  fi
+
+  for file in "${cpp_files[@]}"; do
+    case "$file" in
+      *.cc|*.cpp|*.cxx)
+        if [[ -f "$file" ]] && ! compile_commands_has_file "$file"; then
+          return 0
+        fi
+        ;;
+    esac
+  done
+
+  return 1
+}
+
 # clang-tidy reads Bazel's real compile flags, include paths, and external deps
-# from compile_commands.json. Refresh it before linting so we do not guess flags.
-tools/bazel/refresh_compile_commands.sh
+# from compile_commands.json. Refresh it only when missing, when build/proto
+# inputs changed, or when a changed C++ source is not yet in the database.
+if needs_compile_commands_refresh; then
+  tools/bazel/refresh_compile_commands.sh
+fi
 
 # Format every changed C++ header/source. clang-format enforces east const.
 for file in "${cpp_files[@]}"; do

@@ -1,0 +1,95 @@
+#include "src/parent/workspace_parent_wire.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace moe::parent {
+namespace {
+
+TEST(WorkspaceParentWireTest, ParsesBrowserActionsAndIgnoresUnknownFields) {
+  std::optional<BrowserClipboardActionPayload> const clip = parse_browser_clipboard_action(
+      R"({"action":"quoteToAgent","entryId":"entry-1","provider":"codex","pickTray":true,"extra":1})");
+  if (!clip.has_value()) {
+    FAIL() << "expected clipboard action to parse";
+    return;
+  }
+  EXPECT_EQ(clip->action, "quoteToAgent");
+  EXPECT_EQ(clip->entry_id, "entry-1");
+  EXPECT_EQ(clip->provider, "codex");
+  EXPECT_TRUE(clip->pick_tray);
+
+  std::optional<BrowserFileSearchActionPayload> const search = parse_browser_file_search_action(
+      R"({"action":"openFile","path":"src/main.cc","line":42,"forceNewPane":true,"searchId":7,"unused":"x"})");
+  if (!search.has_value()) {
+    FAIL() << "expected file search action to parse";
+    return;
+  }
+  EXPECT_EQ(search->action, "openFile");
+  EXPECT_EQ(search->path, "src/main.cc");
+  EXPECT_EQ(search->line, 42);
+  EXPECT_TRUE(search->force_new_pane);
+  EXPECT_EQ(search->search_id, 7U);
+
+  std::optional<BrowserAgentActionPayload> const agent = parse_browser_agent_action(
+      R"({"action":"visibility","visible":true,"trayKey":"anonymous:1","panes":[1,2],"submit":true,"extra":false})");
+  if (!agent.has_value()) {
+    FAIL() << "expected agent action to parse";
+    return;
+  }
+  EXPECT_EQ(agent->action, "visibility");
+  EXPECT_TRUE(agent->visible);
+  EXPECT_EQ(agent->tray_key, "anonymous:1");
+  EXPECT_EQ(agent->panes, (std::vector<std::uint64_t>{1U, 2U}));
+  EXPECT_TRUE(agent->submit);
+
+  EXPECT_FALSE(parse_browser_clipboard_action("{invalid").has_value());
+  EXPECT_FALSE(parse_browser_file_search_action("{invalid").has_value());
+  EXPECT_FALSE(parse_browser_agent_action("{invalid").has_value());
+}
+
+TEST(WorkspaceParentWireTest, SerializesSelectionSearchPasteTruncatingOnUtf8Boundary) {
+  std::string text(4095U, 'a');
+  text.append("\xC3\xA9");  // 2-byte UTF-8 character straddling byte 4096.
+
+  std::optional<std::string> const json = serialize_selection_search_paste_event(text);
+  if (!json.has_value()) {
+    FAIL() << "expected selection search paste event JSON";
+    return;
+  }
+  EXPECT_NE(json->find("\"event\":\"selectionSearchPaste\""), std::string::npos);
+  EXPECT_EQ(json->find("\xC3"), std::string::npos);
+}
+
+TEST(WorkspaceParentWireTest, SerializesClipboardSyncPayload) {
+  ClipboardEntry const entry{
+      .metadata =
+          ClipboardEntryMetadata{
+              .id = ClipboardEntryId("clip-1"),
+              .sequence = 3U,
+              .tier = ClipboardTier::SHORT,
+              .source = ClipboardSource::EDITOR,
+              .updated_at_ms = 0,
+              .byte_size = 5U,
+              .sha256_hex = "abc123",
+              .preview_line = "hello",
+              .inline_text = std::nullopt,
+          },
+      .text = "hello",
+  };
+
+  std::optional<std::string> const json = serialize_clipboard_sync_payload(entry, "editor");
+  if (!json.has_value()) {
+    FAIL() << "expected clipboard sync JSON";
+    return;
+  }
+  EXPECT_NE(json->find("\"entryId\":\"clip-1\""), std::string::npos);
+  EXPECT_NE(json->find("\"source\":\"editor\""), std::string::npos);
+  EXPECT_NE(json->find("\"text\":\"hello\""), std::string::npos);
+}
+
+}  // namespace
+}  // namespace moe::parent
