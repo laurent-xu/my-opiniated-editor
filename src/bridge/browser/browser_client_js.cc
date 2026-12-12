@@ -931,6 +931,7 @@ std::string browser_client_js() {
     if (typeof status.trayLabel === "string" && status.trayLabel.length > 0) {
       activeTrayLabel = status.trayLabel;
     }
+    const previousOverlay = activeOverlay;
     if (typeof status.overlay === "string") {
       activeOverlay = status.overlay;
     }
@@ -948,6 +949,9 @@ std::string browser_client_js() {
       paneTextSelection.exit(false);
     }
     renderPaneView(status.paneView || null);
+    if (previousOverlay === "none" && activeOverlay !== "none" && shouldAutoFocusTerminal()) {
+      focusActiveTerminal();
+    }
     if (paneTextSelection.isActive()) {
       requestAnimationFrame(() => paneTextSelection.render());
     }
@@ -1051,7 +1055,13 @@ std::string browser_client_js() {
   }
 
   function shouldAutoFocusTerminal() {
-    return !focusInFileSearchPane() && !sidePanels.isComposerOpen() && !shortcutReference.open;
+    if (sidePanels.isComposerOpen() || shortcutReference.open) {
+      return false;
+    }
+    if (activeOverlay !== "none") {
+      return true;
+    }
+    return !focusInFileSearchPane();
   }
 
   function terminalShouldReceiveKey() {
@@ -1614,8 +1624,14 @@ std::string browser_client_js() {
       sendWorktreeOverlayNavigation(action.navigation);
     } else if (action.type === KeyActionType.PANE_ACTION) {
       sendPaneAction(action.action);
+      if (focusInFileSearchPane()) {
+        focusActiveTerminal();
+      }
     } else if (action.type === KeyActionType.AGENT_ACTION) {
       sendAgentAction(action.payload);
+      if (action.payload?.action === "quickJump" && focusInFileSearchPane()) {
+        focusActiveTerminal();
+      }
     } else if (action.type === KeyActionType.CLIPBOARD_ACTION) {
       sendClipboardAction(action.payload);
     } else if (action.type === KeyActionType.FILE_SEARCH_ACTION) {

@@ -231,6 +231,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("<kbd>Esc+A</kbd>", html)
     test_case.assertNotIn("<kbd>Esc+Shift+F</kbd>", html)
     test_case.assertIn("function shouldAutoFocusTerminal()", client_js)
+    test_case.assertIn(
+        'if (previousOverlay === "none" && activeOverlay !== "none" && shouldAutoFocusTerminal())',
+        client_js,
+    )
     test_case.assertIn("selectedFileSearchQuoteContext", client_js)
     test_case.assertIn('detail.event === "fileSearchPreview"', client_js)
     test_case.assertIn('action: "previewFile"', client_js)
