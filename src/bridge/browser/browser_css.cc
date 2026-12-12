@@ -597,6 +597,17 @@ body {
   z-index: 4;
 }
 
+.pane-text-selection-search-match {
+  background: rgba(86, 182, 194, 0.28);
+  position: absolute;
+}
+
+.pane-text-selection-search-current {
+  background: rgba(86, 182, 194, 0.52);
+  box-shadow: inset 0 0 0 1px #7dd3fc;
+  position: absolute;
+}
+
 .pane-text-selection-range {
   background: rgba(245, 208, 111, 0.32);
   position: absolute;

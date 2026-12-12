@@ -20,6 +20,8 @@ std::string browser_text_selection_js() {
       searching: false,
       searchInput: "",
       lastSearch: "",
+      searchMatches: [],
+      activeMatchIndex: -1,
       hint: "",
       overlayElement: null,
       scrollCleanup: null,
@@ -264,6 +266,20 @@ std::string browser_text_selection_js() {
         state.overlayElement.append(box);
       };
 
+      if (state.searchMatches.length > 0) {
+        for (let idx = 0; idx < state.searchMatches.length; ++idx) {
+          const match = state.searchMatches[idx];
+          const className = idx === state.activeMatchIndex
+            ? "pane-text-selection-search-current"
+            : "pane-text-selection-search-match";
+          for (const span of match.spans) {
+            if (span.line >= viewportY && span.line <= viewportBottom) {
+              addBox(className, span.line - viewportY, span.startCol, span.endCol);
+            }
+          }
+        }
+      }
+
       if (state.anchor !== null) {
         if (state.shape === "line") {
           const minL = Math.max(viewportY, Math.min(state.anchor.line, state.cursor.line));
@@ -312,6 +328,9 @@ std::string browser_text_selection_js() {
       state.pendingG = false;
       state.searching = false;
       state.searchInput = "";
+      state.lastSearch = "";
+      state.searchMatches = [];
+      state.activeMatchIndex = -1;
       state.hint = "";
       state.cursor = {
         line: buf.baseY + buf.cursorY,
@@ -332,6 +351,34 @@ std::string browser_text_selection_js() {
           state.cursor.line = Math.max(0, state.cursor.line - 1);
           if (state.anchor !== null) {
             state.anchor.line = Math.max(0, state.anchor.line - 1);
+          }
+          if (state.searchMatches.length > 0) {
+            const shifted = [];
+            let nextActive = -1;
+            for (let i = 0; i < state.searchMatches.length; ++i) {
+              const match = state.searchMatches[i];
+              const spans = [];
+              for (const span of match.spans) {
+                if (span.line > 0) {
+                  spans.push({
+                    line: span.line - 1,
+                    startCol: span.startCol,
+                    endCol: span.endCol,
+                  });
+                }
+              }
+              if (spans.length > 0) {
+                if (i === state.activeMatchIndex) {
+                  nextActive = shifted.length;
+                }
+                shifted.push({
+                  start: { line: Math.max(0, match.start.line - 1), col: match.start.col },
+                  spans,
+                });
+              }
+            }
+            state.searchMatches = shifted;
+            state.activeMatchIndex = nextActive;
           }
           render();
         }
@@ -355,6 +402,9 @@ std::string browser_text_selection_js() {
       state.pendingG = false;
       state.searching = false;
       state.searchInput = "";
+      state.lastSearch = "";
+      state.searchMatches = [];
+      state.activeMatchIndex = -1;
       state.hint = "";
       if (state.scrollCleanup) {
         state.scrollCleanup();
@@ -372,30 +422,157 @@ std::string browser_text_selection_js() {
       }
     }
 
-    function jumpSearch(query, backwards = false) {
+    function formatSearchDisplay(query) {
+      const visible = String(query || "").replace(/\n/g, "\u21b5");
+      if (visible.length <= 60) {
+        return visible;
+      }
+      return `${visible.slice(0, 57)}...`;
+    }
+
+    function comparePos(a, b) {
+      if (a.line !== b.line) {
+        return a.line - b.line;
+      }
+      return a.col - b.col;
+    }
+
+    function buildBufferSearchModel(buf, length) {
+      const textParts = [];
+      const positions = [];
+      for (let lineIndex = 0; lineIndex < length; ++lineIndex) {
+        const nextLine = lineIndex + 1 < length ? buf.getLine(lineIndex + 1) : null;
+        const continuesWrapped = Boolean(nextLine && nextLine.isWrapped);
+        const { entries } = lineCellModel(buf, lineIndex);
+        let endIdx = entries.length;
+        if (!continuesWrapped) {
+          while (endIdx > 0 && entries[endIdx - 1].chars === " ") {
+            endIdx--;
+          }
+        }
+        for (let i = 0; i < endIdx; ++i) {
+          const entry = entries[i];
+          const cellWidth = Math.max(1, entry.width || 1);
+          const lowerChars = entry.chars.toLowerCase();
+          textParts.push(lowerChars);
+          for (let k = 0; k < lowerChars.length; ++k) {
+            positions.push({ line: lineIndex, col: entry.col, width: cellWidth });
+          }
+        }
+        if (lineIndex + 1 < length && !continuesWrapped) {
+          textParts.push("\n");
+          positions.push(null);
+        }
+      }
+      return { text: textParts.join(""), positions };
+    }
+
+    function findBufferMatches(buf, length, query) {
+      if (!query) {
+        return [];
+      }
+      const { text: hay, positions } = buildBufferSearchModel(buf, length);
+      const needle = query.toLowerCase();
+      const matches = [];
+      let fromIndex = 0;
+      while (fromIndex <= hay.length - needle.length) {
+        const found = hay.indexOf(needle, fromIndex);
+        if (found === -1) {
+          break;
+        }
+        const end = found + needle.length;
+        const spans = [];
+        let start = null;
+        for (let offset = found; offset < end; ++offset) {
+          const pos = positions[offset];
+          if (pos === null) {
+            continue;
+          }
+          if (start === null) {
+            start = { line: pos.line, col: pos.col };
+          }
+          const cellEndCol = pos.col + pos.width - 1;
+          const prev = spans.length > 0 ? spans[spans.length - 1] : null;
+          if (prev !== null && prev.line === pos.line && pos.col <= prev.endCol + 1) {
+            prev.endCol = Math.max(prev.endCol, cellEndCol);
+          } else {
+            spans.push({ line: pos.line, startCol: pos.col, endCol: cellEndCol });
+          }
+        }
+        if (start !== null && spans.length > 0) {
+          matches.push({ start, spans });
+        }
+        fromIndex = found + 1;
+      }
+      return matches;
+    }
+
+    function refreshSearchMatches(query) {
       const record = currentRecord();
       if (!record || !query) {
+        state.searchMatches = [];
+        state.activeMatchIndex = -1;
+        return;
+      }
+      const { buf, length } = bufferInfo(record.terminal);
+      state.searchMatches = findBufferMatches(buf, length, query);
+      if (state.activeMatchIndex >= state.searchMatches.length) {
+        state.activeMatchIndex = -1;
+      }
+    }
+
+    function jumpSearch(query, backwards = false, includeCursor = false) {
+      const record = currentRecord();
+      if (!record || !query) {
+        state.searchMatches = [];
+        state.activeMatchIndex = -1;
+        render();
+        onStatusChange();
         return false;
       }
       const { buf, length } = bufferInfo(record.terminal);
-      const needle = query.toLowerCase();
-      const step = backwards ? -1 : 1;
-      for (let offset = 1; offset <= length; ++offset) {
-        const lineIndex = (state.cursor.line + step * offset + length) % length;
-        const model = lineCellModel(buf, lineIndex);
-        const hay = model.text.toLowerCase();
-        const found = hay.indexOf(needle);
-        if (found !== -1) {
-          state.cursor.line = lineIndex;
-          state.cursor.col = model.colForOffset[found] ?? 0;
-          clampCursor(record.terminal);
-          ensureCursorVisible(record.terminal);
-          render();
-          onStatusChange();
-          return true;
+      const matches = findBufferMatches(buf, length, query);
+      state.searchMatches = matches;
+      if (matches.length === 0) {
+        state.activeMatchIndex = -1;
+        render();
+        onStatusChange();
+        return false;
+      }
+
+      let targetIndex = -1;
+      if (!backwards) {
+        for (let i = 0; i < matches.length; ++i) {
+          const cmp = comparePos(matches[i].start, state.cursor);
+          if (includeCursor ? cmp >= 0 : cmp > 0) {
+            targetIndex = i;
+            break;
+          }
+        }
+        if (targetIndex === -1) {
+          targetIndex = 0;
+        }
+      } else {
+        for (let i = matches.length - 1; i >= 0; --i) {
+          const cmp = comparePos(matches[i].start, state.cursor);
+          if (includeCursor ? cmp <= 0 : cmp < 0) {
+            targetIndex = i;
+            break;
+          }
+        }
+        if (targetIndex === -1) {
+          targetIndex = matches.length - 1;
         }
       }
-      return false;
+
+      state.activeMatchIndex = targetIndex;
+      state.cursor.line = matches[targetIndex].start.line;
+      state.cursor.col = matches[targetIndex].start.col;
+      clampCursor(record.terminal);
+      ensureCursorVisible(record.terminal);
+      render();
+      onStatusChange();
+      return true;
     }
 
     function moveWord(terminal, direction) {
@@ -445,12 +622,13 @@ std::string browser_text_selection_js() {
       if (!state.active || !state.searching || typeof text !== "string" || text.length === 0) {
         return false;
       }
-      const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-      const line = normalized.split("\n").find((part) => part.length > 0) || "";
-      if (line.length === 0) {
+      const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n+$/, "");
+      if (normalized.length === 0) {
         return false;
       }
-      state.searchInput += line;
+      state.searchInput += normalized;
+      refreshSearchMatches(state.searchInput);
+      render();
       onStatusChange();
       return true;
     }
@@ -466,19 +644,36 @@ std::string browser_text_selection_js() {
 
       if (state.searching) {
         if (event.key === "Enter") {
+          if (event.shiftKey) {
+            state.searchInput += "\n";
+            refreshSearchMatches(state.searchInput);
+            render();
+            onStatusChange();
+            return true;
+          }
           state.searching = false;
           state.lastSearch = state.searchInput;
-          jumpSearch(state.lastSearch, false);
-          onStatusChange();
+          if (state.lastSearch.length > 0) {
+            jumpSearch(state.lastSearch, false, true);
+          } else {
+            state.searchMatches = [];
+            state.activeMatchIndex = -1;
+            render();
+            onStatusChange();
+          }
           return true;
         }
         if (event.key === "Backspace") {
           state.searchInput = state.searchInput.slice(0, -1);
+          refreshSearchMatches(state.searchInput);
+          render();
           onStatusChange();
           return true;
         }
         if (event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) {
           state.searchInput += event.key;
+          refreshSearchMatches(state.searchInput);
+          render();
           onStatusChange();
           return true;
         }
@@ -570,11 +765,13 @@ std::string browser_text_selection_js() {
       } else if (key === "/") {
         state.searching = true;
         state.searchInput = "";
+        state.searchMatches = [];
+        state.activeMatchIndex = -1;
       } else if (key === "n" && state.lastSearch) {
-        jumpSearch(state.lastSearch, false);
+        jumpSearch(state.lastSearch, false, false);
         return true;
       } else if (key === "N" && state.lastSearch) {
-        jumpSearch(state.lastSearch, true);
+        jumpSearch(state.lastSearch, true, false);
         return true;
       } else {
         return true;
@@ -592,15 +789,27 @@ std::string browser_text_selection_js() {
         return null;
       }
       if (state.searching) {
-        return `Text Select search: /${state.searchInput} (Enter search; Esc+P paste; Esc cancel)`;
+        const display = formatSearchDisplay(state.searchInput);
+        const matchSummary = state.searchInput.length > 0
+          ? ` [${state.searchMatches.length} match${state.searchMatches.length === 1 ? "" : "es"}]`
+          : "";
+        return `Text Select search: /${display}${matchSummary} (Enter search; Shift+Enter newline; Esc+P paste; Esc cancel)`;
       }
       const prefix = state.hint ? `${state.hint} | ` : "";
+      let searchSegment = "";
+      if (state.lastSearch.length > 0) {
+        const display = formatSearchDisplay(state.lastSearch);
+        const countLabel = state.searchMatches.length > 0 && state.activeMatchIndex >= 0
+          ? `${state.activeMatchIndex + 1}/${state.searchMatches.length}`
+          : `${state.searchMatches.length} matches`;
+        searchSegment = ` | Search /${display} [${countLabel}] (n/N)`;
+      }
       if (state.anchor === null) {
-        return `${prefix}Text Select [CURSOR | v/V/Ctrl+V select] | / search; Esc exit`;
+        return `${prefix}Text Select [CURSOR | v/V/Ctrl+V select]${searchSegment} | / search; Esc exit`;
       }
       const modeLabel = state.shape.toUpperCase();
       const lineCount = Math.abs(state.cursor.line - state.anchor.line) + 1;
-      return `${prefix}Text Select [${modeLabel} | ${lineCount} line(s) selected] | v/V/Ctrl+V shape; Esc+Y copy; Esc+A/G/O/I quote; Esc exit`;
+      return `${prefix}Text Select [${modeLabel} | ${lineCount} line(s) selected]${searchSegment} | v/V/Ctrl+V shape; Esc+Y copy; Esc+A/G/O/I quote; Esc exit`;
     }
 
     function hasSelection() {
@@ -631,6 +840,8 @@ std::string browser_text_selection_js() {
         if (state.searching) {
           state.searching = false;
           state.searchInput = "";
+          refreshSearchMatches(state.lastSearch);
+          render();
           onStatusChange();
           return true;
         }
