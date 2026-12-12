@@ -241,15 +241,25 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("pane-text-selection-search-current", client_js)
     test_case.assertIn('action: "pasteToSelectionSearch"', client_js)
     test_case.assertIn('action: "editSelectionSearch"', client_js)
+    test_case.assertIn('action: "recordSelectionSearch"', client_js)
+    test_case.assertIn('action: "requestSelectionSearchHistory"', client_js)
+    test_case.assertIn('action: "openSelectionSearchHistory"', client_js)
     test_case.assertIn('uiEvent.event === "selectionSearchPaste"', client_js)
     test_case.assertIn('uiEvent.event === "selectionSearchEditResult"', client_js)
+    test_case.assertIn('uiEvent.event === "selectionSearchHistory"', client_js)
+    test_case.assertIn('uiEvent.event === "selectionSearchHistoryPicked"', client_js)
     test_case.assertIn('activeOverlay === "searchEditor"', client_js)
+    test_case.assertIn('activeOverlay === "searchHistory"', client_js)
     test_case.assertIn("function setSearchText(", client_js)
+    test_case.assertIn("function setSearchHistory(", client_js)
+    test_case.assertIn("function applyPickedSearch(", client_js)
     test_case.assertIn('document.addEventListener("paste"', client_js)
     test_case.assertNotIn("Esc+Shift+T", html)
     test_case.assertNotIn("Space to anchor", client_js)
     test_case.assertIn(
-        "if (paneTextSelection.enter()) {\n        focusActiveTerminal();",
+        "if (paneTextSelection.enter()) {\n"
+        '        sendClipboardAction({ action: "requestSelectionSearchHistory" });\n'
+        "        focusActiveTerminal();",
         client_js,
     )
     test_case.assertIn("function renderAgentSidePane()", client_js)

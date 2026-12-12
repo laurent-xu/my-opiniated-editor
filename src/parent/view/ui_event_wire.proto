@@ -45,3 +45,13 @@ message SelectionSearchEditResultEvent {
   bool applied = 2;
   string text = 3;
 }
+
+message SelectionSearchHistoryEvent {
+  string event = 1;
+  repeated string entries = 2;
+}
+
+message SelectionSearchHistoryPickedEvent {
+  string event = 1;
+  string text = 2;
+}

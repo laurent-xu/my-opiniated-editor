@@ -119,7 +119,7 @@ std::string browser_html() {
                 <dt><kbd>Esc+W</kbd></dt><dd>Toggle Worktrees overlay</dd>
                 <dt><kbd>Esc+1</kbd>&ndash;<kbd>9</kbd></dt><dd>Switch to numbered tray</dd>
                 <dt><kbd>Esc+Y</kbd> / <kbd>Esc+P</kbd></dt><dd>Copy selection / Paste top clipboard entry</dd>
-                <dt><kbd>Esc+T</kbd></dt><dd>Pane text selection (<kbd>v</kbd>/<kbd>V</kbd>/<kbd>Ctrl+V</kbd> anchor &amp; shape, <kbd>/</kbd> search)</dd>
+                <dt><kbd>Esc+T</kbd></dt><dd>Pane text selection (<kbd>v</kbd>/<kbd>V</kbd>/<kbd>Ctrl+V</kbd> anchor &amp; shape, <kbd>/</kbd> search with <kbd>Up</kbd>/<kbd>Down</kbd> history, <kbd>Esc+E</kbd> vim, <kbd>Esc+R</kbd> fzf history)</dd>
                 <dt><kbd>Esc+C</kbd></dt><dd>Open Clipboard Manager (Tab All/Short/Long, Enter paste, Esc+Y promote)</dd>
                 <dt><kbd>Esc+Shift+F</kbd></dt><dd>Toggle File Search side pane (Enter open in Neovim tab, Shift+Enter new pane, Esc+Y / Esc+Shift+Y copy path / all)</dd>
                 <dt><kbd>Esc+?</kbd></dt><dd>Open keyboard shortcuts</dd>

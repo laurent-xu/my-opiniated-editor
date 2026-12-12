@@ -22,6 +22,8 @@ std::string_view overlay_name(ParentOverlayKind const overlay) {
       return "clipboardPicker";
     case ParentOverlayKind::SEARCH_EDITOR:
       return "searchEditor";
+    case ParentOverlayKind::SEARCH_HISTORY:
+      return "searchHistory";
   }
   return "none";
 }

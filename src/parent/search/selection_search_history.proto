@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+package moe.parent.search_store;
+
+message SelectionSearchHistoryStore {
+  uint32 format_version = 1;
+  repeated string entries = 2;
+}

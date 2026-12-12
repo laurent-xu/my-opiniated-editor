@@ -10,6 +10,7 @@ enum class ParentOverlayKind : std::uint8_t {
   AGENT_PICKER,
   CLIPBOARD_PICKER,
   SEARCH_EDITOR,
+  SEARCH_HISTORY,
 };
 
 }  // namespace moe::parent

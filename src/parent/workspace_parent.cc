@@ -60,6 +60,7 @@
 #include "src/parent/runtime/raw_terminal_mode_guard.h"
 #include "src/parent/search/file_search_runner.h"
 #include "src/parent/search/file_search_wire.pb.h"
+#include "src/parent/search/selection_search_history.h"
 #include "src/parent/shell/shell_configuration.h"
 #include "src/parent/status/parent_status.h"
 #include "src/parent/status/parent_status_serializer.h"
@@ -134,6 +135,9 @@ struct WorkspaceServices {
   std::unique_ptr<WorkspaceIpcChannel> ipc;
   std::optional<EditorIntegrationPaths> editor_scripts;
   std::unique_ptr<TextEditorOverlay> search_editor_overlay;
+  SelectionSearchHistory search_history;
+  std::unique_ptr<PathPickerOverlay> search_history_overlay;
+  std::vector<std::string> search_history_overlay_queries;
 };
 
 struct QuotedPromptContext {
@@ -198,6 +202,37 @@ std::string shell_quote_single(std::string_view const value) {
 std::string clipboard_preview_command(ClipboardContext const& clipboard) {
   return shell_quote_single(clipboard.parent_executable.string()) + " --clipboard-preview " +
          shell_quote_single(clipboard.manager.store_directory().string()) + " {1}";
+}
+
+std::string selection_search_preview_command(WorkspaceServices const& services) {
+  return shell_quote_single(services.clipboard.parent_executable.string()) +
+         " --selection-search-preview " +
+         shell_quote_single(services.search_history.store_path().string()) + " {1}";
+}
+
+std::vector<std::filesystem::path> build_selection_search_history_rows(
+    std::vector<std::string> const& queries) {
+  std::vector<std::filesystem::path> rows;
+  rows.reserve(queries.size());
+  for (std::size_t index = 0U; index < queries.size(); ++index) {
+    std::string display;
+    display.reserve(std::min<std::size_t>(queries[index].size(), 160U));
+    for (char const c : queries[index]) {
+      if (c == '\n') {
+        display.append(" / ");
+      } else if (c == '\t') {
+        display.push_back(' ');
+      } else if (static_cast<unsigned char>(c) >= 0x20U) {
+        display.push_back(c);
+      }
+      if (display.size() >= 140U) {
+        display.append("...");
+        break;
+      }
+    }
+    rows.emplace_back(std::to_string(index) + "\t" + display);
+  }
+  return rows;
 }
 
 bool has_value(char const* value) { return value != nullptr && value[0] != '\0'; }
@@ -283,6 +318,9 @@ ParentOverlayKind active_overlay_kind(TrayManager const& trays, AgentContext con
                                       WorkspaceServices const& services) {
   if (services.search_editor_overlay != nullptr) {
     return ParentOverlayKind::SEARCH_EDITOR;
+  }
+  if (services.search_history_overlay != nullptr) {
+    return ParentOverlayKind::SEARCH_HISTORY;
   }
   if (services.clipboard.overlay != nullptr) {
     return ParentOverlayKind::CLIPBOARD_PICKER;
@@ -530,6 +568,24 @@ void send_selection_search_edit_result_event(
   send_ui_proto_event(view_descriptor, message);
 }
 
+void send_selection_search_history_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                         std::vector<std::string> const& entries) {
+  view_wire::SelectionSearchHistoryEvent message;
+  message.set_event("selectionSearchHistory");
+  for (std::string const& entry : entries) {
+    message.add_entries(entry);
+  }
+  send_ui_proto_event(view_descriptor, message);
+}
+
+void send_selection_search_history_picked_event(
+    std::optional<base::FileDescriptor> const view_descriptor, std::string_view const text) {
+  view_wire::SelectionSearchHistoryPickedEvent message;
+  message.set_event("selectionSearchHistoryPicked");
+  message.set_text(std::string(text));
+  send_ui_proto_event(view_descriptor, message);
+}
+
 void write_bracketed_paste_to_overlay(TextEditorOverlay& overlay, std::string_view const text) {
   if (!overlay.bracketed_paste_enabled()) {
     overlay.write_input(text);
@@ -656,7 +712,7 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
   ClipboardContext const& clipboard = services.clipboard;
   WorktreeManagementOverlay const* const worktree_overlay =
       (agent.overlay == nullptr && clipboard.overlay == nullptr &&
-       services.search_editor_overlay == nullptr)
+       services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr)
           ? trays.active_worktree_management_overlay()
           : nullptr;
   ParentStatus const status{
@@ -698,6 +754,10 @@ void write_active_surface_input(TrayManager& trays, AgentContext& agent,
                                 WorkspaceServices& services, std::string_view const bytes) {
   if (services.search_editor_overlay != nullptr) {
     services.search_editor_overlay->write_input(bytes);
+    return;
+  }
+  if (services.search_history_overlay != nullptr) {
+    services.search_history_overlay->write_input(bytes);
     return;
   }
   if (services.clipboard.overlay != nullptr) {
@@ -788,6 +848,11 @@ void redraw_active_surface(TrayManager const& trays, AgentContext const& agent,
   if (services.search_editor_overlay != nullptr) {
     write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
     write_all(PARENT_OUTPUT_DESCRIPTOR, services.search_editor_overlay->redraw_output());
+    return;
+  }
+  if (services.search_history_overlay != nullptr) {
+    write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
+    write_all(PARENT_OUTPUT_DESCRIPTOR, services.search_history_overlay->redraw_output());
     return;
   }
   if (services.clipboard.overlay != nullptr) {
@@ -1092,6 +1157,13 @@ void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const&
   if (services.search_editor_overlay != nullptr) {
     return;
   }
+  if (services.search_history_overlay != nullptr) {
+    if (!status_published) {
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+    }
+    redraw_active_surface(trays, agent, services, browser_pane_view);
+    return;
+  }
   if (services.clipboard.overlay != nullptr) {
     if (!status_published) {
       publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
@@ -1129,6 +1201,40 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
   if (services.search_editor_overlay != nullptr) {
     if (std::holds_alternative<EscapeCommand>(command)) {
       services.search_editor_overlay->write_input("\x1b");
+    }
+    return false;
+  }
+  if (services.search_history_overlay != nullptr) {
+    if (std::holds_alternative<EscapeCommand>(command)) {
+      services.search_history_overlay.reset();
+      services.search_history_overlay_queries.clear();
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+      status_published = true;
+      redraw_active_surface(trays, agent, services, browser_pane_view);
+      return true;
+    }
+    if (auto const* const nav = std::get_if<NavigateOverlayCommand>(&command); nav != nullptr) {
+      switch (nav->navigation) {
+        case OverlayNavigation::UP:
+          services.search_history_overlay->write_input("\x1b[A");
+          break;
+        case OverlayNavigation::DOWN:
+          services.search_history_overlay->write_input("\x1b[B");
+          break;
+        case OverlayNavigation::RIGHT:
+          services.search_history_overlay->write_input("\x1b[C");
+          break;
+        case OverlayNavigation::LEFT:
+          services.search_history_overlay->write_input("\x1b[D");
+          break;
+        case OverlayNavigation::ENTER:
+          services.search_history_overlay->write_input("\r");
+          break;
+        case OverlayNavigation::TAB:
+        case OverlayNavigation::BACKTAB:
+          break;
+      }
+      return false;
     }
     return false;
   }
@@ -1694,6 +1800,8 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
     clipboard.overlay.reset();
     agent.overlay.reset();
     trays.clear_active_worktree_management_overlay();
+    services.search_history_overlay.reset();
+    services.search_history_overlay_queries.clear();
     services.search_editor_overlay.reset();
     try {
       services.search_editor_overlay =
@@ -1705,6 +1813,35 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
     } catch (std::exception const& error) {
       clipboard.manager.set_notice(std::string("Unable to open search editor: ") + error.what());
       publish = true;
+    }
+  } else if (kind == "recordSelectionSearch") {
+    if (services.search_history.record(action.text())) {
+      send_selection_search_history_event(channels.view, services.search_history.entries());
+    }
+  } else if (kind == "requestSelectionSearchHistory") {
+    static_cast<void>(services.search_history.reload_if_changed());
+    send_selection_search_history_event(channels.view, services.search_history.entries());
+  } else if (kind == "openSelectionSearchHistory") {
+    static_cast<void>(services.search_history.reload_if_changed());
+    if (services.search_history.entries().empty()) {
+      clipboard.manager.set_notice("Search history is empty");
+      publish = true;
+    } else {
+      agent.runtime.cancel_archive_confirmation();
+      dispatcher.cancel_pending_pane_close();
+      clipboard.overlay.reset();
+      agent.overlay.reset();
+      trays.clear_active_worktree_management_overlay();
+      services.search_editor_overlay.reset();
+      services.search_history_overlay_queries = services.search_history.entries();
+      services.search_history_overlay = PathPickerOverlay::start(
+          clipboard.fzf_executable,
+          build_selection_search_history_rows(services.search_history_overlay_queries),
+          "Search History> ", size, 0U, selection_search_preview_command(services),
+          /*tab_delimited_id_column=*/true);
+      publish = true;
+      redraw = true;
+      sources_invalidated = true;
     }
   } else if (kind == "promote") {
     std::optional<ClipboardEntryId> target_id;
@@ -2381,10 +2518,12 @@ TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
                                       .bytes = output.value(),
                                   }));
     }
-    if (services.search_editor_overlay == nullptr && clipboard.overlay == nullptr &&
-        agent.overlay != nullptr && agent_overlay_previews_pane(agent, tray_key, source.pane_id)) {
+    if (services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr &&
+        clipboard.overlay == nullptr && agent.overlay != nullptr &&
+        agent_overlay_previews_pane(agent, tray_key, source.pane_id)) {
       maybe_redraw_agent_picker_preview(trays, agent, /*force=*/false);
-    } else if (services.search_editor_overlay == nullptr && agent.overlay == nullptr &&
+    } else if (services.search_editor_overlay == nullptr &&
+               services.search_history_overlay == nullptr && agent.overlay == nullptr &&
                clipboard.overlay == nullptr &&
                trays.active_worktree_management_overlay_previews(source.tray_id)) {
       write_all(PARENT_OUTPUT_DESCRIPTOR,
@@ -2392,7 +2531,8 @@ TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
     }
     return draw_result;
   }
-  if (services.search_editor_overlay != nullptr || clipboard.overlay != nullptr) {
+  if (services.search_editor_overlay != nullptr || services.search_history_overlay != nullptr ||
+      clipboard.overlay != nullptr) {
     return draw_result;
   }
   if (agent.overlay != nullptr) {
@@ -2468,7 +2608,8 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
         for (TrayPaneOutputSource const& source : trays.output_sources()) {
           send_pane_snapshot(trays, view_descriptor, source.tray_id.key(), source.pane_id);
         }
-        if (services.search_editor_overlay != nullptr || agent.overlay != nullptr ||
+        if (services.search_editor_overlay != nullptr ||
+            services.search_history_overlay != nullptr || agent.overlay != nullptr ||
             clipboard.overlay != nullptr || trays.active_worktree_management_overlay() != nullptr) {
           redraw_active_surface(trays, agent, services, true);
         }
@@ -2504,8 +2645,9 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
               ParentChannels{.status = status_descriptor, .view = view_descriptor}) ||
           sources_invalidated;
     } else if (auto const* const focus = std::get_if<PaneViewFocus>(&*message); focus != nullptr) {
-      if (services.search_editor_overlay == nullptr && agent.overlay == nullptr &&
-          clipboard.overlay == nullptr && trays.active_worktree_management_overlay() == nullptr &&
+      if (services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr &&
+          agent.overlay == nullptr && clipboard.overlay == nullptr &&
+          trays.active_worktree_management_overlay() == nullptr &&
           !command_dispatcher.pane_close_pending() && !trays.active_pane_selection().has_value() &&
           !trays.active_pane_move_session().has_value() &&
           !agent.runtime.pending_archive_confirmation().has_value() &&
@@ -2537,6 +2679,9 @@ void synchronize_active_tray_size_if_changed(
   }
   if (services.search_editor_overlay != nullptr) {
     services.search_editor_overlay->resize(current_size);
+  }
+  if (services.search_history_overlay != nullptr) {
+    services.search_history_overlay->resize(current_size);
   }
   publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
   redraw_active_surface(trays, agent, services, browser_pane_view);
@@ -2693,6 +2838,10 @@ int run_workspace_parent() {
       .ipc = std::move(ipc_channel),
       .editor_scripts = editor_scripts,
       .search_editor_overlay = nullptr,
+      .search_history =
+          SelectionSearchHistory::load_or_recover(SelectionSearchHistory::default_store_path()),
+      .search_history_overlay = nullptr,
+      .search_history_overlay_queries = {},
   };
   ClipboardContext& clipboard = services.clipboard;
   auto last_clipboard_poll_at = std::chrono::steady_clock::now();
@@ -2722,7 +2871,7 @@ int run_workspace_parent() {
     }
     process_pending_delayed_writes(*trays, agent);
     if (agent.preview_redraw_dirty && clipboard.overlay == nullptr &&
-        services.search_editor_overlay == nullptr) {
+        services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr) {
       maybe_redraw_agent_picker_preview(*trays, agent, /*force=*/false);
     }
 
@@ -2793,12 +2942,16 @@ int run_workspace_parent() {
         services.search_editor_overlay != nullptr
             ? services.search_editor_overlay->process_file_descriptor()
             : std::nullopt;
+    std::optional<base::FileDescriptor> const search_history_overlay_fd =
+        services.search_history_overlay != nullptr
+            ? services.search_history_overlay->process_file_descriptor()
+            : std::nullopt;
     std::vector<TrayOutputSource> overlay_sources =
         trays->worktree_management_overlay_output_sources();
     std::vector<TrayPaneOutputSource> output_sources = trays->output_sources();
     std::vector<pollfd> descriptors;
     descriptors.reserve(agent_event_descriptors.size() + ipc_entries.size() +
-                        overlay_sources.size() + output_sources.size() + 6U);
+                        overlay_sources.size() + output_sources.size() + 7U);
     descriptors.push_back(readable_descriptor(PARENT_INPUT_DESCRIPTOR));
     std::optional<std::size_t> view_descriptor_index;
     if (parent_view_descriptor.has_value()) {
@@ -2830,6 +2983,11 @@ int run_workspace_parent() {
     if (search_editor_overlay_fd.has_value()) {
       search_editor_overlay_index = descriptors.size();
       descriptors.push_back(readable_descriptor(*search_editor_overlay_fd));
+    }
+    std::optional<std::size_t> search_history_overlay_index;
+    if (search_history_overlay_fd.has_value()) {
+      search_history_overlay_index = descriptors.size();
+      descriptors.push_back(readable_descriptor(*search_history_overlay_fd));
     }
     std::size_t const overlay_descriptor_start = descriptors.size();
     for (TrayOutputSource const& source : overlay_sources) {
@@ -3020,6 +3178,45 @@ int run_workspace_parent() {
       }
     }
 
+    if (services.search_history_overlay != nullptr && search_history_overlay_index.has_value() &&
+        search_history_overlay_fd.has_value()) {
+      std::optional<base::FileDescriptor> const current_overlay_fd =
+          services.search_history_overlay->process_file_descriptor();
+      if (current_overlay_fd.has_value() &&
+          current_overlay_fd->value() == search_history_overlay_fd->value()) {
+        pollfd const& descriptor = descriptors[*search_history_overlay_index];
+        bool changed = false;
+        if ((descriptor.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+          changed = services.search_history_overlay->read_process_output();
+        }
+        changed = services.search_history_overlay->refresh_process_state() || changed;
+        if (services.search_history_overlay->finished()) {
+          std::optional<std::size_t> const selected =
+              services.search_history_overlay->selected_index();
+          std::optional<std::string> picked;
+          if (selected.has_value() && *selected < services.search_history_overlay_queries.size()) {
+            picked = services.search_history_overlay_queries[*selected];
+          }
+          services.search_history_overlay.reset();
+          services.search_history_overlay_queries.clear();
+          if (picked.has_value()) {
+            if (services.search_history.record(*picked)) {
+              send_selection_search_history_event(parent_view_descriptor,
+                                                  services.search_history.entries());
+            }
+            send_selection_search_history_picked_event(parent_view_descriptor, *picked);
+          }
+          publish_parent_status(*trays, command_dispatcher, agent, services,
+                                parent_status_descriptor);
+          redraw_active_surface(*trays, agent, services, browser_pane_view);
+          continue;
+        }
+        if (changed) {
+          write_all(PARENT_OUTPUT_DESCRIPTOR, services.search_history_overlay->redraw_output());
+        }
+      }
+    }
+
     if (clipboard.overlay != nullptr && clipboard_overlay_index.has_value() &&
         clipboard_overlay_fd.has_value()) {
       std::optional<base::FileDescriptor> const current_overlay_fd =
@@ -3182,7 +3379,8 @@ int run_workspace_parent() {
                               parent_status_descriptor);
         if (overlay->take_full_redraw_request()) {
           redraw_active_surface(*trays, agent, services, browser_pane_view);
-        } else if (services.search_editor_overlay == nullptr && agent.overlay == nullptr &&
+        } else if (services.search_editor_overlay == nullptr &&
+                   services.search_history_overlay == nullptr && agent.overlay == nullptr &&
                    clipboard.overlay == nullptr) {
           write_all(PARENT_OUTPUT_DESCRIPTOR,
                     trays->active_worktree_management_overlay_redraw_output(true));
@@ -3246,6 +3444,21 @@ int run_workspace_parent_command(std::span<char*> const arguments) {
   }
   if (arguments.size() == 4 && std::string_view(arguments[1]) == "--clipboard-preview") {
     return run_clipboard_preview_command(arguments[2], arguments[3]);
+  }
+  if (arguments.size() == 4 && std::string_view(arguments[1]) == "--selection-search-preview") {
+    std::string_view const index_arg(arguments[3]);
+    std::size_t index = 0U;
+    std::from_chars_result const parsed =
+        std::from_chars(index_arg.data(), index_arg.data() + index_arg.size(), index);
+    if (parsed.ec != std::errc{} || parsed.ptr != index_arg.data() + index_arg.size()) {
+      return 0;
+    }
+    SelectionSearchHistory const history =
+        SelectionSearchHistory::load_or_recover(std::filesystem::path(arguments[2]));
+    if (std::optional<std::string> const entry = history.entry_at(index); entry.has_value()) {
+      std::cout << *entry << '\n';
+    }
+    return 0;
   }
   if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--clipboard-copy") {
     return run_clipboard_copy_command();

@@ -8,6 +8,7 @@ std::string browser_text_selection_js() {
     getFocusedPaneRecord,
     onStatusChange,
     onExit,
+    onRecordSearch,
   }) {
     const state = {
       active: false,
@@ -20,6 +21,9 @@ std::string browser_text_selection_js() {
       searching: false,
       searchInput: "",
       lastSearch: "",
+      searchHistory: [],
+      historyIndex: -1,
+      historyDraft: "",
       searchMatches: [],
       activeMatchIndex: -1,
       hint: "",
@@ -329,6 +333,8 @@ std::string browser_text_selection_js() {
       state.searching = false;
       state.searchInput = "";
       state.lastSearch = "";
+      state.historyIndex = -1;
+      state.historyDraft = "";
       state.searchMatches = [];
       state.activeMatchIndex = -1;
       state.hint = "";
@@ -403,6 +409,8 @@ std::string browser_text_selection_js() {
       state.searching = false;
       state.searchInput = "";
       state.lastSearch = "";
+      state.historyIndex = -1;
+      state.historyDraft = "";
       state.searchMatches = [];
       state.activeMatchIndex = -1;
       state.hint = "";
@@ -618,6 +626,31 @@ std::string browser_text_selection_js() {
       }
     }
 
+    function recordSearchHistoryLocal(query) {
+      const normalized = String(query || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n+$/, "");
+      if (!normalized) {
+        return;
+      }
+      const filtered = state.searchHistory.filter((entry) => entry !== normalized);
+      filtered.unshift(normalized);
+      if (filtered.length > 500) {
+        filtered.length = 500;
+      }
+      state.searchHistory = filtered;
+    }
+
+    function setSearchHistory(entries) {
+      if (!Array.isArray(entries)) {
+        return;
+      }
+      state.searchHistory = entries
+        .filter((entry) => typeof entry === "string" && entry.length > 0)
+        .slice(0, 500);
+      if (state.historyIndex >= state.searchHistory.length) {
+        state.historyIndex = -1;
+      }
+    }
+
     function appendSearchText(text) {
       if (!state.active || !state.searching || typeof text !== "string" || text.length === 0) {
         return false;
@@ -626,6 +659,7 @@ std::string browser_text_selection_js() {
       if (normalized.length === 0) {
         return false;
       }
+      state.historyIndex = -1;
       state.searchInput += normalized;
       refreshSearchMatches(state.searchInput);
       render();
@@ -639,10 +673,29 @@ std::string browser_text_selection_js() {
       }
       const normalized = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
       state.searching = true;
+      state.historyIndex = -1;
       state.searchInput = normalized;
       refreshSearchMatches(state.searchInput);
       render();
       onStatusChange();
+      return true;
+    }
+
+    function applyPickedSearch(text) {
+      if (!state.active) {
+        return false;
+      }
+      const normalized = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(/\n+$/, "");
+      if (!normalized) {
+        return false;
+      }
+      state.searching = false;
+      state.searchInput = "";
+      state.historyIndex = -1;
+      state.historyDraft = "";
+      state.lastSearch = normalized;
+      recordSearchHistoryLocal(normalized);
+      jumpSearch(state.lastSearch, false, true);
       return true;
     }
 
@@ -656,8 +709,40 @@ std::string browser_text_selection_js() {
       const { buf, length, rows, cols } = bufferInfo(terminal);
 
       if (state.searching) {
+        if (event.key === "ArrowUp") {
+          if (state.searchHistory.length > 0) {
+            if (state.historyIndex === -1) {
+              state.historyDraft = state.searchInput;
+              state.historyIndex = 0;
+            } else if (state.historyIndex + 1 < state.searchHistory.length) {
+              state.historyIndex += 1;
+            }
+            state.searchInput = state.searchHistory[state.historyIndex];
+            refreshSearchMatches(state.searchInput);
+            render();
+            onStatusChange();
+          }
+          return true;
+        }
+        if (event.key === "ArrowDown") {
+          if (state.historyIndex > 0) {
+            state.historyIndex -= 1;
+            state.searchInput = state.searchHistory[state.historyIndex];
+            refreshSearchMatches(state.searchInput);
+            render();
+            onStatusChange();
+          } else if (state.historyIndex === 0) {
+            state.historyIndex = -1;
+            state.searchInput = state.historyDraft;
+            refreshSearchMatches(state.searchInput);
+            render();
+            onStatusChange();
+          }
+          return true;
+        }
         if (event.key === "Enter") {
           if (event.shiftKey) {
+            state.historyIndex = -1;
             state.searchInput += "\n";
             refreshSearchMatches(state.searchInput);
             render();
@@ -665,8 +750,14 @@ std::string browser_text_selection_js() {
             return true;
           }
           state.searching = false;
+          state.historyIndex = -1;
+          state.historyDraft = "";
           state.lastSearch = state.searchInput;
           if (state.lastSearch.length > 0) {
+            recordSearchHistoryLocal(state.lastSearch);
+            if (onRecordSearch) {
+              onRecordSearch(state.lastSearch);
+            }
             jumpSearch(state.lastSearch, false, true);
           } else {
             state.searchMatches = [];
@@ -677,6 +768,7 @@ std::string browser_text_selection_js() {
           return true;
         }
         if (event.key === "Backspace") {
+          state.historyIndex = -1;
           state.searchInput = state.searchInput.slice(0, -1);
           refreshSearchMatches(state.searchInput);
           render();
@@ -684,6 +776,7 @@ std::string browser_text_selection_js() {
           return true;
         }
         if (event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) {
+          state.historyIndex = -1;
           state.searchInput += event.key;
           refreshSearchMatches(state.searchInput);
           render();
@@ -778,6 +871,8 @@ std::string browser_text_selection_js() {
       } else if (key === "/") {
         state.searching = true;
         state.searchInput = "";
+        state.historyIndex = -1;
+        state.historyDraft = "";
         state.searchMatches = [];
         state.activeMatchIndex = -1;
       } else if (key === "n" && state.lastSearch) {
@@ -806,7 +901,7 @@ std::string browser_text_selection_js() {
         const matchSummary = state.searchInput.length > 0
           ? ` [${state.searchMatches.length} match${state.searchMatches.length === 1 ? "" : "es"}]`
           : "";
-        return `Text Select search: /${display}${matchSummary} (Enter search; Shift+Enter newline; Esc+E vim; Esc+P paste; Esc cancel)`;
+        return `Text Select search: /${display}${matchSummary} (Enter search; Up/Down history; Esc+R fzf; Esc+E vim; Esc+P paste; Esc cancel)`;
       }
       const prefix = state.hint ? `${state.hint} | ` : "";
       let searchSegment = "";
@@ -818,7 +913,7 @@ std::string browser_text_selection_js() {
         searchSegment = ` | Search /${display} [${countLabel}] (n/N)`;
       }
       if (state.anchor === null) {
-        return `${prefix}Text Select [CURSOR | v/V/Ctrl+V select]${searchSegment} | / search; Esc exit`;
+        return `${prefix}Text Select [CURSOR | v/V/Ctrl+V select]${searchSegment} | / search; Esc+R history; Esc exit`;
       }
       const modeLabel = state.shape.toUpperCase();
       const lineCount = Math.abs(state.cursor.line - state.anchor.line) + 1;
@@ -845,6 +940,8 @@ std::string browser_text_selection_js() {
       showAnchorHint,
       appendSearchText,
       setSearchText,
+      setSearchHistory,
+      applyPickedSearch,
       enter,
       exit,
       handleKey,
@@ -855,6 +952,8 @@ std::string browser_text_selection_js() {
         if (state.searching) {
           state.searching = false;
           state.searchInput = "";
+          state.historyIndex = -1;
+          state.historyDraft = "";
           refreshSearchMatches(state.lastSearch);
           render();
           onStatusChange();

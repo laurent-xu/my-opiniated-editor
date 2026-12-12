@@ -37,6 +37,7 @@ cc_library(
         "//src/parent/runtime:raw_terminal_mode_guard",
         "//src/parent/search:file_search_runner",
         "//src/parent/search:file_search_wire_cc_proto",
+        "//src/parent/search:selection_search_history",
         "//src/parent/shell:shell_configuration",
         "//src/parent/status:parent_status",
         "//src/parent/status:parent_status_serializer",

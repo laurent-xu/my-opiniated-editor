@@ -115,6 +115,7 @@ std::string browser_client_js() {
     getFocusedPaneRecord: focusedPaneRecord,
     onStatusChange: () => renderStatus(),
     onExit: () => focusActiveTerminal(),
+    onRecordSearch: (query) => sendClipboardAction({ action: "recordSelectionSearch", text: query }),
   });
 
   const KeyActionType = Object.freeze({
@@ -193,6 +194,8 @@ std::string browser_client_js() {
         "Search Editor (Vim)",
         ":wq / ZZ apply to / search; :cq cancel; Hold Esc + P paste",
       );
+    } else if (activeOverlay === "searchHistory") {
+      parts.push("Search History", "Enter jump to match; Up/Down navigate; Esc cancel");
     } else if (paneTextSelection.isActive()) {
       parts.push(paneTextSelection.statusText());
     } else if (agentQueue?.pendingArchiveSessionId) {
@@ -924,7 +927,8 @@ std::string browser_client_js() {
     if (Number.isInteger(status.paneSelectedNodes) && status.paneSelectedNodes >= 0) {
       paneSelectedNodes = status.paneSelectedNodes;
     }
-    if ((activeOverlay !== "none" && activeOverlay !== "searchEditor") || paneMode !== "none") {
+    if ((activeOverlay !== "none" && activeOverlay !== "searchEditor" &&
+         activeOverlay !== "searchHistory") || paneMode !== "none") {
       paneTextSelection.exit(false);
     }
     renderPaneView(status.paneView || null);
@@ -1173,6 +1177,9 @@ std::string browser_client_js() {
       }
       return null;
     }
+    if (activeOverlay === "searchHistory") {
+      return null;
+    }
     if (event.key === "?") {
       return { type: KeyActionType.SHOW_SHORTCUTS };
     }
@@ -1195,6 +1202,12 @@ std::string browser_client_js() {
         return {
           type: KeyActionType.CLIPBOARD_ACTION,
           payload: { action: "editSelectionSearch", text: paneTextSelection.searchQuery() },
+        };
+      }
+      if (lower === "r" && activeOverlay === "none" && paneTextSelection.isActive()) {
+        return {
+          type: KeyActionType.CLIPBOARD_ACTION,
+          payload: { action: "openSelectionSearchHistory" },
         };
       }
       if (lower === "y") {
@@ -1544,6 +1557,7 @@ std::string browser_client_js() {
       sendFileSearchAction(action.payload);
     } else if (action.type === KeyActionType.ENTER_TEXT_SELECTION) {
       if (paneTextSelection.enter()) {
+        sendClipboardAction({ action: "requestSelectionSearchHistory" });
         focusActiveTerminal();
       }
     } else if (action.type === KeyActionType.TERMINAL_INPUT) {
@@ -1726,6 +1740,14 @@ std::string browser_client_js() {
           if (uiEvent.applied) {
             paneTextSelection.setSearchText(uiEvent.text || "");
           }
+          return;
+        }
+        if (uiEvent && uiEvent.event === "selectionSearchHistory") {
+          paneTextSelection.setSearchHistory(uiEvent.entries || []);
+          return;
+        }
+        if (uiEvent && uiEvent.event === "selectionSearchHistoryPicked") {
+          paneTextSelection.applyPickedSearch(uiEvent.text || "");
           return;
         }
         window.dispatchEvent(new CustomEvent("moe-ui-event", { detail: uiEvent }));

@@ -39,6 +39,34 @@ cc_library(
     ],
 )
 
+proto_library(
+    name = "selection_search_history_proto",
+    srcs = ["selection_search_history.proto"],
+)
+
+cc_proto_library(
+    name = "selection_search_history_cc_proto",
+    deps = [":selection_search_history_proto"],
+)
+
+cc_library(
+    name = "selection_search_history",
+    srcs = ["selection_search_history.cc"],
+    hdrs = ["selection_search_history.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [":selection_search_history_cc_proto"],
+)
+
+cc_test(
+    name = "selection_search_history_test",
+    srcs = ["selection_search_history_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":selection_search_history",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_test(
     name = "file_search_runner_test",
     srcs = ["file_search_runner_test.cc"],

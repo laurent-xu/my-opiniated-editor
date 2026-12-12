@@ -502,6 +502,43 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
+    def test_selection_search_history_records_and_opens_fzf_picker(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            client.send_clipboard_action(
+                {"action": "recordSelectionSearch", "text": "first-query"}
+            )
+            history_event = client.read_ui_event_until("selectionSearchHistory")
+            self.assertEqual(history_event.get("entries"), ["first-query"])
+
+            client.send_clipboard_action(
+                {"action": "recordSelectionSearch", "text": "second\nmultiline"}
+            )
+            history_event = client.read_ui_event_until("selectionSearchHistory")
+            self.assertEqual(
+                history_event.get("entries"),
+                ["second\nmultiline", "first-query"],
+            )
+
+            client.send_clipboard_action({"action": "openSelectionSearchHistory"})
+            client.read_parent_status_until({"overlay": "searchHistory"})
+            client.read_terminal_output_until("second / multiline")
+            client.send_terminal_input(b"\r")
+            picked = client.read_ui_event_until("selectionSearchHistoryPicked")
+            self.assertEqual(picked.get("text"), "second\nmultiline")
+            client.read_parent_status_until({"overlay": "none"})
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()
