@@ -36,6 +36,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         ">Worktrees Overlay</h3>",
         ">Panes &amp; Splits</h3>",
         ">Pane Selection &amp; Move</h3>",
+        ">Pane Text Selection (Esc+T)</h3>",
         ">Agents</h3>",
         ">Agent Picker</h3>",
     )
@@ -250,6 +251,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('uiEvent.event === "selectionSearchHistoryPicked"', client_js)
     test_case.assertIn('activeOverlay === "searchEditor"', client_js)
     test_case.assertIn('activeOverlay === "searchHistory"', client_js)
+    test_case.assertIn("function overlayUsesTrayBackground(overlay)", client_js)
     test_case.assertIn("function setSearchText(", client_js)
     test_case.assertIn("function setSearchHistory(", client_js)
     test_case.assertIn("function applyPickedSearch(", client_js)

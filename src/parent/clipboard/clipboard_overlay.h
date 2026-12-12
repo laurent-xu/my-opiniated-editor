@@ -52,6 +52,7 @@ class ClipboardOverlay : public Overlay {
               std::string preview_command = {});
 
   [[nodiscard]] ClipboardView view() const noexcept { return current_view; }
+  [[nodiscard]] int opaque_region_start_row() const noexcept;
   [[nodiscard]] bool finished() const noexcept;
   [[nodiscard]] std::optional<ClipboardEntryId> selected_entry_id() const;
   [[nodiscard]] std::optional<ClipboardEntryId> highlighted_entry_id() const;

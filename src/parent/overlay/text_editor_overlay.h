@@ -34,21 +34,25 @@ class TextEditorOverlay : public Overlay {
   [[nodiscard]] bool bracketed_paste_enabled() const noexcept;
 
   [[nodiscard]] bool finished() const noexcept;
+  [[nodiscard]] std::optional<int> exit_code() const noexcept;
+  [[nodiscard]] std::string const& executable() const noexcept;
   [[nodiscard]] std::optional<std::string> const& edited_text() const noexcept;
   [[nodiscard]] std::filesystem::path const& temp_file_path() const noexcept;
 
  private:
-  TextEditorOverlay(std::unique_ptr<ContentPtySession> session,
+  TextEditorOverlay(std::unique_ptr<ContentPtySession> session, std::string editor_executable,
                     std::filesystem::path temp_file_path, base::TerminalSize size);
 
   void read_edited_file();
 
   std::unique_ptr<ContentPtySession> session;
+  std::string editor_command;
   std::filesystem::path temp_path;
   base::TerminalSize terminal_size;
   std::unique_ptr<TerminalScreen> terminal_screen;
   std::string pending_output;
   bool process_finished = false;
+  std::optional<int> process_exit_code;
   std::optional<std::string> result_text;
 };
 

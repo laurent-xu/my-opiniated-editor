@@ -119,7 +119,7 @@ std::string browser_html() {
                 <dt><kbd>Esc+W</kbd></dt><dd>Toggle Worktrees overlay</dd>
                 <dt><kbd>Esc+1</kbd>&ndash;<kbd>9</kbd></dt><dd>Switch to numbered tray</dd>
                 <dt><kbd>Esc+Y</kbd> / <kbd>Esc+P</kbd></dt><dd>Copy selection / Paste top clipboard entry</dd>
-                <dt><kbd>Esc+T</kbd></dt><dd>Pane text selection (<kbd>v</kbd>/<kbd>V</kbd>/<kbd>Ctrl+V</kbd> anchor &amp; shape, <kbd>/</kbd> search with <kbd>Up</kbd>/<kbd>Down</kbd> history, <kbd>Esc+E</kbd> vim, <kbd>Esc+R</kbd> fzf history)</dd>
+                <dt><kbd>Esc+T</kbd></dt><dd>Enter Pane Text Selection (see section below)</dd>
                 <dt><kbd>Esc+C</kbd></dt><dd>Open Clipboard Manager (Tab All/Short/Long, Enter paste, Esc+Y promote)</dd>
                 <dt><kbd>Esc+Shift+F</kbd></dt><dd>Toggle File Search side pane (Enter open in Neovim tab, Shift+Enter new pane, Esc+Y / Esc+Shift+Y copy path / all)</dd>
                 <dt><kbd>Esc+?</kbd></dt><dd>Open keyboard shortcuts</dd>
@@ -156,6 +156,19 @@ std::string browser_html() {
                 <dt><kbd>Esc+[</kbd> / <kbd>Esc+]</kbd></dt><dd>Select parent / child group</dd>
                 <dt><kbd>Esc+S</kbd></dt><dd>Switch between Move and Swap while moving</dd>
                 <dt><kbd>Enter</kbd></dt><dd>Lock target or apply move / swap</dd>
+              </dl>
+            </section>
+            <section class="shortcut-group" aria-labelledby="shortcuts-text-selection">
+              <h3 id="shortcuts-text-selection">Pane Text Selection (Esc+T)</h3>
+              <dl>
+                <dt><kbd>hjkl</kbd> / <kbd>Arrows</kbd>, <kbd>w</kbd>/<kbd>b</kbd>/<kbd>e</kbd></dt><dd>Move cursor across pane and scrollback (<kbd>0</kbd>/<kbd>^</kbd>/<kbd>$</kbd>, <kbd>gg</kbd>/<kbd>G</kbd>, <kbd>Ctrl+U</kbd>/<kbd>D</kbd>)</dd>
+                <dt><kbd>v</kbd> / <kbd>V</kbd> / <kbd>Ctrl+V</kbd></dt><dd>Anchor charwise / linewise / block selection (repeat unanchors; <kbd>o</kbd> swaps ends)</dd>
+                <dt><kbd>/</kbd>, <kbd>n</kbd> / <kbd>N</kbd></dt><dd>Search pane buffer (multiline via <kbd>Shift+Enter</kbd> or paste; <kbd>Up</kbd>/<kbd>Down</kbd> history; <kbd>Esc+P</kbd> / <kbd>Ctrl+V</kbd> paste)</dd>
+                <dt><kbd>Esc+E</kbd></dt><dd>Edit <kbd>/</kbd> search query in Neovim/Vim (<kbd>:wq</kbd> apply, <kbd>:cq</kbd> cancel)</dd>
+                <dt><kbd>Esc+R</kbd></dt><dd>Fuzzy-search <kbd>/</kbd> history with fzf (<kbd>Enter</kbd> jump to match)</dd>
+                <dt><kbd>Esc+Y</kbd></dt><dd>Copy selection and exit text selection</dd>
+                <dt><kbd>Esc+A</kbd>/<kbd>G</kbd>/<kbd>O</kbd>/<kbd>I</kbd></dt><dd>Quote selection into new or existing agent (<kbd>+Shift</kbd> picks tray)</dd>
+                <dt><kbd>Esc</kbd></dt><dd>Cancel <kbd>/</kbd> search or exit text selection</dd>
               </dl>
             </section>
             <section class="shortcut-group" aria-labelledby="shortcuts-agents">

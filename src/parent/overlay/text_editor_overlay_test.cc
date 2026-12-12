@@ -83,7 +83,67 @@ TEST(TextEditorOverlayTest, NonZeroExitCancelsWithoutApplyingEdits) {
       fake_editor.string(), "keep me", work_dir, moe::base::TerminalSize{.rows = 24, .cols = 80});
   wait_until_finished(*overlay);
   ASSERT_TRUE(overlay->finished());
+  EXPECT_EQ(overlay->exit_code(), std::optional<int>(1));
   EXPECT_FALSE(overlay->edited_text().has_value());
+  overlay.reset();
+  std::filesystem::remove_all(work_dir, ec);
+}
+
+TEST(TextEditorOverlayTest, RealNeovimEditsAndSavesBuffer) {
+  std::filesystem::path const nvim("/run/current-system/sw/bin/nvim");
+  if (::access(nvim.c_str(), X_OK) != 0) {
+    GTEST_SKIP() << "neovim not installed at " << nvim;
+  }
+  static_cast<void>(::setenv("TERM", "xterm-256color", 1));
+  std::filesystem::path const work_dir = std::filesystem::temp_directory_path() /
+                                         ("moe-text-editor-nvim-" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::create_directories(work_dir, ec);
+  static_cast<void>(::setenv("XDG_STATE_HOME", work_dir.c_str(), 1));
+  static_cast<void>(::setenv("XDG_DATA_HOME", work_dir.c_str(), 1));
+  static_cast<void>(::setenv("XDG_CACHE_HOME", work_dir.c_str(), 1));
+
+  std::unique_ptr<moe::parent::TextEditorOverlay> overlay = moe::parent::TextEditorOverlay::start(
+      nvim.string(), "hello", work_dir, moe::base::TerminalSize{.rows = 24, .cols = 80});
+  auto const startup_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  bool saw_buffer_text = false;
+  bool replied_terminal_query = false;
+  std::string raw_output;
+  while (!saw_buffer_text && !overlay->finished() &&
+         std::chrono::steady_clock::now() < startup_deadline) {
+    if (std::optional<moe::base::FileDescriptor> const fd = overlay->process_file_descriptor();
+        fd.has_value()) {
+      pollfd pfd{.fd = fd->value(), .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, 50) > 0 && overlay->read_process_output()) {
+        if (std::optional<std::string> chunk = overlay->take_pending_output(); chunk.has_value()) {
+          raw_output.append(*chunk);
+          if (!replied_terminal_query && chunk->find("\x1b]11;?") != std::string::npos) {
+            overlay->write_input("\x1b]11;rgb:0b0b/0d0d/0e0e\x07\x1b[?62;c");
+            replied_terminal_query = true;
+          }
+        }
+        if (raw_output.find("hello") != std::string::npos ||
+            overlay->redraw_output().find("hello") != std::string::npos) {
+          saw_buffer_text = true;
+        }
+      }
+    }
+    static_cast<void>(overlay->refresh_process_state());
+  }
+  ASSERT_TRUE(saw_buffer_text) << "raw_output=" << raw_output
+                               << " finished=" << overlay->finished();
+  ASSERT_FALSE(overlay->finished());
+
+  overlay->write_input("A world");
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  overlay->write_input("\x1b");
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  overlay->write_input(":wq\r");
+  wait_until_finished(*overlay);
+  ASSERT_TRUE(overlay->finished());
+  EXPECT_EQ(overlay->exit_code(), std::optional<int>(0));
+  EXPECT_EQ(overlay->edited_text(), std::optional<std::string>("hello world"));
+
   overlay.reset();
   std::filesystem::remove_all(work_dir, ec);
 }

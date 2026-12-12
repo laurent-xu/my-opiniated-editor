@@ -420,6 +420,35 @@ std::string configured_rg_executable() {
   if (env != nullptr && env[0] != '\0') {
     return env;
   }
+  if (char const* const path_env = std::getenv("PATH"); path_env != nullptr) {
+    std::string_view remaining(path_env);
+    while (!remaining.empty()) {
+      std::size_t const colon = remaining.find(':');
+      std::string_view const dir =
+          colon == std::string_view::npos ? remaining : remaining.substr(0U, colon);
+      if (!dir.empty()) {
+        std::filesystem::path const candidate = std::filesystem::path(dir) / "rg";
+        if (::access(candidate.c_str(), X_OK) == 0) {
+          return candidate.string();
+        }
+      }
+      if (colon == std::string_view::npos) {
+        break;
+      }
+      remaining.remove_prefix(colon + 1U);
+    }
+  }
+  constexpr std::array<std::string_view, 3> FALLBACK_DIRS = {
+      "/run/current-system/sw/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+  };
+  for (std::string_view const dir : FALLBACK_DIRS) {
+    std::filesystem::path const candidate = std::filesystem::path(dir) / "rg";
+    if (::access(candidate.c_str(), X_OK) == 0) {
+      return candidate.string();
+    }
+  }
   return "rg";
 }
 

@@ -116,11 +116,16 @@ std::unique_ptr<TextEditorOverlay> TextEditorOverlay::start(
   validate_size(size);
   std::filesystem::path temp_file = create_temp_file_with_content(initial_text);
   try {
-    std::vector<std::string> command{std::move(editor_executable), temp_file.string()};
+    std::vector<std::string> command{editor_executable};
+    std::string const exe_name = std::filesystem::path(editor_executable).filename().string();
+    if (exe_name == "nvim" || exe_name == "vim") {
+      command.emplace_back("-n");
+    }
+    command.push_back(temp_file.string());
     std::unique_ptr<ContentPtySession> pty =
         ContentPtySession::start(command, working_directory, size);
-    return std::unique_ptr<TextEditorOverlay>(
-        new TextEditorOverlay(std::move(pty), std::move(temp_file), size));
+    return std::unique_ptr<TextEditorOverlay>(new TextEditorOverlay(
+        std::move(pty), std::move(editor_executable), std::move(temp_file), size));
   } catch (...) {
     std::error_code ec;
     std::filesystem::remove(temp_file, ec);
@@ -129,9 +134,11 @@ std::unique_ptr<TextEditorOverlay> TextEditorOverlay::start(
 }
 
 TextEditorOverlay::TextEditorOverlay(std::unique_ptr<ContentPtySession> session_value,
+                                     std::string editor_executable,
                                      std::filesystem::path temp_file_path,
                                      base::TerminalSize const size)
     : session(std::move(session_value)),
+      editor_command(std::move(editor_executable)),
       temp_path(std::move(temp_file_path)),
       terminal_size(size),
       terminal_screen(std::make_unique<TerminalScreen>(size)) {}
@@ -181,6 +188,7 @@ bool TextEditorOverlay::refresh_process_state() {
     return false;
   }
   process_finished = true;
+  process_exit_code = status->value();
   if (status->succeeded()) {
     read_edited_file();
   }
@@ -213,6 +221,10 @@ bool TextEditorOverlay::bracketed_paste_enabled() const noexcept {
 }
 
 bool TextEditorOverlay::finished() const noexcept { return process_finished; }
+
+std::optional<int> TextEditorOverlay::exit_code() const noexcept { return process_exit_code; }
+
+std::string const& TextEditorOverlay::executable() const noexcept { return editor_command; }
 
 std::optional<std::string> const& TextEditorOverlay::edited_text() const noexcept {
   return result_text;

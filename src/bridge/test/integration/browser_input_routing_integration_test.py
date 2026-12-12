@@ -528,12 +528,22 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             )
 
             client.send_clipboard_action({"action": "openSelectionSearchHistory"})
-            client.read_parent_status_until({"overlay": "searchHistory"})
+            history_overlay_status = client.read_parent_status_until(
+                {"overlay": "searchHistory"}
+            )
+            self.assertIsInstance(
+                history_overlay_status.get("worktreeOverlayStartRow"), int
+            )
+            self.assertGreater(history_overlay_status["worktreeOverlayStartRow"], 0)
             client.read_terminal_output_until("second / multiline")
             client.send_terminal_input(b"\r")
             picked = client.read_ui_event_until("selectionSearchHistoryPicked")
             self.assertEqual(picked.get("text"), "second\nmultiline")
-            client.read_parent_status_until({"overlay": "none"})
+            # Confirm overlay closed (status frame may have arrived before the UI event).
+            client.send_tray_switch(1)
+            client.read_parent_status_until(
+                {"trayKey": "anonymous:1", "overlay": "none"}
+            )
         finally:
             if client is not None:
                 client.close()

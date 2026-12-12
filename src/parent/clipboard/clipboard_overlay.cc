@@ -213,6 +213,10 @@ void ClipboardOverlay::reload(ClipboardView const view, std::vector<ClipboardPic
 
 bool ClipboardOverlay::finished() const noexcept { return picker != nullptr && picker->finished(); }
 
+int ClipboardOverlay::opaque_region_start_row() const noexcept {
+  return picker != nullptr ? picker->available_region_above().rows : 0;
+}
+
 std::optional<ClipboardEntryId> ClipboardOverlay::selected_entry_id() const {
   if (picker == nullptr || current_rows.empty()) {
     return std::nullopt;

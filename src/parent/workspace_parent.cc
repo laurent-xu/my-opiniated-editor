@@ -625,10 +625,7 @@ void trigger_file_search(TrayManager const& trays, FileSearchContext& fs) {
   });
 }
 
-std::string configured_editor_executable() {
-  if (char const* const env = std::getenv("MOE_EDITOR_COMMAND"); env != nullptr && env[0] != '\0') {
-    return env;
-  }
+std::optional<std::string> resolve_executable_in_path_or_defaults(std::string_view const name) {
   if (char const* const path_env = std::getenv("PATH"); path_env != nullptr) {
     std::string_view remaining(path_env);
     while (!remaining.empty()) {
@@ -636,9 +633,9 @@ std::string configured_editor_executable() {
       std::string_view const dir =
           colon == std::string_view::npos ? remaining : remaining.substr(0U, colon);
       if (!dir.empty()) {
-        std::filesystem::path const candidate = std::filesystem::path(dir) / "nvim";
+        std::filesystem::path const candidate = std::filesystem::path(dir) / name;
         if (::access(candidate.c_str(), X_OK) == 0) {
-          return "nvim";
+          return candidate.string();
         }
       }
       if (colon == std::string_view::npos) {
@@ -646,6 +643,33 @@ std::string configured_editor_executable() {
       }
       remaining.remove_prefix(colon + 1U);
     }
+  }
+  constexpr std::array<std::string_view, 4> FALLBACK_DIRS = {
+      "/run/current-system/sw/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+      "/bin",
+  };
+  for (std::string_view const dir : FALLBACK_DIRS) {
+    std::filesystem::path const candidate = std::filesystem::path(dir) / name;
+    if (::access(candidate.c_str(), X_OK) == 0) {
+      return candidate.string();
+    }
+  }
+  return std::nullopt;
+}
+
+std::string configured_editor_executable() {
+  if (char const* const env = std::getenv("MOE_EDITOR_COMMAND"); env != nullptr && env[0] != '\0') {
+    return env;
+  }
+  if (std::optional<std::string> resolved = resolve_executable_in_path_or_defaults("nvim");
+      resolved.has_value()) {
+    return *resolved;
+  }
+  if (std::optional<std::string> resolved = resolve_executable_in_path_or_defaults("vim");
+      resolved.has_value()) {
+    return *resolved;
   }
   return "vim";
 }
@@ -715,16 +739,21 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
        services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr)
           ? trays.active_worktree_management_overlay()
           : nullptr;
+  std::optional<int> overlay_start_row;
+  if (services.search_history_overlay != nullptr) {
+    overlay_start_row = services.search_history_overlay->available_region_above().rows;
+  } else if (clipboard.overlay != nullptr) {
+    overlay_start_row = clipboard.overlay->opaque_region_start_row();
+  } else if (worktree_overlay != nullptr) {
+    overlay_start_row = worktree_overlay->preview_request().has_value()
+                            ? 0
+                            : worktree_overlay->opaque_region_start_row();
+  }
   ParentStatus const status{
       .command_mode = dispatcher.command_mode(),
       .active_tray = trays.active_id(),
       .overlay = active_overlay_kind(trays, agent, services),
-      .worktree_overlay_start_row =
-          worktree_overlay == nullptr
-              ? std::nullopt
-              : std::optional<int>(worktree_overlay->preview_request().has_value()
-                                       ? 0
-                                       : worktree_overlay->opaque_region_start_row()),
+      .worktree_overlay_start_row = overlay_start_row,
       .worktree_overlay_controls = worktree_controls(trays, worktree_overlay),
       .pane_mode =
           dispatcher.pane_close_pending() ? ParentPaneMode::CLOSE_CONFIRM : active_pane_mode(trays),
@@ -3020,7 +3049,14 @@ int run_workspace_parent() {
           services.search_editor_overlay->refresh_process_state() &&
           services.search_editor_overlay->finished()) {
         std::optional<std::string> const edited = services.search_editor_overlay->edited_text();
+        std::optional<int> const exit_code = services.search_editor_overlay->exit_code();
+        std::string const editor_exe = services.search_editor_overlay->executable();
         services.search_editor_overlay.reset();
+        if (!edited.has_value() && exit_code.has_value() &&
+            (*exit_code == 126 || *exit_code == 127)) {
+          clipboard.manager.set_notice("Search editor failed to start (exit " +
+                                       std::to_string(*exit_code) + "): " + editor_exe);
+        }
         write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
         send_selection_search_edit_result_event(parent_view_descriptor, edited);
         publish_parent_status(*trays, command_dispatcher, agent, services,
@@ -3167,7 +3203,14 @@ int run_workspace_parent() {
         static_cast<void>(services.search_editor_overlay->refresh_process_state());
         if (services.search_editor_overlay->finished()) {
           std::optional<std::string> const edited = services.search_editor_overlay->edited_text();
+          std::optional<int> const exit_code = services.search_editor_overlay->exit_code();
+          std::string const editor_exe = services.search_editor_overlay->executable();
           services.search_editor_overlay.reset();
+          if (!edited.has_value() && exit_code.has_value() &&
+              (*exit_code == 126 || *exit_code == 127)) {
+            clipboard.manager.set_notice("Search editor failed to start (exit " +
+                                         std::to_string(*exit_code) + "): " + editor_exe);
+          }
           write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
           send_selection_search_edit_result_event(parent_view_descriptor, edited);
           publish_parent_status(*trays, command_dispatcher, agent, services,

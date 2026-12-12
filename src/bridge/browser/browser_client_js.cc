@@ -763,11 +763,16 @@ std::string browser_client_js() {
     }
   }
 
+  function overlayUsesTrayBackground(overlay) {
+    return overlay === "worktreeManagement" || overlay === "searchHistory" ||
+      overlay === "clipboardPicker";
+  }
+
   function renderPaneView(paneView) {
     activePaneView = paneView;
     const panesVisible = paneView !== null && activeOverlay === "none";
     const overlayBackgroundVisible =
-      paneView !== null && activeOverlay === "worktreeManagement";
+      paneView !== null && overlayUsesTrayBackground(activeOverlay);
     surfaceElement.classList.toggle("pane-view-active", panesVisible);
     surfaceElement.classList.toggle(
       "pane-overlay-background-active", overlayBackgroundVisible);
@@ -856,7 +861,7 @@ std::string browser_client_js() {
   }
 
   function renderWorktreeOverlayBackground() {
-    const visible = activeOverlay === "worktreeManagement" &&
+    const visible = overlayUsesTrayBackground(activeOverlay) &&
       Number.isInteger(worktreeOverlayStartRow);
     surfaceElement.classList.toggle("worktree-overlay-background-active", visible);
     if (!visible) {
