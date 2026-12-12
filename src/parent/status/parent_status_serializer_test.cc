@@ -255,6 +255,19 @@ TEST(ParentStatusTest, SerializesAgentQueueSidePaneAndSessions) {
                           .resumable = true,
                           .prompt_snippet = "Refactor \"auth\" flow",
                       },
+                      moe::parent::AgentQueueStatusItem{
+                          .id = "agent-2",
+                          .provider = moe::parent::AgentProvider::CLAUDE_CODE,
+                          .state = moe::parent::AgentSessionState::CLOSED,
+                          .needs_action_reason = std::nullopt,
+                          .priority_rank = std::nullopt,
+                          .tray_key = "anonymous:1",
+                          .tray_label = "tray 1",
+                          .pane_id = pane_id(3),
+                          .age_label = "8m",
+                          .resumable = true,
+                          .prompt_snippet = std::nullopt,
+                      },
                   },
           },
   };
@@ -269,6 +282,7 @@ TEST(ParentStatusTest, SerializesAgentQueueSidePaneAndSessions) {
             std::string::npos);
   EXPECT_NE(serialized.find(R"("priorityRank":1)"), std::string::npos);
   EXPECT_NE(serialized.find(R"("prompt":"Refactor \"auth\" flow")"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("state":"closed","stateLabel":"Closed")"), std::string::npos);
 }
 
 }  // namespace

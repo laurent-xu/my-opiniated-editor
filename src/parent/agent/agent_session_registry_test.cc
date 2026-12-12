@@ -235,5 +235,48 @@ TEST(AgentSessionRegistryTest, OrdersActiveSessionsByRecencyDescending) {
   EXPECT_EQ(by_recency[2]->id, AgentSessionId("s_action"));
 }
 
+TEST(AgentSessionRegistryTest, ClosedSessionsSortBelowIdleExcludeCountsAndResume) {
+  AgentSessionRegistry registry;
+  registry.add(make_registration("s_idle", AgentProvider::CODEX, "tray:1", 1),
+               AgentSessionTimestamp(100));
+  registry.add(make_registration("s_closed_old", AgentProvider::CLAUDE_CODE, "tray:1", 2),
+               AgentSessionTimestamp(110));
+  registry.add(make_registration("s_closed_new", AgentProvider::ANTIGRAVITY, "tray:1", 2),
+               AgentSessionTimestamp(120));
+
+  EXPECT_TRUE(registry.toggle_priority(AgentSessionId("s_closed_old")));
+  EXPECT_TRUE(registry.mark_closed(AgentSessionId("s_closed_old"), AgentSessionTimestamp(200)));
+  EXPECT_FALSE(registry.mark_closed(AgentSessionId("s_closed_old"), AgentSessionTimestamp(210)));
+  EXPECT_FALSE(registry.priority_rank(AgentSessionId("s_closed_old")).has_value());
+  EXPECT_FALSE(registry.toggle_priority(AgentSessionId("s_closed_old")));
+
+  // Closed session does not occupy the pane; live s_closed_new on the same pane is still returned.
+  ASSERT_NE(registry.find_active_for_pane("tray:1", pane(2)), nullptr);
+  EXPECT_EQ(registry.find_active_for_pane("tray:1", pane(2))->id, AgentSessionId("s_closed_new"));
+
+  EXPECT_TRUE(registry.mark_closed(AgentSessionId("s_closed_new"), AgentSessionTimestamp(300)));
+  EXPECT_EQ(registry.find_active_for_pane("tray:1", pane(2)), nullptr);
+
+  // Ordered active sessions place CLOSED below SEEN_IDLE, most recently closed first.
+  EXPECT_EQ(ids_of(registry.ordered_active_sessions()),
+            (std::vector<std::string>{"s_idle", "s_closed_new", "s_closed_old"}));
+  EXPECT_EQ(registry.attention_counts(),
+            (AgentAttentionCounts{.agents = 1U, .working = 0U, .action = 0U, .unread = 0U}));
+
+  // Resuming a closed session restores it to SEEN_IDLE.
+  EXPECT_TRUE(registry.resume(AgentSessionId("s_closed_old"), AgentSessionTimestamp(400)));
+  EXPECT_EQ(registry.find(AgentSessionId("s_closed_old"))->state, AgentSessionState::SEEN_IDLE);
+  EXPECT_EQ(registry.attention_counts().agents, 2U);
+
+  // Old closed sessions expire into ARCHIVED during idle expiry.
+  EXPECT_EQ(registry.archive_idle_sessions(AgentIdleExpiry{
+                .cutoff = AgentSessionTimestamp(150),
+                .archived_at = AgentSessionTimestamp(500),
+            }),
+            2U);
+  EXPECT_EQ(registry.find(AgentSessionId("s_closed_new"))->state, AgentSessionState::ARCHIVED);
+  EXPECT_EQ(registry.find(AgentSessionId("s_idle"))->state, AgentSessionState::ARCHIVED);
+}
+
 }  // namespace
 }  // namespace moe::parent

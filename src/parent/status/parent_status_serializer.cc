@@ -315,6 +315,8 @@ std::string_view agent_state_wire_name(AgentSessionState const state) {
       return "working";
     case AgentSessionState::SEEN_IDLE:
       return "idle";
+    case AgentSessionState::CLOSED:
+      return "closed";
     case AgentSessionState::ARCHIVED:
       return "archived";
   }

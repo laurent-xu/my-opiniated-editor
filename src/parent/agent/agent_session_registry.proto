@@ -16,6 +16,7 @@ enum AgentSessionStateProto {
   AGENT_SESSION_STATE_WORKING = 3;
   AGENT_SESSION_STATE_SEEN_IDLE = 4;
   AGENT_SESSION_STATE_ARCHIVED = 5;
+  AGENT_SESSION_STATE_CLOSED = 6;
 }
 
 enum AgentNeedsActionReasonProto {

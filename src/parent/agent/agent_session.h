@@ -41,6 +41,7 @@ enum class AgentSessionState : std::uint8_t {
   UNREAD_FINISHED,
   WORKING,
   SEEN_IDLE,
+  CLOSED,
   ARCHIVED,
 };
 
@@ -176,6 +177,8 @@ struct AgentSessionRegistrySnapshot {
       return "Working";
     case AgentSessionState::SEEN_IDLE:
       return "Idle";
+    case AgentSessionState::CLOSED:
+      return "Closed";
     case AgentSessionState::ARCHIVED:
       return "Archived";
   }

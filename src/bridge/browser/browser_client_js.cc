@@ -298,8 +298,12 @@ std::string browser_client_js() {
         row.className = `agent-queue-row agent-state-${session.state}`;
         row.setAttribute("role", "listitem");
         row.dataset.sessionId = session.id;
-        if (session.trayKey === activeTrayKey && session.paneId === activePaneView?.focusedPane) {
+        if (session.state !== "closed" &&
+            session.trayKey === activeTrayKey && session.paneId === activePaneView?.focusedPane) {
           row.classList.add("agent-row-focused");
+        }
+        if (session.state === "closed" && session.resumable) {
+          row.title = "Click to reopen session";
         }
         row.addEventListener("click", () => {
           sendAgentAction({ action: "focus", sessionId: session.id });
@@ -373,26 +377,28 @@ std::string browser_client_js() {
           return button;
         };
 
-        actions.append(
-          makeActionButton(
-            Number.isInteger(session.priorityRank) ? "★" : "☆",
-            "Toggle priority",
-            { action: "togglePriority", sessionId: session.id },
-          ),
-        );
-        if (Number.isInteger(session.priorityRank)) {
+        if (session.state !== "closed") {
           actions.append(
-            makeActionButton("↑", "Move priority up", {
-              action: "movePriority",
-              direction: "up",
-              sessionId: session.id,
-            }),
-            makeActionButton("↓", "Move priority down", {
-              action: "movePriority",
-              direction: "down",
-              sessionId: session.id,
-            }),
+            makeActionButton(
+              Number.isInteger(session.priorityRank) ? "★" : "☆",
+              "Toggle priority",
+              { action: "togglePriority", sessionId: session.id },
+            ),
           );
+          if (Number.isInteger(session.priorityRank)) {
+            actions.append(
+              makeActionButton("↑", "Move priority up", {
+                action: "movePriority",
+                direction: "up",
+                sessionId: session.id,
+              }),
+              makeActionButton("↓", "Move priority down", {
+                action: "movePriority",
+                direction: "down",
+                sessionId: session.id,
+              }),
+            );
+          }
         }
         actions.append(
           makeActionButton("×", "Archive session", { action: "archive", sessionId: session.id }),

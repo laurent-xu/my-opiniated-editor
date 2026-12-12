@@ -126,7 +126,8 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
       }
     }
   }
-  if (!matched_by_launch_id && target->state == AgentSessionState::ARCHIVED) {
+  if (!matched_by_launch_id && (target->state == AgentSessionState::ARCHIVED ||
+                                target->state == AgentSessionState::CLOSED)) {
     state_changed = registry.resume(session_id, context.received_at) || state_changed;
   }
 

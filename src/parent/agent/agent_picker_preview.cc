@@ -33,11 +33,15 @@ std::string render_agent_picker_preview_surface(AgentPickerPreviewInput const& i
   }
 
   AgentSession const* const session = input.session;
-  if (session == nullptr || session->state == AgentSessionState::ARCHIVED) {
+  if (session == nullptr || session->state == AgentSessionState::ARCHIVED ||
+      session->state == AgentSessionState::CLOSED) {
     std::string output = clear_body_rows(input.region.rows);
     std::string label = "Agent Preview: ";
     if (session == nullptr) {
       label += "(no active agent selected)";
+    } else if (session->state == AgentSessionState::CLOSED) {
+      label += std::string(agent_provider_display_name(session->provider)) + " | " +
+               session->location.tray_label + " (closed - press Enter to reopen)";
     } else {
       label += std::string(agent_provider_display_name(session->provider)) + " | " +
                session->location.tray_label + " (archived - no live pane)";

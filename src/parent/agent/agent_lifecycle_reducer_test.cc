@@ -103,11 +103,11 @@ TEST(AgentLifecycleReducerTest, SessionEndedRespectsVisibilityAndInputResolvedUp
   EXPECT_EQ(registry.find(id)->state, AgentSessionState::WORKING);
   EXPECT_EQ(registry.find(id)->last_activity_at, AgentSessionTimestamp(50));
 
-  // SessionEnd while pane is visible enters SEEN_IDLE directly instead of UNREAD_FINISHED.
+  // SessionEnd transitions the session to CLOSED.
   EXPECT_TRUE(apply_agent_lifecycle_event(
       registry,
       AgentSessionEnded{.session_id = id, .pane_visible = true, .at = AgentSessionTimestamp(80)}));
-  EXPECT_EQ(registry.find(id)->state, AgentSessionState::SEEN_IDLE);
+  EXPECT_EQ(registry.find(id)->state, AgentSessionState::CLOSED);
 }
 
 }  // namespace

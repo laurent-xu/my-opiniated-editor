@@ -88,11 +88,13 @@ sleep 30
 """,
         )
 
-        # Fake Claude emits Stop immediately (becomes B when hidden).
+        # Fake Claude emits Stop immediately (becomes B when hidden), then stays open like an
+        # interactive CLI session.
         fake_claude = write_executable_script(
             tmp_dir / "fake-claude.sh",
             """#!/bin/sh
 printf '{"session_id":"claude-1","hook_event_name":"Stop"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
 """,
         )
 
@@ -332,6 +334,7 @@ sleep 30
             tmp_dir / "fake-claude-multi.sh",
             """#!/bin/sh
 printf '{"session_id":"claude-inst-2","hook_event_name":"Stop"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
 """,
         )
 
@@ -408,6 +411,7 @@ while [ ! -f "{trigger_file}" ]; do
   sleep 0.05
 done
 printf '{{"session_id":"claude-disc-1","hook_event_name":"Stop"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
 """,
         )
 
@@ -611,10 +615,14 @@ printf '{"conversationId":"agy-split-1","hookEventName":"PreInvocation","lastUse
 sleep 30
 """,
         )
+        claude_exit_gate = tmp_dir / "claude-split-exit.gate"
         fake_claude = write_executable_script(
             tmp_dir / "fake-claude-split.sh",
-            """#!/bin/sh
-printf '{"session_id":"claude-split-1","hook_event_name":"Stop"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+            f"""#!/bin/sh
+printf '{{"session_id":"claude-split-1","hook_event_name":"Stop"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+while [ ! -f "{claude_exit_gate}" ]; do
+  sleep 0.05
+done
 """,
         )
 
@@ -675,6 +683,16 @@ printf '{"session_id":"claude-split-1","hook_event_name":"Stop"}' | "$MOE_AGENT_
             self.assertNotIn(third_pane, (first_pane, second_pane))
             children = status["paneView"]["layout"]["children"]
             self.assertEqual(children[1]["axis"], "topToBottom")
+
+            # Let fake-claude exit back to shell prompt so pane 3 is an idle shell.
+            claude_exit_gate.write_text("exit\n", encoding="utf-8")
+            client.read_parent_status_where(
+                lambda s: any(
+                    item["provider"] == "claude" and item["state"] == "closed"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude exits back to idle shell prompt and marks closed",
+            )
 
             # Typing without pressing Enter on an idle shell (no foreground process) still refuses
             # without creating a 4th pane.
@@ -815,6 +833,7 @@ sleep 30
             tmp_dir / "fake-claude-after-term.sh",
             """#!/bin/sh
 printf '{"session_id":"claude-after-1","hook_event_name":"Stop"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
 """,
         )
 
@@ -946,7 +965,7 @@ printf '{{"conversationId":"cli-agy-1","hookEventName":"Stop","terminationReason
                 lambda s: any(
                     item["provider"] == "claude"
                     and item["paneId"] == str(first_pane)
-                    and item["state"] == "unread"
+                    and item["state"] in ("unread", "closed")
                     for item in s.get("agentQueue", {}).get("sessions", [])
                 ),
                 "CLI claude adopted into agent queue",
@@ -957,7 +976,7 @@ printf '{{"conversationId":"cli-agy-1","hookEventName":"Stop","terminationReason
                 lambda s: any(
                     item["provider"] == "codex"
                     and item["paneId"] == str(first_pane)
-                    and item["state"] == "unread"
+                    and item["state"] in ("unread", "closed")
                     for item in s.get("agentQueue", {}).get("sessions", [])
                 ),
                 "CLI codex adopted into agent queue",
@@ -968,7 +987,7 @@ printf '{{"conversationId":"cli-agy-1","hookEventName":"Stop","terminationReason
                 lambda s: any(
                     item["provider"] == "antigravity"
                     and item["paneId"] == str(first_pane)
-                    and item["state"] == "unread"
+                    and item["state"] in ("unread", "closed")
                     for item in s.get("agentQueue", {}).get("sessions", [])
                 ),
                 "CLI agy adopted into agent queue",
@@ -987,6 +1006,141 @@ printf '{{"conversationId":"cli-agy-1","hookEventName":"Stop","terminationReason
                 f"agy|provider=antigravity|osc=on|tray=anonymous:1|pane={first_pane}|args=--remote-control",
                 logged,
             )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_exited_agent_marks_closed_and_click_reopens_exact_session(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"agent-closed-reopen-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        exit_gate = tmp_dir / "exit.gate"
+        arg_log = tmp_dir / "reopen-args.log"
+
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-claude-reopen.sh",
+            f"""#!/bin/sh
+printf 'launch|%s\\n' "$*" >> "{arg_log}"
+printf '{{"session_id":"claude-reopen-42","hook_event_name":"SessionStart"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+printf '{{"session_id":"claude-reopen-42","hook_event_name":"Stop","prompt":"Investigate auth bug"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+while [ ! -f "{exit_gate}" ]; do
+  sleep 0.05
+done
+""",
+        )
+
+        process = start_bridge(
+            port,
+            extra_environment={
+                "HOME": str(tmp_dir),
+                "MOE_CLAUDE_COMMAND": fake_claude,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            first_pane = int(initial["paneView"]["focusedPane"])
+
+            status = launch_when_prompt_ready(
+                client,
+                "claude",
+                lambda s: any(
+                    item["provider"] == "claude"
+                    and item["state"] == "unread"
+                    and item["resumable"] is True
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude enters Unread state with provider session id",
+            )
+            claude_item = next(
+                item
+                for item in status["agentQueue"]["sessions"]
+                if item["provider"] == "claude"
+            )
+            claude_id = claude_item["id"]
+
+            # Acknowledge via quickJump so it is Seen Idle before exiting.
+            client.send_agent_action({"action": "quickJump"})
+            client.read_parent_status_where(
+                lambda s: any(
+                    item["id"] == claude_id and item["state"] == "idle"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "claude moves to Idle",
+            )
+
+            # Exit fake-claude cleanly without emitting SessionEnd -> must be detected as Closed.
+            exit_gate.write_text("exit\n", encoding="utf-8")
+            closed_status = client.read_parent_status_where(
+                lambda s: any(
+                    item["id"] == claude_id
+                    and item["state"] == "closed"
+                    and item["stateLabel"] == "Closed"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "exited idle claude transitions to Closed",
+            )
+            self.assertEqual(closed_status["agentQueue"]["counts"]["agents"], 0)
+
+            # Remove exit gate so the resumed instance stays alive, then click the Closed row.
+            exit_gate.unlink()
+            client.send_agent_action({"action": "focus", "sessionId": claude_id})
+            reopened_status = client.read_parent_status_where(
+                lambda s: any(
+                    item["id"] == claude_id and item["state"] in ("idle", "unread")
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                )
+                and arg_log.exists()
+                and "--resume claude-reopen-42" in arg_log.read_text(encoding="utf-8"),
+                "clicking Closed agent reopens exact session via --resume",
+            )
+            self.assertEqual(reopened_status["agentQueue"]["counts"]["agents"], 1)
+            self.assertEqual(
+                int(reopened_status["paneView"]["focusedPane"]), first_pane
+            )
+
+            # Split right, switch focus back to pane 1, close pane 1 (Esc+X) -> marks Closed,
+            # and clicking the Closed row reopens it in the remaining pane.
+            client.send_pane_action("splitLeftToRight")
+            split_status = client.read_parent_status_where(
+                lambda s: int(s.get("paneView", {}).get("focusedPane", "0"))
+                != first_pane,
+                "split creates second pane",
+            )
+            second_pane = int(split_status["paneView"]["focusedPane"])
+            client.send_pane_focus("anonymous:1", first_pane)
+            client.read_parent_status_where(
+                lambda s: int(s.get("paneView", {}).get("focusedPane", "0"))
+                == first_pane,
+                "focus returns to pane 1",
+            )
+            client.send_pane_action("close")
+            client.read_parent_status_where(
+                lambda s: any(
+                    item["id"] == claude_id and item["state"] == "closed"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "closing pane marks its idle agent Closed",
+            )
+
+            # Clicking the Closed agent now reopens it in the remaining idle pane.
+            before_lines = len(arg_log.read_text(encoding="utf-8").splitlines())
+            client.send_agent_action({"action": "focus", "sessionId": claude_id})
+            reopened_after_close = client.read_parent_status_where(
+                lambda s: any(
+                    item["id"] == claude_id
+                    and item["state"] in ("idle", "unread")
+                    and item["paneId"] == str(second_pane)
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                )
+                and len(arg_log.read_text(encoding="utf-8").splitlines())
+                > before_lines,
+                "clicking Closed agent after pane close reopens it in remaining pane",
+            )
+            self.assertEqual(reopened_after_close["agentQueue"]["counts"]["agents"], 1)
         finally:
             if client is not None:
                 client.close()

@@ -403,6 +403,15 @@ body {
   border-left-color: #5c6b66;
 }
 
+.agent-queue-row.agent-state-closed {
+  border-left-color: #394441;
+  opacity: 0.72;
+}
+
+.agent-queue-row.agent-state-closed:hover {
+  opacity: 1;
+}
+
 .agent-row-top,
 .agent-row-meta {
   align-items: center;
@@ -455,6 +464,11 @@ body {
 .agent-state-idle .agent-state-badge {
   background: #1d2422;
   color: #93a69f;
+}
+
+.agent-state-closed .agent-state-badge {
+  background: #1a2021;
+  color: #7b8c87;
 }
 
 .agent-provider-badge {

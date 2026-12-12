@@ -62,10 +62,7 @@ struct EventVisitor {
     if (session == nullptr || session->state == AgentSessionState::ARCHIVED) {
       return false;
     }
-    if (session->state == AgentSessionState::WORKING) {
-      return registry.turn_completed(event.session_id, event.pane_visible, event.at);
-    }
-    return registry.record_activity(event.session_id, event.at);
+    return registry.mark_closed(event.session_id, event.at);
   }
 
   bool operator()(AgentActivityObserved const& event) const {

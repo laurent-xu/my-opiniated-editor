@@ -24,6 +24,7 @@ inline constexpr std::int64_t AGENT_IDLE_EXPIRY_MS =
     std::int64_t{14} * std::int64_t{24} * std::int64_t{60} * std::int64_t{60} * std::int64_t{1000};
 inline constexpr std::int64_t AGENT_STALE_WORKING_MS =
     std::int64_t{6} * std::int64_t{60} * std::int64_t{60} * std::int64_t{1000};
+inline constexpr std::int64_t AGENT_PROCESS_LAUNCH_GRACE_MS = std::int64_t{2000};
 
 [[nodiscard]] AgentProviderCommands configured_agent_provider_commands();
 [[nodiscard]] AgentSessionTimestamp current_agent_timestamp();
@@ -108,6 +109,10 @@ class AgentSessionRuntime {
       std::function<bool(std::string_view tray_key)> const& tray_exists,
       std::function<bool(std::string_view tray_key, PaneId pane_id)> const& pane_exists,
       AgentSessionTimestamp now);
+  [[nodiscard]] std::size_t reconcile_exited_pane_processes(
+      std::function<bool(std::string_view tray_key, PaneId pane_id)> const&
+          pane_has_foreground_process,
+      AgentSessionTimestamp now, std::int64_t launch_grace_ms = AGENT_PROCESS_LAUNCH_GRACE_MS);
   [[nodiscard]] std::size_t run_periodic_maintenance(AgentSessionTimestamp now);
 
   [[nodiscard]] AgentResumePlan prepare_resume(AgentSessionId const& id,

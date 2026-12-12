@@ -23,10 +23,12 @@ constexpr int category_order(AgentSessionState const state) noexcept {
       return 2;
     case AgentSessionState::SEEN_IDLE:
       return 3;
-    case AgentSessionState::ARCHIVED:
+    case AgentSessionState::CLOSED:
       return 4;
+    case AgentSessionState::ARCHIVED:
+      return 5;
   }
-  return 5;
+  return 6;
 }
 
 void validate_location(AgentSessionLocation const& location) {
@@ -88,7 +90,8 @@ AgentSessionRegistry AgentSessionRegistry::from_snapshot(
   std::set<AgentSessionId> seen_priorities;
   for (AgentSessionId const& id : snapshot.priorities) {
     AgentSession const* const session = registry.find(id);
-    if (session == nullptr || session->state == AgentSessionState::ARCHIVED) {
+    if (session == nullptr || session->state == AgentSessionState::ARCHIVED ||
+        session->state == AgentSessionState::CLOSED) {
       continue;
     }
     if (seen_priorities.insert(id).second) {
@@ -145,7 +148,8 @@ AgentSession const* AgentSessionRegistry::find_active_for_pane(std::string_view 
                                                                PaneId const pane_id) const {
   AgentSession const* best = nullptr;
   for (auto const& [id, session] : sessions) {
-    if (session.state == AgentSessionState::ARCHIVED) {
+    if (session.state == AgentSessionState::ARCHIVED ||
+        session.state == AgentSessionState::CLOSED) {
       continue;
     }
     if (session.location.tray_key != tray_key || session.location.pane_id != pane_id) {
@@ -296,7 +300,8 @@ std::size_t AgentSessionRegistry::mark_visible_panes(std::string_view const tray
 bool AgentSessionRegistry::record_activity(AgentSessionId const& id,
                                            AgentSessionTimestamp const now) {
   AgentSession* const session = mutable_session(id);
-  if (session == nullptr || session->state == AgentSessionState::ARCHIVED) {
+  if (session == nullptr || session->state == AgentSessionState::ARCHIVED ||
+      session->state == AgentSessionState::CLOSED) {
     return false;
   }
   if (now <= session->last_activity_at) {
@@ -318,6 +323,20 @@ bool AgentSessionRegistry::archive(AgentSessionId const& id, AgentArchiveReason 
   session->state = AgentSessionState::ARCHIVED;
   session->needs_action_reason = std::nullopt;
   session->archive_reason = reason;
+  session->state_entered_at = now;
+  remove_priority(id);
+  return true;
+}
+
+bool AgentSessionRegistry::mark_closed(AgentSessionId const& id, AgentSessionTimestamp const now) {
+  AgentSession* const session = mutable_session(id);
+  if (session == nullptr || session->state == AgentSessionState::ARCHIVED ||
+      session->state == AgentSessionState::CLOSED) {
+    return false;
+  }
+  session->state = AgentSessionState::CLOSED;
+  session->needs_action_reason = std::nullopt;
+  session->archive_reason = std::nullopt;
   session->state_entered_at = now;
   remove_priority(id);
   return true;
@@ -359,6 +378,7 @@ bool AgentSessionRegistry::resume(AgentSessionId const& id, AgentSessionTimestam
     return false;
   }
   if (session->state != AgentSessionState::ARCHIVED &&
+      session->state != AgentSessionState::CLOSED &&
       (session->state != AgentSessionState::NEEDS_ACTION ||
        session->needs_action_reason != AgentNeedsActionReason::INTERRUPTED)) {
     return false;
@@ -370,7 +390,8 @@ bool AgentSessionRegistry::resume(AgentSessionId const& id, AgentSessionTimestam
 std::size_t AgentSessionRegistry::archive_idle_sessions(AgentIdleExpiry const& expiry) {
   std::size_t archived = 0U;
   for (auto& [id, session] : sessions) {
-    if (session.state != AgentSessionState::SEEN_IDLE) {
+    if (session.state != AgentSessionState::SEEN_IDLE &&
+        session.state != AgentSessionState::CLOSED) {
       continue;
     }
     if (session.last_activity_at >= expiry.cutoff) {
@@ -429,7 +450,8 @@ std::size_t AgentSessionRegistry::mark_stale_working_sessions(AgentStaleWorkingC
 
 bool AgentSessionRegistry::toggle_priority(AgentSessionId const& id) {
   AgentSession const* const session = find(id);
-  if (session == nullptr || session->state == AgentSessionState::ARCHIVED) {
+  if (session == nullptr || session->state == AgentSessionState::ARCHIVED ||
+      session->state == AgentSessionState::CLOSED) {
     return false;
   }
   auto const iterator = std::ranges::find(priorities, id);
@@ -492,7 +514,7 @@ std::vector<AgentSession const*> AgentSessionRegistry::ordered_active_sessions()
       return *lhs_rank < *rhs_rank;
     }
     if (lhs->state_entered_at != rhs->state_entered_at) {
-      if (lhs->state == AgentSessionState::SEEN_IDLE) {
+      if (lhs->state == AgentSessionState::SEEN_IDLE || lhs->state == AgentSessionState::CLOSED) {
         return lhs->state_entered_at > rhs->state_entered_at;
       }
       return lhs->state_entered_at < rhs->state_entered_at;
@@ -559,6 +581,7 @@ AgentAttentionCounts AgentSessionRegistry::attention_counts() const {
       case AgentSessionState::SEEN_IDLE:
         ++counts.agents;
         break;
+      case AgentSessionState::CLOSED:
       case AgentSessionState::ARCHIVED:
         break;
     }

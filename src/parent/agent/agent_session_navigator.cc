@@ -19,6 +19,7 @@ bool AgentSessionNavigator::is_eligible(AgentSession const& session) noexcept {
     case AgentSessionState::SEEN_IDLE:
     case AgentSessionState::WORKING:
       return true;
+    case AgentSessionState::CLOSED:
     case AgentSessionState::ARCHIVED:
       return false;
   }

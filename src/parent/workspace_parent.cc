@@ -82,6 +82,7 @@ namespace {
 constexpr TerminalSize DEFAULT_TERMINAL_SIZE{.rows = 24, .cols = 80};
 constexpr int POLL_TIMEOUT_MILLISECONDS = 50;
 constexpr std::int64_t MAINTENANCE_INTERVAL_MS = 60000;
+constexpr std::chrono::milliseconds AGENT_PROCESS_POLL_INTERVAL{500};
 constexpr std::chrono::milliseconds CLIPBOARD_SYNC_POLL_INTERVAL{1500};
 constexpr std::chrono::milliseconds PASTE_STALL_TIMEOUT{5000};
 constexpr std::size_t MAX_QUEUED_PASTE_BYTES_PER_PANE =
@@ -822,7 +823,8 @@ bool agent_overlay_previews_pane(AgentContext const& agent, std::string_view con
   }
   AgentSession const* const session = agent.runtime.find(*highlighted);
   return session != nullptr && session->state != AgentSessionState::ARCHIVED &&
-         session->location.tray_key == tray_key && session->location.pane_id == pane_id;
+         session->state != AgentSessionState::CLOSED && session->location.tray_key == tray_key &&
+         session->location.pane_id == pane_id;
 }
 
 std::string render_agent_picker_preview(TrayManager const& trays, AgentContext const& agent) {
@@ -838,7 +840,8 @@ std::string render_agent_picker_preview(TrayManager const& trays, AgentContext c
   AgentSession const* const session =
       highlighted.has_value() ? agent.runtime.find(*highlighted) : nullptr;
   std::optional<std::string> pane_preview;
-  if (session != nullptr && session->state != AgentSessionState::ARCHIVED) {
+  if (session != nullptr && session->state != AgentSessionState::ARCHIVED &&
+      session->state != AgentSessionState::CLOSED) {
     base::TerminalSize const content_size{
         .rows = std::max(0, region.rows - 1),
         .cols = region.cols,
@@ -1066,18 +1069,36 @@ PaneSplitAxis auto_split_axis_for_pane(TrayManager const& trays, std::string_vie
   return choose_balanced_split_axis(*size);
 }
 
+bool is_interrupted_session(AgentSession const& session) {
+  return session.state == AgentSessionState::NEEDS_ACTION &&
+         session.needs_action_reason == AgentNeedsActionReason::INTERRUPTED;
+}
+
 FocusOrResumeResult focus_or_resume_session(
     AgentSessionId const& session_id, TrayManager& trays, AgentContext& agent,
     std::optional<base::FileDescriptor> const view_descriptor) {
-  AgentSession const* const existing = agent.runtime.find(session_id);
+  AgentSession const* existing = agent.runtime.find(session_id);
   if (existing == nullptr) {
     return {};
   }
+  bool const pane_present = trays.has_pane(existing->location.tray_key, existing->location.pane_id);
+  bool const pane_back_at_shell_prompt =
+      pane_present &&
+      trays.pane_is_prompt_ready(existing->location.tray_key, existing->location.pane_id) &&
+      !trays.pane_has_foreground_process(existing->location.tray_key, existing->location.pane_id);
+  if (pane_back_at_shell_prompt && existing->state != AgentSessionState::ARCHIVED &&
+      existing->state != AgentSessionState::CLOSED && !is_interrupted_session(*existing)) {
+    static_cast<void>(agent.runtime.reconcile_pane_returned_to_prompt(
+        existing->location.tray_key, existing->location.pane_id, current_agent_timestamp()));
+    existing = agent.runtime.find(session_id);
+    if (existing == nullptr) {
+      return {.changed = true, .sources_invalidated = false};
+    }
+  }
   AgentSession const session = *existing;
   bool const needs_resume = session.state == AgentSessionState::ARCHIVED ||
-                            (session.state == AgentSessionState::NEEDS_ACTION &&
-                             session.needs_action_reason == AgentNeedsActionReason::INTERRUPTED) ||
-                            !trays.has_pane(session.location.tray_key, session.location.pane_id);
+                            session.state == AgentSessionState::CLOSED ||
+                            is_interrupted_session(session) || !pane_present;
 
   if (!needs_resume) {
     bool const was_already_focused = session.location.tray_key == trays.active_id().key() &&
@@ -2376,7 +2397,9 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
   } else if (kind == "archive") {
     if (std::optional<AgentSessionId> const id = resolve_target_session_id(); id.has_value()) {
       std::optional<AgentSessionLocation> location;
-      if (AgentSession const* const existing = agent.runtime.find(*id); existing != nullptr) {
+      if (AgentSession const* const existing = agent.runtime.find(*id);
+          existing != nullptr && existing->state != AgentSessionState::CLOSED &&
+          !is_interrupted_session(*existing)) {
         location = existing->location;
       }
       AgentArchiveOutcome const outcome = agent.runtime.request_archive(*id, now);
@@ -2861,6 +2884,7 @@ int run_workspace_parent() {
   };
   ClipboardContext& clipboard = services.clipboard;
   auto last_clipboard_poll_at = std::chrono::steady_clock::now();
+  auto last_agent_process_poll_at = last_clipboard_poll_at;
 
   std::unique_ptr<TrayManager> trays = TrayManager::start(TrayConfig{
       .command = interactive_shell_command(login_shell),
@@ -2898,6 +2922,24 @@ int run_workspace_parent() {
     }
 
     auto const steady_now = std::chrono::steady_clock::now();
+    if ((steady_now - last_agent_process_poll_at) >= AGENT_PROCESS_POLL_INTERVAL) {
+      last_agent_process_poll_at = steady_now;
+      bool any_process_changed = drain_agent_provider_events(*trays, agent);
+      std::size_t const exited = agent.runtime.reconcile_exited_pane_processes(
+          [&trays](std::string_view const tray_key, PaneId const pane_id) {
+            return trays->pane_has_foreground_process(tray_key, pane_id);
+          },
+          current_agent_timestamp());
+      if (any_process_changed || exited > 0U) {
+        reload_agent_overlay_if_open(agent);
+        publish_parent_status(*trays, command_dispatcher, agent, services,
+                              parent_status_descriptor);
+        if (agent.overlay != nullptr) {
+          redraw_active_surface(*trays, agent, services, browser_pane_view);
+        }
+      }
+    }
+
     if ((steady_now - last_clipboard_poll_at) >= CLIPBOARD_SYNC_POLL_INTERVAL) {
       last_clipboard_poll_at = steady_now;
       if (clipboard.manager.reload_if_changed()) {
@@ -3316,14 +3358,20 @@ int run_workspace_parent() {
             bool const will_resume =
                 before != nullptr &&
                 (before->state == AgentSessionState::ARCHIVED ||
+                 before->state == AgentSessionState::CLOSED ||
                  (before->state == AgentSessionState::NEEDS_ACTION &&
                   before->needs_action_reason == AgentNeedsActionReason::INTERRUPTED) ||
-                 !trays->has_pane(before->location.tray_key, before->location.pane_id));
+                 !trays->has_pane(before->location.tray_key, before->location.pane_id) ||
+                 (trays->pane_is_prompt_ready(before->location.tray_key,
+                                              before->location.pane_id) &&
+                  !trays->pane_has_foreground_process(before->location.tray_key,
+                                                      before->location.pane_id)));
             static_cast<void>(
                 focus_or_resume_session(*selected, *trays, agent, parent_view_descriptor));
             if (pending_quote.has_value()) {
               if (AgentSession const* const target = agent.runtime.find(*selected);
                   target != nullptr && target->state != AgentSessionState::ARCHIVED &&
+                  target->state != AgentSessionState::CLOSED &&
                   trays->has_pane(target->location.tray_key, target->location.pane_id)) {
                 send_open_existing_session_composer_event(parent_view_descriptor, *target,
                                                           *pending_quote, will_resume);

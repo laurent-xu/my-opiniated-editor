@@ -454,19 +454,23 @@ bool AgentSessionRuntime::reconcile_pane_returned_to_prompt(std::string_view con
     }
     return false;
   }
+  if (active->state == AgentSessionState::NEEDS_ACTION &&
+      active->needs_action_reason == AgentNeedsActionReason::INTERRUPTED) {
+    return false;
+  }
   bool const was_live_turn =
       active->state == AgentSessionState::WORKING ||
       (active->state == AgentSessionState::NEEDS_ACTION &&
        (active->needs_action_reason == AgentNeedsActionReason::PERMISSION ||
         active->needs_action_reason == AgentNeedsActionReason::STRUCTURED_INPUT));
-  if (!was_live_turn) {
-    return false;
-  }
 
   if (pending_archive_id == session_id) {
     pending_archive_id.reset();
   }
-  if (registry.input_required(session_id, AgentNeedsActionReason::INTERRUPTED, now)) {
+  bool const changed =
+      was_live_turn ? registry.input_required(session_id, AgentNeedsActionReason::INTERRUPTED, now)
+                    : registry.mark_closed(session_id, now);
+  if (changed) {
     navigator.invalidate();
     persist();
     return true;
@@ -481,7 +485,8 @@ std::size_t AgentSessionRuntime::reconcile_missing_panes(
   std::size_t reconciled = 0U;
   std::vector<AgentSession> const snapshot_sessions = registry.snapshot().sessions;
   for (AgentSession const& session : snapshot_sessions) {
-    if (session.state == AgentSessionState::ARCHIVED) {
+    if (session.state == AgentSessionState::ARCHIVED ||
+        session.state == AgentSessionState::CLOSED) {
       continue;
     }
     if (!tray_exists(session.location.tray_key) ||
@@ -497,18 +502,80 @@ std::size_t AgentSessionRuntime::reconcile_missing_panes(
       }
       continue;
     }
+    if (session.state == AgentSessionState::NEEDS_ACTION &&
+        session.needs_action_reason == AgentNeedsActionReason::INTERRUPTED) {
+      continue;
+    }
     bool const was_live_turn =
         session.state == AgentSessionState::WORKING ||
         (session.state == AgentSessionState::NEEDS_ACTION &&
          (session.needs_action_reason == AgentNeedsActionReason::PERMISSION ||
           session.needs_action_reason == AgentNeedsActionReason::STRUCTURED_INPUT));
-    if (!was_live_turn) {
-      continue;
-    }
     if (pending_archive_id == session.id) {
       pending_archive_id.reset();
     }
-    if (registry.input_required(session.id, AgentNeedsActionReason::INTERRUPTED, now)) {
+    bool const changed = was_live_turn ? registry.input_required(
+                                             session.id, AgentNeedsActionReason::INTERRUPTED, now)
+                                       : registry.mark_closed(session.id, now);
+    if (changed) {
+      ++reconciled;
+    }
+  }
+  if (reconciled > 0U) {
+    navigator.invalidate();
+    persist();
+  }
+  return reconciled;
+}
+
+std::size_t AgentSessionRuntime::reconcile_exited_pane_processes(
+    std::function<bool(std::string_view tray_key, PaneId pane_id)> const&
+        pane_has_foreground_process,
+    AgentSessionTimestamp const now, std::int64_t const launch_grace_ms) {
+  std::size_t reconciled = 0U;
+  std::vector<AgentSession> const snapshot_sessions = registry.snapshot().sessions;
+  for (AgentSession const& session : snapshot_sessions) {
+    if (session.state == AgentSessionState::ARCHIVED ||
+        session.state == AgentSessionState::CLOSED) {
+      continue;
+    }
+    if (session.state == AgentSessionState::NEEDS_ACTION &&
+        session.needs_action_reason == AgentNeedsActionReason::INTERRUPTED) {
+      continue;
+    }
+    if (pane_has_foreground_process(session.location.tray_key, session.location.pane_id)) {
+      continue;
+    }
+    std::int64_t const since_state_ms =
+        now.milliseconds_since_epoch() - session.state_entered_at.milliseconds_since_epoch();
+    std::int64_t const since_activity_ms =
+        now.milliseconds_since_epoch() - session.last_activity_at.milliseconds_since_epoch();
+    if (since_state_ms < launch_grace_ms && since_activity_ms < launch_grace_ms) {
+      continue;
+    }
+    if (!session.provider_session_id.has_value()) {
+      if (pending_archive_id == session.id) {
+        pending_archive_id.reset();
+      }
+      std::string const provider_name(agent_provider_display_name(session.provider));
+      if (registry.discard_unidentified_launch(session.id)) {
+        notice = provider_name + " exited before starting a session";
+        ++reconciled;
+      }
+      continue;
+    }
+    bool const was_live_turn =
+        session.state == AgentSessionState::WORKING ||
+        (session.state == AgentSessionState::NEEDS_ACTION &&
+         (session.needs_action_reason == AgentNeedsActionReason::PERMISSION ||
+          session.needs_action_reason == AgentNeedsActionReason::STRUCTURED_INPUT));
+    if (pending_archive_id == session.id) {
+      pending_archive_id.reset();
+    }
+    bool const changed = was_live_turn ? registry.input_required(
+                                             session.id, AgentNeedsActionReason::INTERRUPTED, now)
+                                       : registry.mark_closed(session.id, now);
+    if (changed) {
       ++reconciled;
     }
   }

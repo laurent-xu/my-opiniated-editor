@@ -44,6 +44,7 @@ class AgentSessionRegistry {
 
   [[nodiscard]] bool archive(AgentSessionId const& id, AgentArchiveReason reason,
                              AgentSessionTimestamp now);
+  [[nodiscard]] bool mark_closed(AgentSessionId const& id, AgentSessionTimestamp now);
   [[nodiscard]] bool mark_resume_failure(AgentSessionId const& id, AgentResumeFailureReason reason);
   [[nodiscard]] std::size_t archive_tray_sessions(std::string_view tray_key,
                                                   AgentSessionTimestamp now);

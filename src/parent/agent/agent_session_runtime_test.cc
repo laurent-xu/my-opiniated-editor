@@ -357,5 +357,91 @@ TEST(AgentSessionRuntimeTest, ConfiguredAntigravityCommandDefaultsToRemoteContro
   EXPECT_EQ(overridden.antigravity, (std::vector<std::string>{"/custom/agy", "--mode", "auto"}));
 }
 
+TEST(AgentSessionRuntimeTest, MarksExitedIdleSessionsClosedPersistsAndResumes) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-closed";
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent");
+
+  AgentProviderCommands const commands{
+      .codex = {"/bin/fake-codex"},
+      .claude_code = {"/bin/fake-claude"},
+      .antigravity = {"/bin/fake-agy"},
+  };
+
+  AgentSessionRuntime runtime =
+      AgentSessionRuntime::load(store_path, commands, AgentSessionTimestamp(1000));
+
+  // Launch and identify two Claude sessions: one returns to prompt, one loses its foreground proc.
+  AgentLaunchPlan const first =
+      runtime.prepare_launch(AgentProvider::CLAUDE_CODE, location("anonymous:1", 1, temp_dir),
+                             /*pane_prompt_ready=*/true, *channel, AgentSessionTimestamp(1100));
+  AgentSessionId const first_id = require_session_id(first.session_id);
+  std::string const stop_first =
+      R"({"launchId":")" + first_id.value() +
+      R"(","provider":"claude","payload":"{\"session_id\":\"cl-closed-1\",\"hook_event_name\":\"Stop\"}"})";
+  static_cast<void>(runtime.handle_provider_event(
+      stop_first, AgentProviderEventRouteContext{
+                      .received_at = AgentSessionTimestamp(1200),
+                      .is_pane_visible = [](std::string_view, PaneId) { return true; },
+                      .resolve_pane_location = {},
+                      .allocate_session_id = {},
+                  }));
+  EXPECT_EQ(runtime.find(first_id)->state, AgentSessionState::SEEN_IDLE);
+
+  // Returning to prompt marks the idle session CLOSED and frees the pane.
+  EXPECT_TRUE(runtime.reconcile_pane_returned_to_prompt("anonymous:1", pane(1),
+                                                        AgentSessionTimestamp(1300)));
+  EXPECT_EQ(runtime.find(first_id)->state, AgentSessionState::CLOSED);
+  EXPECT_EQ(runtime.find_active_for_pane("anonymous:1", pane(1)), nullptr);
+  EXPECT_EQ(runtime.attention_counts().agents, 0U);
+
+  // Second session detected via foreground-process polling only after grace period.
+  AgentLaunchPlan const second =
+      runtime.prepare_launch(AgentProvider::CODEX, location("anonymous:1", 2, temp_dir),
+                             /*pane_prompt_ready=*/true, *channel, AgentSessionTimestamp(1400));
+  AgentSessionId const second_id = require_session_id(second.session_id);
+  std::string const stop_second =
+      R"({"launchId":")" + second_id.value() +
+      R"(","provider":"codex","payload":"{\"session_id\":\"cx-closed-2\",\"hook_event_name\":\"Stop\"}"})";
+  static_cast<void>(runtime.handle_provider_event(
+      stop_second, AgentProviderEventRouteContext{
+                       .received_at = AgentSessionTimestamp(1500),
+                       .is_pane_visible = [](std::string_view, PaneId) { return false; },
+                       .resolve_pane_location = {},
+                       .allocate_session_id = {},
+                   }));
+  EXPECT_EQ(runtime.find(second_id)->state, AgentSessionState::UNREAD_FINISHED);
+
+  // Within grace window, missing foreground process does NOT close yet.
+  EXPECT_EQ(runtime.reconcile_exited_pane_processes([](std::string_view, PaneId) { return false; },
+                                                    AgentSessionTimestamp(2000), 2000),
+            0U);
+  EXPECT_EQ(runtime.find(second_id)->state, AgentSessionState::UNREAD_FINISHED);
+
+  // After grace window, missing foreground process marks it CLOSED.
+  EXPECT_EQ(runtime.reconcile_exited_pane_processes([](std::string_view, PaneId) { return false; },
+                                                    AgentSessionTimestamp(4000), 2000),
+            1U);
+  EXPECT_EQ(runtime.find(second_id)->state, AgentSessionState::CLOSED);
+
+  // Persisted CLOSED state survives reload and can be resumed.
+  AgentSessionRuntime reloaded =
+      AgentSessionRuntime::load(store_path, commands, AgentSessionTimestamp(5000));
+  ASSERT_NE(reloaded.find(first_id), nullptr);
+  EXPECT_EQ(reloaded.find(first_id)->state, AgentSessionState::CLOSED);
+  ASSERT_NE(reloaded.find(second_id), nullptr);
+  EXPECT_EQ(reloaded.find(second_id)->state, AgentSessionState::CLOSED);
+
+  AgentSessionLocation const target = location("anonymous:1", 1, temp_dir);
+  AgentResumePlan const resume_plan = reloaded.prepare_resume(first_id, target, *channel);
+  EXPECT_FALSE(resume_plan.error.has_value());
+  EXPECT_FALSE(resume_plan.command.empty());
+  EXPECT_TRUE(reloaded.commit_resume(first_id, target, AgentSessionTimestamp(5100)));
+  EXPECT_EQ(reloaded.find(first_id)->state, AgentSessionState::SEEN_IDLE);
+}
+
 }  // namespace
 }  // namespace moe::parent

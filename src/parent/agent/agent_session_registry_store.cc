@@ -94,6 +94,8 @@ persistence::AgentSessionStateProto to_proto(AgentSessionState const state) {
       return persistence::AGENT_SESSION_STATE_WORKING;
     case AgentSessionState::SEEN_IDLE:
       return persistence::AGENT_SESSION_STATE_SEEN_IDLE;
+    case AgentSessionState::CLOSED:
+      return persistence::AGENT_SESSION_STATE_CLOSED;
     case AgentSessionState::ARCHIVED:
       return persistence::AGENT_SESSION_STATE_ARCHIVED;
   }
@@ -110,6 +112,8 @@ AgentSessionState from_proto(persistence::AgentSessionStateProto const state) {
       return AgentSessionState::WORKING;
     case persistence::AGENT_SESSION_STATE_SEEN_IDLE:
       return AgentSessionState::SEEN_IDLE;
+    case persistence::AGENT_SESSION_STATE_CLOSED:
+      return AgentSessionState::CLOSED;
     case persistence::AGENT_SESSION_STATE_ARCHIVED:
       return AgentSessionState::ARCHIVED;
     default:

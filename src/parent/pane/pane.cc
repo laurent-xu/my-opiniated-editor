@@ -2,6 +2,7 @@
 
 #include <unistd.h>
 
+#include <cerrno>
 #include <csignal>
 #include <stdexcept>
 #include <string>
@@ -88,6 +89,9 @@ std::optional<base::ProcessId> Pane::foreground_process_group() const noexcept {
   }
   pid_t const shell_pgid = ::getpgid(content->child_pid().value());
   if (shell_pgid <= 0 || foreground_pgid == shell_pgid) {
+    return std::nullopt;
+  }
+  if (::kill(-foreground_pgid, 0) != 0 && errno == ESRCH) {
     return std::nullopt;
   }
   return base::ProcessId(foreground_pgid);
