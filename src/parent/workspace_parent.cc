@@ -2551,6 +2551,8 @@ int run_workspace_parent() {
   static_cast<void>(cleanup_stale_prompt_files());
   std::unique_ptr<WorkspaceIpcChannel> ipc_channel = WorkspaceIpcChannel::start();
   std::optional<EditorIntegrationPaths> const editor_scripts = ensure_editor_integration_scripts();
+  std::optional<PaneInitScriptPaths> const pane_init_scripts = ensure_pane_init_scripts();
+  std::filesystem::path const login_shell = configured_login_shell();
   std::vector<std::string> shell_env{
       "MOE_AGENT_EVENT_SOCKET=" + agent.event_channel->socket_path().string(),
       "MOE_AGENT_HOOK_FORWARDER=" + parent_executable.string(),
@@ -2561,6 +2563,12 @@ int run_workspace_parent() {
   if (editor_scripts.has_value()) {
     shell_env.push_back("MOE_NVIM_INTEGRATION=" + editor_scripts->nvim_script.string());
     shell_env.push_back("MOE_VIM_INTEGRATION=" + editor_scripts->vim_script.string());
+  }
+  if (pane_init_scripts.has_value()) {
+    std::filesystem::path const& init_script = login_shell.filename() == "fish"
+                                                   ? pane_init_scripts->fish_script
+                                                   : pane_init_scripts->posix_script;
+    shell_env.push_back("MOE_PANE_INIT_SCRIPT=" + init_script.string());
   }
   WorkspaceServices services{
       .clipboard =
@@ -2578,7 +2586,7 @@ int run_workspace_parent() {
   auto last_clipboard_poll_at = std::chrono::steady_clock::now();
 
   std::unique_ptr<TrayManager> trays = TrayManager::start(TrayConfig{
-      .command = interactive_shell_command(configured_login_shell()),
+      .command = interactive_shell_command(login_shell),
       .working_directory = configured_home_directory(),
       .initial_size = last_size,
       .estimate_layout_sizes = !parent_view_descriptor.has_value(),

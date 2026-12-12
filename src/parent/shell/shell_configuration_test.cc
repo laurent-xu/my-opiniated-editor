@@ -93,4 +93,63 @@ TEST(ShellConfigurationTest, MaterializesNeovimAndVimIntegrationScripts) {
   EXPECT_EQ(vim_cmd[3], "/repo/b.cc");
 }
 
+TEST(ShellConfigurationTest, MaterializesSelfContainedPaneInitScriptsForZshBashAndFish) {
+  std::optional<moe::parent::PaneInitScriptPaths> const scripts =
+      moe::parent::ensure_pane_init_scripts();
+  if (!scripts.has_value()) {
+    FAIL() << "expected pane init scripts";
+    return;
+  }
+  EXPECT_TRUE(std::filesystem::exists(scripts->posix_script));
+  EXPECT_TRUE(std::filesystem::exists(scripts->fish_script));
+
+  auto read_all = [](std::filesystem::path const& path) {
+    std::ifstream in(path);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  std::string const posix_src = read_all(scripts->posix_script);
+  std::string const fish_src = read_all(scripts->fish_script);
+
+  for (std::string_view const token :
+       {"_moe_prompt_ready", "nvim()", "vim()", "claude()", "codex()", "agy()",
+        "--exec-agent claude", "--exec-agent codex", "--exec-agent antigravity",
+        "MOE_AGENT_EVENT_SOCKET", "MOE_AGENT_LAUNCH_ID"}) {
+    EXPECT_NE(posix_src.find(token), std::string::npos) << token;
+  }
+  for (std::string_view const token :
+       {"__moe_prompt_ready", "function nvim", "function vim", "function claude", "function codex",
+        "function agy", "--exec-agent claude", "--exec-agent codex", "--exec-agent antigravity"}) {
+    EXPECT_NE(fish_src.find(token), std::string::npos) << token;
+  }
+
+  std::vector<std::string> const zsh_cmd =
+      moe::parent::interactive_shell_command(std::filesystem::path("/bin/zsh"));
+  ASSERT_GE(zsh_cmd.size(), 4U);
+  EXPECT_EQ(zsh_cmd.front(), "env");
+  std::string zdotdir_arg;
+  for (std::string const& arg : zsh_cmd) {
+    if (arg.starts_with("ZDOTDIR=")) {
+      zdotdir_arg = arg.substr(std::string("ZDOTDIR=").size());
+    }
+  }
+  ASSERT_FALSE(zdotdir_arg.empty());
+  std::string const zshrc_src = read_all(std::filesystem::path(zdotdir_arg) / ".zshrc");
+  EXPECT_NE(zshrc_src.find(scripts->posix_script.string()), std::string::npos);
+  EXPECT_NE(zshrc_src.find("add-zsh-hook precmd _moe_prompt_ready"), std::string::npos);
+
+  std::vector<std::string> const bash_cmd =
+      moe::parent::interactive_shell_command(std::filesystem::path("/bin/bash"));
+  ASSERT_EQ(bash_cmd.size(), 4U);
+  EXPECT_EQ(bash_cmd[1], "--rcfile");
+  std::string const bashrc_src = read_all(std::filesystem::path(bash_cmd[2]));
+  EXPECT_NE(bashrc_src.find(scripts->posix_script.string()), std::string::npos);
+  EXPECT_NE(bashrc_src.find("export -f nvim vim claude codex agy"), std::string::npos);
+
+  std::vector<std::string> const fish_cmd =
+      moe::parent::interactive_shell_command(std::filesystem::path("/bin/fish"));
+  ASSERT_EQ(fish_cmd.size(), 4U);
+  EXPECT_EQ(fish_cmd[2], "-C");
+  EXPECT_NE(fish_cmd[3].find(scripts->fish_script.string()), std::string::npos);
+}
+
 }  // namespace

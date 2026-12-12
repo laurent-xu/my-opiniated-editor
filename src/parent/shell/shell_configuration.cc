@@ -468,6 +468,149 @@ augroup MoeWorkspaceBridge
 augroup END
 )VIM";
 
+constexpr std::string_view MOE_PANE_INIT_POSIX_CONTENT = R"SH(
+# Self-contained per-pane integration for my-opiniated-editor (zsh and bash).
+# Uses per-pane env vars (MOE_TRAY_KEY, MOE_PANE_ID, MOE_WORKSPACE_SOCKET,
+# MOE_AGENT_EVENT_SOCKET, MOE_WORKSPACE_HELPER) so CLI-launched editors and
+# agents wire directly back to this pane without modifying host shell configs.
+
+_moe_prompt_ready() { printf '\033]7337;moe-prompt-ready\007'; }
+
+unalias nvim vim claude codex agy 2>/dev/null || true
+
+nvim() {
+  if [ -n "${MOE_WORKSPACE_SOCKET:-}" ] && [ -r "${MOE_NVIM_INTEGRATION:-}" ]; then
+    local _moe_arg
+    for _moe_arg in "$@"; do
+      case "$_moe_arg" in
+        --headless|--version|--help|-h|-v)
+          command nvim "$@"
+          return $?
+          ;;
+      esac
+    done
+    command nvim --cmd "silent! luafile $MOE_NVIM_INTEGRATION" "$@"
+  else
+    command nvim "$@"
+  fi
+}
+
+vim() {
+  if [ -n "${MOE_WORKSPACE_SOCKET:-}" ] && [ -r "${MOE_VIM_INTEGRATION:-}" ]; then
+    local _moe_arg
+    for _moe_arg in "$@"; do
+      case "$_moe_arg" in
+        --version|--help|-h|-e|-s)
+          command vim "$@"
+          return $?
+          ;;
+      esac
+    done
+    command vim --cmd "silent! source $MOE_VIM_INTEGRATION" "$@"
+  else
+    command vim "$@"
+  fi
+}
+
+claude() {
+  if [ -n "${MOE_AGENT_EVENT_SOCKET:-}" ] && [ -z "${MOE_AGENT_LAUNCH_ID:-}" ] && [ -x "${MOE_WORKSPACE_HELPER:-}" ]; then
+    "$MOE_WORKSPACE_HELPER" --exec-agent claude -- "$@"
+  else
+    command claude "$@"
+  fi
+}
+
+codex() {
+  if [ -n "${MOE_AGENT_EVENT_SOCKET:-}" ] && [ -z "${MOE_AGENT_LAUNCH_ID:-}" ] && [ -x "${MOE_WORKSPACE_HELPER:-}" ]; then
+    "$MOE_WORKSPACE_HELPER" --exec-agent codex -- "$@"
+  else
+    command codex "$@"
+  fi
+}
+
+agy() {
+  if [ -n "${MOE_AGENT_EVENT_SOCKET:-}" ] && [ -z "${MOE_AGENT_LAUNCH_ID:-}" ] && [ -x "${MOE_WORKSPACE_HELPER:-}" ]; then
+    "$MOE_WORKSPACE_HELPER" --exec-agent antigravity -- "$@"
+  else
+    command agy "$@"
+  fi
+}
+)SH";
+
+constexpr std::string_view MOE_PANE_INIT_FISH_CONTENT = R"FISH(
+# Self-contained per-pane integration for my-opiniated-editor (fish).
+function __moe_prompt_ready --on-event fish_prompt
+  printf '\033]7337;moe-prompt-ready\007'
+end
+
+function nvim --wraps nvim
+  if test -n "$MOE_WORKSPACE_SOCKET"; and test -r "$MOE_NVIM_INTEGRATION"
+    for _moe_arg in $argv
+      switch $_moe_arg
+        case --headless --version --help -h -v
+          command nvim $argv
+          return $status
+      end
+    end
+    command nvim --cmd "silent! luafile $MOE_NVIM_INTEGRATION" $argv
+  else
+    command nvim $argv
+  end
+end
+
+function vim --wraps vim
+  if test -n "$MOE_WORKSPACE_SOCKET"; and test -r "$MOE_VIM_INTEGRATION"
+    for _moe_arg in $argv
+      switch $_moe_arg
+        case --version --help -h -e -s
+          command vim $argv
+          return $status
+      end
+    end
+    command vim --cmd "silent! source $MOE_VIM_INTEGRATION" $argv
+  else
+    command vim $argv
+  end
+end
+
+function claude --wraps claude
+  if test -n "$MOE_AGENT_EVENT_SOCKET"; and test -z "$MOE_AGENT_LAUNCH_ID"; and test -x "$MOE_WORKSPACE_HELPER"
+    "$MOE_WORKSPACE_HELPER" --exec-agent claude -- $argv
+  else
+    command claude $argv
+  end
+end
+
+function codex --wraps codex
+  if test -n "$MOE_AGENT_EVENT_SOCKET"; and test -z "$MOE_AGENT_LAUNCH_ID"; and test -x "$MOE_WORKSPACE_HELPER"
+    "$MOE_WORKSPACE_HELPER" --exec-agent codex -- $argv
+  else
+    command codex $argv
+  end
+end
+
+function agy --wraps agy
+  if test -n "$MOE_AGENT_EVENT_SOCKET"; and test -z "$MOE_AGENT_LAUNCH_ID"; and test -x "$MOE_WORKSPACE_HELPER"
+    "$MOE_WORKSPACE_HELPER" --exec-agent antigravity -- $argv
+  else
+    command agy $argv
+  end
+end
+)FISH";
+
+std::string shell_single_quote(std::string_view const value) {
+  std::string out("'");
+  for (char const c : value) {
+    if (c == '\'') {
+      out.append("'\\''");
+    } else {
+      out.push_back(c);
+    }
+  }
+  out.push_back('\'');
+  return out;
+}
+
 }  // namespace
 
 std::optional<EditorIntegrationPaths> ensure_editor_integration_scripts() {
@@ -482,6 +625,20 @@ std::optional<EditorIntegrationPaths> ensure_editor_integration_scripts() {
     return std::nullopt;
   }
   return EditorIntegrationPaths{.nvim_script = nvim_path, .vim_script = vim_path};
+}
+
+std::optional<PaneInitScriptPaths> ensure_pane_init_scripts() {
+  std::optional<std::filesystem::path> const dir = ensure_shell_integration_dir();
+  if (!dir.has_value()) {
+    return std::nullopt;
+  }
+  std::filesystem::path const posix_path = *dir / "pane_init.sh";
+  std::filesystem::path const fish_path = *dir / "pane_init.fish";
+  if (!write_integration_file(posix_path, MOE_PANE_INIT_POSIX_CONTENT) ||
+      !write_integration_file(fish_path, MOE_PANE_INIT_FISH_CONTENT)) {
+    return std::nullopt;
+  }
+  return PaneInitScriptPaths{.posix_script = posix_path, .fish_script = fish_path};
 }
 
 std::vector<std::string> editor_open_file_command(
@@ -535,37 +692,29 @@ std::filesystem::path configured_login_shell() {
 
 std::vector<std::string> interactive_shell_command(std::filesystem::path const& shell_path) {
   std::string const name = shell_basename(shell_path);
+  std::optional<PaneInitScriptPaths> const pane_init = ensure_pane_init_scripts();
   if (name == "fish") {
-    return {
-        shell_path.string(),
-        "-i",
-        "-C",
-        R"(function __moe_prompt_ready --on-event fish_prompt; printf '\033]7337;moe-prompt-ready\007'; end; function nvim --wraps nvim; if set -q MOE_WORKSPACE_SOCKET; and set -q MOE_NVIM_INTEGRATION; and test -r "$MOE_NVIM_INTEGRATION"; command nvim --cmd "silent! luafile $MOE_NVIM_INTEGRATION" $argv; else; command nvim $argv; end; end; function vim --wraps vim; if set -q MOE_WORKSPACE_SOCKET; and set -q MOE_VIM_INTEGRATION; and test -r "$MOE_VIM_INTEGRATION"; command vim --cmd "silent! source $MOE_VIM_INTEGRATION" $argv; else; command vim $argv; end; end)",
-    };
+    if (pane_init.has_value()) {
+      return {
+          shell_path.string(),
+          "-i",
+          "-C",
+          "source " + shell_single_quote(pane_init->fish_script.string()),
+      };
+    }
+    return {shell_path.string(), "-i"};
   }
   if (name == "bash") {
     if (std::optional<std::filesystem::path> const dir = ensure_shell_integration_dir();
-        dir.has_value()) {
+        dir.has_value() && pane_init.has_value()) {
       std::filesystem::path const rcfile = *dir / "bashrc";
-      constexpr std::string_view BASHRC_CONTENT =
+      std::string const quoted_init = shell_single_quote(pane_init->posix_script.string());
+      std::string const bashrc_content =
           "if [ -f \"$HOME/.bashrc\" ]; then source \"$HOME/.bashrc\"; fi\n"
-          "_moe_prompt_ready() { printf '\\033]7337;moe-prompt-ready\\007'; }\n"
-          "nvim() {\n"
-          "  if [ -n \"${MOE_WORKSPACE_SOCKET:-}\" ] && [ -r \"${MOE_NVIM_INTEGRATION:-}\" ]; "
-          "then\n"
-          "    command nvim --cmd \"silent! luafile $MOE_NVIM_INTEGRATION\" \"$@\"\n"
-          "  else\n"
-          "    command nvim \"$@\"\n"
-          "  fi\n"
-          "}\n"
-          "vim() {\n"
-          "  if [ -n \"${MOE_WORKSPACE_SOCKET:-}\" ] && [ -r \"${MOE_VIM_INTEGRATION:-}\" ]; then\n"
-          "    command vim --cmd \"silent! source $MOE_VIM_INTEGRATION\" \"$@\"\n"
-          "  else\n"
-          "    command vim \"$@\"\n"
-          "  fi\n"
-          "}\n"
-          "export -f nvim vim 2>/dev/null || true\n"
+          "if [ -r " +
+          quoted_init + " ]; then source " + quoted_init +
+          "; fi\n"
+          "export -f nvim vim claude codex agy 2>/dev/null || true\n"
           "if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n"
           "  PROMPT_COMMAND=(_moe_prompt_ready \"${PROMPT_COMMAND[@]}\")\n"
           "elif [ -n \"${PROMPT_COMMAND:-}\" ]; then\n"
@@ -573,7 +722,7 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
           "else\n"
           "  PROMPT_COMMAND=\"_moe_prompt_ready\"\n"
           "fi\n";
-      if (write_integration_file(rcfile, BASHRC_CONTENT)) {
+      if (write_integration_file(rcfile, bashrc_content)) {
         return {shell_path.string(), "--rcfile", rcfile.string(), "-i"};
       }
     }
@@ -581,7 +730,7 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
   }
   if (name == "zsh") {
     if (std::optional<std::filesystem::path> const dir = ensure_shell_integration_dir();
-        dir.has_value()) {
+        dir.has_value() && pane_init.has_value()) {
       std::filesystem::path const zdotdir = *dir / "zsh";
       std::error_code error;
       std::filesystem::create_directories(zdotdir, error);
@@ -594,7 +743,8 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
             "elif [ -f \"$HOME/.zshenv\" ]; then\n"
             "  source \"$HOME/.zshenv\"\n"
             "fi\n";
-        constexpr std::string_view ZSHRC_CONTENT =
+        std::string const quoted_init = shell_single_quote(pane_init->posix_script.string());
+        std::string const zshrc_content =
             "if [ -n \"${MOE_ORIG_ZDOTDIR:-}\" ]; then\n"
             "  export ZDOTDIR=\"$MOE_ORIG_ZDOTDIR\"\n"
             "else\n"
@@ -603,27 +753,14 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
             "if [ -f \"${ZDOTDIR:-$HOME}/.zshrc\" ]; then\n"
             "  source \"${ZDOTDIR:-$HOME}/.zshrc\"\n"
             "fi\n"
+            "if [ -r " +
+            quoted_init + " ]; then source " + quoted_init +
+            "; fi\n"
             "autoload -Uz add-zsh-hook 2>/dev/null || true\n"
-            "_moe_prompt_ready() { printf '\\033]7337;moe-prompt-ready\\007'; }\n"
-            "nvim() {\n"
-            "  if [ -n \"${MOE_WORKSPACE_SOCKET:-}\" ] && [ -r \"${MOE_NVIM_INTEGRATION:-}\" ]; "
-            "then\n"
-            "    command nvim --cmd \"silent! luafile $MOE_NVIM_INTEGRATION\" \"$@\"\n"
-            "  else\n"
-            "    command nvim \"$@\"\n"
-            "  fi\n"
-            "}\n"
-            "vim() {\n"
-            "  if [ -n \"${MOE_WORKSPACE_SOCKET:-}\" ] && [ -r \"${MOE_VIM_INTEGRATION:-}\" ]; "
-            "then\n"
-            "    command vim --cmd \"silent! source $MOE_VIM_INTEGRATION\" \"$@\"\n"
-            "  else\n"
-            "    command vim \"$@\"\n"
-            "  fi\n"
-            "}\n"
+            "add-zsh-hook precmd _moe_prompt_ready 2>/dev/null || "
             "precmd_functions+=(_moe_prompt_ready)\n";
         if (write_integration_file(zdotdir / ".zshenv", ZSHENV_CONTENT) &&
-            write_integration_file(zdotdir / ".zshrc", ZSHRC_CONTENT)) {
+            write_integration_file(zdotdir / ".zshrc", zshrc_content)) {
           char const* const orig_zdotdir = std::getenv("ZDOTDIR");
           std::vector<std::string> cmd{"env"};
           if (has_value(orig_zdotdir)) {
