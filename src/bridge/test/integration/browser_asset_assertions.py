@@ -431,11 +431,16 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("/m/app.js", mobile_html)
 
     mobile_css = fetch_text(port, "/m/app.css")
+    test_case.assertIn('font-family: "Moe Mobile Nerd Font";', mobile_css)
+    test_case.assertIn('url("/m/font-regular.ttf")', mobile_css)
+    test_case.assertIn('url("/m/font-bold.ttf")', mobile_css)
     test_case.assertIn("--vv-height", mobile_css)
     test_case.assertIn("#mobile-keybar", mobile_css)
     test_case.assertIn("touch-action: none;", mobile_css)
 
     mobile_js = fetch_text(port, "/m/app.js")
+    test_case.assertIn("Moe Mobile Nerd Font", mobile_js)
+    test_case.assertIn("document.fonts.load", mobile_js)
     test_case.assertIn(
         'new WebSocket(`${protocol}//${window.location.host}/ws`, "workspace-pty")',
         mobile_js,

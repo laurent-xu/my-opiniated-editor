@@ -23,7 +23,8 @@ std::string mobile_js() {
          protocol::bridge_to_browser_discriminator::PANE_OUTPUT + R"JS(",
   });
 
-  const FONT_FAMILY = ')JS" +
+  const MOBILE_NERD_FONT = '"Moe Mobile Nerd Font"';
+  const FONT_FAMILY = `${MOBILE_NERD_FONT}, ` + ')JS" +
          std::string(browser::TERMINAL_FONT_FAMILY) + R"JS(';
 
   const appElement = document.getElementById("mobile-app");
@@ -1510,6 +1511,19 @@ std::string mobile_js() {
 
   syncVisualViewport();
   connectSocket();
+
+  if (document.fonts && document.fonts.load) {
+    Promise.allSettled([
+      document.fonts.load(`400 13px ${MOBILE_NERD_FONT}`, "\ue0b0"),
+      document.fonts.load(`700 13px ${MOBILE_NERD_FONT}`, "\ue0b0"),
+    ]).then(() => {
+      for (const record of paneTerminals.values()) {
+        record.terminal.options.fontFamily = FONT_FAMILY;
+        record.terminal.refresh(0, Math.max(0, record.terminal.rows - 1));
+      }
+      fitActiveTerminal(true);
+    });
+  }
 })();
 )JS";
 }

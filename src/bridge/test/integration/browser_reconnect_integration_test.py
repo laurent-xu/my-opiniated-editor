@@ -1,4 +1,6 @@
+import http.client
 import os
+from pathlib import Path
 import sys
 import unittest
 
@@ -18,7 +20,21 @@ from browser_asset_assertions import assert_browser_assets
 class BrowserReconnectIntegrationTest(unittest.TestCase):
     def test_reconnect_uses_same_parent_process(self):
         port = free_loopback_port()
-        process = start_bridge(port)
+        font_dir = Path(os.environ["TEST_TMPDIR"]) / f"mobile-fonts-{port}"
+        font_dir.mkdir(parents=True, exist_ok=True)
+        regular_font = font_dir / "JetBrainsMonoNerdFontMono-Regular.ttf"
+        bold_font = font_dir / "JetBrainsMonoNerdFontMono-Bold.ttf"
+        regular_bytes = b"\x00\x01\x00\x00regular-font-bytes"
+        bold_bytes = b"\x00\x01\x00\x00bold-font-bytes"
+        regular_font.write_bytes(regular_bytes)
+        bold_font.write_bytes(bold_bytes)
+        process = start_bridge(
+            port,
+            extra_environment={
+                "MOE_MOBILE_FONT_REGULAR_PATH": str(regular_font),
+                "MOE_MOBILE_FONT_BOLD_PATH": str(bold_font),
+            },
+        )
 
         first_client = None
         second_client = None
@@ -27,6 +43,22 @@ class BrowserReconnectIntegrationTest(unittest.TestCase):
             health = wait_for_health(port, process)
             expected_pid = health["parentPid"]
             assert_browser_assets(self, port)
+
+            for font_path, expected_bytes in (
+                ("/m/font-regular.ttf", regular_bytes),
+                ("/m/font-bold.ttf", bold_bytes),
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request("GET", font_path)
+                    resp = conn.getresponse()
+                    body = resp.read()
+                finally:
+                    conn.close()
+                self.assertEqual(resp.status, 200, font_path)
+                self.assertEqual(resp.getheader("Content-Type"), "font/ttf", font_path)
+                self.assertIn("immutable", resp.getheader("Cache-Control") or "")
+                self.assertEqual(body, expected_bytes)
 
             first_client = WebSocketClient(port)
             first_client.send_shell_marker("__moe_first_client__")

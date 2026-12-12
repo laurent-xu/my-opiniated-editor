@@ -3,7 +3,23 @@
 namespace moe::bridge {
 
 std::string mobile_css() {
-  return R"CSS(:root {
+  return R"CSS(@font-face {
+  font-family: "Moe Mobile Nerd Font";
+  src: url("/m/font-regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Moe Mobile Nerd Font";
+  src: url("/m/font-bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
   --bg: #0b1110;
   --surface: #121b19;
   --surface-alt: #182522;

@@ -12,6 +12,8 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -35,6 +37,7 @@
 #include "src/bridge/websocket_protocol.h"
 #include "src/parent/input/command/parent_input_command.h"
 #include "src/parent/view/pane_view_protocol.h"
+#include "src/process/command_runner.h"
 
 namespace moe::bridge {
 namespace {
@@ -47,6 +50,79 @@ constexpr int DEFAULT_ROWS = 24;
 constexpr int DEFAULT_COLS = 80;
 constexpr std::chrono::milliseconds POLL_TIMEOUT{250};
 constexpr char const* PARENT_STATE_DIRECTORY_ENVIRONMENT = "MOE_STATE_DIRECTORY";
+constexpr char const* MOBILE_FONT_REGULAR_ENVIRONMENT = "MOE_MOBILE_FONT_REGULAR_PATH";
+constexpr char const* MOBILE_FONT_BOLD_ENVIRONMENT = "MOE_MOBILE_FONT_BOLD_PATH";
+constexpr std::uintmax_t MAX_MOBILE_FONT_BYTES = static_cast<std::uintmax_t>(16U) * 1024U * 1024U;
+
+std::optional<std::string> read_font_file_bytes(std::filesystem::path const& path) {
+  std::error_code error;
+  if (!std::filesystem::is_regular_file(path, error)) {
+    return std::nullopt;
+  }
+  std::uintmax_t const size = std::filesystem::file_size(path, error);
+  if (error || size == 0U || size > MAX_MOBILE_FONT_BYTES) {
+    return std::nullopt;
+  }
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream.is_open()) {
+    return std::nullopt;
+  }
+  std::string bytes(static_cast<std::size_t>(size), '\0');
+  if (!stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size()))) {
+    return std::nullopt;
+  }
+  return bytes;
+}
+
+std::optional<std::filesystem::path> resolve_host_nerd_font_path(bool const bold) {
+  char const* const env_name =
+      bold ? MOBILE_FONT_BOLD_ENVIRONMENT : MOBILE_FONT_REGULAR_ENVIRONMENT;
+  if (char const* const configured = std::getenv(env_name);
+      configured != nullptr && configured[0] != '\0') {
+    return std::filesystem::path(configured);
+  }
+  std::string const pattern = bold ? "JetBrainsMono Nerd Font Mono:style=Bold"
+                                   : "JetBrainsMono Nerd Font Mono:style=Regular";
+  for (std::string const& executable :
+       {std::string("fc-match"), std::string("/run/current-system/sw/bin/fc-match")}) {
+    try {
+      process::CommandResult const result = process::run_command(
+          {executable, "-f", "%{file}", pattern}, process::StandardOutputMode::CAPTURE);
+      if (!result.exit_status.succeeded()) {
+        continue;
+      }
+      std::string output = result.standard_output;
+      while (!output.empty() && (output.back() == '\n' || output.back() == '\r')) {
+        output.pop_back();
+      }
+      if (output.empty()) {
+        continue;
+      }
+      std::filesystem::path candidate(output);
+      std::string const filename = candidate.filename().string();
+      if (filename.find("Nerd") == std::string::npos &&
+          filename.find("JetBrainsMono") == std::string::npos) {
+        return std::nullopt;
+      }
+      return candidate;
+    } catch (std::exception const&) {
+      continue;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> const& cached_mobile_nerd_font(bool const bold) {
+  static std::optional<std::string> const REGULAR_FONT = []() -> std::optional<std::string> {
+    std::optional<std::filesystem::path> const path = resolve_host_nerd_font_path(false);
+    return path.has_value() ? read_font_file_bytes(*path) : std::nullopt;
+  }();
+  static std::optional<std::string> const BOLD_FONT = []() -> std::optional<std::string> {
+    std::optional<std::filesystem::path> const path = resolve_host_nerd_font_path(true);
+    return path.has_value() ? read_font_file_bytes(*path) : std::nullopt;
+  }();
+  return bold ? BOLD_FONT : REGULAR_FONT;
+}
 
 std::sig_atomic_t volatile keep_running = 1;
 
@@ -162,6 +238,17 @@ void handle_client(OwnedFileDescriptor client, ParentPtySession const& session,
   if (request.path == "/m/icon-512.png") {
     send_http_response(client.get(), "200 OK", "image/png", mobile_icon_png(512),
                        "Cache-Control: public, max-age=86400\r\n");
+    return;
+  }
+  if (request.path == "/m/font-regular.ttf" || request.path == "/m/font-bold.ttf") {
+    bool const bold = request.path == "/m/font-bold.ttf";
+    std::optional<std::string> const& font = cached_mobile_nerd_font(bold);
+    if (!font.has_value()) {
+      send_http_response(client.get(), "404 Not Found", "text/plain", "font not found\n");
+      return;
+    }
+    send_http_response(client.get(), "200 OK", "font/ttf", *font,
+                       "Cache-Control: public, max-age=31536000, immutable\r\n");
     return;
   }
   if (request.path == "/api/status") {
