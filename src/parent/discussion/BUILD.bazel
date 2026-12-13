@@ -1,0 +1,146 @@
+cc_library(
+    name = "discussion_identity",
+    srcs = ["discussion_id.cc"],
+    hdrs = ["discussion_id.h"],
+    visibility = ["//src/parent:__pkg__"],
+)
+
+cc_library(
+    name = "discussion_model",
+    hdrs = ["discussion.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":discussion_identity",
+        "//src/parent/agent:agent_session",
+    ],
+)
+
+proto_library(
+    name = "discussion_wire_proto",
+    srcs = ["discussion_wire.proto"],
+)
+
+cc_proto_library(
+    name = "discussion_wire_cc_proto",
+    deps = [":discussion_wire_proto"],
+)
+
+cc_library(
+    name = "discussion_turn_parser",
+    srcs = ["discussion_turn_parser.cc"],
+    hdrs = ["discussion_turn_parser.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":discussion_model",
+        ":discussion_wire_cc_proto",
+        "//src/base:ascii_whitespace",
+        "@protobuf//src/google/protobuf/json",
+    ],
+)
+
+cc_test(
+    name = "discussion_turn_parser_test",
+    srcs = ["discussion_turn_parser_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":discussion_turn_parser",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "discussion_prompt_builder",
+    srcs = ["discussion_prompt_builder.cc"],
+    hdrs = ["discussion_prompt_builder.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [":discussion_model"],
+)
+
+cc_library(
+    name = "discussion_reducer",
+    srcs = ["discussion_reducer.cc"],
+    hdrs = ["discussion_reducer.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":discussion_model",
+        ":discussion_turn_parser",
+        "//src/base:ascii_whitespace",
+    ],
+)
+
+cc_test(
+    name = "discussion_reducer_test",
+    srcs = ["discussion_reducer_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":discussion_prompt_builder",
+        ":discussion_reducer",
+        "@googletest//:gtest_main",
+    ],
+)
+
+proto_library(
+    name = "discussion_store_proto",
+    srcs = ["discussion_store.proto"],
+)
+
+cc_proto_library(
+    name = "discussion_store_cc_proto",
+    deps = [":discussion_store_proto"],
+)
+
+cc_library(
+    name = "discussion_store",
+    srcs = ["discussion_store.cc"],
+    hdrs = ["discussion_store.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":discussion_model",
+        ":discussion_reducer",
+        ":discussion_store_cc_proto",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+    ],
+)
+
+cc_test(
+    name = "discussion_store_test",
+    srcs = ["discussion_store_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":discussion_reducer",
+        ":discussion_store",
+        "//src/parent/test/support:environment_guard",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "discussion_provider_runner",
+    srcs = ["discussion_provider_runner.cc"],
+    hdrs = ["discussion_provider_runner.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":discussion_model",
+        ":discussion_prompt_builder",
+        ":discussion_reducer",
+        ":discussion_turn_parser",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+        "//src/base:process_id",
+        "//src/parent/agent:agent_resume_command",
+        "//src/process:process_exit_status",
+        "//src/process:process_wait_status",
+    ],
+)
+
+cc_test(
+    name = "discussion_provider_runner_test",
+    srcs = ["discussion_provider_runner_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":discussion_provider_runner",
+        ":discussion_store",
+        "@googletest//:gtest_main",
+    ],
+)

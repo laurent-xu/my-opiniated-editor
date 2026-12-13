@@ -1,0 +1,118 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "src/base/file_descriptor.h"
+#include "src/base/owned_file_descriptor.h"
+#include "src/base/process_id.h"
+#include "src/parent/agent/agent_resume_command.h"
+#include "src/parent/agent/agent_session.h"
+#include "src/parent/discussion/discussion.h"
+#include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/discussion/discussion_turn_parser.h"
+#include "src/process/process_exit_status.h"
+
+namespace moe::parent {
+
+struct DiscussionProviderCommandConfig {
+  AgentProviderCommands commands;
+  std::chrono::milliseconds turn_timeout = std::chrono::seconds(180);
+  std::optional<std::filesystem::path> agy_readonly_settings_path = std::nullopt;
+  std::optional<std::filesystem::path> scratch_directory = std::nullopt;
+};
+
+struct BuiltProviderTurnCommand {
+  std::vector<std::string> argv;
+  std::optional<std::string> stdin_payload = std::nullopt;
+  std::optional<std::filesystem::path> last_message_output_path = std::nullopt;
+  std::vector<std::filesystem::path> cleanup_files;
+};
+
+struct SubprocessRunOutcome {
+  std::optional<process::ProcessExitStatus> exit_status = std::nullopt;
+  std::string stdout_bytes;
+  std::string stderr_bytes;
+  bool timed_out = false;
+  bool canceled = false;
+};
+
+struct DiscussionTurnExecutionResult {
+  std::optional<ParsedDiscussionTurnPayload> payload = std::nullopt;
+  std::optional<DiscussionTurnFailureInput> failure = std::nullopt;
+  std::string stderr_diagnostics;
+  bool tool_denial_detected = false;
+  bool used_repair_retry = false;
+  bool timed_out = false;
+  bool canceled = false;
+};
+
+[[nodiscard]] BuiltProviderTurnCommand build_provider_turn_command(
+    AgentProvider provider, DiscussionLocation const& location, std::string_view prompt,
+    DiscussionProviderCommandConfig const& config);
+
+void cleanup_built_turn_command_files(BuiltProviderTurnCommand const& built) noexcept;
+
+class DiscussionSubprocess {
+ public:
+  DiscussionSubprocess(DiscussionSubprocess const&) = delete;
+  DiscussionSubprocess& operator=(DiscussionSubprocess const&) = delete;
+  DiscussionSubprocess(DiscussionSubprocess&& other) noexcept;
+  DiscussionSubprocess& operator=(DiscussionSubprocess&& other) noexcept;
+  ~DiscussionSubprocess();
+
+  [[nodiscard]] static DiscussionSubprocess start(std::vector<std::string> const& argv,
+                                                  std::filesystem::path const& working_directory,
+                                                  std::optional<std::string> stdin_payload);
+
+  [[nodiscard]] base::ProcessId process_id() const noexcept { return child_pid; }
+  [[nodiscard]] std::vector<base::FileDescriptor> poll_descriptors() const;
+
+  void pump_io();
+  [[nodiscard]] bool try_reap();
+  void request_cancel(std::chrono::milliseconds grace_period = std::chrono::milliseconds(200));
+
+  [[nodiscard]] SubprocessRunOutcome wait_for_completion(
+      std::chrono::milliseconds timeout, std::atomic<bool> const* cancel_flag = nullptr);
+
+ private:
+  DiscussionSubprocess(base::ProcessId child_pid_value, base::OwnedFileDescriptor stdin_fd_value,
+                       base::OwnedFileDescriptor stdout_fd_value,
+                       base::OwnedFileDescriptor stderr_fd_value, std::string stdin_buffer_value);
+
+  void terminate_process_group(int signal_number) noexcept;
+  void reap_blocking() noexcept;
+  void cleanup_owned_process() noexcept;
+
+  base::ProcessId child_pid;
+  base::ProcessId process_group_pid;
+  base::OwnedFileDescriptor stdin_fd;
+  base::OwnedFileDescriptor stdout_fd;
+  base::OwnedFileDescriptor stderr_fd;
+  std::string stdin_buffer;
+  std::size_t stdin_offset = 0U;
+  std::string stdout_buffer;
+  std::string stderr_buffer;
+  std::optional<process::ProcessExitStatus> reaped_status = std::nullopt;
+  bool canceled = false;
+};
+
+[[nodiscard]] DiscussionTurnExecutionResult execute_discussion_turn(
+    AgentProvider provider, DiscussionLocation const& location, std::string_view prompt,
+    std::uint32_t turn_number, DiscussionProviderCommandConfig const& config,
+    std::atomic<bool> const* cancel_flag = nullptr);
+
+void run_discussion_until_idle(Discussion& discussion,
+                               DiscussionProviderCommandConfig const& config,
+                               std::function<DiscussionTimestamp()> const& clock,
+                               bool thread_visible = false,
+                               std::atomic<bool> const* cancel_flag = nullptr);
+
+}  // namespace moe::parent

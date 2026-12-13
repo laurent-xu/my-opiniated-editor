@@ -1,0 +1,762 @@
+#include "src/parent/discussion/discussion_store.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "src/base/file_descriptor.h"
+#include "src/base/owned_file_descriptor.h"
+#include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/discussion/discussion_store.pb.h"
+
+namespace moe::parent {
+namespace {
+
+constexpr char const* STATE_DIRECTORY_ENVIRONMENT = "MOE_STATE_DIRECTORY";
+constexpr char const* STORE_FILENAME = "discussions.pb";
+constexpr mode_t STORE_FILE_MODE = 0600;
+
+[[noreturn]] void throw_errno(std::string const& operation) {
+  int const error = errno;
+  throw std::system_error(error, std::generic_category(), operation);
+}
+
+bool has_non_empty_env(char const* const value) { return value != nullptr && value[0] != '\0'; }
+
+void write_all_bytes(base::FileDescriptor const descriptor, std::string_view bytes) {
+  while (!bytes.empty()) {
+    ssize_t const written = ::write(descriptor.value(), bytes.data(), bytes.size());
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      throw_errno("write discussion store");
+    }
+    bytes.remove_prefix(static_cast<std::size_t>(written));
+  }
+}
+
+void sync_directory(std::filesystem::path const& directory) {
+  int const fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) {
+    throw_errno("open discussion store directory for sync");
+  }
+  base::OwnedFileDescriptor const owned{base::FileDescriptor(fd)};
+  if (::fsync(owned.get().value()) != 0) {
+    throw_errno("fsync discussion store directory");
+  }
+}
+
+discussion_persistence::DiscussionProviderProto to_proto(AgentProvider const provider) {
+  switch (provider) {
+    case AgentProvider::CODEX:
+      return discussion_persistence::DISCUSSION_PROVIDER_CODEX;
+    case AgentProvider::CLAUDE_CODE:
+      return discussion_persistence::DISCUSSION_PROVIDER_CLAUDE_CODE;
+    case AgentProvider::ANTIGRAVITY:
+      return discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY;
+  }
+  throw std::logic_error("unknown agent provider");
+}
+
+AgentProvider from_proto(discussion_persistence::DiscussionProviderProto const provider) {
+  switch (provider) {
+    case discussion_persistence::DISCUSSION_PROVIDER_CODEX:
+      return AgentProvider::CODEX;
+    case discussion_persistence::DISCUSSION_PROVIDER_CLAUDE_CODE:
+      return AgentProvider::CLAUDE_CODE;
+    case discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY:
+      return AgentProvider::ANTIGRAVITY;
+    default:
+      throw std::invalid_argument("invalid persisted discussion provider");
+  }
+}
+
+std::optional<AgentProvider> from_optional_provider(
+    discussion_persistence::DiscussionProviderProto const provider) {
+  if (provider == discussion_persistence::DISCUSSION_PROVIDER_UNSPECIFIED) {
+    return std::nullopt;
+  }
+  return from_proto(provider);
+}
+
+discussion_persistence::DiscussionStateProto to_proto(AgentSessionState const state) {
+  switch (state) {
+    case AgentSessionState::NEEDS_ACTION:
+      return discussion_persistence::DISCUSSION_STATE_NEEDS_ACTION;
+    case AgentSessionState::UNREAD_FINISHED:
+      return discussion_persistence::DISCUSSION_STATE_UNREAD_FINISHED;
+    case AgentSessionState::WORKING:
+      return discussion_persistence::DISCUSSION_STATE_WORKING;
+    case AgentSessionState::SEEN_IDLE:
+      return discussion_persistence::DISCUSSION_STATE_SEEN_IDLE;
+    case AgentSessionState::CLOSED:
+      return discussion_persistence::DISCUSSION_STATE_CLOSED;
+    case AgentSessionState::ARCHIVED:
+      return discussion_persistence::DISCUSSION_STATE_ARCHIVED;
+  }
+  throw std::logic_error("unknown discussion state");
+}
+
+AgentSessionState from_proto(discussion_persistence::DiscussionStateProto const state) {
+  switch (state) {
+    case discussion_persistence::DISCUSSION_STATE_NEEDS_ACTION:
+      return AgentSessionState::NEEDS_ACTION;
+    case discussion_persistence::DISCUSSION_STATE_UNREAD_FINISHED:
+      return AgentSessionState::UNREAD_FINISHED;
+    case discussion_persistence::DISCUSSION_STATE_WORKING:
+      return AgentSessionState::WORKING;
+    case discussion_persistence::DISCUSSION_STATE_SEEN_IDLE:
+      return AgentSessionState::SEEN_IDLE;
+    case discussion_persistence::DISCUSSION_STATE_CLOSED:
+      return AgentSessionState::CLOSED;
+    case discussion_persistence::DISCUSSION_STATE_ARCHIVED:
+      return AgentSessionState::ARCHIVED;
+    default:
+      throw std::invalid_argument("invalid persisted discussion state");
+  }
+}
+
+discussion_persistence::DiscussionTurnVerdictProto to_proto(DiscussionTurnVerdict const verdict) {
+  switch (verdict) {
+    case DiscussionTurnVerdict::PROPOSAL:
+      return discussion_persistence::DISCUSSION_TURN_VERDICT_PROPOSAL;
+    case DiscussionTurnVerdict::AGREED:
+      return discussion_persistence::DISCUSSION_TURN_VERDICT_AGREED;
+    case DiscussionTurnVerdict::PUSHBACK:
+      return discussion_persistence::DISCUSSION_TURN_VERDICT_PUSHBACK;
+  }
+  throw std::logic_error("unknown discussion turn verdict");
+}
+
+DiscussionTurnVerdict from_proto(discussion_persistence::DiscussionTurnVerdictProto const verdict) {
+  switch (verdict) {
+    case discussion_persistence::DISCUSSION_TURN_VERDICT_PROPOSAL:
+      return DiscussionTurnVerdict::PROPOSAL;
+    case discussion_persistence::DISCUSSION_TURN_VERDICT_AGREED:
+      return DiscussionTurnVerdict::AGREED;
+    case discussion_persistence::DISCUSSION_TURN_VERDICT_PUSHBACK:
+      return DiscussionTurnVerdict::PUSHBACK;
+    default:
+      throw std::invalid_argument("invalid persisted discussion verdict");
+  }
+}
+
+discussion_persistence::DiscussionTurnRoleProto to_proto(DiscussionTurnRole const role) {
+  switch (role) {
+    case DiscussionTurnRole::PROPOSER:
+      return discussion_persistence::DISCUSSION_TURN_ROLE_PROPOSER;
+    case DiscussionTurnRole::REVIEWER:
+      return discussion_persistence::DISCUSSION_TURN_ROLE_REVIEWER;
+  }
+  throw std::logic_error("unknown discussion turn role");
+}
+
+DiscussionTurnRole from_proto(discussion_persistence::DiscussionTurnRoleProto const role) {
+  switch (role) {
+    case discussion_persistence::DISCUSSION_TURN_ROLE_PROPOSER:
+      return DiscussionTurnRole::PROPOSER;
+    case discussion_persistence::DISCUSSION_TURN_ROLE_REVIEWER:
+      return DiscussionTurnRole::REVIEWER;
+    default:
+      throw std::invalid_argument("invalid persisted discussion role");
+  }
+}
+
+std::optional<DiscussionTurnRole> from_optional_role(
+    discussion_persistence::DiscussionTurnRoleProto const role) {
+  if (role == discussion_persistence::DISCUSSION_TURN_ROLE_UNSPECIFIED) {
+    return std::nullopt;
+  }
+  return from_proto(role);
+}
+
+discussion_persistence::DiscussionPointStanceKindProto to_proto(
+    DiscussionPointStanceKind const stance) {
+  switch (stance) {
+    case DiscussionPointStanceKind::SUPPORT:
+      return discussion_persistence::DISCUSSION_POINT_STANCE_KIND_SUPPORT;
+    case DiscussionPointStanceKind::DISSENT:
+      return discussion_persistence::DISCUSSION_POINT_STANCE_KIND_DISSENT;
+  }
+  throw std::logic_error("unknown point stance kind");
+}
+
+DiscussionPointStanceKind from_proto(
+    discussion_persistence::DiscussionPointStanceKindProto const stance) {
+  switch (stance) {
+    case discussion_persistence::DISCUSSION_POINT_STANCE_KIND_SUPPORT:
+      return DiscussionPointStanceKind::SUPPORT;
+    case discussion_persistence::DISCUSSION_POINT_STANCE_KIND_DISSENT:
+      return DiscussionPointStanceKind::DISSENT;
+    default:
+      throw std::invalid_argument("invalid persisted point stance kind");
+  }
+}
+
+discussion_persistence::DiscussionResolutionStatusProto to_proto(
+    DiscussionResolutionStatus const status) {
+  switch (status) {
+    case DiscussionResolutionStatus::IN_PROGRESS:
+      return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_IN_PROGRESS;
+    case DiscussionResolutionStatus::VERIFIED:
+      return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_VERIFIED;
+    case DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT:
+      return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_RECOMMENDATION_WITH_DISSENT;
+    case DiscussionResolutionStatus::UNVERIFIED_PENDING:
+      return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_UNVERIFIED_PENDING;
+    case DiscussionResolutionStatus::NEEDS_USER_DECISION:
+      return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_NEEDS_USER_DECISION;
+    case DiscussionResolutionStatus::OPERATIONAL_FAILURE:
+      return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_OPERATIONAL_FAILURE;
+    case DiscussionResolutionStatus::INTERRUPTED:
+      return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_INTERRUPTED;
+  }
+  throw std::logic_error("unknown discussion resolution status");
+}
+
+DiscussionResolutionStatus from_proto(
+    discussion_persistence::DiscussionResolutionStatusProto const status) {
+  switch (status) {
+    case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_IN_PROGRESS:
+      return DiscussionResolutionStatus::IN_PROGRESS;
+    case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_VERIFIED:
+      return DiscussionResolutionStatus::VERIFIED;
+    case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_RECOMMENDATION_WITH_DISSENT:
+      return DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
+    case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_UNVERIFIED_PENDING:
+      return DiscussionResolutionStatus::UNVERIFIED_PENDING;
+    case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_NEEDS_USER_DECISION:
+      return DiscussionResolutionStatus::NEEDS_USER_DECISION;
+    case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_OPERATIONAL_FAILURE:
+      return DiscussionResolutionStatus::OPERATIONAL_FAILURE;
+    case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_INTERRUPTED:
+      return DiscussionResolutionStatus::INTERRUPTED;
+    default:
+      throw std::invalid_argument("invalid persisted discussion resolution status");
+  }
+}
+
+discussion_persistence::DiscussionNeedsActionReasonProto to_proto(
+    std::optional<DiscussionNeedsActionReason> const reason) {
+  if (!reason.has_value()) {
+    return discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_UNSPECIFIED;
+  }
+  switch (*reason) {
+    case DiscussionNeedsActionReason::BATCHED_USER_DECISION:
+      return discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_BATCHED_USER_DECISION;
+    case DiscussionNeedsActionReason::HARD_BLOCKED:
+      return discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_HARD_BLOCKED;
+    case DiscussionNeedsActionReason::OPERATIONAL_FAILURE:
+      return discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_OPERATIONAL_FAILURE;
+    case DiscussionNeedsActionReason::INTERRUPTED:
+      return discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_INTERRUPTED;
+    case DiscussionNeedsActionReason::BLOCKING_TOOL_DENIAL:
+      return discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_BLOCKING_TOOL_DENIAL;
+  }
+  throw std::logic_error("unknown discussion needs action reason");
+}
+
+std::optional<DiscussionNeedsActionReason> from_proto(
+    discussion_persistence::DiscussionNeedsActionReasonProto const reason) {
+  switch (reason) {
+    case discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_UNSPECIFIED:
+      return std::nullopt;
+    case discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_BATCHED_USER_DECISION:
+      return DiscussionNeedsActionReason::BATCHED_USER_DECISION;
+    case discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_HARD_BLOCKED:
+      return DiscussionNeedsActionReason::HARD_BLOCKED;
+    case discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_OPERATIONAL_FAILURE:
+      return DiscussionNeedsActionReason::OPERATIONAL_FAILURE;
+    case discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_INTERRUPTED:
+      return DiscussionNeedsActionReason::INTERRUPTED;
+    case discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_BLOCKING_TOOL_DENIAL:
+      return DiscussionNeedsActionReason::BLOCKING_TOOL_DENIAL;
+    default:
+      throw std::invalid_argument("invalid persisted discussion needs action reason");
+  }
+}
+
+void write_point_proto(DiscussionDecisionPoint const& point,
+                       discussion_persistence::DiscussionDecisionPointRecord* const out) {
+  out->set_id(point.id.value());
+  out->set_revision(point.revision);
+  out->set_title(point.title);
+  out->set_recommendation(point.recommendation);
+  if (point.raised_by.has_value()) {
+    out->set_raised_by(to_proto(*point.raised_by));
+  }
+  out->set_outside_signed_off_brief(point.outside_signed_off_brief);
+}
+
+DiscussionDecisionPoint read_point_proto(
+    discussion_persistence::DiscussionDecisionPointRecord const& record) {
+  return DiscussionDecisionPoint{
+      .id = DecisionPointId(record.id()),
+      .revision = record.revision(),
+      .title = record.title(),
+      .recommendation = record.recommendation(),
+      .raised_by = from_optional_provider(record.raised_by()),
+      .outside_signed_off_brief = record.outside_signed_off_brief(),
+  };
+}
+
+void write_stance_proto(DiscussionPointStance const& stance,
+                        discussion_persistence::DiscussionPointStanceRecord* const out) {
+  out->set_point_id(stance.point_id.value());
+  out->set_revision(stance.revision);
+  out->set_provider(to_proto(stance.provider));
+  out->set_stance(to_proto(stance.stance));
+  out->set_rationale(stance.rationale);
+  if (stance.alternative.has_value()) {
+    out->set_alternative(*stance.alternative);
+  }
+  out->set_turn_number(stance.turn_number);
+}
+
+DiscussionPointStance read_stance_proto(
+    discussion_persistence::DiscussionPointStanceRecord const& record) {
+  return DiscussionPointStance{
+      .point_id = DecisionPointId(record.point_id()),
+      .revision = record.revision(),
+      .provider = from_proto(record.provider()),
+      .stance = from_proto(record.stance()),
+      .rationale = record.rationale(),
+      .alternative = record.alternative().empty()
+                         ? std::nullopt
+                         : std::optional<std::string>(record.alternative()),
+      .turn_number = record.turn_number(),
+  };
+}
+
+void write_trail_proto(DiscussionTrailItem const& item,
+                       discussion_persistence::DiscussionTrailItemRecord* const out) {
+  out->set_title(item.title);
+  out->set_attribution(item.attribution);
+  out->set_summary(item.summary);
+  for (std::uint32_t const src : item.source_turns) {
+    out->add_source_turns(src);
+  }
+}
+
+DiscussionTrailItem read_trail_proto(
+    discussion_persistence::DiscussionTrailItemRecord const& record) {
+  DiscussionTrailItem item{
+      .title = record.title(),
+      .attribution = record.attribution(),
+      .summary = record.summary(),
+      .source_turns = {},
+  };
+  item.source_turns.reserve(static_cast<std::size_t>(record.source_turns_size()));
+  for (std::uint32_t const src : record.source_turns()) {
+    item.source_turns.push_back(src);
+  }
+  return item;
+}
+
+void write_user_decision_proto(DiscussionUserDecision const& decision,
+                               discussion_persistence::DiscussionUserDecisionRecord* const out) {
+  out->set_id(decision.id);
+  out->set_question(decision.question);
+  for (std::string const& opt : decision.options) {
+    out->add_options(opt);
+  }
+  out->set_recommendation(decision.recommendation);
+}
+
+DiscussionUserDecision read_user_decision_proto(
+    discussion_persistence::DiscussionUserDecisionRecord const& record) {
+  DiscussionUserDecision decision{
+      .id = record.id(),
+      .question = record.question(),
+      .options = {},
+      .recommendation = record.recommendation(),
+  };
+  decision.options.reserve(static_cast<std::size_t>(record.options_size()));
+  for (std::string const& opt : record.options()) {
+    decision.options.push_back(opt);
+  }
+  return decision;
+}
+
+std::optional<std::string> optional_string(std::string const& value) {
+  return value.empty() ? std::nullopt : std::optional<std::string>(value);
+}
+
+}  // namespace
+
+DiscussionStore::DiscussionStore(std::filesystem::path file_path)
+    : store_path(std::move(file_path)) {
+  if (store_path.empty()) {
+    throw std::invalid_argument("discussion store path must not be empty");
+  }
+}
+
+std::filesystem::path DiscussionStore::default_path() {
+  if (char const* const state_dir = std::getenv(STATE_DIRECTORY_ENVIRONMENT);
+      has_non_empty_env(state_dir)) {
+    return std::filesystem::path(state_dir) / STORE_FILENAME;
+  }
+  if (char const* const xdg_state = std::getenv("XDG_STATE_HOME"); has_non_empty_env(xdg_state)) {
+    return std::filesystem::path(xdg_state) / "my-opiniated-editor" / STORE_FILENAME;
+  }
+  if (char const* const home = std::getenv("HOME"); has_non_empty_env(home)) {
+    return std::filesystem::path(home) / ".local" / "state" / "my-opiniated-editor" /
+           STORE_FILENAME;
+  }
+  throw std::runtime_error(
+      "unable to resolve discussion store path: set MOE_STATE_DIRECTORY, XDG_STATE_HOME, or HOME");
+}
+
+std::vector<Discussion> DiscussionStore::load() const {
+  std::error_code error;
+  if (!std::filesystem::exists(store_path, error)) {
+    if (error != std::error_code{}) {
+      throw std::filesystem::filesystem_error("check discussion store existence", store_path,
+                                              error);
+    }
+    return {};
+  }
+
+  std::ifstream input(store_path, std::ios::binary);
+  if (!input.is_open()) {
+    throw std::runtime_error("failed to open discussion store: " + store_path.string());
+  }
+  std::string const bytes((std::istreambuf_iterator<char>(input)),
+                          std::istreambuf_iterator<char>());
+  if (input.bad()) {
+    throw std::runtime_error("failed to read discussion store: " + store_path.string());
+  }
+
+  discussion_persistence::DiscussionStoreRecord record;
+  if (!record.ParseFromString(bytes)) {
+    throw std::invalid_argument("failed to parse discussion store protobuf");
+  }
+  if (record.format_version() != FORMAT_VERSION) {
+    throw std::invalid_argument("unsupported discussion store format version: " +
+                                std::to_string(record.format_version()));
+  }
+
+  std::vector<Discussion> discussions;
+  discussions.reserve(static_cast<std::size_t>(record.discussions_size()));
+  for (discussion_persistence::DiscussionRecord const& entry : record.discussions()) {
+    Discussion discussion{
+        .id = DiscussionId(entry.id()),
+        .topic = entry.topic(),
+        .location =
+            DiscussionLocation{
+                .tray_key = entry.tray_key(),
+                .tray_label = entry.tray_label(),
+                .workspace_path = std::filesystem::path(entry.workspace_path()),
+                .is_git_repository = entry.is_git_repository(),
+            },
+        .participants = {},
+        .state = from_proto(entry.state()),
+        .resolution_status = from_proto(entry.resolution_status()),
+        .needs_action_reason = from_proto(entry.needs_action_reason()),
+        .status_detail = optional_string(entry.status_detail()),
+        .paused = entry.paused(),
+        .burst_number = entry.burst_number(),
+        .burst_turns_completed = entry.burst_turns_completed(),
+        .active_turn_provider = from_optional_provider(entry.active_turn_provider()),
+        .active_turn_role = from_optional_role(entry.active_turn_role()),
+        .active_turn_started_at = entry.has_active_turn_started_at()
+                                      ? std::optional<DiscussionTimestamp>(
+                                            DiscussionTimestamp(entry.active_turn_started_at_ms()))
+                                      : std::nullopt,
+        .bound_implementer_session_id = entry.bound_implementer_session_id().empty()
+                                            ? std::nullopt
+                                            : std::optional<AgentSessionId>(AgentSessionId(
+                                                  entry.bound_implementer_session_id())),
+        .current_brief = entry.current_brief(),
+        .current_points = {},
+        .current_stances = {},
+        .current_refs = {},
+        .working_assumptions = {},
+        .batched_user_decisions = {},
+        .curated_trail = {},
+        .turns = {},
+        .nudges = {},
+        .state_entered_at = DiscussionTimestamp(entry.state_entered_at_ms()),
+        .last_activity_at = DiscussionTimestamp(entry.last_activity_at_ms()),
+    };
+
+    for (int const provider_raw : entry.participants()) {
+      discussion.participants.push_back(
+          from_proto(static_cast<discussion_persistence::DiscussionProviderProto>(provider_raw)));
+    }
+    for (discussion_persistence::DiscussionDecisionPointRecord const& pt : entry.current_points()) {
+      discussion.current_points.push_back(read_point_proto(pt));
+    }
+    for (discussion_persistence::DiscussionPointStanceRecord const& st : entry.current_stances()) {
+      discussion.current_stances.push_back(read_stance_proto(st));
+    }
+    for (std::string const& ref : entry.current_refs()) {
+      discussion.current_refs.push_back(ref);
+    }
+    for (std::string const& assumption : entry.working_assumptions()) {
+      discussion.working_assumptions.push_back(assumption);
+    }
+    for (discussion_persistence::DiscussionUserDecisionRecord const& dec :
+         entry.batched_user_decisions()) {
+      discussion.batched_user_decisions.push_back(read_user_decision_proto(dec));
+    }
+    for (discussion_persistence::DiscussionTrailItemRecord const& tr : entry.curated_trail()) {
+      discussion.curated_trail.push_back(read_trail_proto(tr));
+    }
+    for (discussion_persistence::DiscussionUserNudgeRecord const& nd : entry.nudges()) {
+      discussion.nudges.push_back(DiscussionUserNudge{
+          .sequence = nd.sequence(),
+          .message = nd.message(),
+          .created_at = DiscussionTimestamp(nd.created_at_ms()),
+          .addressed = nd.addressed(),
+      });
+    }
+    for (discussion_persistence::DiscussionTurnRecord const& tr : entry.turns()) {
+      DiscussionTurn turn{
+          .turn_number = tr.turn_number(),
+          .burst_number = tr.burst_number(),
+          .provider = from_proto(tr.provider()),
+          .role = from_proto(tr.role()),
+          .verdict = from_proto(tr.verdict()),
+          .hard_blocked = tr.hard_blocked(),
+          .hard_block_reason = optional_string(tr.hard_block_reason()),
+          .prose = tr.prose(),
+          .brief = optional_string(tr.brief()),
+          .disputed_decision = optional_string(tr.disputed_decision()),
+          .evidence = optional_string(tr.evidence()),
+          .resolution_condition = optional_string(tr.resolution_condition()),
+          .refs = {},
+          .working_assumptions = {},
+          .deferred_user_decisions = {},
+          .resolved_user_decision_ids = {},
+          .points = {},
+          .point_stances = {},
+          .new_points = {},
+          .trail = {},
+          .stderr_diagnostics = tr.stderr_diagnostics(),
+          .tool_denial_detected = tr.tool_denial_detected(),
+          .brief_mutated = tr.brief_mutated(),
+          .created_at = DiscussionTimestamp(tr.created_at_ms()),
+      };
+      for (std::string const& ref : tr.refs()) {
+        turn.refs.push_back(ref);
+      }
+      for (std::string const& assumption : tr.working_assumptions()) {
+        turn.working_assumptions.push_back(assumption);
+      }
+      for (discussion_persistence::DiscussionUserDecisionRecord const& dec :
+           tr.deferred_user_decisions()) {
+        turn.deferred_user_decisions.push_back(read_user_decision_proto(dec));
+      }
+      for (std::string const& resolved_id : tr.resolved_user_decision_ids()) {
+        turn.resolved_user_decision_ids.push_back(resolved_id);
+      }
+      for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.points()) {
+        turn.points.push_back(read_point_proto(pt));
+      }
+      for (discussion_persistence::DiscussionPointStanceRecord const& st : tr.point_stances()) {
+        turn.point_stances.push_back(read_stance_proto(st));
+      }
+      for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.new_points()) {
+        turn.new_points.push_back(read_point_proto(pt));
+      }
+      for (discussion_persistence::DiscussionTrailItemRecord const& ti : tr.trail()) {
+        turn.trail.push_back(read_trail_proto(ti));
+      }
+      discussion.turns.push_back(std::move(turn));
+    }
+
+    discussions.push_back(std::move(discussion));
+  }
+  return discussions;
+}
+
+std::vector<Discussion> DiscussionStore::load_and_reconcile_restart(
+    DiscussionTimestamp const now) const {
+  std::vector<Discussion> discussions = load();
+  for (Discussion& discussion : discussions) {
+    static_cast<void>(reconcile_discussion_restart(discussion, now));
+  }
+  return discussions;
+}
+
+void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
+  discussion_persistence::DiscussionStoreRecord record;
+  record.set_format_version(FORMAT_VERSION);
+
+  for (Discussion const& discussion : discussions) {
+    discussion_persistence::DiscussionRecord* const entry = record.add_discussions();
+    entry->set_id(discussion.id.value());
+    entry->set_topic(discussion.topic);
+    entry->set_tray_key(discussion.location.tray_key);
+    entry->set_tray_label(discussion.location.tray_label);
+    entry->set_workspace_path(discussion.location.workspace_path.string());
+    entry->set_is_git_repository(discussion.location.is_git_repository);
+    for (AgentProvider const provider : discussion.participants) {
+      entry->add_participants(to_proto(provider));
+    }
+    entry->set_state(to_proto(discussion.state));
+    entry->set_resolution_status(to_proto(discussion.resolution_status));
+    entry->set_needs_action_reason(to_proto(discussion.needs_action_reason));
+    if (std::optional<std::string> const& detail = discussion.status_detail; detail.has_value()) {
+      entry->set_status_detail(detail.value());
+    }
+    entry->set_paused(discussion.paused);
+    entry->set_burst_number(discussion.burst_number);
+    entry->set_burst_turns_completed(discussion.burst_turns_completed);
+    if (std::optional<AgentProvider> const provider = discussion.active_turn_provider;
+        provider.has_value()) {
+      entry->set_active_turn_provider(to_proto(provider.value()));
+    }
+    if (std::optional<DiscussionTurnRole> const role = discussion.active_turn_role;
+        role.has_value()) {
+      entry->set_active_turn_role(to_proto(role.value()));
+    }
+    if (std::optional<DiscussionTimestamp> const started_at = discussion.active_turn_started_at;
+        started_at.has_value()) {
+      entry->set_has_active_turn_started_at(true);
+      entry->set_active_turn_started_at_ms(started_at.value().milliseconds_since_epoch());
+    }
+    if (std::optional<AgentSessionId> const& implementer = discussion.bound_implementer_session_id;
+        implementer.has_value()) {
+      entry->set_bound_implementer_session_id(implementer.value().value());
+    }
+    entry->set_current_brief(discussion.current_brief);
+    for (DiscussionDecisionPoint const& pt : discussion.current_points) {
+      write_point_proto(pt, entry->add_current_points());
+    }
+    for (DiscussionPointStance const& st : discussion.current_stances) {
+      write_stance_proto(st, entry->add_current_stances());
+    }
+    for (std::string const& ref : discussion.current_refs) {
+      entry->add_current_refs(ref);
+    }
+    for (std::string const& assumption : discussion.working_assumptions) {
+      entry->add_working_assumptions(assumption);
+    }
+    for (DiscussionUserDecision const& dec : discussion.batched_user_decisions) {
+      write_user_decision_proto(dec, entry->add_batched_user_decisions());
+    }
+    for (DiscussionTrailItem const& tr : discussion.curated_trail) {
+      write_trail_proto(tr, entry->add_curated_trail());
+    }
+    for (DiscussionUserNudge const& nd : discussion.nudges) {
+      discussion_persistence::DiscussionUserNudgeRecord* const out_nudge = entry->add_nudges();
+      out_nudge->set_sequence(nd.sequence);
+      out_nudge->set_message(nd.message);
+      out_nudge->set_created_at_ms(nd.created_at.milliseconds_since_epoch());
+      out_nudge->set_addressed(nd.addressed);
+    }
+    for (DiscussionTurn const& tr : discussion.turns) {
+      discussion_persistence::DiscussionTurnRecord* const out_turn = entry->add_turns();
+      out_turn->set_turn_number(tr.turn_number);
+      out_turn->set_burst_number(tr.burst_number);
+      out_turn->set_provider(to_proto(tr.provider));
+      out_turn->set_role(to_proto(tr.role));
+      out_turn->set_verdict(to_proto(tr.verdict));
+      out_turn->set_hard_blocked(tr.hard_blocked);
+      if (tr.hard_block_reason.has_value()) {
+        out_turn->set_hard_block_reason(*tr.hard_block_reason);
+      }
+      out_turn->set_prose(tr.prose);
+      if (tr.brief.has_value()) {
+        out_turn->set_brief(*tr.brief);
+      }
+      if (tr.disputed_decision.has_value()) {
+        out_turn->set_disputed_decision(*tr.disputed_decision);
+      }
+      if (tr.evidence.has_value()) {
+        out_turn->set_evidence(*tr.evidence);
+      }
+      if (tr.resolution_condition.has_value()) {
+        out_turn->set_resolution_condition(*tr.resolution_condition);
+      }
+      for (std::string const& ref : tr.refs) {
+        out_turn->add_refs(ref);
+      }
+      for (std::string const& assumption : tr.working_assumptions) {
+        out_turn->add_working_assumptions(assumption);
+      }
+      for (DiscussionUserDecision const& dec : tr.deferred_user_decisions) {
+        write_user_decision_proto(dec, out_turn->add_deferred_user_decisions());
+      }
+      for (std::string const& resolved_id : tr.resolved_user_decision_ids) {
+        out_turn->add_resolved_user_decision_ids(resolved_id);
+      }
+      for (DiscussionDecisionPoint const& pt : tr.points) {
+        write_point_proto(pt, out_turn->add_points());
+      }
+      for (DiscussionPointStance const& st : tr.point_stances) {
+        write_stance_proto(st, out_turn->add_point_stances());
+      }
+      for (DiscussionDecisionPoint const& pt : tr.new_points) {
+        write_point_proto(pt, out_turn->add_new_points());
+      }
+      for (DiscussionTrailItem const& ti : tr.trail) {
+        write_trail_proto(ti, out_turn->add_trail());
+      }
+      out_turn->set_stderr_diagnostics(tr.stderr_diagnostics);
+      out_turn->set_tool_denial_detected(tr.tool_denial_detected);
+      out_turn->set_brief_mutated(tr.brief_mutated);
+      out_turn->set_created_at_ms(tr.created_at.milliseconds_since_epoch());
+    }
+    entry->set_state_entered_at_ms(discussion.state_entered_at.milliseconds_since_epoch());
+    entry->set_last_activity_at_ms(discussion.last_activity_at.milliseconds_since_epoch());
+  }
+
+  std::string serialized;
+  if (!record.SerializeToString(&serialized)) {
+    throw std::runtime_error("failed to serialize discussion store");
+  }
+
+  std::filesystem::path const directory =
+      store_path.has_parent_path() ? store_path.parent_path() : std::filesystem::current_path();
+  std::filesystem::create_directories(directory);
+
+  std::string temp_template = (directory / ".discussions.tmp.XXXXXX").string();
+  int const fd = ::mkostemp(temp_template.data(), O_CLOEXEC);
+  if (fd < 0) {
+    throw_errno("create temporary discussion store file");
+  }
+  std::filesystem::path const temp_path(temp_template);
+  try {
+    base::OwnedFileDescriptor const owned{base::FileDescriptor(fd)};
+    if (::fchmod(owned.get().value(), STORE_FILE_MODE) != 0) {
+      throw_errno("set mode on temporary discussion store file");
+    }
+    write_all_bytes(owned.get(), serialized);
+    if (::fsync(owned.get().value()) != 0) {
+      throw_errno("fsync temporary discussion store file");
+    }
+  } catch (...) {
+    std::error_code remove_error;
+    std::filesystem::remove(temp_path, remove_error);
+    throw;
+  }
+
+  if (::rename(temp_path.c_str(), store_path.c_str()) != 0) {
+    int const saved_errno = errno;
+    std::error_code remove_error;
+    std::filesystem::remove(temp_path, remove_error);
+    throw std::system_error(saved_errno, std::generic_category(), "rename discussion store file");
+  }
+  sync_directory(directory);
+}
+
+}  // namespace moe::parent

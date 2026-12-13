@@ -1,0 +1,212 @@
+#include "src/parent/discussion/discussion_store.h"
+
+#include <gtest/gtest.h>
+#include <sys/stat.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/test/support/environment_guard.h"
+
+namespace moe::parent {
+namespace {
+
+template <typename T>
+T const& require_value(std::optional<T> const& opt) {
+  if (!opt.has_value()) {
+    throw std::logic_error("expected optional to have value");
+  }
+  return opt.value();
+}
+
+std::filesystem::path unique_temp_dir(std::string const& name) {
+  char const* const tmp = std::getenv("TEST_TMPDIR");
+  std::filesystem::path const base = (tmp != nullptr && tmp[0] != '\0')
+                                         ? std::filesystem::path(tmp)
+                                         : std::filesystem::temp_directory_path();
+  std::filesystem::path const dir = base / ("moe_discussion_store_test_" + name);
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+TEST(DiscussionStoreTest, DefaultPathResolvesOutsideProjectRepos) {
+  test_support::EnvironmentGuard const moe_guard("MOE_STATE_DIRECTORY");
+  test_support::EnvironmentGuard const xdg_guard("XDG_STATE_HOME");
+  test_support::EnvironmentGuard const home_guard("HOME");
+
+  ::setenv("MOE_STATE_DIRECTORY", "/tmp/moe-custom-state", 1);
+  EXPECT_EQ(DiscussionStore::default_path(), "/tmp/moe-custom-state/discussions.pb");
+
+  ::unsetenv("MOE_STATE_DIRECTORY");
+  ::setenv("XDG_STATE_HOME", "/tmp/xdg-state", 1);
+  EXPECT_EQ(DiscussionStore::default_path(), "/tmp/xdg-state/my-opiniated-editor/discussions.pb");
+
+  ::unsetenv("XDG_STATE_HOME");
+  ::setenv("HOME", "/tmp/user-home", 1);
+  EXPECT_EQ(DiscussionStore::default_path(),
+            "/tmp/user-home/.local/state/my-opiniated-editor/discussions.pb");
+}
+
+TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
+  std::filesystem::path const dir = unique_temp_dir("roundtrip");
+  std::filesystem::path const store_file = dir / "state" / "discussions.pb";
+  DiscussionStore const store(store_file);
+
+  // Missing file loads cleanly as empty.
+  EXPECT_TRUE(store.load().empty());
+
+  Discussion working = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-working"),
+          .topic = "Non-git external project design",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:2",
+                  .tray_label = "scratch-notes",
+                  .workspace_path = dir / "external_project",
+                  .is_git_repository = false,
+              },
+      },
+      DiscussionTimestamp(1000));
+  std::optional<DiscussionDispatchPlan> const maybe_p1 = next_discussion_dispatch(working);
+  DiscussionDispatchPlan const& p1 = require_value(maybe_p1);
+  mark_turn_dispatched(working, p1, DiscussionTimestamp(1100));
+
+  ParsedDiscussionTurnPayload t1;
+  t1.verdict = DiscussionTurnVerdict::PROPOSAL;
+  t1.prose = "Minimal design";
+  t1.brief = "Keep state external";
+  t1.refs = {"notes.md:1"};
+  t1.working_assumptions = {"No git repo required"};
+  t1.points = {
+      DiscussionDecisionPoint{
+          .id = DecisionPointId("p1"),
+          .revision = 1U,
+          .title = "State path",
+          .recommendation = "Store under XDG state dir",
+          .raised_by = AgentProvider::ANTIGRAVITY,
+      },
+  };
+  t1.point_stances = {
+      DiscussionPointStance{
+          .point_id = DecisionPointId("p1"),
+          .revision = 1U,
+          .provider = AgentProvider::ANTIGRAVITY,
+          .stance = DiscussionPointStanceKind::SUPPORT,
+          .rationale = "Never pollutes project tree",
+      },
+  };
+  t1.trail = {
+      DiscussionTrailItem{
+          .title = "Storage",
+          .attribution = "Agy",
+          .summary = "Stored outside worktree",
+          .source_turns = {1U},
+      },
+  };
+  apply_discussion_turn(working,
+                        DiscussionTurnCommitInput{
+                            .provider = p1.provider,
+                            .role = p1.role,
+                            .payload = std::move(t1),
+                            .stderr_diagnostics = std::string("raw non-utf8 \xff\xfe\x80 tail"),
+                            .tool_denial_detected = true,
+                            .dispatched_nudge_sequence = p1.max_nudge_sequence,
+                        },
+                        DiscussionTimestamp(1200));
+
+  // Mark turn 2 in flight when saving.
+  std::optional<DiscussionDispatchPlan> const maybe_p2 = next_discussion_dispatch(working);
+  mark_turn_dispatched(working, require_value(maybe_p2), DiscussionTimestamp(1300));
+  working.bound_implementer_session_id = AgentSessionId("sess-99");
+
+  Discussion finished = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-done"),
+          .topic = "Done topic",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "worktree:/tmp/repo",
+                  .tray_label = "repo",
+                  .workspace_path = "/tmp/repo",
+                  .is_git_repository = true,
+              },
+      },
+      DiscussionTimestamp(2000));
+  finished.state = AgentSessionState::UNREAD_FINISHED;
+  finished.resolution_status = DiscussionResolutionStatus::VERIFIED;
+
+  store.save({working, finished});
+
+  // Verify 0600 permissions.
+  struct stat info{};
+  ASSERT_EQ(::stat(store_file.c_str(), &info), 0);
+  EXPECT_EQ(info.st_mode & 0777, 0600);
+
+  // Verify exact round-trip before restart reconciliation.
+  std::vector<Discussion> const loaded = store.load();
+  ASSERT_EQ(loaded.size(), 2U);
+  EXPECT_EQ(loaded[0], working);
+  EXPECT_EQ(loaded[1], finished);
+
+  // Verify restart reconciliation marks WORKING -> NEEDS_ACTION (INTERRUPTED) while preserving
+  // prior committed turns and leaving UNREAD_FINISHED untouched.
+  std::vector<Discussion> const reconciled =
+      store.load_and_reconcile_restart(DiscussionTimestamp(9000));
+  ASSERT_EQ(reconciled.size(), 2U);
+  EXPECT_EQ(reconciled[0].state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_EQ(reconciled[0].needs_action_reason, DiscussionNeedsActionReason::INTERRUPTED);
+  EXPECT_EQ(reconciled[0].turns.size(), 1U);
+  EXPECT_FALSE(reconciled[0].location.is_git_repository);
+  EXPECT_EQ(reconciled[1].state, AgentSessionState::UNREAD_FINISHED);
+  // Verify failure with raw non-UTF-8 stderr persists and reloads cleanly.
+  Discussion failed = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-failed"),
+          .topic = "Failed turn diagnostics",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "worktree:/tmp/repo",
+                  .tray_label = "repo",
+                  .workspace_path = "/tmp/repo",
+                  .is_git_repository = true,
+              },
+      },
+      DiscussionTimestamp(3000));
+  apply_discussion_turn_failure(
+      failed,
+      DiscussionTurnFailureInput{
+          .message = std::string(
+              "codex exited: \xff\xfe\x80 surrogate \xed\xa0\x80 overlong \xe0\x80\xaf"),
+          .stderr_diagnostics = std::string("\xff\xfe\x80\xed\xa0\x80"),
+          .blocking_tool_denial = false,
+      },
+      DiscussionTimestamp(3100));
+  store.save({failed});
+  std::vector<Discussion> const loaded_failed = store.load();
+  ASSERT_EQ(loaded_failed.size(), 1U);
+  EXPECT_EQ(loaded_failed[0], failed);
+  EXPECT_EQ(require_value(loaded_failed[0].status_detail).find("\xed\xa0\x80"), std::string::npos);
+}
+
+TEST(DiscussionStoreTest, RejectsCorruptPayload) {
+  std::filesystem::path const dir = unique_temp_dir("corrupt");
+  std::filesystem::path const store_file = dir / "discussions.pb";
+  std::ofstream out(store_file, std::ios::binary);
+  out << "not-valid-protobuf-bytes-at-all";
+  out.close();
+
+  DiscussionStore const store(store_file);
+  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
+}
+
+}  // namespace
+}  // namespace moe::parent

@@ -1,7 +1,10 @@
 cc_library(
     name = "process_wait_status",
     hdrs = ["process_wait_status.h"],
-    visibility = ["//src/parent/overlay:__pkg__"],
+    visibility = [
+        "//src/parent/discussion:__pkg__",
+        "//src/parent/overlay:__pkg__",
+    ],
 )
 
 cc_library(
@@ -10,6 +13,7 @@ cc_library(
     hdrs = ["process_exit_status.h"],
     visibility = [
         "//src/parent:__pkg__",
+        "//src/parent/discussion:__pkg__",
         "//src/parent/overlay:__pkg__",
         "//src/parent/pane:__pkg__",
         "//src/parent/terminal:__pkg__",

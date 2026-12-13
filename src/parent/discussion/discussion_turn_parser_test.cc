@@ -1,0 +1,192 @@
+#include "src/parent/discussion/discussion_turn_parser.h"
+
+#include <gtest/gtest.h>
+
+#include <stdexcept>
+#include <string>
+
+#include "src/parent/discussion/discussion_id.h"
+
+namespace moe::parent {
+namespace {
+
+template <typename T>
+T const& require_value(std::optional<T> const& opt) {
+  if (!opt.has_value()) {
+    throw std::logic_error("expected optional to have value");
+  }
+  return opt.value();
+}
+
+TEST(DiscussionIdentityTest, ValidatesStrongIdentifiers) {
+  EXPECT_EQ(DiscussionId("disc-1").value(), "disc-1");
+  EXPECT_EQ(CheckpointId("chk-1").value(), "chk-1");
+  EXPECT_EQ(SnapshotFingerprint("sha256:abc").value(), "sha256:abc");
+  EXPECT_EQ(DecisionPointId("p1").value(), "p1");
+
+  EXPECT_THROW(static_cast<void>(DiscussionId("")), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(CheckpointId("bad\nid")), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(SnapshotFingerprint("bad\tid")), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(DecisionPointId("\x7f")), std::invalid_argument);
+}
+
+TEST(DiscussionTurnParserTest, ExtractsCodexLastMessageAndJsonlFallback) {
+  ProviderResponseExtraction const from_file = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::CODEX,
+      .stdout_bytes = R"({"type":"thread.started","thread_id":"t1"})",
+      .stderr_bytes = "",
+      .last_message_file_bytes = "Last message from -o file",
+  });
+  EXPECT_EQ(require_value(from_file.response_text), "Last message from -o file");
+  EXPECT_FALSE(from_file.provider_error.has_value());
+
+  std::string const jsonl =
+      "{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\n"
+      "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"First\"}}\n"
+      "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Final\"}}\n";
+  ProviderResponseExtraction const from_jsonl = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::CODEX,
+      .stdout_bytes = jsonl,
+      .stderr_bytes = "",
+      .last_message_file_bytes = std::nullopt,
+  });
+  EXPECT_EQ(require_value(from_jsonl.response_text), "Final");
+}
+
+TEST(DiscussionTurnParserTest, ExtractsAgyStreamJsonAndSoftDenialDiagnostics) {
+  std::string const stream_json =
+      "{\"event\":\"init\",\"conversation_id\":\"c1\"}\n"
+      "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\","
+      "\"response\":\"Done\\n```json\\n{\\\"verdict\\\":\\\"AGREED\\\"}\\n```\"}}\n";
+  ProviderResponseExtraction const incidental = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::ANTIGRAVITY,
+      .stdout_bytes = stream_json,
+      .stderr_bytes = "notice: write_file was soft-denied by policy",
+  });
+  ASSERT_TRUE(incidental.response_text.has_value());
+  EXPECT_TRUE(incidental.tool_denial_detected);
+  EXPECT_FALSE(incidental.blocking_tool_denial);
+  EXPECT_FALSE(incidental.provider_error.has_value());
+
+  std::string const error_json =
+      R"({"conversation_id":"c2","status":"ERROR","response":"","error":"blocked"})";
+  ProviderResponseExtraction const blocking = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::ANTIGRAVITY,
+      .stdout_bytes = error_json,
+      .stderr_bytes = "Permission denied for read_file",
+  });
+  EXPECT_FALSE(blocking.response_text.has_value());
+  EXPECT_TRUE(blocking.provider_error.has_value());
+  EXPECT_TRUE(blocking.tool_denial_detected);
+  EXPECT_TRUE(blocking.blocking_tool_denial);
+
+  // Non-SUCCESS terminal statuses (e.g. INTERRUPTED / WAITING) must be rejected even if response
+  // text includes a valid trailer.
+  std::string const interrupted_json =
+      "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c3\",\"status\":\"INTERRUPTED\","
+      "\"response\":\"```json\\n{\\\"verdict\\\":\\\"AGREED\\\"}\\n```\"}}";
+  ProviderResponseExtraction const interrupted = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::ANTIGRAVITY,
+      .stdout_bytes = interrupted_json,
+      .stderr_bytes = "",
+  });
+  EXPECT_FALSE(interrupted.response_text.has_value());
+  EXPECT_NE(require_value(interrupted.provider_error).find("INTERRUPTED"), std::string::npos);
+}
+
+TEST(DiscussionTurnParserTest, ExtractsClaudeJsonEnvelope) {
+  ProviderResponseExtraction const ok = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::CLAUDE_CODE,
+      .stdout_bytes = R"({"type":"result","is_error":false,"result":"Hello"})",
+      .stderr_bytes = "",
+  });
+  EXPECT_EQ(require_value(ok.response_text), "Hello");
+
+  ProviderResponseExtraction const err = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::CLAUDE_CODE,
+      .stdout_bytes = R"({"type":"result","is_error":true,"result":"Auth required"})",
+      .stderr_bytes = "",
+  });
+  EXPECT_FALSE(err.response_text.has_value());
+  EXPECT_EQ(require_value(err.provider_error), "Auth required");
+}
+
+TEST(DiscussionTurnParserTest, ParsesLastFencedJsonBlockAndEnforcesValidation) {
+  std::string const response = R"(
+Here is an example snippet:
+```json
+{"not_the_trailer": true}
+```
+
+Actual summary prose.
+
+```json
+{
+  "verdict": "pushback",
+  "brief": "Use one-shot replay",
+  "disputed_decision": "p1",
+  "evidence": "src/parent/agent/agent_session.h:74",
+  "resolution_condition": "Remove PaneId dependency from queue destination",
+  "refs": ["src/parent/agent/agent_session.h:74"],
+  "working_assumptions": ["Default to 2 participants"],
+  "points": [
+    {"point_id": "p1", "revision": 2, "title": "Queue target", "recommendation": "Use tagged variant"}
+  ],
+  "point_stances": [
+    {"point_id": "p1", "revision": 2, "stance": "dissent", "rationale": "Prefer separate list", "alternative": "Dedicated list"}
+  ],
+  "new_points": [
+    {"point_id": "p2", "title": "Retry limit", "recommendation": "Cap retries at 1"}
+  ],
+  "trail": [
+    {"title": "t1", "attribution": "Agy -> Codex", "summary": "s1", "source_turns": [1, 2]},
+    {"title": "t2", "attribution": "Agy", "summary": "s2", "source_turns": [2]},
+    {"title": "t3", "attribution": "Codex", "summary": "s3", "source_turns": [2]},
+    {"title": "t4", "attribution": "User", "summary": "s4", "source_turns": [2]},
+    {"title": "t5", "attribution": "Agy", "summary": "s5", "source_turns": [2]},
+    {"title": "t6-dropped", "attribution": "Agy", "summary": "s6", "source_turns": [2]}
+  ]
+}
+```
+)";
+
+  ParsedDiscussionTurnResult const parsed =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, response, 2U);
+  ASSERT_FALSE(parsed.error.has_value()) << parsed.error.value_or("");
+  ParsedDiscussionTurnPayload const& payload = require_value(parsed.payload);
+  EXPECT_EQ(payload.verdict, DiscussionTurnVerdict::PUSHBACK);
+  EXPECT_EQ(payload.disputed_decision, "p1");
+  ASSERT_EQ(payload.points.size(), 1U);
+  EXPECT_EQ(payload.points[0].revision, 2U);
+  ASSERT_EQ(payload.point_stances.size(), 1U);
+  EXPECT_EQ(payload.point_stances[0].stance, DiscussionPointStanceKind::DISSENT);
+  EXPECT_EQ(payload.point_stances[0].alternative, "Dedicated list");
+  ASSERT_EQ(payload.new_points.size(), 1U);
+  EXPECT_EQ(payload.new_points[0].revision, 1U);
+  EXPECT_TRUE(payload.new_points[0].outside_signed_off_brief);
+  EXPECT_EQ(payload.trail.size(), MAX_DISCUSSION_TRAIL_ITEMS);
+}
+
+TEST(DiscussionTurnParserTest, RejectsInvalidPushbackAndEmptyDissentRationale) {
+  ParsedDiscussionTurnResult const missing_evidence =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, R"(```json
+{"verdict":"PUSHBACK","disputed_decision":"p1"}
+```)",
+                                    2U);
+  EXPECT_FALSE(missing_evidence.payload.has_value());
+  ASSERT_TRUE(missing_evidence.error.has_value());
+
+  ParsedDiscussionTurnResult const empty_dissent =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, R"(```json
+{
+  "verdict":"AGREED",
+  "point_stances":[{"point_id":"p1","revision":1,"stance":"dissent","rationale":"  "}]
+}
+```)",
+                                    2U);
+  EXPECT_FALSE(empty_dissent.payload.has_value());
+  ASSERT_TRUE(empty_dissent.error.has_value());
+}
+
+}  // namespace
+}  // namespace moe::parent

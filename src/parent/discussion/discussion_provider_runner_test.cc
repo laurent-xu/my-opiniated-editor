@@ -1,0 +1,499 @@
+#include "src/parent/discussion/discussion_provider_runner.h"
+
+#include <gtest/gtest.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/discussion/discussion_store.h"
+
+namespace moe::parent {
+namespace {
+
+template <typename T>
+T const& require_value(std::optional<T> const& opt) {
+  if (!opt.has_value()) {
+    throw std::logic_error("expected optional to have value");
+  }
+  return opt.value();
+}
+
+std::filesystem::path unique_temp_dir(std::string const& name) {
+  char const* const tmp = std::getenv("TEST_TMPDIR");
+  std::filesystem::path const base = (tmp != nullptr && tmp[0] != '\0')
+                                         ? std::filesystem::path(tmp)
+                                         : std::filesystem::temp_directory_path();
+  std::filesystem::path const dir = base / ("moe_discussion_runner_test_" + name);
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+std::filesystem::path write_executable_script(std::filesystem::path const& path,
+                                              std::string const& body) {
+  std::ofstream out(path);
+  out << "#!/bin/sh\n" << body;
+  out.close();
+  ::chmod(path.c_str(), 0700);
+  return path;
+}
+
+bool contains_arg(std::vector<std::string> const& argv, std::string const& needle) {
+  return std::ranges::find(argv, needle) != argv.end();
+}
+
+TEST(DiscussionProviderCommandBuilderTest, BuildsCodexGitAndNonGitCommands) {
+  std::filesystem::path const scratch = unique_temp_dir("cmd_codex");
+  DiscussionProviderCommandConfig config;
+  config.scratch_directory = scratch;
+
+  DiscussionLocation git_loc{
+      .tray_key = "worktree:/tmp/repo",
+      .tray_label = "repo",
+      .workspace_path = "/tmp/repo",
+      .is_git_repository = true,
+  };
+  BuiltProviderTurnCommand const git_cmd =
+      build_provider_turn_command(AgentProvider::CODEX, git_loc, "hello", config);
+  EXPECT_TRUE(contains_arg(git_cmd.argv, "exec"));
+  EXPECT_TRUE(contains_arg(git_cmd.argv, "--sandbox"));
+  EXPECT_TRUE(contains_arg(git_cmd.argv, "read-only"));
+  EXPECT_TRUE(contains_arg(git_cmd.argv, "--ephemeral"));
+  EXPECT_TRUE(contains_arg(git_cmd.argv, "--json"));
+  EXPECT_TRUE(contains_arg(git_cmd.argv, R"(approval_policy="never")"));
+  EXPECT_FALSE(contains_arg(git_cmd.argv, "--skip-git-repo-check"));
+  EXPECT_EQ(git_cmd.argv.back(), "-");
+  EXPECT_EQ(git_cmd.stdin_payload, "hello");
+  cleanup_built_turn_command_files(git_cmd);
+
+  DiscussionLocation non_git_loc = git_loc;
+  non_git_loc.is_git_repository = false;
+  BuiltProviderTurnCommand const non_git_cmd =
+      build_provider_turn_command(AgentProvider::CODEX, non_git_loc, "hello", config);
+  EXPECT_TRUE(contains_arg(non_git_cmd.argv, "--skip-git-repo-check"));
+  cleanup_built_turn_command_files(non_git_cmd);
+}
+
+TEST(DiscussionProviderCommandBuilderTest, BuildsAgyAndClaudeCommandsWithoutFragileFlags) {
+  std::filesystem::path const scratch = unique_temp_dir("cmd_agy_claude");
+  DiscussionProviderCommandConfig config;
+  config.scratch_directory = scratch;
+  config.turn_timeout = std::chrono::seconds(45);
+  config.agy_readonly_settings_path = scratch / "ro.json";
+
+  DiscussionLocation loc{
+      .tray_key = "worktree:/tmp/repo",
+      .tray_label = "repo",
+      .workspace_path = "/tmp/repo",
+      .is_git_repository = true,
+  };
+
+  BuiltProviderTurnCommand const agy_cmd =
+      build_provider_turn_command(AgentProvider::ANTIGRAVITY, loc, "design it", config);
+  EXPECT_TRUE(contains_arg(agy_cmd.argv, "--mode"));
+  EXPECT_TRUE(contains_arg(agy_cmd.argv, "plan"));
+  EXPECT_TRUE(contains_arg(agy_cmd.argv, "--output-format"));
+  EXPECT_TRUE(contains_arg(agy_cmd.argv, "stream-json"));
+  EXPECT_TRUE(contains_arg(agy_cmd.argv, "--print-timeout"));
+  EXPECT_TRUE(contains_arg(agy_cmd.argv, "45s"));
+  EXPECT_TRUE(contains_arg(agy_cmd.argv, "--settings"));
+  EXPECT_FALSE(contains_arg(agy_cmd.argv, "--disable-slash-commands"));
+  EXPECT_FALSE(contains_arg(agy_cmd.argv, "--json-schema"));
+  EXPECT_EQ(agy_cmd.argv.back(), "design it");
+  cleanup_built_turn_command_files(agy_cmd);
+
+  // Oversized prompt spills to a private temp file and cleans up cleanly.
+  std::string const huge_prompt(MAX_EXECVE_AGENT_PROMPT_BYTES + 1024U, 'x');
+  BuiltProviderTurnCommand const huge_agy_cmd =
+      build_provider_turn_command(AgentProvider::ANTIGRAVITY, loc, huge_prompt, config);
+  ASSERT_EQ(huge_agy_cmd.cleanup_files.size(), 1U);
+  EXPECT_TRUE(std::filesystem::exists(huge_agy_cmd.cleanup_files[0]));
+  cleanup_built_turn_command_files(huge_agy_cmd);
+  EXPECT_FALSE(std::filesystem::exists(huge_agy_cmd.cleanup_files[0]));
+
+  BuiltProviderTurnCommand const claude_cmd =
+      build_provider_turn_command(AgentProvider::CLAUDE_CODE, loc, "plan it", config);
+  EXPECT_TRUE(contains_arg(claude_cmd.argv, "-p"));
+  EXPECT_TRUE(contains_arg(claude_cmd.argv, "--output-format"));
+  EXPECT_TRUE(contains_arg(claude_cmd.argv, "json"));
+  EXPECT_TRUE(contains_arg(claude_cmd.argv, "--permission-mode"));
+  EXPECT_TRUE(contains_arg(claude_cmd.argv, "plan"));
+  EXPECT_EQ(claude_cmd.stdin_payload, "plan it");
+  cleanup_built_turn_command_files(claude_cmd);
+}
+
+TEST(DiscussionProviderRunnerTest, RunsFakeMultiRoundConvergenceInNonGitExternalWorkspace) {
+  std::filesystem::path const root = unique_temp_dir("fake_converge");
+  std::filesystem::path const workspace = root / "external_app";
+  std::filesystem::path const state_dir = root / "state";
+  std::filesystem::path const scratch_dir = root / "scratch";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::create_directories(state_dir);
+
+  // Seed one file in the non-git workspace and confirm the discussion never mutates it.
+  {
+    std::ofstream readme(workspace / "README.md");
+    readme << "# External Project\n";
+  }
+
+  std::filesystem::path const codex_args_log = root / "codex_args.log";
+  std::filesystem::path const agy_count_file = root / "agy_count";
+  std::filesystem::path const codex_count_file = root / "codex_count";
+
+  // Fake Agy script: Turn 1 proposes p1 rev 1; Turn 3 revises p1 rev 2.
+  std::filesystem::path const fake_agy = write_executable_script(
+      root / "fake_agy.sh",
+      "count=0\n"
+      "if [ -f '" +
+          agy_count_file.string() + "' ]; then count=$(cat '" + agy_count_file.string() +
+          "'); fi\n"
+          "count=$((count + 1))\n"
+          "printf '%s' \"$count\" > '" +
+          agy_count_file.string() +
+          "'\n"
+          "if [ \"$count\" -eq 1 ]; then\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a1\","
+          "\"status\":\"SUCCESS\",\"response\":\"Propose SQLite\\n```json\\n"
+          "{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":\\\"Use SQLite\\\","
+          "\\\"refs\\\":[\\\"README.md:1\\\"],"
+          "\\\"points\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+          "\\\"title\\\":\\\"Storage\\\",\\\"recommendation\\\":\\\"Use SQLite\\\"}],"
+          "\\\"point_stances\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+          "\\\"stance\\\":\\\"support\\\",\\\"rationale\\\":\\\"Zero daemon\\\"}]}\\n```\"}}'\n"
+          "else\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a2\","
+          "\"status\":\"SUCCESS\",\"response\":\"Revise to protobuf file\\n```json\\n"
+          "{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":\\\"Use atomic protobuf file\\\","
+          "\\\"refs\\\":[\\\"README.md:1\\\"],"
+          "\\\"points\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":2,"
+          "\\\"title\\\":\\\"Storage\\\",\\\"recommendation\\\":\\\"Use atomic protobuf file\\\"}],"
+          "\\\"point_stances\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":2,"
+          "\\\"stance\\\":\\\"support\\\",\\\"rationale\\\":\\\"Even simpler\\\"}],"
+          "\\\"trail\\\":[{\\\"title\\\":\\\"Storage\\\",\\\"attribution\\\":\\\"Agy -> Codex\\\","
+          "\\\"summary\\\":\\\"Simplified from SQLite to protobuf file\\\","
+          "\\\"source_turns\\\":[1,2,3]}]}\\n```\"}}'\n"
+          "fi\n");
+
+  // Fake Codex script: logs args (verifying --skip-git-repo-check), writes -o last-message file.
+  // Call 1 pushes back; Call 2 agrees on rev 2.
+  std::filesystem::path const fake_codex = write_executable_script(
+      root / "fake_codex.sh",
+      std::string(R"(printf '%s\n' "$*" >> ')") + codex_args_log.string() +
+          "'\n"
+          "out_file=''\n"
+          "while [ \"$#\" -gt 0 ]; do\n"
+          "  if [ \"$1\" = '-o' ]; then out_file=\"$2\"; shift 2; continue; fi\n"
+          "  shift\n"
+          "done\n"
+          "cat >/dev/null\n"
+          "count=0\n"
+          "if [ -f '" +
+          codex_count_file.string() + "' ]; then count=$(cat '" + codex_count_file.string() +
+          "'); fi\n"
+          "count=$((count + 1))\n"
+          "printf '%s' \"$count\" > '" +
+          codex_count_file.string() +
+          "'\n"
+          "if [ \"$count\" -eq 1 ]; then\n"
+          "  cat <<'EOF' > \"$out_file\"\n"
+          "SQLite is heavier than needed.\n"
+          "```json\n"
+          "{\"verdict\":\"PUSHBACK\",\"disputed_decision\":\"p1\","
+          "\"evidence\":\"README.md:1\",\"resolution_condition\":\"Use flat atomic protobuf file\","
+          "\"refs\":[\"README.md:1\"],"
+          "\"point_stances\":[{\"point_id\":\"p1\",\"revision\":1,\"stance\":\"dissent\","
+          "\"rationale\":\"Atomic file is simpler\",\"alternative\":\"Atomic protobuf file\"}]}\n"
+          "```\n"
+          "EOF\n"
+          "else\n"
+          "  cat <<'EOF' > \"$out_file\"\n"
+          "Agreed on atomic protobuf file.\n"
+          "```json\n"
+          "{\"verdict\":\"AGREED\",\"refs\":[\"README.md:1\"],"
+          "\"point_stances\":[{\"point_id\":\"p1\",\"revision\":2,\"stance\":\"support\","
+          "\"rationale\":\"Simplest viable store\"}]}\n"
+          "```\n"
+          "EOF\n"
+          "fi\n"
+          "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"fake-thr\"}'\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {fake_agy.string()};
+  config.commands.codex = {fake_codex.string()};
+  config.scratch_directory = scratch_dir;
+  config.turn_timeout = std::chrono::seconds(10);
+
+  Discussion discussion = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-ext"),
+          .topic = "Pick storage format",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "external_app",
+                  .workspace_path = workspace,
+                  .is_git_repository = false,
+              },
+      },
+      DiscussionTimestamp(1000));
+
+  std::int64_t tick = 2000;
+  run_discussion_until_idle(
+      discussion, config,
+      [&]() {
+        tick += 100;
+        return DiscussionTimestamp(tick);
+      },
+      false);
+
+  EXPECT_EQ(discussion.turns.size(), 4U);
+  EXPECT_EQ(discussion.state, AgentSessionState::UNREAD_FINISHED);
+  EXPECT_EQ(discussion.resolution_status, DiscussionResolutionStatus::VERIFIED);
+  EXPECT_EQ(discussion.current_brief, "Use atomic protobuf file");
+  ASSERT_EQ(discussion.curated_trail.size(), 1U);
+
+  std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
+  ASSERT_EQ(summaries.size(), 1U);
+  EXPECT_EQ(summaries[0].consensus, DiscussionPointConsensus::AGREED);
+
+  // Confirm fake codex received --skip-git-repo-check.
+  std::ifstream log_in(codex_args_log);
+  std::string const logged_args((std::istreambuf_iterator<char>(log_in)),
+                                std::istreambuf_iterator<char>());
+  EXPECT_NE(logged_args.find("--skip-git-repo-check"), std::string::npos);
+
+  // Confirm external workspace directory remained completely untouched (only README.md).
+  std::vector<std::string> workspace_entries;
+  for (std::filesystem::directory_entry const& entry :
+       std::filesystem::directory_iterator(workspace)) {
+    workspace_entries.push_back(entry.path().filename().string());
+  }
+  ASSERT_EQ(workspace_entries.size(), 1U);
+  EXPECT_EQ(workspace_entries[0], "README.md");
+
+  // Save to external state dir and verify restart round-trip.
+  DiscussionStore const store(state_dir / "discussions.pb");
+  store.save({discussion});
+  std::vector<Discussion> const loaded = store.load();
+  ASSERT_EQ(loaded.size(), 1U);
+  EXPECT_EQ(loaded[0], discussion);
+}
+
+TEST(DiscussionProviderRunnerTest, PerformsSingleRepairRetryAndHandlesSoftDenials) {
+  std::filesystem::path const root = unique_temp_dir("repair_and_denial");
+  std::filesystem::path const workspace = root / "ws";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::path const count_file = root / "calls";
+
+  // Call 1 emits malformed output (no JSON trailer) + incidental soft-denial warning on stderr.
+  // Call 2 (repair retry) emits valid JSON trailer.
+  std::filesystem::path const fake_agy = write_executable_script(
+      root / "fake_agy_repair.sh",
+      "count=0\n"
+      "if [ -f '" +
+          count_file.string() + "' ]; then count=$(cat '" + count_file.string() +
+          "'); fi\n"
+          "count=$((count + 1))\n"
+          "printf '%s' \"$count\" > '" +
+          count_file.string() +
+          "'\n"
+          "printf '%s\\n' 'notice: write_file soft-denied by read-only policy' >&2\n"
+          "if [ \"$count\" -eq 1 ]; then\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"Plain prose with no json block\"}}'\n"
+          "else\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"```json\\n{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":"
+          "\\\"Repaired\\\"}\\n```\"}}'\n"
+          "fi\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {fake_agy.string()};
+  config.scratch_directory = root / "scratch";
+  config.turn_timeout = std::chrono::seconds(10);
+
+  DiscussionLocation const loc{
+      .tray_key = "worktree:" + workspace.string(),
+      .tray_label = "ws",
+      .workspace_path = workspace,
+      .is_git_repository = true,
+  };
+
+  DiscussionTurnExecutionResult const repaired =
+      execute_discussion_turn(AgentProvider::ANTIGRAVITY, loc, "initial prompt", 1U, config);
+  EXPECT_TRUE(repaired.used_repair_retry);
+  EXPECT_TRUE(repaired.tool_denial_detected);
+  EXPECT_FALSE(repaired.failure.has_value());
+  EXPECT_EQ(require_value(repaired.payload).brief, "Repaired");
+
+  // Blocking denial with no response returns BLOCKING_TOOL_DENIAL failure.
+  std::filesystem::path const fake_blocked = write_executable_script(
+      root / "fake_agy_blocked.sh",
+      "printf '%s\\n' 'Permission denied reading workspace' >&2\n"
+      "printf '%s\\n' "
+      "'{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"denied\"}}'\n");
+  config.commands.antigravity = {fake_blocked.string()};
+  DiscussionTurnExecutionResult const blocked =
+      execute_discussion_turn(AgentProvider::ANTIGRAVITY, loc, "initial prompt", 1U, config);
+  EXPECT_FALSE(blocked.payload.has_value());
+  EXPECT_TRUE(require_value(blocked.failure).blocking_tool_denial);
+}
+
+TEST(DiscussionProviderRunnerTest, EnforcesTimeoutAndCancellationCleanly) {
+  std::filesystem::path const root = unique_temp_dir("timeout_cancel");
+  std::filesystem::path const workspace = root / "ws";
+  std::filesystem::create_directories(workspace);
+
+  std::filesystem::path const sleeper =
+      write_executable_script(root / "sleep_cli.sh", "sleep 30\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {sleeper.string()};
+  config.scratch_directory = root / "scratch";
+  config.turn_timeout = std::chrono::milliseconds(150);
+
+  DiscussionLocation const loc{
+      .tray_key = "worktree:" + workspace.string(),
+      .tray_label = "ws",
+      .workspace_path = workspace,
+      .is_git_repository = true,
+  };
+
+  DiscussionTurnExecutionResult const timed_out =
+      execute_discussion_turn(AgentProvider::ANTIGRAVITY, loc, "prompt", 1U, config);
+  EXPECT_TRUE(timed_out.timed_out);
+  EXPECT_FALSE(timed_out.canceled);
+  ASSERT_TRUE(timed_out.failure.has_value());
+
+  // Cancellation stops long-running subprocess quickly and marks canceled.
+  config.turn_timeout = std::chrono::seconds(30);
+  std::atomic<bool> cancel_flag{false};
+  std::thread canceler([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    cancel_flag.store(true, std::memory_order_relaxed);
+  });
+  DiscussionTurnExecutionResult const canceled =
+      execute_discussion_turn(AgentProvider::ANTIGRAVITY, loc, "prompt", 1U, config, &cancel_flag);
+  canceler.join();
+  EXPECT_TRUE(canceled.canceled);
+  EXPECT_FALSE(canceled.timed_out);
+  EXPECT_FALSE(canceled.payload.has_value());
+}
+
+TEST(DiscussionProviderRunnerTest, MoveTransfersSubprocessOwnershipWithoutKillingChild) {
+  std::filesystem::path const root = unique_temp_dir("move_owner");
+  std::filesystem::path const script =
+      write_executable_script(root / "echo_delayed.sh", "sleep 0.1\nprintf 'alive'\n");
+
+  DiscussionSubprocess moved = [&]() {
+    DiscussionSubprocess initial =
+        DiscussionSubprocess::start({script.string()}, root, std::nullopt);
+    DiscussionSubprocess second = std::move(initial);
+    // `initial` is destroyed here; it must NOT kill the moved child process!
+    return second;
+  }();
+
+  SubprocessRunOutcome const outcome = moved.wait_for_completion(std::chrono::seconds(5));
+  EXPECT_FALSE(outcome.timed_out);
+  EXPECT_FALSE(outcome.canceled);
+  EXPECT_TRUE(require_value(outcome.exit_status).succeeded());
+  EXPECT_EQ(outcome.stdout_bytes, "alive");
+}
+
+TEST(DiscussionProviderRunnerTest, HandlesEarlyStdinCloseWithoutSigpipe) {
+  std::filesystem::path const root = unique_temp_dir("no_sigpipe");
+  // Child exits immediately without reading stdin while parent feeds 256 KiB.
+  std::filesystem::path const script =
+      write_executable_script(root / "early_exit.sh", "printf 'done'\nexit 0\n");
+  std::string const large_stdin(std::size_t{256U} * 1024U, 'a');
+
+  DiscussionSubprocess process = DiscussionSubprocess::start({script.string()}, root, large_stdin);
+  SubprocessRunOutcome const outcome = process.wait_for_completion(std::chrono::seconds(5));
+  EXPECT_FALSE(outcome.timed_out);
+  EXPECT_TRUE(require_value(outcome.exit_status).succeeded());
+  EXPECT_EQ(outcome.stdout_bytes, "done");
+}
+
+TEST(DiscussionProviderRunnerTest, TimeoutKillsDescendantHoldingPipesAndFloodingStdout) {
+  std::filesystem::path const root = unique_temp_dir("descendant_and_flood");
+
+  // Leader spawns a descendant holding stdout open and exits immediately.
+  std::filesystem::path const descendant =
+      write_executable_script(root / "descendant.sh", "sleep 30 &\nexit 0\n");
+  DiscussionSubprocess proc_desc =
+      DiscussionSubprocess::start({descendant.string()}, root, std::nullopt);
+  auto const desc_start = std::chrono::steady_clock::now();
+  SubprocessRunOutcome const desc_outcome =
+      proc_desc.wait_for_completion(std::chrono::milliseconds(150));
+  auto const desc_elapsed = std::chrono::steady_clock::now() - desc_start;
+  EXPECT_TRUE(desc_outcome.timed_out);
+  EXPECT_LT(desc_elapsed, std::chrono::seconds(3));
+
+  // Chatty child flooding stdout continuously must still honor timeout promptly.
+  std::filesystem::path const flood = write_executable_script(
+      root / "flood.sh",
+      "while true; do printf '0123456789abcdef0123456789abcdef0123456789abcdef\\n'; done\n");
+  DiscussionSubprocess proc_flood =
+      DiscussionSubprocess::start({flood.string()}, root, std::nullopt);
+  auto const flood_start = std::chrono::steady_clock::now();
+  SubprocessRunOutcome const flood_outcome =
+      proc_flood.wait_for_completion(std::chrono::milliseconds(150));
+  auto const flood_elapsed = std::chrono::steady_clock::now() - flood_start;
+  EXPECT_TRUE(flood_outcome.timed_out);
+  EXPECT_LT(flood_elapsed, std::chrono::seconds(3));
+}
+
+TEST(DiscussionProviderRunnerTest, SetupFailureMapsToRetryableOperationalFailure) {
+  std::filesystem::path const root = unique_temp_dir("setup_failure");
+  // Place a regular file where scratch_directory expects a directory so setup throws cleanly.
+  std::filesystem::path const bad_scratch = root / "not_a_dir";
+  {
+    std::ofstream out(bad_scratch);
+    out << "file";
+  }
+
+  DiscussionProviderCommandConfig config;
+  config.commands.codex = {"/bin/true"};
+  config.scratch_directory = bad_scratch;
+
+  Discussion discussion = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-setup-err"),
+          .topic = "Trigger setup error",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "demo",
+                  .workspace_path = root,
+                  .is_git_repository = false,
+              },
+          .participants = {AgentProvider::CODEX, AgentProvider::ANTIGRAVITY},
+      },
+      DiscussionTimestamp(1000));
+
+  std::int64_t tick = 2000;
+  run_discussion_until_idle(discussion, config, [&]() {
+    tick += 100;
+    return DiscussionTimestamp(tick);
+  });
+
+  EXPECT_EQ(discussion.state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_EQ(discussion.needs_action_reason, DiscussionNeedsActionReason::OPERATIONAL_FAILURE);
+  EXPECT_FALSE(discussion.active_turn_provider.has_value());
+  EXPECT_TRUE(retry_discussion_turn(discussion, DiscussionTimestamp(3000)));
+}
+
+}  // namespace
+}  // namespace moe::parent

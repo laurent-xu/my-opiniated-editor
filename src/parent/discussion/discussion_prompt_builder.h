@@ -1,0 +1,24 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+
+#include "src/parent/agent/agent_session.h"
+#include "src/parent/discussion/discussion.h"
+
+namespace moe::parent {
+
+struct DiscussionRepairPromptInput {
+  std::string_view previous_response;
+  std::string_view parse_error;
+};
+
+[[nodiscard]] std::string build_discussion_turn_prompt(Discussion const& discussion,
+                                                       AgentProvider provider,
+                                                       DiscussionTurnRole role,
+                                                       std::uint32_t next_turn_number);
+
+[[nodiscard]] std::string build_discussion_repair_prompt(DiscussionRepairPromptInput const& input);
+
+}  // namespace moe::parent

@@ -1,0 +1,164 @@
+syntax = "proto3";
+
+package moe.parent.discussion_persistence;
+
+enum DiscussionProviderProto {
+  DISCUSSION_PROVIDER_UNSPECIFIED = 0;
+  DISCUSSION_PROVIDER_CODEX = 1;
+  DISCUSSION_PROVIDER_CLAUDE_CODE = 2;
+  DISCUSSION_PROVIDER_ANTIGRAVITY = 3;
+}
+
+enum DiscussionStateProto {
+  DISCUSSION_STATE_UNSPECIFIED = 0;
+  DISCUSSION_STATE_NEEDS_ACTION = 1;
+  DISCUSSION_STATE_UNREAD_FINISHED = 2;
+  DISCUSSION_STATE_WORKING = 3;
+  DISCUSSION_STATE_SEEN_IDLE = 4;
+  DISCUSSION_STATE_CLOSED = 5;
+  DISCUSSION_STATE_ARCHIVED = 6;
+}
+
+enum DiscussionTurnVerdictProto {
+  DISCUSSION_TURN_VERDICT_UNSPECIFIED = 0;
+  DISCUSSION_TURN_VERDICT_PROPOSAL = 1;
+  DISCUSSION_TURN_VERDICT_AGREED = 2;
+  DISCUSSION_TURN_VERDICT_PUSHBACK = 3;
+}
+
+enum DiscussionTurnRoleProto {
+  DISCUSSION_TURN_ROLE_UNSPECIFIED = 0;
+  DISCUSSION_TURN_ROLE_PROPOSER = 1;
+  DISCUSSION_TURN_ROLE_REVIEWER = 2;
+}
+
+enum DiscussionPointStanceKindProto {
+  DISCUSSION_POINT_STANCE_KIND_UNSPECIFIED = 0;
+  DISCUSSION_POINT_STANCE_KIND_SUPPORT = 1;
+  DISCUSSION_POINT_STANCE_KIND_DISSENT = 2;
+}
+
+enum DiscussionResolutionStatusProto {
+  DISCUSSION_RESOLUTION_STATUS_UNSPECIFIED = 0;
+  DISCUSSION_RESOLUTION_STATUS_IN_PROGRESS = 1;
+  DISCUSSION_RESOLUTION_STATUS_VERIFIED = 2;
+  DISCUSSION_RESOLUTION_STATUS_RECOMMENDATION_WITH_DISSENT = 3;
+  DISCUSSION_RESOLUTION_STATUS_UNVERIFIED_PENDING = 4;
+  DISCUSSION_RESOLUTION_STATUS_NEEDS_USER_DECISION = 5;
+  DISCUSSION_RESOLUTION_STATUS_OPERATIONAL_FAILURE = 6;
+  DISCUSSION_RESOLUTION_STATUS_INTERRUPTED = 7;
+}
+
+enum DiscussionNeedsActionReasonProto {
+  DISCUSSION_NEEDS_ACTION_REASON_UNSPECIFIED = 0;
+  DISCUSSION_NEEDS_ACTION_REASON_BATCHED_USER_DECISION = 1;
+  DISCUSSION_NEEDS_ACTION_REASON_HARD_BLOCKED = 2;
+  DISCUSSION_NEEDS_ACTION_REASON_OPERATIONAL_FAILURE = 3;
+  DISCUSSION_NEEDS_ACTION_REASON_INTERRUPTED = 4;
+  DISCUSSION_NEEDS_ACTION_REASON_BLOCKING_TOOL_DENIAL = 5;
+}
+
+message DiscussionDecisionPointRecord {
+  string id = 1;
+  uint32 revision = 2;
+  string title = 3;
+  string recommendation = 4;
+  DiscussionProviderProto raised_by = 5;
+  bool outside_signed_off_brief = 6;
+}
+
+message DiscussionPointStanceRecord {
+  string point_id = 1;
+  uint32 revision = 2;
+  DiscussionProviderProto provider = 3;
+  DiscussionPointStanceKindProto stance = 4;
+  string rationale = 5;
+  string alternative = 6;
+  uint32 turn_number = 7;
+}
+
+message DiscussionTrailItemRecord {
+  string title = 1;
+  string attribution = 2;
+  string summary = 3;
+  repeated uint32 source_turns = 4;
+}
+
+message DiscussionUserDecisionRecord {
+  string id = 1;
+  string question = 2;
+  repeated string options = 3;
+  string recommendation = 4;
+}
+
+message DiscussionUserNudgeRecord {
+  uint32 sequence = 1;
+  string message = 2;
+  int64 created_at_ms = 3;
+  bool addressed = 4;
+}
+
+message DiscussionTurnRecord {
+  uint32 turn_number = 1;
+  uint32 burst_number = 2;
+  DiscussionProviderProto provider = 3;
+  DiscussionTurnRoleProto role = 4;
+  DiscussionTurnVerdictProto verdict = 5;
+  bool hard_blocked = 6;
+  string hard_block_reason = 7;
+  string prose = 8;
+  string brief = 9;
+  string disputed_decision = 10;
+  string evidence = 11;
+  string resolution_condition = 12;
+  repeated string refs = 13;
+  repeated string working_assumptions = 14;
+  repeated DiscussionUserDecisionRecord deferred_user_decisions = 15;
+  repeated DiscussionDecisionPointRecord points = 16;
+  repeated DiscussionPointStanceRecord point_stances = 17;
+  repeated DiscussionDecisionPointRecord new_points = 18;
+  repeated DiscussionTrailItemRecord trail = 19;
+  bytes stderr_diagnostics = 20;
+  bool tool_denial_detected = 21;
+  int64 created_at_ms = 22;
+  repeated string resolved_user_decision_ids = 23;
+  bool brief_mutated = 24;
+}
+
+message DiscussionRecord {
+  string id = 1;
+  string topic = 2;
+  string tray_key = 3;
+  string tray_label = 4;
+  string workspace_path = 5;
+  bool is_git_repository = 6;
+  repeated DiscussionProviderProto participants = 7;
+  DiscussionStateProto state = 8;
+  DiscussionResolutionStatusProto resolution_status = 9;
+  DiscussionNeedsActionReasonProto needs_action_reason = 10;
+  string status_detail = 11;
+  bool paused = 12;
+  uint32 burst_number = 13;
+  uint32 burst_turns_completed = 14;
+  DiscussionProviderProto active_turn_provider = 15;
+  DiscussionTurnRoleProto active_turn_role = 16;
+  int64 active_turn_started_at_ms = 17;
+  bool has_active_turn_started_at = 18;
+  string bound_implementer_session_id = 19;
+  string current_brief = 20;
+  repeated DiscussionDecisionPointRecord current_points = 21;
+  repeated DiscussionPointStanceRecord current_stances = 22;
+  repeated string current_refs = 23;
+  repeated string working_assumptions = 24;
+  repeated DiscussionUserDecisionRecord batched_user_decisions = 25;
+  repeated DiscussionTrailItemRecord curated_trail = 26;
+  repeated DiscussionTurnRecord turns = 27;
+  repeated DiscussionUserNudgeRecord nudges = 28;
+  int64 state_entered_at_ms = 29;
+  int64 last_activity_at_ms = 30;
+}
+
+message DiscussionStoreRecord {
+  uint32 format_version = 1;
+  repeated DiscussionRecord discussions = 2;
+}

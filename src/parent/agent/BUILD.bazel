@@ -4,6 +4,7 @@ cc_library(
     hdrs = ["agent_session_id.h"],
     visibility = [
         "//src/parent:__pkg__",
+        "//src/parent/discussion:__pkg__",
         "//src/parent/input/command:__pkg__",
         "//src/parent/runtime:__pkg__",
         "//src/parent/status:__pkg__",
@@ -16,6 +17,7 @@ cc_library(
     hdrs = ["agent_session.h"],
     visibility = [
         "//src/parent:__pkg__",
+        "//src/parent/discussion:__pkg__",
         "//src/parent/input/command:__pkg__",
         "//src/parent/runtime:__pkg__",
         "//src/parent/status:__pkg__",
@@ -151,6 +153,7 @@ cc_library(
     hdrs = ["agent_resume_command.h"],
     visibility = [
         "//src/parent:__pkg__",
+        "//src/parent/discussion:__pkg__",
         "//src/parent/runtime:__pkg__",
     ],
     deps = [":agent_session"],
