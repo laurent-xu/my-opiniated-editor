@@ -135,6 +135,7 @@ std::string browser_html() {
                 <dt><kbd>Esc+W</kbd></dt><dd>Toggle Worktrees overlay</dd>
                 <dt><kbd>Esc+1</kbd>&ndash;<kbd>9</kbd></dt><dd>Switch to numbered tray</dd>
                 <dt><kbd>Esc+Y</kbd> / <kbd>Esc+P</kbd></dt><dd>Copy selection / Paste top clipboard entry</dd>
+                <dt>Drag / Right-Click</dt><dd>Select text in any pane (even agent TUIs) &amp; Copy / Paste (<kbd>Ctrl+C</kbd> / <kbd>Cmd+C</kbd> copies when selected)</dd>
                 <dt><kbd>Esc+T</kbd></dt><dd>Enter Pane Text Selection (see section below)</dd>
                 <dt><kbd>Esc+C</kbd></dt><dd>Open Clipboard Manager (Enter paste, Esc+Y promote, Esc+G/O/L/I quote)</dd>
                 <dt><kbd>Esc+F</kbd></dt><dd>Toggle File Search side pane (Tab switch file/content, Up/Down browse matches &amp; preview, Enter Neovim tab, Shift+Enter new pane, Esc+Y / Esc+Shift+Y copy path / all, Esc+G/O/L/I quote)</dd>
@@ -238,6 +239,14 @@ std::string browser_html() {
           </footer>
         </dialog>
       </footer>
+      <div id="pane-selection-toolbar" role="toolbar" aria-label="Selection actions" hidden>
+        <button id="pane-selection-copy-btn" type="button" title="Copy selection (Ctrl+C / Cmd+C / Esc+Y)">Copy</button>
+      </div>
+      <div id="pane-context-menu" role="menu" aria-label="Pane actions" hidden>
+        <button id="pane-context-copy" type="button" role="menuitem"><span>Copy</span><kbd id="pane-context-copy-hint"></kbd></button>
+        <button id="pane-context-paste" type="button" role="menuitem"><span>Paste</span><kbd>Esc+P</kbd></button>
+        <button id="pane-context-select-all" type="button" role="menuitem"><span>Select All</span></button>
+      </div>
     </main>
     <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@)HTML" +
          XTERM_VERSION +

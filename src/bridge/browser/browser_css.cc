@@ -1152,6 +1152,110 @@ body {
   color: #f0f8f5;
   font-weight: 600;
 }
+
+.pane-mouse-selecting,
+.pane-mouse-selecting * {
+  cursor: text !important;
+  user-select: none !important;
+}
+
+#pane-selection-toolbar {
+  background: #141c1d;
+  border: 1px solid #3d524b;
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  position: fixed;
+  z-index: 40;
+}
+
+#pane-selection-toolbar[hidden] {
+  display: none;
+}
+
+#pane-selection-copy-btn {
+  background: #234239;
+  border: 1px solid #5ea38c;
+  border-radius: 4px;
+  color: #f0f8f5;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  padding: 4px 10px;
+}
+
+#pane-selection-copy-btn:hover {
+  background: #2c5247;
+  border-color: #74bda4;
+}
+
+#pane-selection-copy-btn.copied {
+  background: #1e3d2f;
+  border-color: #6bc49c;
+  color: #b7f5d8;
+}
+
+#pane-context-menu {
+  background: #111617;
+  border: 1px solid #35443e;
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 168px;
+  padding: 4px;
+  position: fixed;
+  z-index: 45;
+}
+
+#pane-context-menu[hidden] {
+  display: none;
+}
+
+#pane-context-menu button[role="menuitem"] {
+  align-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  color: #d9e2df;
+  cursor: pointer;
+  display: flex;
+  font: inherit;
+  font-size: 12px;
+  gap: 16px;
+  justify-content: space-between;
+  padding: 5px 8px;
+  text-align: left;
+  width: 100%;
+}
+
+#pane-context-menu button[role="menuitem"]:hover:not(:disabled),
+#pane-context-menu button[role="menuitem"]:focus-visible:not(:disabled) {
+  background: #1d2d29;
+  border-color: #46665b;
+  color: #f0f8f5;
+  outline: none;
+}
+
+#pane-context-menu button[role="menuitem"]:disabled {
+  color: #5f706a;
+  cursor: default;
+}
+
+#pane-context-menu kbd {
+  color: #8fa39c;
+  font: inherit;
+  font-size: 11px;
+}
+
+#pane-context-menu button[role="menuitem"]:disabled kbd {
+  color: #4b5954;
+}
 )CSS";
 }
 

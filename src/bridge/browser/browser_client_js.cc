@@ -110,7 +110,7 @@ std::string browser_client_js() {
   let worktreeOverlayStartRow = null;
   const paneTerminals = new Map();
 )JS" + browser_text_selection_js() +
-         browser_side_panels_js() +
+         browser_mouse_selection_js() + browser_side_panels_js() +
          R"JS(
   function focusedPaneRecord() {
     if (activePaneView === null) {
@@ -124,6 +124,24 @@ std::string browser_client_js() {
     onStatusChange: () => renderStatus(),
     onExit: () => focusActiveTerminal(),
     onRecordSearch: (query) => sendClipboardAction({ action: "recordSelectionSearch", text: query }),
+  });
+
+  const paneMouseSelection = createPaneMouseSelectionController({
+    paneRootElement,
+    paneTerminals,
+    getFocusedPaneRecord: focusedPaneRecord,
+    canInteractWithPanes: () =>
+      activeOverlay === "none" && paneMode === "none" &&
+      !agentQueue?.pendingArchiveSessionId && activePaneView !== null,
+    paneTextSelection,
+    sendClipboardAction: (payload) => sendClipboardAction(payload),
+    sendPaneFocus: (record) => {
+      if (activePaneView !== null && record && record.trayKey === activeTrayKey &&
+          record.paneId !== activePaneView.focusedPane) {
+        sendPaneFocus(record);
+      }
+    },
+    focusActiveTerminal: () => focusActiveTerminal(),
   });
 
   const KeyActionType = Object.freeze({
@@ -561,6 +579,7 @@ std::string browser_client_js() {
     });
     record.terminal = paneTerminal;
     record.fitAddon = paneFitAddon;
+    paneMouseSelection.attachPane(record);
   }
 
   function appendPaneIdentity(view, offset, trayKey, paneId) {
@@ -942,6 +961,7 @@ std::string browser_client_js() {
     for (const [key, record] of paneTerminals) {
       if (record.trayKey === renderedTrayKey && !currentPaneIds.has(record.paneId)) {
         clearResizeCoalesceTimers(record);
+        paneMouseSelection.detachPane(record);
         record.resizeChunks = null;
         record.resizeBytes = 0;
         if (record.terminal !== null) {
@@ -1122,6 +1142,9 @@ std::string browser_client_js() {
     if (Number.isInteger(status.paneSelectedNodes) && status.paneSelectedNodes >= 0) {
       paneSelectedNodes = status.paneSelectedNodes;
     }
+    if (activeOverlay !== "none" || paneMode !== "none") {
+      paneMouseSelection.hideOverlays();
+    }
     if ((activeOverlay !== "none" && activeOverlay !== "searchEditor" &&
          activeOverlay !== "searchHistory") || paneMode !== "none") {
       paneTextSelection.exit(false);
@@ -1186,21 +1209,14 @@ std::string browser_client_js() {
     if (activeOverlay !== "none" || activePaneView === null) {
       return "";
     }
-    const focused = paneTerminals.get(paneTerminalKey(activeTrayKey, activePaneView.focusedPane));
-    if (!focused?.terminal || !focused.terminal.hasSelection()) {
-      return "";
-    }
-    return focused.terminal.getSelection() || "";
+    return paneMouseSelection.getSelectedText();
   }
 
   function clearActiveXtermMouseSelection() {
     if (activePaneView === null) {
       return;
     }
-    const focused = paneTerminals.get(paneTerminalKey(activeTrayKey, activePaneView.focusedPane));
-    if (focused?.terminal) {
-      focused.terminal.clearSelection();
-    }
+    paneMouseSelection.clearSelection();
   }
 
   function fitAndSendSize() {
@@ -1441,6 +1457,7 @@ std::string browser_client_js() {
             const text = paneTextSelection.extractText();
             paneTextSelection.exit();
             if (text.length > 0) {
+              paneMouseSelection.writeTextToBrowserClipboard(text);
               return {
                 type: KeyActionType.CLIPBOARD_ACTION,
                 payload: { action: "copy", text, source: "paneSelection" },
@@ -1451,6 +1468,7 @@ std::string browser_client_js() {
           const mouseSelection = activeXtermMouseSelection();
           if (mouseSelection.length > 0) {
             clearActiveXtermMouseSelection();
+            paneMouseSelection.writeTextToBrowserClipboard(mouseSelection);
             return {
               type: KeyActionType.CLIPBOARD_ACTION,
               payload: { action: "copy", text: mouseSelection, source: "paneSelection" },
@@ -1715,6 +1733,12 @@ std::string browser_client_js() {
   }
 
   function classifyTerminalKey(event) {
+    if (paneMouseSelection.handleCopyShortcut(event)) {
+      return { type: KeyActionType.CONSUME };
+    }
+    if (!isModifierOnlyKey(event)) {
+      paneMouseSelection.hideOverlays();
+    }
     if (activeOverlay === "none" && paneTextSelection.isActive()) {
       if (paneTextSelection.isSearching() &&
           (event.ctrlKey || event.metaKey) && !event.altKey &&
@@ -1823,6 +1847,7 @@ std::string browser_client_js() {
     } else if (action.type === KeyActionType.FILE_SEARCH_ACTION) {
       sendFileSearchAction(action.payload);
     } else if (action.type === KeyActionType.ENTER_TEXT_SELECTION) {
+      paneMouseSelection.hideOverlays();
       if (paneTextSelection.enter()) {
         sendClipboardAction({ action: "requestSelectionSearchHistory" });
         focusActiveTerminal();
@@ -1841,6 +1866,10 @@ std::string browser_client_js() {
       if (!event.repeat) {
         escapeHeld = true;
         escapeUsed = false;
+        if (paneMouseSelection.isContextMenuOpen()) {
+          paneMouseSelection.closeContextMenu();
+          escapeUsed = true;
+        }
       }
       event.preventDefault();
       return true;
@@ -1875,6 +1904,13 @@ std::string browser_client_js() {
     if ((terminalShouldReceiveKey() || focusInFileSearchPane()) && handleTerminalKey(event)) {
       event.stopImmediatePropagation();
     }
+  }, true);
+
+  document.addEventListener("copy", (event) => {
+    paneMouseSelection.handleNativeCopyEvent(
+      event,
+      terminalShouldReceiveKey() && !focusInFileSearchPane(),
+    );
   }, true);
 
   document.addEventListener("paste", (event) => {

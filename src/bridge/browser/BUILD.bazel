@@ -4,6 +4,7 @@ cc_library(
         "browser_client_js.cc",
         "browser_css.cc",
         "browser_html.cc",
+        "browser_mouse_selection_js.cc",
         "browser_side_panels_js.cc",
         "browser_text_selection_js.cc",
         "mobile_css.cc",
