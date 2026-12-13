@@ -168,6 +168,8 @@ std::string mobile_js() {
     tab: "\t",
     esc: "\x1b",
     ctrlc: "\x03",
+    ctrlo: "\x0f",
+    ctrlr: "\x12",
   });
 
   function showNotice(text) {
