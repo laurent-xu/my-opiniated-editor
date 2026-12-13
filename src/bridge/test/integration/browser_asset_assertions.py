@@ -32,6 +32,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         'title="Open Recent/Archive picker (Hold Esc + A)">Picker</button>',
         html,
     )
+    test_case.assertIn('id="fit-panes"', html)
     test_case.assertIn('id="agent-queue-toggle"', html)
     test_case.assertIn('id="host-resources"', html)
     test_case.assertIn('id="host-cpu-value"', html)
@@ -69,6 +70,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "<kbd>Esc+=</kbd> / <kbd>+</kbd> / <kbd>-</kbd>",
         "<kbd>Esc+E</kbd>",
         "<kbd>Esc+R</kbd>",
+        "<kbd>Esc+0</kbd>",
         "<kbd>Esc+X</kbd>",
         "<kbd>Esc+S</kbd>",
         "<kbd>Esc+M</kbd>",
@@ -176,6 +178,12 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("function beginResizeCoalesce(record)", client_js)
     test_case.assertIn("function flushResizeCoalesce(record)", client_js)
     test_case.assertIn("WINDOW_RESIZE_DEBOUNCE_MS", client_js)
+    test_case.assertIn(
+        "function fitPaneTerminalsIn(rootElement, forceResize = false)", client_js
+    )
+    test_case.assertIn("function fitDisplayManually()", client_js)
+    test_case.assertIn('FIT_DISPLAY: "fitDisplay"', client_js)
+    test_case.assertIn('if (event.code === "Digit0" || event.key === "0")', client_js)
     test_case.assertIn("record.fitAddon.fit()", client_js)
     test_case.assertIn("renderPaneView(status.paneView || null)", client_js)
     test_case.assertIn("function paneLayoutStructureKey(", client_js)
@@ -448,6 +456,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "#workspace-body.file-search-side-pane-open.agent-side-pane-open {", css
     )
     test_case.assertIn("#file-search-side-pane {\n", css)
+    test_case.assertIn("#fit-panes,", css)
     test_case.assertIn("#agent-side-pane", css)
     test_case.assertIn("#host-resources", css)
     test_case.assertIn(".host-metric-bar", css)
@@ -490,6 +499,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         '<link rel="manifest" href="/m/manifest.webmanifest">', mobile_html
     )
     test_case.assertIn('name="apple-mobile-web-app-capable" content="yes"', mobile_html)
+    test_case.assertIn('id="mobile-fit-btn"', mobile_html)
     test_case.assertIn('id="mobile-keybar"', mobile_html)
     test_case.assertIn('data-key="ctrlc">^C</button>', mobile_html)
     test_case.assertIn('data-key="ctrlo" aria-label="Ctrl+O">^O</button>', mobile_html)
@@ -542,6 +552,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn(
         'new WebSocket(`${protocol}//${window.location.host}/ws`, "workspace-pty")',
         mobile_js,
+    )
+    test_case.assertIn("function fitActiveTerminalForDisplay()", mobile_js)
+    test_case.assertIn(
+        'fitBtn.addEventListener("click", fitActiveTerminalForDisplay)', mobile_js
     )
     test_case.assertIn("function scrollTerminalLines(", mobile_js)
     test_case.assertIn("function setSelectMode(", mobile_js)

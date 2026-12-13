@@ -558,6 +558,61 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 client.close()
             stop_bridge(process)
 
+    def test_two_clients_can_manually_resize_shared_pane_back_and_forth(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        desktop_client = None
+        mobile_client = None
+        try:
+            wait_for_health(port, process)
+            desktop_client = WebSocketClient(port)
+            mobile_client = WebSocketClient(port)
+            desktop_client.read_parent_status_until({"trayKey": "anonymous:1"})
+            mobile_client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            desktop_client.send_pane_resize("anonymous:1", 1, 45, 160)
+            desktop_client.send_pane_input(
+                "anonymous:1",
+                1,
+                b"printf '__moe_dt1_%s__\\n' \"$(stty size | tr ' ' '_')\"\n",
+            )
+            _, pane_id, _ = desktop_client.read_pane_output_until("__moe_dt1_45_160__")
+            self.assertEqual(pane_id, 1)
+
+            mobile_client.send_pane_resize("anonymous:1", 1, 30, 44)
+            mobile_client.send_pane_input(
+                "anonymous:1",
+                1,
+                b"printf '__moe_mb1_%s__\\n' \"$(stty size | tr ' ' '_')\"\n",
+            )
+            _, pane_id, _ = mobile_client.read_pane_output_until("__moe_mb1_30_44__")
+            self.assertEqual(pane_id, 1)
+
+            desktop_client.send_pane_resize("anonymous:1", 1, 45, 160)
+            desktop_client.send_pane_input(
+                "anonymous:1",
+                1,
+                b"printf '__moe_dt2_%s__\\n' \"$(stty size | tr ' ' '_')\"\n",
+            )
+            _, pane_id, _ = desktop_client.read_pane_output_until("__moe_dt2_45_160__")
+            self.assertEqual(pane_id, 1)
+
+            mobile_client.send_pane_resize("anonymous:1", 1, 30, 44)
+            mobile_client.send_pane_input(
+                "anonymous:1",
+                1,
+                b"printf '__moe_mb2_%s__\\n' \"$(stty size | tr ' ' '_')\"\n",
+            )
+            _, pane_id, _ = mobile_client.read_pane_output_until("__moe_mb2_30_44__")
+            self.assertEqual(pane_id, 1)
+        finally:
+            if desktop_client is not None:
+                desktop_client.close()
+            if mobile_client is not None:
+                mobile_client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()

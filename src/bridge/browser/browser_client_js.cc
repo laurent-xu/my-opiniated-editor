@@ -31,6 +31,7 @@ std::string browser_client_js() {
   const agentOpenPickerButton = document.getElementById("agent-open-picker");
   const agentCloseSidePaneButton = document.getElementById("agent-close-side-pane");
   const agentQueueToggleButton = document.getElementById("agent-queue-toggle");
+  const fitPanesButton = document.getElementById("fit-panes");
   const shortcutHelpButton = document.getElementById("shortcut-help");
   const shortcutReference = document.getElementById("shortcut-reference");
 
@@ -108,6 +109,8 @@ std::string browser_client_js() {
   let activePaneView = null;
   let renderedPaneLayoutKey = null;
   let worktreeOverlayStartRow = null;
+  let localNotice = null;
+  let localNoticeTimer = null;
   const paneTerminals = new Map();
 )JS" + browser_text_selection_js() +
          browser_mouse_selection_js() + browser_side_panels_js() +
@@ -148,6 +151,7 @@ std::string browser_client_js() {
     PASS_TO_XTERM: "passToXterm",
     CONSUME: "consume",
     SWITCH_TRAY: "switchTray",
+    FIT_DISPLAY: "fitDisplay",
     SHOW_SHORTCUTS: "showShortcuts",
     TOGGLE_WORKTREE_MANAGER: "toggleWorktreeManager",
     WORKTREE_PICKER_COMMAND: "worktreePickerCommand",
@@ -208,6 +212,22 @@ std::string browser_client_js() {
       return null;
     }
     return `Agents ${counts.agents} | Working ${counts.working} | Action ${counts.action} | Unread ${counts.unread}`;
+  }
+
+  function showLocalNotice(text) {
+    localNotice = text || null;
+    if (localNoticeTimer !== null) {
+      clearTimeout(localNoticeTimer);
+      localNoticeTimer = null;
+    }
+    if (localNotice !== null) {
+      localNoticeTimer = setTimeout(() => {
+        localNotice = null;
+        localNoticeTimer = null;
+        renderStatus();
+      }, 2500);
+    }
+    renderStatus();
   }
 
   function renderStatus() {
@@ -272,6 +292,8 @@ std::string browser_client_js() {
       parts.push("Arrows choose side; Enter apply move; Esc cancel");
     } else if (paneMode === "swapTarget") {
       parts.push("Arrows choose swap target; Enter swap; hold Esc + S move; Esc cancel");
+    } else if (localNotice) {
+      parts.push(localNotice);
     } else if (clipboardStatus?.notice) {
       parts.push(clipboardStatus.notice);
     } else if (agentQueue?.notice) {
@@ -704,7 +726,8 @@ std::string browser_client_js() {
     socket.send(body);
   }
 
-  function fitPaneTerminalsIn(rootElement) {
+  function fitPaneTerminalsIn(rootElement, forceResize = false) {
+    let resizedCount = 0;
     for (const record of paneTerminals.values()) {
       if (record.terminal === null || !rootElement.contains(record.element) ||
           record.element.clientWidth < 4 || record.element.clientHeight < 4) {
@@ -712,25 +735,31 @@ std::string browser_client_js() {
       }
       record.fitAddon.fit();
       const hadSize = record.lastRows > 0 && record.lastCols > 0;
-      if (record.lastRows !== record.terminal.rows || record.lastCols !== record.terminal.cols) {
+      const sizeChanged =
+        record.lastRows !== record.terminal.rows || record.lastCols !== record.terminal.cols;
+      if (forceResize || sizeChanged) {
         record.lastRows = record.terminal.rows;
         record.lastCols = record.terminal.cols;
         if (hadSize) {
           beginResizeCoalesce(record);
         }
         sendPaneResize(record);
+        resizedCount += 1;
       }
     }
+    return resizedCount;
   }
 
-  function fitVisiblePaneTerminals() {
+  function fitVisiblePaneTerminals(forceResize = false) {
     if (surfaceElement.classList.contains("pane-view-active") ||
         surfaceElement.classList.contains("pane-overlay-background-active")) {
-      fitPaneTerminalsIn(paneRootElement);
+      const resizedCount = fitPaneTerminalsIn(paneRootElement, forceResize);
       if (paneTextSelection.isActive()) {
         paneTextSelection.render();
       }
+      return resizedCount;
     }
+    return 0;
   }
 
   function collectPaneIds(node, output) {
@@ -1220,19 +1249,36 @@ std::string browser_client_js() {
     paneMouseSelection.clearSelection();
   }
 
-  function fitAndSendSize() {
+  function fitAndSendSize(forceResize = false) {
     fitAddon.fit();
     sendCommand(
       BrowserToBridgeDiscriminator.RESIZE,
       JSON.stringify({ columns: terminal.cols, rows: terminal.rows }),
     );
     requestAnimationFrame(() => {
-      fitVisiblePaneTerminals();
+      fitVisiblePaneTerminals(forceResize);
       if (paneTextSelection.isActive()) {
         paneTextSelection.render();
       }
     });
     requestAnimationFrame(renderWorktreeOverlayBackground);
+  }
+
+  function fitDisplayManually() {
+    fitAddon.fit();
+    sendCommand(
+      BrowserToBridgeDiscriminator.RESIZE,
+      JSON.stringify({ columns: terminal.cols, rows: terminal.rows }),
+    );
+    const resizedCount = fitVisiblePaneTerminals(true);
+    requestAnimationFrame(renderWorktreeOverlayBackground);
+    showLocalNotice(
+      resizedCount === 1
+        ? "Resized pane to desktop display"
+        : (resizedCount > 1
+            ? `Resized ${resizedCount} panes to desktop display`
+            : "Resized display"),
+    );
   }
 
   const sidePanels = createSidePanelsController({
@@ -1312,6 +1358,12 @@ std::string browser_client_js() {
     });
   }
 
+  if (fitPanesButton) {
+    fitPanesButton.addEventListener("click", () => {
+      fitDisplayManually();
+      focusActiveTerminal();
+    });
+  }
   shortcutHelpButton.addEventListener("click", showShortcutReference);
   shortcutReference.addEventListener("close", focusActiveTerminal);
   shortcutReference.addEventListener("keydown", (event) => {
@@ -1473,6 +1525,9 @@ std::string browser_client_js() {
       return { type: KeyActionType.SHOW_SHORTCUTS };
     }
     if (!event.shiftKey) {
+      if (event.code === "Digit0" || event.key === "0") {
+        return { type: KeyActionType.FIT_DISPLAY };
+      }
       const trayNumber = trayNumberFromDigit(event);
       if (trayNumber !== null) {
         return { type: KeyActionType.SWITCH_TRAY, trayNumber };
@@ -1895,6 +1950,8 @@ std::string browser_client_js() {
     event.preventDefault();
     if (action.type === KeyActionType.SWITCH_TRAY) {
       sendTraySwitch(action.trayNumber);
+    } else if (action.type === KeyActionType.FIT_DISPLAY) {
+      fitDisplayManually();
     } else if (action.type === KeyActionType.SHOW_SHORTCUTS) {
       showShortcutReference();
     } else if (action.type === KeyActionType.TOGGLE_WORKTREE_MANAGER) {
