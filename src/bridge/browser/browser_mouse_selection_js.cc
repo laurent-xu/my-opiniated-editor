@@ -23,6 +23,8 @@ std::string browser_mouse_selection_js() {
     const contextSelectAllButton = document.getElementById("pane-context-select-all");
 
     const DRAG_THRESHOLD_PX = 4;
+    const LONG_PRESS_MS = 340;
+    const LONG_PRESS_MOVE_LIMIT_PX = 8;
     const AUTO_SCROLL_INTERVAL_MS = 60;
     const COPIED_FEEDBACK_MS = 850;
     const WORD_SEPARATOR_RE = /[\s()[\]{}"'`,;<>]/;
@@ -42,6 +44,25 @@ std::string browser_mouse_selection_js() {
     let nativeDragRecord = null;
     let suppressRightMouseUp = false;
     let trackedDrag = null;
+    let touchDrag = null;
+
+    function isPaneScreenHit(record, event) {
+      const screen = record.element.querySelector(".xterm-screen");
+      if (!screen) {
+        return false;
+      }
+      if (event.target && typeof event.target.closest === "function" &&
+          event.target.closest(".scrollbar, .slider")) {
+        return false;
+      }
+      if (screen.contains(event.target)) {
+        return true;
+      }
+      const rect = screen.getBoundingClientRect();
+      const x = typeof event.clientX === "number" ? event.clientX : -1;
+      const y = typeof event.clientY === "number" ? event.clientY : -1;
+      return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    }
 
     function isMouseTrackingEnabled(terminal) {
       return Boolean(
@@ -549,8 +570,7 @@ std::string browser_mouse_selection_js() {
         if (bypassedMouseEvents.has(event) || !canInteractWithPanes() || paneTextSelection.isActive()) {
           return;
         }
-        const screen = record.element.querySelector(".xterm-screen");
-        if (!screen || !screen.contains(event.target)) {
+        if (!isPaneScreenHit(record, event)) {
           return;
         }
         if (event.button === 2 && !event.shiftKey) {
@@ -619,6 +639,53 @@ std::string browser_mouse_selection_js() {
         };
       }, true);
 
+      record.element.addEventListener("touchstart", (event) => {
+        if (event.touches.length !== 1 || !canInteractWithPanes() || paneTextSelection.isActive()) {
+          return;
+        }
+        const touch = event.touches[0];
+        if (!isPaneScreenHit(record, { target: event.target, clientX: touch.clientX, clientY: touch.clientY })) {
+          return;
+        }
+        if (touchDrag && touchDrag.timer !== null) {
+          clearTimeout(touchDrag.timer);
+        }
+        const state = {
+          record,
+          startX: touch.clientX,
+          startY: touch.clientY,
+          lastX: touch.clientX,
+          lastY: touch.clientY,
+          anchor: null,
+          active: false,
+          timer: null,
+        };
+        state.timer = setTimeout(() => {
+          state.timer = null;
+          if (touchDrag !== state || !recordIsVisible(record)) {
+            return;
+          }
+          closeContextMenu();
+          hideToolbar();
+          clearOtherPaneSelections(record);
+          const cell = clientPointToBufferCell(record, state.startX, state.startY);
+          const anchor = clientPointToBufferBoundary(record, state.startX, state.startY);
+          if (!cell || !anchor) {
+            return;
+          }
+          state.active = true;
+          state.anchor = anchor;
+          if (navigator.vibrate) {
+            navigator.vibrate(12);
+          }
+          selectWordAtCell(record.terminal, cell.line, cell.col);
+          if (paneRootElement) {
+            paneRootElement.classList.add("pane-mouse-selecting");
+          }
+        }, LONG_PRESS_MS);
+        touchDrag = state;
+      }, { passive: true });
+
       record.element.addEventListener("contextmenu", (event) => {
         if (event.shiftKey || !canInteractWithPanes()) {
           return;
@@ -645,7 +712,61 @@ std::string browser_mouse_selection_js() {
       if (trackedDrag && trackedDrag.record === record) {
         cleanupTrackedDrag();
       }
+      if (touchDrag && touchDrag.record === record) {
+        if (touchDrag.timer !== null) {
+          clearTimeout(touchDrag.timer);
+        }
+        if (paneRootElement) {
+          paneRootElement.classList.remove("pane-mouse-selecting");
+        }
+        touchDrag = null;
+      }
     }
+
+    window.addEventListener("touchmove", (event) => {
+      if (!touchDrag || event.touches.length !== 1) {
+        return;
+      }
+      const touch = event.touches[0];
+      touchDrag.lastX = touch.clientX;
+      touchDrag.lastY = touch.clientY;
+      if (!touchDrag.active) {
+        if (Math.hypot(touch.clientX - touchDrag.startX, touch.clientY - touchDrag.startY) >
+            LONG_PRESS_MOVE_LIMIT_PX) {
+          if (touchDrag.timer !== null) {
+            clearTimeout(touchDrag.timer);
+          }
+          touchDrag = null;
+        }
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const focus = clientPointToBufferBoundary(touchDrag.record, touch.clientX, touch.clientY);
+      applyBufferBoundarySelection(touchDrag.record.terminal, touchDrag.anchor, focus);
+    }, { passive: false, capture: true });
+
+    const finishDesktopTouchDrag = () => {
+      if (!touchDrag) {
+        return;
+      }
+      const state = touchDrag;
+      touchDrag = null;
+      if (state.timer !== null) {
+        clearTimeout(state.timer);
+      }
+      if (paneRootElement) {
+        paneRootElement.classList.remove("pane-mouse-selecting");
+      }
+      if (state.active && recordIsVisible(state.record) &&
+          state.record.terminal.hasSelection() &&
+          (state.record.terminal.getSelection() || "").length > 0) {
+        selectedPaneRecord = state.record;
+        showToolbarNear(state.record, state.lastX, state.lastY);
+      }
+    };
+    window.addEventListener("touchend", finishDesktopTouchDrag, true);
+    window.addEventListener("touchcancel", finishDesktopTouchDrag, true);
 
     window.addEventListener("mousemove", (event) => {
       if (!trackedDrag || bypassedMouseEvents.has(event)) {

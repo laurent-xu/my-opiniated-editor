@@ -62,6 +62,15 @@ std::string mobile_html() {
 
       <main id="mobile-stage">
         <div id="mobile-terminal-slot" aria-label="Agent terminal"></div>
+        <div id="mobile-selection-handles" aria-hidden="true" hidden>
+          <div id="mobile-selection-handle-start" class="mobile-sel-handle mobile-sel-handle-start" data-handle="start"></div>
+          <div id="mobile-selection-handle-end" class="mobile-sel-handle mobile-sel-handle-end" data-handle="end"></div>
+        </div>
+        <div id="mobile-selection-bar" role="toolbar" aria-label="Selection actions" hidden>
+          <button id="mobile-sel-copy-btn" type="button" class="sel-btn sel-btn-primary">Copy</button>
+          <button id="mobile-sel-line-btn" type="button" class="sel-btn">Line</button>
+          <button id="mobile-sel-clear-btn" type="button" class="sel-btn" aria-label="Clear selection">&times;</button>
+        </div>
         <button id="mobile-scroll-bottom-btn" type="button" class="scroll-bottom-btn" aria-label="Jump to bottom" hidden>&#8595; Bottom</button>
         <div id="mobile-pane-staging" aria-hidden="true"></div>
         <div id="mobile-empty-stage">
@@ -86,6 +95,7 @@ std::string mobile_html() {
           <button type="button" class="key-btn" data-key="tab">Tab</button>
           <button type="button" class="key-btn" data-key="esc">Esc</button>
           <button type="button" class="key-btn key-danger" data-key="ctrlc">^C</button>
+          <button type="button" id="mobile-select-mode-btn" class="key-btn key-toggle" aria-pressed="false" title="Toggle touch drag text selection">Select</button>
           <button type="button" id="mobile-kbd-mode-btn" class="key-btn key-toggle" aria-pressed="false" title="Toggle direct terminal typing">Raw</button>
         </div>
 

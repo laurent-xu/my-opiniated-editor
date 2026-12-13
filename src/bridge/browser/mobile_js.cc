@@ -15,6 +15,8 @@ std::string mobile_js() {
          protocol::browser_to_bridge_discriminator::AGENT_ACTION + R"JS(",
     PANE_FOCUS: ")JS" +
          protocol::browser_to_bridge_discriminator::PANE_FOCUS + R"JS(",
+    CLIPBOARD_ACTION: ")JS" +
+         protocol::browser_to_bridge_discriminator::CLIPBOARD_ACTION + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     PARENT_STATUS: ")JS" +
@@ -46,13 +48,22 @@ std::string mobile_js() {
   const hostMemMetricEl = hostBarEl?.querySelector('[data-metric="memory"]') || null;
   const queueHostBarEl = document.getElementById("mobile-queue-host-bar");
   const noticeBarEl = document.getElementById("mobile-notice-bar");
+  const stageEl = document.getElementById("mobile-stage");
   const terminalSlotEl = document.getElementById("mobile-terminal-slot");
+  const selectionHandlesEl = document.getElementById("mobile-selection-handles");
+  const selectionStartHandleEl = document.getElementById("mobile-selection-handle-start");
+  const selectionEndHandleEl = document.getElementById("mobile-selection-handle-end");
+  const selectionBarEl = document.getElementById("mobile-selection-bar");
+  const selCopyBtn = document.getElementById("mobile-sel-copy-btn");
+  const selLineBtn = document.getElementById("mobile-sel-line-btn");
+  const selClearBtn = document.getElementById("mobile-sel-clear-btn");
   const scrollBottomBtn = document.getElementById("mobile-scroll-bottom-btn");
   const paneStagingEl = document.getElementById("mobile-pane-staging");
   const emptyStageEl = document.getElementById("mobile-empty-stage");
   const emptyQueueBtn = document.getElementById("mobile-empty-queue-btn");
   const emptyNewBtn = document.getElementById("mobile-empty-new-btn");
   const keybarEl = document.getElementById("mobile-keybar");
+  const selectModeBtn = document.getElementById("mobile-select-mode-btn");
   const kbdModeBtn = document.getElementById("mobile-kbd-mode-btn");
   const composeForm = document.getElementById("mobile-compose-form");
   const composeInput = document.getElementById("mobile-compose-input");
@@ -131,6 +142,8 @@ std::string mobile_js() {
   let pendingShellLaunch = null;
   let activeMountedKey = null;
   let rawKeyboardMode = false;
+  let selectMode = false;
+  let mobileSelectionState = null;
   let selectedProvider = "codex";
   let selectedTrayKey = "";
   let newSheetTrayMode = "existing";
@@ -195,6 +208,13 @@ std::string mobile_js() {
       return;
     }
     socket.send(encoder.encode(`${BrowserToBridgeDiscriminator.AGENT_ACTION}${JSON.stringify(payload)}`));
+  }
+
+  function sendClipboardAction(payload) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    socket.send(encoder.encode(`${BrowserToBridgeDiscriminator.CLIPBOARD_ACTION}${JSON.stringify(payload)}`));
   }
 
   function sendPaneInput(trayKey, paneId, data) {
@@ -358,6 +378,9 @@ std::string mobile_js() {
     terminal.onScroll(() => {
       if (activeMountedKey === record.key) {
         updateScrollBottomButton(record);
+        if (mobileSelectionState && mobileSelectionState.recordKey === record.key) {
+          renderMobileSelectionUi(record);
+        }
       }
     });
     paneTerminals.set(key, record);
@@ -586,6 +609,7 @@ std::string mobile_js() {
         }
       }
       activeMountedKey = null;
+      clearMobileSelection(true);
       emptyStageEl.hidden = false;
       updateScrollBottomButton(null);
       reportVisibility();
@@ -595,6 +619,7 @@ std::string mobile_js() {
     const record = ensurePaneRecord(target.trayKey, target.paneId);
     syncTerminalInputMode(record);
     if (activeMountedKey !== record.key) {
+      clearMobileSelection(true);
       for (const existing of paneTerminals.values()) {
         if (terminalSlotEl.contains(existing.element)) {
           paneStagingEl.append(existing.element);
@@ -1621,15 +1646,29 @@ std::string mobile_js() {
     applyKeyboardMode(nextRawMode, { focus: true });
   });
 
-  // Touch drag + momentum scrolling for iOS Safari on the active terminal pane.
+  // Touch drag + momentum scrolling + long-press / Select-mode text selection.
+  const LONG_PRESS_MS = 340;
+  const LONG_PRESS_MOVE_LIMIT_PX = 8;
+  const SELECT_AUTO_SCROLL_EDGE_PX = 28;
+  const SELECT_AUTO_SCROLL_INTERVAL_MS = 65;
+  const MOBILE_WORD_SEPARATOR_RE = /[\s()[\]{}"'`,;<>]/;
+
   let touchScrollActive = false;
+  let touchStartX = 0;
   let touchStartY = 0;
+  let touchLastX = 0;
   let touchLastY = 0;
   let touchLastTime = 0;
   let touchPixelRemainder = 0;
   let touchVelocity = 0;
   let touchDidDrag = false;
   let touchMomentumFrame = null;
+  let longPressTimer = null;
+  let touchSelectDragActive = false;
+  let touchSelectMoved = false;
+  let selectAutoScrollTimer = null;
+  let selectAutoScrollDirection = 0;
+  let activeHandleDrag = null;
 
   function cancelTouchMomentum() {
     if (touchMomentumFrame !== null) {
@@ -1637,6 +1676,504 @@ std::string mobile_js() {
       touchMomentumFrame = null;
     }
   }
+
+  function cancelLongPressTimer() {
+    if (longPressTimer !== null) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+  }
+
+  function stopSelectAutoScroll() {
+    if (selectAutoScrollTimer !== null) {
+      clearInterval(selectAutoScrollTimer);
+      selectAutoScrollTimer = null;
+    }
+    selectAutoScrollDirection = 0;
+  }
+
+  function setSelectMode(enabled) {
+    selectMode = Boolean(enabled);
+    if (selectModeBtn) {
+      selectModeBtn.setAttribute("aria-pressed", String(selectMode));
+    }
+    terminalSlotEl.classList.toggle("select-mode-active", selectMode);
+    if (selectMode) {
+      composeInput.blur();
+      showNotice("Drag to select text, then tap Copy");
+    }
+  }
+
+  function clearMobileSelection(exitSelectMode = false) {
+    cancelLongPressTimer();
+    stopSelectAutoScroll();
+    touchSelectDragActive = false;
+    activeHandleDrag = null;
+    if (mobileSelectionState) {
+      const prevRecord = paneTerminals.get(mobileSelectionState.recordKey);
+      if (prevRecord && prevRecord.terminal) {
+        prevRecord.terminal.clearSelection();
+      }
+      mobileSelectionState = null;
+    } else if (activeMountedKey) {
+      const current = paneTerminals.get(activeMountedKey);
+      if (current && current.terminal && current.terminal.hasSelection()) {
+        current.terminal.clearSelection();
+      }
+    }
+    if (selectionHandlesEl) {
+      selectionHandlesEl.hidden = true;
+    }
+    if (selectionBarEl) {
+      selectionBarEl.hidden = true;
+    }
+    if (exitSelectMode && selectMode) {
+      setSelectMode(false);
+    }
+  }
+
+  function compareBoundary(a, b) {
+    if (a.line !== b.line) {
+      return a.line - b.line;
+    }
+    return a.boundary - b.boundary;
+  }
+
+  function orderedMobileSelectionBounds() {
+    if (!mobileSelectionState) {
+      return null;
+    }
+    const { anchor, focus } = mobileSelectionState;
+    if (compareBoundary(anchor, focus) <= 0) {
+      return { start: anchor, end: focus };
+    }
+    return { start: focus, end: anchor };
+  }
+
+  function mobileScreenMetrics(record) {
+    if (!record || !record.terminal) {
+      return null;
+    }
+    const screen = record.element.querySelector(".xterm-screen") || record.element;
+    const rect = screen.getBoundingClientRect();
+    const cols = Math.max(1, record.terminal.cols || 80);
+    const rows = Math.max(1, record.terminal.rows || 24);
+    if (rect.width <= 0 || rect.height <= 0) {
+      return null;
+    }
+    return {
+      rect,
+      cols,
+      rows,
+      cellWidth: rect.width / cols,
+      cellHeight: rect.height / rows,
+    };
+  }
+
+  function mobileClientPointToBoundary(record, clientX, clientY) {
+    const metrics = mobileScreenMetrics(record);
+    if (!metrics) {
+      return null;
+    }
+    const { rect, cols, rows, cellWidth, cellHeight } = metrics;
+    const rawRow = Math.floor((clientY - rect.top) / cellHeight);
+    const clampedRow = Math.max(0, Math.min(rows - 1, rawRow));
+    const buf = record.terminal.buffer.active;
+    const maxLine = Math.max(0, buf.length - 1);
+    const line = Math.max(0, Math.min(maxLine, buf.viewportY + clampedRow));
+    let boundary;
+    if (clientY < rect.top) {
+      boundary = 0;
+    } else if (clientY >= rect.bottom) {
+      boundary = cols;
+    } else {
+      boundary = Math.max(0, Math.min(cols, Math.round((clientX - rect.left) / cellWidth)));
+    }
+    return { line, boundary };
+  }
+
+  function mobileCellCharAt(lineObj, col) {
+    if (!lineObj) {
+      return " ";
+    }
+    if (typeof lineObj.getCell === "function") {
+      const cell = lineObj.getCell(col);
+      if (!cell) {
+        return " ";
+      }
+      if (cell.getWidth() === 0 && col > 0) {
+        const prev = lineObj.getCell(col - 1);
+        return prev ? (prev.getChars() || " ") : " ";
+      }
+      return cell.getChars() || " ";
+    }
+    const text = lineObj.translateToString(false);
+    return col < text.length ? text[col] : " ";
+  }
+
+  function mobileWordBoundsAtPoint(record, clientX, clientY) {
+    const metrics = mobileScreenMetrics(record);
+    if (!metrics) {
+      return null;
+    }
+    const { rect, cols, rows, cellWidth, cellHeight } = metrics;
+    const col = Math.max(0, Math.min(cols - 1, Math.floor((clientX - rect.left) / cellWidth)));
+    const row = Math.max(0, Math.min(rows - 1, Math.floor((clientY - rect.top) / cellHeight)));
+    const buf = record.terminal.buffer.active;
+    const maxLine = Math.max(0, buf.length - 1);
+    const lineIndex = Math.max(0, Math.min(maxLine, buf.viewportY + row));
+    const lineObj = buf.getLine(lineIndex);
+    if (!lineObj) {
+      return null;
+    }
+    let startCol = col;
+    if (typeof lineObj.getCell === "function") {
+      const clicked = lineObj.getCell(startCol);
+      if (clicked && clicked.getWidth() === 0 && startCol > 0) {
+        startCol -= 1;
+      }
+    }
+    const clickedChar = mobileCellCharAt(lineObj, startCol);
+    if (MOBILE_WORD_SEPARATOR_RE.test(clickedChar)) {
+      return {
+        start: { line: lineIndex, boundary: startCol },
+        end: { line: lineIndex, boundary: Math.min(cols, startCol + 1) },
+      };
+    }
+    let left = startCol;
+    while (left > 0 && !MOBILE_WORD_SEPARATOR_RE.test(mobileCellCharAt(lineObj, left - 1))) {
+      left -= 1;
+    }
+    let right = startCol;
+    while (right + 1 < cols && !MOBILE_WORD_SEPARATOR_RE.test(mobileCellCharAt(lineObj, right + 1))) {
+      right += 1;
+    }
+    return {
+      start: { line: lineIndex, boundary: left },
+      end: { line: lineIndex, boundary: Math.min(cols, right + 1) },
+    };
+  }
+
+  function applyMobileSelection(record) {
+    if (!record || !record.terminal || !mobileSelectionState) {
+      return false;
+    }
+    const bounds = orderedMobileSelectionBounds();
+    if (!bounds) {
+      record.terminal.clearSelection();
+      return false;
+    }
+    const cols = Math.max(1, record.terminal.cols);
+    let startLine = bounds.start.line;
+    let startCol = bounds.start.boundary;
+    if (startCol >= cols) {
+      startLine += 1;
+      startCol = 0;
+    }
+    const length = (bounds.end.line - startLine) * cols + (bounds.end.boundary - startCol);
+    if (length <= 0) {
+      record.terminal.clearSelection();
+      return false;
+    }
+    record.terminal.select(startCol, startLine, length);
+    return record.terminal.hasSelection();
+  }
+
+  function renderMobileSelectionUi(record, showBar = true) {
+    if (!record || !record.terminal || !mobileSelectionState ||
+        mobileSelectionState.recordKey !== record.key || !record.terminal.hasSelection()) {
+      if (selectionHandlesEl) {
+        selectionHandlesEl.hidden = true;
+      }
+      if (selectionBarEl) {
+        selectionBarEl.hidden = true;
+      }
+      return;
+    }
+    const metrics = mobileScreenMetrics(record);
+    const bounds = orderedMobileSelectionBounds();
+    if (!metrics || !bounds || !stageEl) {
+      return;
+    }
+    const stageRect = stageEl.getBoundingClientRect();
+    const { rect, cols, rows, cellWidth, cellHeight } = metrics;
+    const offsetLeft = rect.left - stageRect.left;
+    const offsetTop = rect.top - stageRect.top;
+    const viewportY = record.terminal.buffer.active.viewportY;
+
+    const placeHandle = (el, point, isEnd) => {
+      if (!el) {
+        return null;
+      }
+      let line = point.line;
+      let col = point.boundary;
+      if (isEnd && col === 0 && line > bounds.start.line) {
+        line -= 1;
+        col = cols;
+      }
+      const rowInView = line - viewportY;
+      if (rowInView < 0 || rowInView >= rows) {
+        el.hidden = true;
+        return null;
+      }
+      const x = Math.max(8, Math.min(stageRect.width - 8, offsetLeft + col * cellWidth));
+      const y = Math.max(0, Math.min(stageRect.height - 20, offsetTop + (rowInView + 1) * cellHeight));
+      el.style.left = `${Math.round(x)}px`;
+      el.style.top = `${Math.round(y)}px`;
+      el.hidden = false;
+      return { x, topY: offsetTop + rowInView * cellHeight, bottomY: y };
+    };
+
+    if (selectionHandlesEl) {
+      selectionHandlesEl.hidden = false;
+    }
+    const startPos = placeHandle(selectionStartHandleEl, bounds.start, false);
+    const endPos = placeHandle(selectionEndHandleEl, bounds.end, true);
+
+    if (!selectionBarEl) {
+      return;
+    }
+    if (!showBar) {
+      selectionBarEl.hidden = true;
+      return;
+    }
+    selectionBarEl.style.left = "0px";
+    selectionBarEl.style.top = "0px";
+    selectionBarEl.hidden = false;
+    const barRect = selectionBarEl.getBoundingClientRect();
+    const margin = 8;
+    const topAnchorY = startPos ? startPos.topY : (endPos ? endPos.topY : 44);
+    const bottomAnchorY = endPos ? endPos.bottomY : (startPos ? startPos.bottomY : 80);
+    let centerX = stageRect.width / 2;
+    if (startPos && endPos && bounds.start.line === bounds.end.line) {
+      centerX = (startPos.x + endPos.x) / 2;
+    } else if (startPos) {
+      centerX = startPos.x + 60;
+    }
+    let barTop = topAnchorY - barRect.height - 10;
+    if (barTop < margin) {
+      barTop = bottomAnchorY + 28;
+    }
+    const barLeft = Math.max(
+      margin,
+      Math.min(stageRect.width - barRect.width - margin, Math.round(centerX - barRect.width / 2)),
+    );
+    barTop = Math.max(
+      margin,
+      Math.min(stageRect.height - barRect.height - margin, Math.round(barTop)),
+    );
+    selectionBarEl.style.left = `${barLeft}px`;
+    selectionBarEl.style.top = `${barTop}px`;
+  }
+
+  function updateMobileSelectAutoScroll(record, clientY) {
+    if (!record || !record.terminal || record.terminal.buffer.active.type !== "normal") {
+      stopSelectAutoScroll();
+      return;
+    }
+    const rect = terminalSlotEl.getBoundingClientRect();
+    let dir = 0;
+    if (clientY < rect.top + SELECT_AUTO_SCROLL_EDGE_PX) {
+      dir = -1;
+    } else if (clientY > rect.bottom - SELECT_AUTO_SCROLL_EDGE_PX) {
+      dir = 1;
+    }
+    if (dir === 0) {
+      stopSelectAutoScroll();
+      return;
+    }
+    selectAutoScrollDirection = dir;
+    if (selectAutoScrollTimer === null) {
+      selectAutoScrollTimer = setInterval(() => {
+        if ((!touchSelectDragActive && !activeHandleDrag) || !mobileSelectionState) {
+          stopSelectAutoScroll();
+          return;
+        }
+        record.terminal.scrollLines(selectAutoScrollDirection);
+        updateScrollBottomButton(record);
+        const point = mobileClientPointToBoundary(record, touchLastX, touchLastY);
+        if (point) {
+          if (activeHandleDrag === "start") {
+            mobileSelectionState.anchor = point;
+          } else {
+            mobileSelectionState.focus = point;
+          }
+          applyMobileSelection(record);
+          renderMobileSelectionUi(record, false);
+        }
+      }, SELECT_AUTO_SCROLL_INTERVAL_MS);
+    }
+  }
+
+  function writeMobileClipboard(text) {
+    if (typeof text !== "string" || text.length === 0) {
+      return;
+    }
+    const fallbackCopy = () => {
+      const helper = document.createElement("textarea");
+      helper.value = text;
+      helper.contentEditable = "true";
+      helper.readOnly = false;
+      helper.style.position = "fixed";
+      helper.style.top = "-9999px";
+      helper.style.left = "-9999px";
+      helper.style.opacity = "0";
+      document.body.append(helper);
+      helper.focus({ preventScroll: true });
+      helper.setSelectionRange(0, text.length);
+      try {
+        document.execCommand("copy");
+      } catch (error) {
+        // Ignore if browser blocks execCommand.
+      } finally {
+        helper.remove();
+      }
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).catch(() => {
+        fallbackCopy();
+      });
+      return;
+    }
+    fallbackCopy();
+  }
+
+  if (selectModeBtn) {
+    selectModeBtn.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      if (selectMode) {
+        clearMobileSelection(true);
+      } else {
+        setSelectMode(true);
+      }
+    });
+  }
+
+  if (selCopyBtn) {
+    selCopyBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const record = activeMountedKey ? paneTerminals.get(activeMountedKey) : null;
+      const text = record && record.terminal ? (record.terminal.getSelection() || "") : "";
+      if (text.length > 0) {
+        writeMobileClipboard(text);
+        sendClipboardAction({ action: "copy", text, source: "paneSelection" });
+        clearMobileSelection(true);
+        showNotice("Copied to clipboard");
+      } else {
+        clearMobileSelection(true);
+      }
+    });
+  }
+
+  if (selLineBtn) {
+    selLineBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const record = activeMountedKey ? paneTerminals.get(activeMountedKey) : null;
+      const bounds = orderedMobileSelectionBounds();
+      if (!record || !record.terminal || !bounds) {
+        return;
+      }
+      const buf = record.terminal.buffer.active;
+      let first = bounds.start.line;
+      while (first > 0 && buf.getLine(first)?.isWrapped) {
+        first -= 1;
+      }
+      let last = bounds.end.line;
+      while (last + 1 < buf.length && buf.getLine(last + 1)?.isWrapped) {
+        last += 1;
+      }
+      mobileSelectionState = {
+        recordKey: record.key,
+        anchor: { line: first, boundary: 0 },
+        focus: { line: last, boundary: Math.max(1, record.terminal.cols) },
+        initialWord: null,
+      };
+      applyMobileSelection(record);
+      renderMobileSelectionUi(record, true);
+    });
+  }
+
+  if (selClearBtn) {
+    selClearBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      clearMobileSelection(true);
+    });
+  }
+
+  function attachHandleTouch(handleEl, which) {
+    if (!handleEl) {
+      return;
+    }
+    handleEl.addEventListener("touchstart", (event) => {
+      if (event.touches.length !== 1 || !mobileSelectionState || !activeMountedKey) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      cancelTouchMomentum();
+      cancelLongPressTimer();
+      const bounds = orderedMobileSelectionBounds();
+      if (bounds) {
+        mobileSelectionState.anchor = bounds.start;
+        mobileSelectionState.focus = bounds.end;
+        mobileSelectionState.initialWord = null;
+      }
+      activeHandleDrag = which;
+      const touch = event.touches[0];
+      touchLastX = touch.clientX;
+      touchLastY = touch.clientY;
+    }, { passive: false });
+
+    handleEl.addEventListener("touchmove", (event) => {
+      if (activeHandleDrag !== which || event.touches.length !== 1 || !activeMountedKey) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const record = paneTerminals.get(activeMountedKey);
+      if (!record || !mobileSelectionState) {
+        return;
+      }
+      const touch = event.touches[0];
+      const metrics = mobileScreenMetrics(record);
+      const yOffset = metrics ? metrics.cellHeight * 0.65 : 10;
+      touchLastX = touch.clientX;
+      touchLastY = touch.clientY - yOffset;
+      const point = mobileClientPointToBoundary(record, touchLastX, touchLastY);
+      if (!point) {
+        return;
+      }
+      if (which === "start") {
+        mobileSelectionState.anchor = point;
+      } else {
+        mobileSelectionState.focus = point;
+      }
+      applyMobileSelection(record);
+      renderMobileSelectionUi(record, false);
+      updateMobileSelectAutoScroll(record, touch.clientY);
+    }, { passive: false });
+
+    const endHandleDrag = (event) => {
+      if (activeHandleDrag !== which) {
+        return;
+      }
+      event.stopPropagation();
+      activeHandleDrag = null;
+      stopSelectAutoScroll();
+      const record = activeMountedKey ? paneTerminals.get(activeMountedKey) : null;
+      if (record) {
+        renderMobileSelectionUi(record, true);
+      }
+    };
+    handleEl.addEventListener("touchend", endHandleDrag, { passive: true });
+    handleEl.addEventListener("touchcancel", endHandleDrag, { passive: true });
+  }
+
+  attachHandleTouch(selectionStartHandleEl, "start");
+  attachHandleTouch(selectionEndHandleEl, "end");
 
   function terminalLineHeightPx(record) {
     const rows = Math.max(1, record.terminal.rows || 24);
@@ -1684,22 +2221,11 @@ std::string mobile_js() {
 
   terminalSlotEl.addEventListener("touchstart", (event) => {
     cancelTouchMomentum();
+    cancelLongPressTimer();
+    stopSelectAutoScroll();
     if (event.touches.length !== 1 || !activeMountedKey) {
       touchScrollActive = false;
-      return;
-    }
-    const touch = event.touches[0];
-    touchScrollActive = true;
-    touchStartY = touch.clientY;
-    touchLastY = touch.clientY;
-    touchLastTime = performance.now();
-    touchPixelRemainder = 0;
-    touchVelocity = 0;
-    touchDidDrag = false;
-  }, { passive: true });
-
-  terminalSlotEl.addEventListener("touchmove", (event) => {
-    if (!touchScrollActive || event.touches.length !== 1 || !activeMountedKey) {
+      touchSelectDragActive = false;
       return;
     }
     const record = paneTerminals.get(activeMountedKey);
@@ -1707,6 +2233,114 @@ std::string mobile_js() {
       return;
     }
     const touch = event.touches[0];
+    touchStartX = touch.clientX;
+    touchStartY = touch.clientY;
+    touchLastX = touch.clientX;
+    touchLastY = touch.clientY;
+    touchLastTime = performance.now();
+    touchPixelRemainder = 0;
+    touchVelocity = 0;
+    touchDidDrag = false;
+    touchSelectMoved = false;
+
+    if (selectMode) {
+      touchScrollActive = false;
+      touchSelectDragActive = true;
+      const anchor = mobileClientPointToBoundary(record, touch.clientX, touch.clientY);
+      if (anchor) {
+        mobileSelectionState = {
+          recordKey: record.key,
+          anchor,
+          focus: anchor,
+          initialWord: null,
+        };
+        record.terminal.clearSelection();
+        if (selectionHandlesEl) {
+          selectionHandlesEl.hidden = true;
+        }
+        if (selectionBarEl) {
+          selectionBarEl.hidden = true;
+        }
+      }
+      return;
+    }
+
+    touchSelectDragActive = false;
+    touchScrollActive = true;
+    longPressTimer = setTimeout(() => {
+      longPressTimer = null;
+      if (!touchScrollActive || touchDidDrag || activeMountedKey !== record.key) {
+        return;
+      }
+      const wordBounds = mobileWordBoundsAtPoint(record, touchStartX, touchStartY);
+      if (!wordBounds) {
+        return;
+      }
+      touchScrollActive = false;
+      touchSelectDragActive = true;
+      touchSelectMoved = false;
+      if (navigator.vibrate) {
+        navigator.vibrate(12);
+      }
+      mobileSelectionState = {
+        recordKey: record.key,
+        anchor: wordBounds.start,
+        focus: wordBounds.end,
+        initialWord: wordBounds,
+      };
+      applyMobileSelection(record);
+      renderMobileSelectionUi(record, false);
+    }, LONG_PRESS_MS);
+  }, { passive: true });
+
+  terminalSlotEl.addEventListener("touchmove", (event) => {
+    if (event.touches.length !== 1 || !activeMountedKey) {
+      return;
+    }
+    const record = paneTerminals.get(activeMountedKey);
+    if (!record) {
+      return;
+    }
+    const touch = event.touches[0];
+    touchLastX = touch.clientX;
+
+    if (touchSelectDragActive && mobileSelectionState) {
+      event.preventDefault();
+      if (!touchSelectMoved && Math.hypot(touch.clientX - touchStartX, touch.clientY - touchStartY) > 4) {
+        touchSelectMoved = true;
+      }
+      touchLastY = touch.clientY;
+      const point = mobileClientPointToBoundary(record, touch.clientX, touch.clientY);
+      if (point) {
+        if (mobileSelectionState.initialWord) {
+          const word = mobileSelectionState.initialWord;
+          if (compareBoundary(point, word.start) < 0) {
+            mobileSelectionState.anchor = word.end;
+            mobileSelectionState.focus = point;
+          } else if (compareBoundary(point, word.end) > 0) {
+            mobileSelectionState.anchor = word.start;
+            mobileSelectionState.focus = point;
+          } else {
+            mobileSelectionState.anchor = word.start;
+            mobileSelectionState.focus = word.end;
+          }
+        } else {
+          mobileSelectionState.focus = point;
+        }
+        applyMobileSelection(record);
+        renderMobileSelectionUi(record, false);
+      }
+      updateMobileSelectAutoScroll(record, touch.clientY);
+      return;
+    }
+
+    if (!touchScrollActive) {
+      return;
+    }
+    if (longPressTimer !== null &&
+        Math.hypot(touch.clientX - touchStartX, touch.clientY - touchStartY) > LONG_PRESS_MOVE_LIMIT_PX) {
+      cancelLongPressTimer();
+    }
     const now = performance.now();
     const dy = touch.clientY - touchLastY;
     const dt = Math.max(1, now - touchLastTime);
@@ -1731,6 +2365,33 @@ std::string mobile_js() {
   }, { passive: false });
 
   function finishTouchScroll() {
+    cancelLongPressTimer();
+    stopSelectAutoScroll();
+    if (touchSelectDragActive) {
+      touchSelectDragActive = false;
+      const record = activeMountedKey ? paneTerminals.get(activeMountedKey) : null;
+      if (!record) {
+        return;
+      }
+      if (selectMode && !touchSelectMoved) {
+        const wordBounds = mobileWordBoundsAtPoint(record, touchStartX, touchStartY);
+        if (wordBounds) {
+          mobileSelectionState = {
+            recordKey: record.key,
+            anchor: wordBounds.start,
+            focus: wordBounds.end,
+            initialWord: wordBounds,
+          };
+          applyMobileSelection(record);
+        }
+      }
+      if (record.terminal.hasSelection() && (record.terminal.getSelection() || "").length > 0) {
+        renderMobileSelectionUi(record, true);
+      } else {
+        clearMobileSelection(false);
+      }
+      return;
+    }
     if (!touchScrollActive) {
       return;
     }
@@ -1740,6 +2401,10 @@ std::string mobile_js() {
       return;
     }
     if (!touchDidDrag) {
+      if (mobileSelectionState) {
+        clearMobileSelection(false);
+        return;
+      }
       if (rawKeyboardMode) {
         record.terminal.focus();
       }
@@ -1785,7 +2450,10 @@ std::string mobile_js() {
 
   terminalSlotEl.addEventListener("touchend", finishTouchScroll, { passive: true });
   terminalSlotEl.addEventListener("touchcancel", () => {
+    cancelLongPressTimer();
+    stopSelectAutoScroll();
     touchScrollActive = false;
+    touchSelectDragActive = false;
     cancelTouchMomentum();
   }, { passive: true });
 
@@ -1799,6 +2467,7 @@ std::string mobile_js() {
   });
 
   function openQueueSheet() {
+    clearMobileSelection(true);
     newSheet.hidden = true;
     notifySheet.hidden = true;
     queueSheet.hidden = false;
@@ -1807,6 +2476,7 @@ std::string mobile_js() {
   }
 
   function openNewSheet() {
+    clearMobileSelection(true);
     queueSheet.hidden = true;
     notifySheet.hidden = true;
     newSheet.hidden = false;
