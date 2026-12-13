@@ -23,6 +23,7 @@
 #include "src/base/ascii_whitespace.h"
 #include "src/base/file_descriptor.h"
 #include "src/base/owned_file_descriptor.h"
+#include "src/base/private_temp_file.h"
 #include "src/parent/discussion/discussion_reducer.h"
 #include "src/parent/discussion/discussion_store.pb.h"
 
@@ -454,6 +455,15 @@ void validate_loaded_discussion(Discussion const& discussion,
        discussion.active_attempt_id >= discussion.next_attempt_id)) {
     throw std::invalid_argument("persisted discussion has invalid attempt_id counters");
   }
+  bool const has_active_attempt = discussion.active_attempt_id != 0U;
+  bool const has_active_provider = discussion.active_turn_provider.has_value();
+  bool const has_active_role = discussion.active_turn_role.has_value();
+  if (has_active_attempt != has_active_provider || has_active_attempt != has_active_role) {
+    throw std::invalid_argument("persisted discussion has inconsistent active-attempt metadata");
+  }
+  if (has_active_attempt && discussion.state != AgentSessionState::WORKING) {
+    throw std::invalid_argument("persisted discussion has active attempt while not WORKING");
+  }
   std::set<std::string> seen_point_ids;
   for (DiscussionDecisionPoint const& point : discussion.current_points) {
     if (!seen_point_ids.insert(point.id.value()).second) {
@@ -469,14 +479,19 @@ void validate_loaded_discussion(Discussion const& discussion,
       throw std::invalid_argument("persisted discussion has non-sequential turn numbers");
     }
   }
+  if (discussion.resolution_status == DiscussionResolutionStatus::VERIFIED &&
+      !is_brief_fully_verified(discussion)) {
+    throw std::invalid_argument(
+        "persisted discussion claims VERIFIED without meeting verification invariants");
+  }
 }
 
 }  // namespace
 
 DiscussionStore::DiscussionStore(std::filesystem::path file_path)
     : store_path(std::move(file_path)) {
-  if (store_path.empty()) {
-    throw std::invalid_argument("discussion store path must not be empty");
+  if (store_path.empty() || !store_path.is_absolute() || !store_path.has_filename()) {
+    throw std::invalid_argument("discussion store path must be an absolute file path");
   }
 }
 
@@ -825,13 +840,20 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
     entry->set_last_activity_at_ms(discussion.last_activity_at.milliseconds_since_epoch());
   }
 
+  for (Discussion const& discussion : discussions) {
+    if (base::is_path_within_directory(store_path, discussion.location.workspace_path)) {
+      throw std::invalid_argument(
+          "discussion store path must not be inside a discussion workspace: " +
+          store_path.string());
+    }
+  }
+
   std::string serialized;
   if (!record.SerializeToString(&serialized)) {
     throw std::runtime_error("failed to serialize discussion store");
   }
 
-  std::filesystem::path const directory =
-      store_path.has_parent_path() ? store_path.parent_path() : std::filesystem::current_path();
+  std::filesystem::path const directory = store_path.parent_path();
   std::filesystem::create_directories(directory);
 
   std::string temp_template = (directory / ".discussions.tmp.XXXXXX").string();

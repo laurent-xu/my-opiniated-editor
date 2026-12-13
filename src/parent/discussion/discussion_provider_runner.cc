@@ -207,6 +207,7 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
                                : std::optional<std::string_view>(outcome.stdout_tail_lines),
       .stdout_truncated = outcome.stdout_truncated,
       .stdout_oversized_line = outcome.stdout_oversized_line,
+      .stdout_tail_lines_after_oversized = outcome.stdout_tail_lines_after_oversized,
   });
   attempt.stderr_diagnostics = extraction.stderr_diagnostics;
   attempt.tool_denial_detected = extraction.tool_denial_detected;
@@ -256,10 +257,20 @@ BuiltProviderTurnCommand build_provider_turn_command(
   if (location.workspace_path.empty() || !location.workspace_path.is_absolute()) {
     throw std::invalid_argument("discussion workspace path must be an absolute path");
   }
+  if (config.scratch_directory.has_value() &&
+      (config.scratch_directory->empty() || !config.scratch_directory->is_absolute())) {
+    throw std::invalid_argument("discussion scratch directory must be an absolute path");
+  }
   std::vector<std::string> base_command = agent_launch_command(provider, config.commands);
   std::filesystem::path const scratch_dir =
       config.scratch_directory.has_value() ? *config.scratch_directory
                                            : base::default_user_private_directory("moe-discussion");
+  if (!scratch_dir.is_absolute()) {
+    throw std::invalid_argument("discussion scratch directory must be an absolute path");
+  }
+  if (base::is_path_within_directory(scratch_dir, location.workspace_path)) {
+    throw std::invalid_argument("discussion scratch directory must be outside workspace path");
+  }
 
   BuiltProviderTurnCommand built;
   built.argv = std::move(base_command);
@@ -302,12 +313,7 @@ BuiltProviderTurnCommand build_provider_turn_command(
       built.argv.emplace_back("--print-timeout");
       built.argv.push_back(format_timeout_seconds_arg(config.turn_timeout));
       built.argv.emplace_back("--settings");
-      if (config.agy_readonly_settings_path.has_value() &&
-          !config.agy_readonly_settings_path->empty()) {
-        built.argv.push_back(config.agy_readonly_settings_path->string());
-      } else {
-        built.argv.push_back(build_agy_readonly_settings_json(oversized_prompt_file));
-      }
+      built.argv.push_back(build_agy_readonly_settings_json(oversized_prompt_file));
       built.argv.emplace_back("-p");
       if (oversized_prompt_file.has_value()) {
         built.argv.push_back("Read and follow the full discussion prompt stored in: " +
@@ -360,6 +366,7 @@ DiscussionSubprocess::DiscussionSubprocess(DiscussionSubprocess&& other) noexcep
       stdout_buffer(std::move(other.stdout_buffer)),
       stdout_truncated(std::exchange(other.stdout_truncated, false)),
       stdout_oversized_line(std::exchange(other.stdout_oversized_line, false)),
+      stdout_lines_after_last_oversized(std::exchange(other.stdout_lines_after_last_oversized, 0U)),
       pending_stdout_line(std::move(other.pending_stdout_line)),
       pending_stdout_line_oversized(std::exchange(other.pending_stdout_line_oversized, false)),
       stdout_tail_ring(std::move(other.stdout_tail_ring)),
@@ -384,6 +391,7 @@ DiscussionSubprocess& DiscussionSubprocess::operator=(DiscussionSubprocess&& oth
   stdout_buffer = std::move(other.stdout_buffer);
   stdout_truncated = std::exchange(other.stdout_truncated, false);
   stdout_oversized_line = std::exchange(other.stdout_oversized_line, false);
+  stdout_lines_after_last_oversized = std::exchange(other.stdout_lines_after_last_oversized, 0U);
   pending_stdout_line = std::move(other.pending_stdout_line);
   pending_stdout_line_oversized = std::exchange(other.pending_stdout_line_oversized, false);
   stdout_tail_ring = std::move(other.stdout_tail_ring);
@@ -518,6 +526,7 @@ DiscussionSubprocess DiscussionSubprocess::start(std::vector<std::string> const&
 void DiscussionSubprocess::flush_pending_stdout_tail_line() {
   if (pending_stdout_line_oversized) {
     stdout_oversized_line = true;
+    stdout_lines_after_last_oversized = 0U;
     pending_stdout_line.clear();
     pending_stdout_line_oversized = false;
     return;
@@ -527,12 +536,16 @@ void DiscussionSubprocess::flush_pending_stdout_tail_line() {
   }
   if (pending_stdout_line.size() > MAX_TAIL_RING_BYTES) {
     stdout_oversized_line = true;
+    stdout_lines_after_last_oversized = 0U;
     pending_stdout_line.clear();
     return;
   }
   stdout_tail_ring_bytes += pending_stdout_line.size() + 1U;
   stdout_tail_ring.push_back(std::move(pending_stdout_line));
   pending_stdout_line.clear();
+  if (stdout_oversized_line) {
+    ++stdout_lines_after_last_oversized;
+  }
   while (stdout_tail_ring_bytes > MAX_TAIL_RING_BYTES && stdout_tail_ring.size() > 1U) {
     stdout_tail_ring_bytes -= stdout_tail_ring.front().size() + 1U;
     stdout_tail_ring.pop_front();
@@ -563,6 +576,7 @@ void DiscussionSubprocess::append_stdout_chunk(std::string_view chunk) {
         pending_stdout_line.clear();
         pending_stdout_line_oversized = true;
         stdout_oversized_line = true;
+        stdout_lines_after_last_oversized = 0U;
       } else {
         pending_stdout_line.append(segment);
       }
@@ -799,13 +813,16 @@ SubprocessRunOutcome DiscussionSubprocess::wait_for_completion(
 
   flush_pending_stdout_tail_line();
   std::string tail_lines;
-  if (stdout_truncated) {
+  if (stdout_truncated || stdout_oversized_line) {
     tail_lines.reserve(stdout_tail_ring_bytes);
     for (std::string const& line : stdout_tail_ring) {
       tail_lines.append(line);
       tail_lines.push_back('\n');
     }
   }
+  std::size_t const tail_lines_after_oversized =
+      stdout_oversized_line ? std::min(stdout_lines_after_last_oversized, stdout_tail_ring.size())
+                            : 0U;
 
   return SubprocessRunOutcome{
       .exit_status = reaped_status,
@@ -814,6 +831,7 @@ SubprocessRunOutcome DiscussionSubprocess::wait_for_completion(
       .stderr_bytes = std::move(stderr_buffer),
       .stdout_truncated = stdout_truncated,
       .stdout_oversized_line = stdout_oversized_line,
+      .stdout_tail_lines_after_oversized = tail_lines_after_oversized,
       .timed_out = timed_out,
       .canceled = canceled,
   };
@@ -921,8 +939,16 @@ DiscussionTurnExecutionResult execute_discussion_turn(
     };
   }
   if (repair.failure.has_value() || !repair.response_text.has_value()) {
+    DiscussionTurnFailureInput failure = repair.failure.value_or(DiscussionTurnFailureInput{
+        .attempt_id = 0U,
+        .message = "repair retry produced no response",
+        .stderr_diagnostics = {},
+        .blocking_tool_denial = false,
+    });
+    failure.stderr_diagnostics = combined_stderr;
+    failure.blocking_tool_denial = failure.blocking_tool_denial || any_tool_denial;
     return DiscussionTurnExecutionResult{
-        .failure = std::move(repair.failure),
+        .failure = std::move(failure),
         .stderr_diagnostics = std::move(combined_stderr),
         .tool_denial_detected = any_tool_denial,
         .used_repair_retry = true,
@@ -932,8 +958,9 @@ DiscussionTurnExecutionResult execute_discussion_turn(
 
   ParsedDiscussionTurnResult reparsed = parse_and_validate(*repair.response_text);
   if (reparsed.payload.has_value()) {
-    if (reparsed.payload->prose.empty()) {
-      reparsed.payload->prose = extract_prose_before_terminal_fence(*first.response_text);
+    std::string original_prose = extract_prose_before_terminal_fence(*first.response_text);
+    if (!original_prose.empty()) {
+      reparsed.payload->prose = std::move(original_prose);
     }
     return DiscussionTurnExecutionResult{
         .payload = std::move(reparsed.payload),

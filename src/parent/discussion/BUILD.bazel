@@ -104,6 +104,7 @@ cc_library(
         "//src/base:ascii_whitespace",
         "//src/base:file_descriptor",
         "//src/base:owned_file_descriptor",
+        "//src/base:private_temp_file",
     ],
 )
 

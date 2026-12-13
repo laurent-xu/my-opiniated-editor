@@ -268,6 +268,31 @@ struct AgyTerminalFields {
   std::string_view error;
 };
 
+std::string_view suffix_lines(std::string_view const text, std::size_t const line_count) {
+  if (line_count == 0U || text.empty()) {
+    return {};
+  }
+  std::size_t end = text.size();
+  while (end > 0U && text[end - 1U] == '\n') {
+    --end;
+  }
+  if (end == 0U) {
+    return {};
+  }
+  std::size_t found = 0U;
+  std::size_t pos = end;
+  while (pos > 0U) {
+    if (text[pos - 1U] == '\n') {
+      ++found;
+      if (found == line_count) {
+        return text.substr(pos);
+      }
+    }
+    --pos;
+  }
+  return text;
+}
+
 ProviderResponseExtraction extract_codex_response(ProviderResponseInput const& input) {
   ProviderResponseExtraction extraction;
   extraction.stderr_diagnostics = trim_sv(input.stderr_bytes);
@@ -311,8 +336,8 @@ ProviderResponseExtraction extract_codex_response(ProviderResponseInput const& i
   };
 
   scan_codex_jsonl(input.stdout_bytes);
-  if (input.stdout_truncated && input.stdout_tail_lines.has_value() &&
-      !input.stdout_tail_lines->empty()) {
+  if ((input.stdout_truncated || input.stdout_oversized_line) &&
+      input.stdout_tail_lines.has_value() && !input.stdout_tail_lines->empty()) {
     scan_codex_jsonl(*input.stdout_tail_lines);
   }
 
@@ -320,6 +345,63 @@ ProviderResponseExtraction extract_codex_response(ProviderResponseInput const& i
   // over an earlier assistant message or stale -o output file.
   if (saw_turn_failed || (last_error.has_value() && last_error_seq >= last_agent_message_seq)) {
     extraction.provider_error = last_error.value_or("codex turn failed");
+    extraction.blocking_tool_denial = extraction.tool_denial_detected;
+    return extraction;
+  }
+
+  // If an oversized JSONL event was dropped, fail closed unless a verified terminal turn.completed
+  // (with no subsequent error) was observed strictly AFTER the last oversized event.
+  if (input.stdout_oversized_line) {
+    bool saw_turn_completed_after = false;
+    std::optional<std::string> agent_message_after;
+    std::optional<std::string> error_after;
+    std::string_view const post_oversized =
+        suffix_lines(input.stdout_tail_lines.value_or(""), input.stdout_tail_lines_after_oversized);
+    std::size_t pos = 0U;
+    while (pos < post_oversized.size()) {
+      std::size_t const end = post_oversized.find('\n', pos);
+      std::size_t const next = end == std::string_view::npos ? post_oversized.size() : end + 1U;
+      std::string const line = trim_sv(post_oversized.substr(pos, next - pos));
+      pos = next;
+      if (line.empty() || !line.starts_with('{')) {
+        continue;
+      }
+      discussion_wire::CodexJsonlEventWire event;
+      std::string ignored_error;
+      if (!parse_json_message(line, event, ignored_error)) {
+        continue;
+      }
+      if (event.type() == "item.completed" && event.has_item() &&
+          event.item().type() == "agent_message" && !event.item().text().empty()) {
+        agent_message_after = event.item().text();
+      } else if (event.type() == "turn.completed") {
+        saw_turn_completed_after = true;
+      } else if (event.type() == "turn.failed" || event.type() == "error") {
+        error_after = event.message().empty() ? "codex turn failed" : event.message();
+      }
+    }
+    if (error_after.has_value()) {
+      extraction.provider_error = std::move(error_after);
+      extraction.blocking_tool_denial = extraction.tool_denial_detected;
+      return extraction;
+    }
+    if (!saw_turn_completed_after) {
+      extraction.provider_error = "codex emitted oversized JSONL event; terminal outcome uncertain";
+      extraction.blocking_tool_denial = extraction.tool_denial_detected;
+      return extraction;
+    }
+    if (input.last_message_file_bytes.has_value()) {
+      if (std::optional<std::string> text = non_empty_trimmed(*input.last_message_file_bytes);
+          text.has_value()) {
+        extraction.response_text = std::move(text);
+        return extraction;
+      }
+    }
+    if (agent_message_after.has_value()) {
+      extraction.response_text = std::move(agent_message_after);
+      return extraction;
+    }
+    extraction.provider_error = "codex emitted oversized JSONL event; final message unavailable";
     extraction.blocking_tool_denial = extraction.tool_denial_detected;
     return extraction;
   }
@@ -334,8 +416,6 @@ ProviderResponseExtraction extract_codex_response(ProviderResponseInput const& i
 
   if (last_agent_message.has_value()) {
     extraction.response_text = std::move(last_agent_message);
-  } else if (input.stdout_oversized_line) {
-    extraction.provider_error = "codex emitted oversized JSONL event exceeding capture limit";
   } else if (std::optional<std::string> fallback = non_empty_trimmed(input.stdout_bytes);
              !input.stdout_truncated && fallback.has_value() &&
              !fallback->starts_with("{\"type\":")) {
@@ -358,25 +438,29 @@ ProviderResponseExtraction extract_agy_response(ProviderResponseInput const& inp
   bool saw_terminal_result = false;
   std::vector<std::string> structured_tool_denials;
 
-  auto handle_terminal_status = [&](AgyTerminalFields const& fields) {
-    saw_terminal_result = true;
+  auto handle_terminal_status = [&](AgyTerminalFields const& fields,
+                                    std::optional<std::string>& dest_response,
+                                    std::optional<std::string>& dest_error, bool& dest_saw) {
+    dest_saw = true;
     std::string const status = uppercase_ascii(trim_sv(fields.status));
     if (status != "SUCCESS" || !fields.error.empty()) {
-      response.reset();
+      dest_response.reset();
       if (!fields.error.empty()) {
-        provider_error = std::string(fields.error);
+        dest_error = std::string(fields.error);
       } else if (!status.empty()) {
-        provider_error = "agy returned non-SUCCESS status: " + status;
+        dest_error = "agy returned non-SUCCESS status: " + status;
       } else {
-        provider_error = "agy result missing status";
+        dest_error = "agy result missing status";
       }
       return;
     }
-    provider_error.reset();
-    response = non_empty_trimmed(fields.response);
+    dest_error.reset();
+    dest_response = non_empty_trimmed(fields.response);
   };
 
-  auto scan_agy_jsonl = [&](std::string_view const stream) {
+  auto scan_agy_jsonl = [&](std::string_view const stream, bool const collect_denials,
+                            std::optional<std::string>& dest_response,
+                            std::optional<std::string>& dest_error, bool& dest_saw) {
     std::size_t pos = 0U;
     while (pos < stream.size()) {
       std::size_t const end = stream.find('\n', pos);
@@ -391,7 +475,7 @@ ProviderResponseExtraction extract_agy_response(ProviderResponseInput const& inp
       if (!parse_json_message(line, envelope, ignored_error)) {
         continue;
       }
-      if (envelope.event() == "step_update" && envelope.has_step_update() &&
+      if (collect_denials && envelope.event() == "step_update" && envelope.has_step_update() &&
           envelope.step_update().has_tool_info() &&
           envelope.step_update().tool_info().has_error()) {
         std::string const& msg = envelope.step_update().tool_info().error().message();
@@ -402,27 +486,31 @@ ProviderResponseExtraction extract_agy_response(ProviderResponseInput const& inp
           }
         }
       } else if (envelope.event() == "result" && envelope.has_result()) {
-        handle_terminal_status(AgyTerminalFields{
-            .status = envelope.result().status(),
-            .response = envelope.result().response(),
-            .error = envelope.result().error(),
-        });
+        handle_terminal_status(
+            AgyTerminalFields{
+                .status = envelope.result().status(),
+                .response = envelope.result().response(),
+                .error = envelope.result().error(),
+            },
+            dest_response, dest_error, dest_saw);
       } else if (envelope.event().empty() &&
                  (!envelope.status().empty() || !envelope.response().empty() ||
                   !envelope.error().empty())) {
-        handle_terminal_status(AgyTerminalFields{
-            .status = envelope.status(),
-            .response = envelope.response(),
-            .error = envelope.error(),
-        });
+        handle_terminal_status(
+            AgyTerminalFields{
+                .status = envelope.status(),
+                .response = envelope.response(),
+                .error = envelope.error(),
+            },
+            dest_response, dest_error, dest_saw);
       }
     }
   };
 
-  scan_agy_jsonl(input.stdout_bytes);
-  if (input.stdout_truncated && input.stdout_tail_lines.has_value() &&
-      !input.stdout_tail_lines->empty()) {
-    scan_agy_jsonl(*input.stdout_tail_lines);
+  scan_agy_jsonl(input.stdout_bytes, true, response, provider_error, saw_terminal_result);
+  if ((input.stdout_truncated || input.stdout_oversized_line) &&
+      input.stdout_tail_lines.has_value() && !input.stdout_tail_lines->empty()) {
+    scan_agy_jsonl(*input.stdout_tail_lines, true, response, provider_error, saw_terminal_result);
   }
 
   for (std::string const& denial : structured_tool_denials) {
@@ -437,12 +525,24 @@ ProviderResponseExtraction extract_agy_response(ProviderResponseInput const& inp
 
   if (provider_error.has_value()) {
     extraction.provider_error = std::move(provider_error);
+  } else if (input.stdout_oversized_line) {
+    std::optional<std::string> post_response;
+    std::optional<std::string> post_error;
+    bool post_saw_terminal = false;
+    std::string_view const post_oversized =
+        suffix_lines(input.stdout_tail_lines.value_or(""), input.stdout_tail_lines_after_oversized);
+    scan_agy_jsonl(post_oversized, false, post_response, post_error, post_saw_terminal);
+    if (post_error.has_value()) {
+      extraction.provider_error = std::move(post_error);
+    } else if (post_saw_terminal && post_response.has_value()) {
+      extraction.response_text = std::move(post_response);
+    } else {
+      extraction.provider_error = "agy emitted oversized JSONL event; terminal outcome uncertain";
+    }
   } else if (saw_terminal_result && response.has_value()) {
     extraction.response_text = std::move(response);
   } else if (saw_terminal_result) {
     extraction.provider_error = "agy returned empty response with SUCCESS status";
-  } else if (input.stdout_oversized_line) {
-    extraction.provider_error = "agy emitted oversized JSONL event exceeding capture limit";
   } else {
     extraction.provider_error = "agy produced no structured result payload";
   }

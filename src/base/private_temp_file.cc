@@ -32,6 +32,35 @@ bool is_user_owned_directory(std::filesystem::path const& path) {
   return ::lstat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::getuid();
 }
 
+bool is_path_within_directory(std::filesystem::path const& candidate,
+                              std::filesystem::path const& directory) {
+  if (candidate.empty() || directory.empty()) {
+    return false;
+  }
+  auto normalize = [](std::filesystem::path const& raw) {
+    std::error_code ec;
+    std::filesystem::path resolved = std::filesystem::weakly_canonical(raw, ec);
+    if (ec != std::error_code{}) {
+      resolved = raw.lexically_normal();
+    }
+    while (resolved.has_relative_path() && resolved.filename().empty()) {
+      resolved = resolved.parent_path();
+    }
+    return resolved;
+  };
+
+  std::filesystem::path const norm_candidate = normalize(candidate);
+  std::filesystem::path const norm_directory = normalize(directory);
+  auto cand_it = norm_candidate.begin();
+  auto dir_it = norm_directory.begin();
+  for (; dir_it != norm_directory.end(); ++dir_it, ++cand_it) {
+    if (cand_it == norm_candidate.end() || *cand_it != *dir_it) {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::filesystem::path default_user_private_directory(std::string_view const prefix) {
   std::filesystem::path base_dir;
   if (char const* const runtime_dir = std::getenv("XDG_RUNTIME_DIR");
@@ -54,12 +83,43 @@ std::filesystem::path default_user_private_directory(std::string_view const pref
 std::filesystem::path create_private_temp_file(std::filesystem::path const& directory,
                                                std::string_view const prefix,
                                                std::string_view bytes) {
-  std::filesystem::create_directories(directory);
-  if (!is_user_owned_directory(directory)) {
-    throw std::runtime_error("private temp directory is not owned by current user: " +
+  if (directory.empty() || !directory.is_absolute()) {
+    throw std::invalid_argument("private temp directory must be an absolute path");
+  }
+
+  struct stat dir_info{};
+  if (::lstat(directory.c_str(), &dir_info) != 0) {
+    if (errno != ENOENT) {
+      throw std::system_error(errno, std::generic_category(),
+                              "stat private temp directory: " + directory.string());
+    }
+    std::filesystem::path const parent = directory.parent_path();
+    if (!parent.empty()) {
+      std::filesystem::create_directories(parent);
+    }
+    bool const created = (::mkdir(directory.c_str(), PRIVATE_DIR_MODE) == 0);
+    if (!created && errno != EEXIST) {
+      throw std::system_error(errno, std::generic_category(),
+                              "create private temp directory: " + directory.string());
+    }
+    if (created && ::chmod(directory.c_str(), PRIVATE_DIR_MODE) != 0) {
+      throw std::system_error(errno, std::generic_category(),
+                              "chmod private temp directory: " + directory.string());
+    }
+    if (::lstat(directory.c_str(), &dir_info) != 0) {
+      throw std::system_error(errno, std::generic_category(),
+                              "stat private temp directory: " + directory.string());
+    }
+  }
+
+  if (!S_ISDIR(dir_info.st_mode) || dir_info.st_uid != ::getuid()) {
+    throw std::runtime_error("private temp directory is not a user-owned directory: " +
                              directory.string());
   }
-  static_cast<void>(::chmod(directory.c_str(), PRIVATE_DIR_MODE));
+  if ((dir_info.st_mode & 0077) != 0) {
+    throw std::runtime_error("private temp directory must be owner-only (0700): " +
+                             directory.string());
+  }
 
   std::string temp_template = (directory / (std::string(prefix) + "XXXXXX")).string();
   int const fd = ::mkostemp(temp_template.data(), O_CLOEXEC);

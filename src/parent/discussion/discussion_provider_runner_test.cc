@@ -56,7 +56,7 @@ bool contains_arg(std::vector<std::string> const& argv, std::string const& needl
 }
 
 TEST(DiscussionProviderCommandBuilderTest, BuildsCodexGitAndNonGitCommands) {
-  std::filesystem::path const scratch = unique_temp_dir("cmd_codex");
+  std::filesystem::path const scratch = unique_temp_dir("cmd_codex") / "private";
   DiscussionProviderCommandConfig config;
   config.scratch_directory = scratch;
 
@@ -88,7 +88,7 @@ TEST(DiscussionProviderCommandBuilderTest, BuildsCodexGitAndNonGitCommands) {
 }
 
 TEST(DiscussionProviderCommandBuilderTest, BuildsAgyAndClaudeCommandsWithVerifiedReadOnlySettings) {
-  std::filesystem::path const scratch = unique_temp_dir("cmd_agy_claude");
+  std::filesystem::path const scratch = unique_temp_dir("cmd_agy_claude") / "private";
   DiscussionProviderCommandConfig config;
   config.scratch_directory = scratch;
   config.turn_timeout = std::chrono::seconds(45);
@@ -479,6 +479,8 @@ TEST(DiscussionProviderRunnerTest, TimeoutKillsDescendantHoldingPipesAndFlooding
 
 TEST(DiscussionProviderRunnerTest, SetupFailureMapsToRetryableOperationalFailure) {
   std::filesystem::path const root = unique_temp_dir("setup_failure");
+  std::filesystem::path const workspace = root / "ws";
+  std::filesystem::create_directories(workspace);
   // Place a regular file where scratch_directory expects a directory so setup throws cleanly.
   std::filesystem::path const bad_scratch = root / "not_a_dir";
   {
@@ -498,7 +500,7 @@ TEST(DiscussionProviderRunnerTest, SetupFailureMapsToRetryableOperationalFailure
               DiscussionLocation{
                   .tray_key = "anonymous:1",
                   .tray_label = "demo",
-                  .workspace_path = root,
+                  .workspace_path = workspace,
                   .is_git_repository = false,
               },
           .participants = {AgentProvider::CODEX, AgentProvider::ANTIGRAVITY},
@@ -776,6 +778,152 @@ TEST(DiscussionProviderRunnerTest,
   proc.request_cancel(std::chrono::milliseconds(80));
   EXPECT_EQ(::kill(desc_pid, 0), -1);
   EXPECT_EQ(errno, ESRCH);
+}
+
+TEST(DiscussionProviderRunnerTest,
+     RepairPreservesOriginalProseOverPreambleAndRetainsFirstAttemptFailureDiagnostics) {
+  std::filesystem::path const root = unique_temp_dir("repair_prose_and_diag");
+  std::filesystem::path const workspace = root / "ws";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::path const count_file = root / "calls";
+
+  // R7a: Call 1 returns original analysis without trailer; Call 2 prepends repair preamble prose
+  // ("Here is your correction.") -> stored prose MUST retain Call 1's original analysis!
+  std::filesystem::path const fake_agy_preamble = write_executable_script(
+      root / "fake_agy_preamble.sh",
+      "count=0\n"
+      "if [ -f '" +
+          count_file.string() + "' ]; then count=$(cat '" + count_file.string() +
+          "'); fi\n"
+          "count=$((count + 1))\n"
+          "printf '%s' \"$count\" > '" +
+          count_file.string() +
+          "'\n"
+          "if [ \"$count\" -eq 1 ]; then\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"Important original explanation.\"}}'\n"
+          "else\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"Here is your correction.\\n```json\\n{\\\"verdict\\\":\\\"PROPOSAL\\\","
+          "\\\"brief\\\":\\\"Use simple queue\\\"}\\n```\"}}'\n"
+          "fi\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {fake_agy_preamble.string()};
+  config.scratch_directory = root / "scratch";
+  config.turn_timeout = std::chrono::seconds(10);
+
+  DiscussionLocation const loc{
+      .tray_key = "worktree:" + workspace.string(),
+      .tray_label = "ws",
+      .workspace_path = workspace,
+      .is_git_repository = true,
+  };
+  DiscussionTurnExecutionResult const res =
+      execute_discussion_turn(AgentProvider::ANTIGRAVITY, loc, "prompt", 1U, config);
+  EXPECT_TRUE(res.used_repair_retry);
+  EXPECT_EQ(require_value(res.payload).prose, "Important original explanation.");
+
+  // R7b: Call 1 hits a permission denial and returns malformed output; Call 2 fails with a
+  // different stderr -> returned nested failure MUST preserve Call 1's diagnostics AND denial flag!
+  std::filesystem::path const diag_count = root / "diag_calls";
+  std::filesystem::path const fake_agy_fail = write_executable_script(
+      root / "fake_agy_fail.sh",
+      "count=0\n"
+      "if [ -f '" +
+          diag_count.string() + "' ]; then count=$(cat '" + diag_count.string() +
+          "'); fi\n"
+          "count=$((count + 1))\n"
+          "printf '%s' \"$count\" > '" +
+          diag_count.string() +
+          "'\n"
+          "if [ \"$count\" -eq 1 ]; then\n"
+          "  printf '%s\\n' 'Permission denied first' >&2\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"No trailer\"}}'\n"
+          "else\n"
+          "  printf '%s\\n' 'repair error' >&2\n"
+          "  exit 1\n"
+          "fi\n");
+  config.commands.antigravity = {fake_agy_fail.string()};
+  DiscussionTurnExecutionResult const failed =
+      execute_discussion_turn(AgentProvider::ANTIGRAVITY, loc, "prompt", 1U, config);
+  ASSERT_TRUE(failed.failure.has_value());
+  DiscussionTurnFailureInput const& nested_failure = require_value(failed.failure);
+  EXPECT_NE(nested_failure.stderr_diagnostics.find("Permission denied first"), std::string::npos);
+  EXPECT_NE(nested_failure.stderr_diagnostics.find("repair error"), std::string::npos);
+  EXPECT_TRUE(nested_failure.blocking_tool_denial);
+}
+
+TEST(DiscussionProviderRunnerTest,
+     OversizedTerminalCodexFailureFailsClosedAndScratchGuardsRejectRelativeOrInWorkspacePaths) {
+  std::filesystem::path const root = unique_temp_dir("oversized_codex_and_guards");
+  std::filesystem::path const workspace = root / "ws";
+  std::filesystem::create_directories(workspace);
+
+  DiscussionLocation const loc{
+      .tray_key = "worktree:" + workspace.string(),
+      .tray_label = "ws",
+      .workspace_path = workspace,
+      .is_git_repository = true,
+  };
+
+  // R10: Reject relative scratch_directory and scratch_directory equal to or inside workspace_path!
+  DiscussionProviderCommandConfig rel_cfg;
+  rel_cfg.scratch_directory = "relative/scratch";
+  EXPECT_THROW(
+      static_cast<void>(build_provider_turn_command(AgentProvider::CODEX, loc, "prompt", rel_cfg)),
+      std::invalid_argument);
+
+  DiscussionProviderCommandConfig same_ws_cfg;
+  same_ws_cfg.scratch_directory = workspace;
+  EXPECT_THROW(static_cast<void>(
+                   build_provider_turn_command(AgentProvider::CODEX, loc, "prompt", same_ws_cfg)),
+               std::invalid_argument);
+
+  DiscussionProviderCommandConfig nested_ws_cfg;
+  nested_ws_cfg.scratch_directory = workspace / "sub" / "scratch";
+  EXPECT_THROW(static_cast<void>(
+                   build_provider_turn_command(AgentProvider::CODEX, loc, "prompt", nested_ws_cfg)),
+               std::invalid_argument);
+
+  // R8 end-to-end: Fake Codex emits an earlier agent_message ("stale"), >4 MiB of normal JSONL
+  // events, and a >2 MiB terminal turn.failed event -> MUST fail closed (never return "stale")!
+  std::filesystem::path const stream_file = root / "codex_stream.jsonl";
+  {
+    std::ofstream out(stream_file, std::ios::binary);
+    std::string const early =
+        "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\","
+        "\"text\":\"```json\\n{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":\\\"stale\\\"}"
+        "\\n```\"}}\n";
+    out.write(early.data(), static_cast<std::streamsize>(early.size()));
+    std::string const pad =
+        std::string(R"({"type":"item.updated","pad":")") + std::string(8192U, 'p') + "\"}\n";
+    for (int i = 0; i < 560; ++i) {
+      out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+    }
+    std::string const big_fail = std::string(R"({"type":"turn.failed","message":")") +
+                                 std::string((std::size_t{2U} * 1024U * 1024U) + 4096U, 'x') +
+                                 "\"}\n";
+    out.write(big_fail.data(), static_cast<std::streamsize>(big_fail.size()));
+  }
+
+  std::filesystem::path const fake_codex =
+      write_executable_script(root / "fake_codex_big_fail.sh",
+                              "cat >/dev/null\n"
+                              "cat '" +
+                                  stream_file.string() + "'\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.codex = {fake_codex.string()};
+  config.scratch_directory = root / "scratch";
+  config.turn_timeout = std::chrono::seconds(15);
+
+  DiscussionTurnExecutionResult const res =
+      execute_discussion_turn(AgentProvider::CODEX, loc, "prompt", 1U, config);
+  EXPECT_FALSE(res.payload.has_value());
+  ASSERT_TRUE(res.failure.has_value());
+  EXPECT_NE(require_value(res.failure).message.find("oversized JSONL"), std::string::npos);
 }
 
 }  // namespace

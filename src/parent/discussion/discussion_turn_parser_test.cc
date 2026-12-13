@@ -404,5 +404,73 @@ TEST(DiscussionTurnParserTest, CodexTurnFailedPrecedenceAndAgyStructuredStepTool
             "Main analysis.");
 }
 
+TEST(DiscussionTurnParserTest, OversizedJsonlEventsFailClosedUnlessFollowedByVerifiedTerminal) {
+  // R8: Earlier Codex assistant message + oversized terminal event -> MUST fail closed instead of
+  // returning the stale earlier assistant message or -o file!
+  std::string const stale_head =
+      "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Stale\"}}\n";
+  ProviderResponseExtraction const codex_uncertain =
+      extract_provider_response(ProviderResponseInput{
+          .provider = AgentProvider::CODEX,
+          .stdout_bytes = stale_head,
+          .stderr_bytes = "",
+          .last_message_file_bytes = "Stale file",
+          .stdout_tail_lines = "",
+          .stdout_truncated = true,
+          .stdout_oversized_line = true,
+          .stdout_tail_lines_after_oversized = 0U,
+      });
+  EXPECT_FALSE(codex_uncertain.response_text.has_value());
+  ASSERT_TRUE(codex_uncertain.provider_error.has_value());
+
+  // R8: Oversized intermediate Codex event followed by fresh agent_message + turn.completed ->
+  // succeeds with the verified post-oversized outcome!
+  std::string const post_tail =
+      "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Fresh\"}}\n"
+      "{\"type\":\"turn.completed\"}\n";
+  ProviderResponseExtraction const codex_verified = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::CODEX,
+      .stdout_bytes = stale_head,
+      .stderr_bytes = "",
+      .last_message_file_bytes = std::nullopt,
+      .stdout_tail_lines = post_tail,
+      .stdout_truncated = true,
+      .stdout_oversized_line = true,
+      .stdout_tail_lines_after_oversized = 2U,
+  });
+  EXPECT_FALSE(codex_verified.provider_error.has_value());
+  EXPECT_EQ(require_value(codex_verified.response_text), "Fresh");
+
+  // R8: Earlier Agy result followed by oversized event -> fails closed; oversized intermediate
+  // event followed by terminal SUCCESS result -> succeeds!
+  std::string const agy_result =
+      "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Done\"}}\n";
+  ProviderResponseExtraction const agy_uncertain = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::ANTIGRAVITY,
+      .stdout_bytes = agy_result,
+      .stderr_bytes = "",
+      .last_message_file_bytes = std::nullopt,
+      .stdout_tail_lines = "",
+      .stdout_truncated = false,
+      .stdout_oversized_line = true,
+      .stdout_tail_lines_after_oversized = 0U,
+  });
+  EXPECT_FALSE(agy_uncertain.response_text.has_value());
+  ASSERT_TRUE(agy_uncertain.provider_error.has_value());
+
+  ProviderResponseExtraction const agy_verified = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::ANTIGRAVITY,
+      .stdout_bytes = "",
+      .stderr_bytes = "",
+      .last_message_file_bytes = std::nullopt,
+      .stdout_tail_lines = agy_result,
+      .stdout_truncated = true,
+      .stdout_oversized_line = true,
+      .stdout_tail_lines_after_oversized = 1U,
+  });
+  EXPECT_FALSE(agy_verified.provider_error.has_value());
+  EXPECT_EQ(require_value(agy_verified.response_text), "Done");
+}
+
 }  // namespace
 }  // namespace moe::parent

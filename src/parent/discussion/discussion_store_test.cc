@@ -164,8 +164,66 @@ TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
               },
       },
       DiscussionTimestamp(2000));
-  finished.state = AgentSessionState::UNREAD_FINISHED;
-  finished.resolution_status = DiscussionResolutionStatus::VERIFIED;
+  DiscussionDispatchPlan const fp1 = require_value(next_discussion_dispatch(finished));
+  mark_turn_dispatched(finished, fp1, DiscussionTimestamp(2100));
+  ParsedDiscussionTurnPayload ft1;
+  ft1.verdict = DiscussionTurnVerdict::PROPOSAL;
+  ft1.brief = "Settled brief";
+  ft1.points = {
+      DiscussionDecisionPoint{
+          .id = DecisionPointId("p1"),
+          .revision = 1U,
+          .title = "Core",
+          .recommendation = "Keep simple",
+          .raised_by = fp1.provider,
+      },
+  };
+  ft1.point_stances = {
+      DiscussionPointStance{
+          .point_id = DecisionPointId("p1"),
+          .revision = 1U,
+          .provider = fp1.provider,
+          .stance = DiscussionPointStanceKind::SUPPORT,
+          .rationale = "Clean",
+      },
+  };
+  EXPECT_TRUE(apply_discussion_turn(finished,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = fp1.attempt_id,
+                                        .provider = fp1.provider,
+                                        .role = fp1.role,
+                                        .payload = std::move(ft1),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = fp1.max_nudge_sequence,
+                                    },
+                                    DiscussionTimestamp(2200)));
+  DiscussionDispatchPlan const fp2 = require_value(next_discussion_dispatch(finished));
+  mark_turn_dispatched(finished, fp2, DiscussionTimestamp(2300));
+  ParsedDiscussionTurnPayload ft2;
+  ft2.verdict = DiscussionTurnVerdict::AGREED;
+  ft2.point_stances = {
+      DiscussionPointStance{
+          .point_id = DecisionPointId("p1"),
+          .revision = 1U,
+          .provider = fp2.provider,
+          .stance = DiscussionPointStanceKind::SUPPORT,
+          .rationale = "Endorsed",
+      },
+  };
+  EXPECT_TRUE(apply_discussion_turn(finished,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = fp2.attempt_id,
+                                        .provider = fp2.provider,
+                                        .role = fp2.role,
+                                        .payload = std::move(ft2),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = fp2.max_nudge_sequence,
+                                    },
+                                    DiscussionTimestamp(2400)));
+  ASSERT_EQ(finished.state, AgentSessionState::UNREAD_FINISHED);
+  ASSERT_EQ(finished.resolution_status, DiscussionResolutionStatus::VERIFIED);
 
   store.save({working, finished});
 
@@ -248,7 +306,7 @@ TEST(DiscussionStoreTest, RejectsCorruptAndSemanticallyInvalidPersistedRecords) 
 
   auto make_valid_record = []() {
     discussion_persistence::DiscussionStoreRecord rec;
-    rec.set_format_version(1U);
+    rec.set_format_version(DiscussionStore::FORMAT_VERSION);
     auto* const d = rec.add_discussions();
     d->set_id("disc-1");
     d->set_topic("Valid topic");
@@ -256,11 +314,38 @@ TEST(DiscussionStoreTest, RejectsCorruptAndSemanticallyInvalidPersistedRecords) 
     d->add_participants(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
     d->add_participants(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
     d->set_state(discussion_persistence::DISCUSSION_STATE_SEEN_IDLE);
-    d->set_resolution_status(discussion_persistence::DISCUSSION_RESOLUTION_STATUS_VERIFIED);
+    d->set_resolution_status(
+        discussion_persistence::DISCUSSION_RESOLUTION_STATUS_UNVERIFIED_PENDING);
     d->set_burst_number(1U);
     d->set_next_attempt_id(1U);
     return rec;
   };
+
+  // R10: Relative explicit DiscussionStore path is rejected, and saving inside a discussion's
+  // workspace_path is rejected.
+  EXPECT_THROW(static_cast<void>(DiscussionStore("relative/discussions.pb")),
+               std::invalid_argument);
+  DiscussionStore const inside_ws_store(dir / "project" / "discussions.pb");
+  Discussion ws_disc = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-ws"),
+          .topic = "Check path",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "ws",
+                  .workspace_path = dir / "project",
+                  .is_git_repository = false,
+              },
+      },
+      DiscussionTimestamp(100));
+  EXPECT_THROW(inside_ws_store.save({ws_disc}), std::invalid_argument);
+
+  // Legacy format version 1 is rejected after v2 schema bump.
+  discussion_persistence::DiscussionStoreRecord legacy_v1 = make_valid_record();
+  legacy_v1.set_format_version(1U);
+  write_record(legacy_v1);
+  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
 
   // Zero participants -> rejected.
   discussion_persistence::DiscussionStoreRecord zero_participants = make_valid_record();
@@ -286,6 +371,31 @@ TEST(DiscussionStoreTest, RejectsCorruptAndSemanticallyInvalidPersistedRecords) 
   discussion_persistence::DiscussionStoreRecord dup_ids = make_valid_record();
   *dup_ids.add_discussions() = dup_ids.discussions(0);
   write_record(dup_ids);
+  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
+
+  // R10: VERIFIED record without brief/points/stances -> rejected!
+  discussion_persistence::DiscussionStoreRecord fake_verified = make_valid_record();
+  fake_verified.mutable_discussions(0)->set_resolution_status(
+      discussion_persistence::DISCUSSION_RESOLUTION_STATUS_VERIFIED);
+  write_record(fake_verified);
+  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
+
+  // R10: Inconsistent active_attempt_id metadata (missing provider/role or non-WORKING state) ->
+  // rejected!
+  discussion_persistence::DiscussionStoreRecord bad_active = make_valid_record();
+  bad_active.mutable_discussions(0)->set_next_attempt_id(2U);
+  bad_active.mutable_discussions(0)->set_active_attempt_id(1U);
+  write_record(bad_active);
+  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
+
+  discussion_persistence::DiscussionStoreRecord non_working_active = make_valid_record();
+  non_working_active.mutable_discussions(0)->set_next_attempt_id(2U);
+  non_working_active.mutable_discussions(0)->set_active_attempt_id(1U);
+  non_working_active.mutable_discussions(0)->set_active_turn_provider(
+      discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  non_working_active.mutable_discussions(0)->set_active_turn_role(
+      discussion_persistence::DISCUSSION_TURN_ROLE_PROPOSER);
+  write_record(non_working_active);
   EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
 }
 

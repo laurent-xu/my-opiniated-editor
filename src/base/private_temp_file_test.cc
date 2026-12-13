@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 
 namespace moe::base {
@@ -42,6 +43,38 @@ TEST(PrivateTempFileTest, CreatesOwnerOnlyDirectoryAndFileWithExactContents) {
 
 TEST(PrivateTempFileTest, DefaultDirectoryIsAlwaysAbsolute) {
   EXPECT_TRUE(default_user_private_directory("moe-test").is_absolute());
+}
+
+TEST(PrivateTempFileTest, RejectsRelativeAndNonPrivatePreExistingDirectoriesWithoutMutatingMode) {
+  EXPECT_THROW(static_cast<void>(create_private_temp_file("relative/scratch", "p-", "x")),
+               std::invalid_argument);
+
+  char const* const tmp = std::getenv("TEST_TMPDIR");
+  std::filesystem::path const root = (tmp != nullptr && tmp[0] != '\0')
+                                         ? std::filesystem::path(tmp)
+                                         : std::filesystem::temp_directory_path();
+  std::filesystem::path const shared_dir = root / "moe_private_temp_file_shared_0755";
+  std::error_code ignored;
+  std::filesystem::remove_all(shared_dir, ignored);
+  std::filesystem::create_directories(shared_dir);
+  ASSERT_EQ(::chmod(shared_dir.c_str(), 0755), 0);
+
+  EXPECT_THROW(static_cast<void>(create_private_temp_file(shared_dir, "p-", "x")),
+               std::runtime_error);
+  struct stat after_info{};
+  ASSERT_EQ(::stat(shared_dir.c_str(), &after_info), 0);
+  EXPECT_EQ(after_info.st_mode & 0777, 0755);
+
+  ASSERT_EQ(::chmod(shared_dir.c_str(), 0700), 0);
+  std::filesystem::path const ok = create_private_temp_file(shared_dir, "p-", "secret");
+  EXPECT_TRUE(std::filesystem::exists(ok));
+
+  EXPECT_TRUE(is_path_within_directory("/tmp/repo", "/tmp/repo"));
+  EXPECT_TRUE(is_path_within_directory("/tmp/repo/sub/file", "/tmp/repo"));
+  EXPECT_TRUE(is_path_within_directory("/tmp/repo/../repo/sub", "/tmp/repo"));
+  EXPECT_FALSE(is_path_within_directory("/tmp/repo_other/sub", "/tmp/repo"));
+
+  std::filesystem::remove_all(shared_dir, ignored);
 }
 
 }  // namespace

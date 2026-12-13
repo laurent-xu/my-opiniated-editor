@@ -26,7 +26,6 @@ namespace moe::parent {
 struct DiscussionProviderCommandConfig {
   AgentProviderCommands commands;
   std::chrono::milliseconds turn_timeout = std::chrono::seconds(180);
-  std::optional<std::filesystem::path> agy_readonly_settings_path = std::nullopt;
   std::optional<std::filesystem::path> scratch_directory = std::nullopt;
 };
 
@@ -44,6 +43,7 @@ struct SubprocessRunOutcome {
   std::string stderr_bytes;
   bool stdout_truncated = false;
   bool stdout_oversized_line = false;
+  std::size_t stdout_tail_lines_after_oversized = 0U;
   bool timed_out = false;
   bool canceled = false;
 };
@@ -113,6 +113,7 @@ class DiscussionSubprocess {
   std::string stdout_buffer;
   bool stdout_truncated = false;
   bool stdout_oversized_line = false;
+  std::size_t stdout_lines_after_last_oversized = 0U;
   std::string pending_stdout_line;
   bool pending_stdout_line_oversized = false;
   std::deque<std::string> stdout_tail_ring;

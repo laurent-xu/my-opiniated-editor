@@ -10,7 +10,8 @@ namespace moe::parent {
 
 class DiscussionStore {
  public:
-  static constexpr std::uint32_t FORMAT_VERSION = 1U;
+  // Pre-release format v2 requires explicit attempt_id counters and full cross-field validation.
+  static constexpr std::uint32_t FORMAT_VERSION = 2U;
 
   explicit DiscussionStore(std::filesystem::path file_path);
 

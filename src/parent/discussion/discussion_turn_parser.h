@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -19,6 +20,7 @@ struct ProviderResponseInput {
   std::optional<std::string_view> stdout_tail_lines = std::nullopt;
   bool stdout_truncated = false;
   bool stdout_oversized_line = false;
+  std::size_t stdout_tail_lines_after_oversized = 0U;
 };
 
 struct ProviderResponseExtraction {
