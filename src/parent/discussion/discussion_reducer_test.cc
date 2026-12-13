@@ -1567,5 +1567,129 @@ TEST(DiscussionReducerTest,
   EXPECT_EQ(summaries[0].stances.size(), 2U);
 }
 
+TEST(DiscussionReducerTest,
+     InFlightAnswerToLastDecisionAndNudgeDuringOperationalRecoveryPreserveContracts) {
+  // F1 (unpaused): Proposer raises u1; Reviewer dispatches with u1 open and returns a valid
+  // user_decision hard_block without repeating u1 while user answers u1 in flight -> MUST start
+  // follow-up Burst 2 instead of misclassifying as an operational failure!
+  {
+    Discussion discussion = make_test_discussion();
+    DiscussionDispatchPlan const p1 = require_dispatch(discussion);
+    mark_turn_dispatched(discussion, p1, DiscussionTimestamp(100));
+    ParsedDiscussionTurnPayload t1;
+    t1.verdict = DiscussionTurnVerdict::PROPOSAL;
+    t1.brief = "Wait on scope";
+    t1.points = {make_point("p1", 1U, "Scope", "Minimal")};
+    t1.point_stances = {
+        make_stance("p1", 1U, p1.provider, DiscussionPointStanceKind::SUPPORT, "Small"),
+    };
+    t1.deferred_user_decisions = {
+        DiscussionUserDecision{
+            .id = "u1", .question = "Ship CLI?", .options = {"Yes", "No"}, .recommendation = "Yes"},
+    };
+    commit_turn(discussion, p1, std::move(t1), DiscussionTimestamp(150));
+
+    DiscussionDispatchPlan const p2 = require_dispatch(discussion);
+    mark_turn_dispatched(discussion, p2, DiscussionTimestamp(200));
+    ParsedDiscussionTurnPayload t2;
+    t2.verdict = DiscussionTurnVerdict::PUSHBACK;
+    t2.hard_blocked = true;
+    t2.hard_block_kind = DiscussionHardBlockKind::USER_DECISION;
+    // Valid against the dispatch snapshot where u1 is open.
+    EXPECT_FALSE(validate_turn_payload_for_dispatch(discussion, p2.role, t2).has_value());
+
+    // User answers u1 while Reviewer is running.
+    append_discussion_nudge(discussion, "Yes, ship CLI.", DiscussionTimestamp(250), {"u1"});
+    EXPECT_TRUE(discussion.batched_user_decisions.empty());
+
+    commit_turn(discussion, p2, std::move(t2), DiscussionTimestamp(300));
+    EXPECT_EQ(discussion.state, AgentSessionState::WORKING);
+    EXPECT_EQ(discussion.burst_number, 2U);
+    EXPECT_FALSE(discussion.needs_action_reason.has_value());
+    DiscussionDispatchPlan const p3 = require_dispatch(discussion);
+    EXPECT_EQ(p3.role, DiscussionTurnRole::PROPOSER);
+    EXPECT_EQ(p3.max_nudge_sequence, 1U);
+  }
+
+  // F1 (paused): Same sequence while paused -> lands in UNREAD_FINISHED pending re-review, and
+  // Resume cleanly starts Burst 2 instead of getting stuck in operational recovery!
+  {
+    Discussion discussion = make_test_discussion();
+    DiscussionDispatchPlan const p1 = require_dispatch(discussion);
+    mark_turn_dispatched(discussion, p1, DiscussionTimestamp(100));
+    ParsedDiscussionTurnPayload t1;
+    t1.verdict = DiscussionTurnVerdict::PROPOSAL;
+    t1.brief = "Wait on scope";
+    t1.points = {make_point("p1", 1U, "Scope", "Minimal")};
+    t1.point_stances = {
+        make_stance("p1", 1U, p1.provider, DiscussionPointStanceKind::SUPPORT, "Small"),
+    };
+    t1.deferred_user_decisions = {
+        DiscussionUserDecision{
+            .id = "u1", .question = "Ship CLI?", .options = {"Yes", "No"}, .recommendation = "Yes"},
+    };
+    commit_turn(discussion, p1, std::move(t1), DiscussionTimestamp(150));
+
+    DiscussionDispatchPlan const p2 = require_dispatch(discussion);
+    mark_turn_dispatched(discussion, p2, DiscussionTimestamp(200));
+    pause_discussion(discussion);
+    append_discussion_nudge(discussion, "Yes, ship CLI.", DiscussionTimestamp(250), {"u1"});
+
+    ParsedDiscussionTurnPayload t2;
+    t2.verdict = DiscussionTurnVerdict::PUSHBACK;
+    t2.hard_blocked = true;
+    t2.hard_block_kind = DiscussionHardBlockKind::USER_DECISION;
+    commit_turn(discussion, p2, std::move(t2), DiscussionTimestamp(300));
+
+    EXPECT_EQ(discussion.state, AgentSessionState::UNREAD_FINISHED);
+    EXPECT_EQ(discussion.resolution_status, DiscussionResolutionStatus::UNVERIFIED_PENDING);
+    EXPECT_FALSE(discussion.needs_action_reason.has_value());
+    resume_discussion(discussion, DiscussionTimestamp(350));
+    EXPECT_EQ(discussion.state, AgentSessionState::WORKING);
+    EXPECT_EQ(discussion.burst_number, 2U);
+    EXPECT_TRUE(next_discussion_dispatch(discussion).has_value());
+  }
+
+  // F2: Submitting a nudge during INTERRUPTED or OPERATIONAL_FAILURE queues the nudge without
+  // bypassing Retry or altering the interrupted turn's provider/role/burst!
+  {
+    Discussion discussion = make_test_discussion();
+    DiscussionDispatchPlan const p1 = require_dispatch(discussion);
+    mark_turn_dispatched(discussion, p1, DiscussionTimestamp(100));
+    ParsedDiscussionTurnPayload t1;
+    t1.verdict = DiscussionTurnVerdict::PROPOSAL;
+    t1.brief = "v1";
+    t1.points = {make_point("p1", 1U, "Core", "Simple")};
+    commit_turn(discussion, p1, std::move(t1), DiscussionTimestamp(150));
+
+    DiscussionDispatchPlan const p2 = require_dispatch(discussion);
+    EXPECT_EQ(p2.role, DiscussionTurnRole::REVIEWER);
+    mark_turn_dispatched(discussion, p2, DiscussionTimestamp(200));
+    ASSERT_TRUE(reconcile_discussion_restart(discussion, DiscussionTimestamp(250)));
+
+    append_discussion_nudge(discussion, "Also inspect timeout handling", DiscussionTimestamp(300));
+    EXPECT_EQ(discussion.state, AgentSessionState::NEEDS_ACTION);
+    EXPECT_EQ(discussion.needs_action_reason, DiscussionNeedsActionReason::INTERRUPTED);
+    EXPECT_EQ(discussion.burst_number, 1U);
+    ASSERT_EQ(discussion.nudges.size(), 1U);
+    EXPECT_FALSE(discussion.nudges[0].addressed);
+
+    EXPECT_TRUE(retry_discussion_turn(discussion, DiscussionTimestamp(350)));
+    DiscussionDispatchPlan const p2_retry = require_dispatch(discussion);
+    EXPECT_EQ(p2_retry.burst_number, 1U);
+    EXPECT_EQ(p2_retry.turn_number, 2U);
+    EXPECT_EQ(p2_retry.provider, p2.provider);
+    EXPECT_EQ(p2_retry.role, DiscussionTurnRole::REVIEWER);
+    EXPECT_EQ(p2_retry.max_nudge_sequence, 1U);
+  }
+
+  // Turn 1 prompt example trailer cites only turn 1 so it stays valid on Turn 1.
+  Discussion fresh = make_test_discussion();
+  std::string const t1_prompt = build_discussion_turn_prompt(fresh, AgentProvider::ANTIGRAVITY,
+                                                             DiscussionTurnRole::PROPOSER, 1U);
+  EXPECT_NE(t1_prompt.find(R"("source_turns":[1])"), std::string::npos);
+  EXPECT_EQ(t1_prompt.find(R"("source_turns":[1,2])"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace moe::parent

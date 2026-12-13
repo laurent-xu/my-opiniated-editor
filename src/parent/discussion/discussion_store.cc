@@ -840,8 +840,17 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
     entry->set_last_activity_at_ms(discussion.last_activity_at.milliseconds_since_epoch());
   }
 
+  std::error_code status_error;
+  std::filesystem::file_status const dest_status =
+      std::filesystem::symlink_status(store_path, status_error);
+  if (status_error == std::error_code{} && std::filesystem::is_symlink(dest_status)) {
+    throw std::invalid_argument("discussion store path must not be a symlink: " +
+                                store_path.string());
+  }
+  std::filesystem::path const directory = store_path.parent_path();
   for (Discussion const& discussion : discussions) {
-    if (base::is_path_within_directory(store_path, discussion.location.workspace_path)) {
+    if (base::is_path_within_directory(store_path, discussion.location.workspace_path) ||
+        base::is_path_within_directory(directory, discussion.location.workspace_path)) {
       throw std::invalid_argument(
           "discussion store path must not be inside a discussion workspace: " +
           store_path.string());
@@ -853,7 +862,6 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
     throw std::runtime_error("failed to serialize discussion store");
   }
 
-  std::filesystem::path const directory = store_path.parent_path();
   std::filesystem::create_directories(directory);
 
   std::string temp_template = (directory / ".discussions.tmp.XXXXXX").string();

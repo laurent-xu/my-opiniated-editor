@@ -73,7 +73,7 @@ void append_trailer_schema(std::ostringstream& out) {
       << R"(  "point_stances": [{"point_id":"p1","revision":1,"stance":"support|dissent","rationale":"...","alternative":""}],)"
       << "\n"
       << R"(  "new_points": [],)" << "\n"
-      << R"(  "trail": [{"title":"...","attribution":"...","summary":"...","source_turns":[1,2]}])"
+      << R"(  "trail": [{"title":"...","attribution":"...","summary":"...","source_turns":[1]}])"
       << "\n}\n```\n";
 }
 

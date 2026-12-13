@@ -887,6 +887,18 @@ TEST(DiscussionProviderRunnerTest,
                    build_provider_turn_command(AgentProvider::CODEX, loc, "prompt", nested_ws_cfg)),
                std::invalid_argument);
 
+  // F3: Symlink inside workspace pointing to an outside private directory is also rejected!
+  std::filesystem::path const outside_priv = root / "outside_priv";
+  std::filesystem::create_directories(outside_priv);
+  ASSERT_EQ(::chmod(outside_priv.c_str(), 0700), 0);
+  std::filesystem::path const ws_scratch_link = workspace / "scratch_link";
+  std::filesystem::create_symlink(outside_priv, ws_scratch_link);
+  DiscussionProviderCommandConfig symlink_ws_cfg;
+  symlink_ws_cfg.scratch_directory = ws_scratch_link;
+  EXPECT_THROW(static_cast<void>(build_provider_turn_command(AgentProvider::CODEX, loc, "prompt",
+                                                             symlink_ws_cfg)),
+               std::invalid_argument);
+
   // R8 end-to-end: Fake Codex emits an earlier agent_message ("stale"), >4 MiB of normal JSONL
   // events, and a >2 MiB terminal turn.failed event -> MUST fail closed (never return "stale")!
   std::filesystem::path const stream_file = root / "codex_stream.jsonl";

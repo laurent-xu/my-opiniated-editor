@@ -669,16 +669,26 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
 
   // Classify operational hard blocks BEFORE mutating canonical state, marking nudges addressed,
   // incrementing burst_turns_completed, or appending a committed turn so Retry re-runs this exact
-  // logical turn cleanly (even on Turn 1 or Turn 6).
+  // logical turn cleanly (even on Turn 1 or Turn 6). Recognize steering/answers received after
+  // dispatch so answering the last open question in flight does not turn a valid user-decision
+  // blocker into a spurious operational failure.
+  bool const has_steering_after_dispatch =
+      latest_nudge_sequence(discussion) > input.dispatched_nudge_sequence;
+  bool const had_answered_decision_after_dispatch =
+      std::ranges::any_of(discussion.nudges, [&](DiscussionUserNudge const& nudge) {
+        return nudge.sequence > input.dispatched_nudge_sequence &&
+               !nudge.answered_decision_ids.empty();
+      });
   bool const bare_unclassified_hard_block =
       payload.hard_blocked && payload.hard_block_kind == DiscussionHardBlockKind::USER_DECISION &&
       payload.deferred_user_decisions.empty() && discussion.batched_user_decisions.empty() &&
+      !has_steering_after_dispatch &&
       (!payload.hard_block_reason.has_value() || trim_sv(*payload.hard_block_reason).empty());
   bool const operational_hard_block =
       payload.hard_blocked &&
       (payload.hard_block_kind == DiscussionHardBlockKind::OPERATIONAL ||
        (input.tool_denial_detected && discussion.batched_user_decisions.empty() &&
-        payload.deferred_user_decisions.empty()) ||
+        payload.deferred_user_decisions.empty() && !had_answered_decision_after_dispatch) ||
        bare_unclassified_hard_block);
   if (operational_hard_block) {
     std::string detail = payload.hard_block_reason.has_value()
@@ -1173,7 +1183,8 @@ void append_discussion_nudge(Discussion& discussion, std::string message,
     discussion.status_detail = "Pending re-review after user nudge";
   }
 
-  if (discussion.state == AgentSessionState::WORKING || discussion.paused) {
+  if (discussion.state == AgentSessionState::WORKING || discussion.paused ||
+      is_operational_recovery_required(discussion)) {
     return;
   }
 

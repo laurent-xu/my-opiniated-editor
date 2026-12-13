@@ -341,6 +341,24 @@ TEST(DiscussionStoreTest, RejectsCorruptAndSemanticallyInvalidPersistedRecords) 
       DiscussionTimestamp(100));
   EXPECT_THROW(inside_ws_store.save({ws_disc}), std::invalid_argument);
 
+  // F3: Symlink inside workspace pointing outside workspace MUST still be rejected because atomic
+  // temp-file creation and rename() operate on store_path.parent_path() inside the workspace!
+  std::filesystem::create_directories(dir / "project");
+  std::filesystem::create_directories(dir / "outside_target");
+  std::filesystem::path const ws_symlink = dir / "project" / "discussions.pb";
+  std::filesystem::create_symlink(dir / "outside_target" / "discussions.pb", ws_symlink);
+  DiscussionStore const symlink_ws_store(ws_symlink);
+  EXPECT_THROW(symlink_ws_store.save({ws_disc}), std::invalid_argument);
+  EXPECT_TRUE(std::filesystem::is_symlink(ws_symlink));
+
+  // Direct symlink store destination outside workspace is also rejected so rename() never
+  // silently clobbers a symlink.
+  std::filesystem::path const outside_symlink = dir / "outside_link.pb";
+  std::filesystem::create_symlink(dir / "outside_target" / "discussions.pb", outside_symlink);
+  DiscussionStore const symlink_out_store(outside_symlink);
+  EXPECT_THROW(symlink_out_store.save({ws_disc}), std::invalid_argument);
+  EXPECT_TRUE(std::filesystem::is_symlink(outside_symlink));
+
   // Legacy format version 1 is rejected after v2 schema bump.
   discussion_persistence::DiscussionStoreRecord legacy_v1 = make_valid_record();
   legacy_v1.set_format_version(1U);

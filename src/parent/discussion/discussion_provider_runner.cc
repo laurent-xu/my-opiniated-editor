@@ -268,7 +268,9 @@ BuiltProviderTurnCommand build_provider_turn_command(
   if (!scratch_dir.is_absolute()) {
     throw std::invalid_argument("discussion scratch directory must be an absolute path");
   }
-  if (base::is_path_within_directory(scratch_dir, location.workspace_path)) {
+  if (base::is_path_within_directory(scratch_dir, location.workspace_path) ||
+      (scratch_dir.has_parent_path() &&
+       base::is_path_within_directory(scratch_dir.parent_path(), location.workspace_path))) {
     throw std::invalid_argument("discussion scratch directory must be outside workspace path");
   }
 
