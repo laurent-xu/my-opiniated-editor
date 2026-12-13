@@ -238,10 +238,51 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
 
 std::string build_discussion_repair_prompt(DiscussionRepairPromptInput const& input) {
   std::ostringstream out;
-  out << "Your previous discussion reply failed structured trailer validation:\n";
+  out << "Your previous discussion reply (role: " << role_label(input.role) << ", turn "
+      << input.turn_number << ") failed structured trailer validation:\n";
   out << "Error: " << input.parse_error << "\n\n";
+  if (!input.current_points.empty()) {
+    out << "## Active Decision Points\n";
+    for (DiscussionDecisionPoint const& point : input.current_points) {
+      out << "- (" << point.id.value() << " rev " << point.revision << ") " << point.title << ": "
+          << point.recommendation << "\n";
+    }
+    out << "\n";
+  }
+  out << "## Role Contract\n";
+  if (input.role == DiscussionTurnRole::PROPOSER) {
+    out << "- Supply a non-empty brief and at least one in-brief point with unique point_id "
+           "values, bumping revision on any material change.\n";
+  } else {
+    out << "- Do NOT modify canonical brief, in-brief points, or working_assumptions; express "
+           "stances on exact (point_id, revision) values or raise new_points.\n";
+  }
+  out << "- Trail items must have non-empty title, attribution, summary, and source_turns in 1.."
+      << input.turn_number << ".\n\n";
+  out << "## Required Output Trailer Schema\n"
+      << "```json\n"
+      << "{\n"
+      << R"(  "verdict": "PROPOSAL|AGREED|PUSHBACK",)" << "\n"
+      << R"(  "hard_blocked": false,)" << "\n"
+      << R"(  "hard_block_kind": "user_decision|operational",)" << "\n"
+      << R"json(  "brief": "concise current recommendation (proposer only)",)json" << "\n"
+      << R"(  "disputed_decision": "required on PUSHBACK",)" << "\n"
+      << R"(  "evidence": "required on PUSHBACK",)" << "\n"
+      << R"(  "resolution_condition": "required on PUSHBACK",)" << "\n"
+      << R"(  "refs": ["path:line"],)" << "\n"
+      << R"json(  "working_assumptions": ["... (proposer only)"],)json" << "\n"
+      << R"(  "deferred_user_decisions": [{"id":"u1","question":"...","options":["A","B"],"recommendation":"A"}],)"
+      << "\n"
+      << R"(  "points": [{"point_id":"p1","revision":1,"title":"...","recommendation":"..."}],)"
+      << "\n"
+      << R"(  "point_stances": [{"point_id":"p1","revision":1,"stance":"support|dissent","rationale":"...","alternative":""}],)"
+      << "\n"
+      << R"(  "new_points": [],)" << "\n"
+      << R"(  "trail": [{"title":"...","attribution":"...","summary":"...","source_turns":[1]}])"
+      << "\n}\n```\n\n";
   out << "Preserve the substance of your previous reply and return ONLY a valid terminal fenced "
-         "```json trailer block fixing the error above. Do not edit any files.\n\n";
+         "```json trailer block fixing the error above (no text after the closing ```). Do not "
+         "edit any files.\n\n";
   out << "Previous reply:\n" << input.previous_response << "\n";
   return out.str();
 }

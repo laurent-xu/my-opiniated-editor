@@ -67,16 +67,17 @@ DiscussionDispatchPlan require_dispatch(Discussion const& discussion) {
 void commit_turn(Discussion& discussion, DiscussionDispatchPlan const& plan,
                  ParsedDiscussionTurnPayload payload, DiscussionTimestamp const at,
                  bool const tool_denial_detected = false) {
-  apply_discussion_turn(discussion,
-                        DiscussionTurnCommitInput{
-                            .provider = plan.provider,
-                            .role = plan.role,
-                            .payload = std::move(payload),
-                            .stderr_diagnostics = {},
-                            .tool_denial_detected = tool_denial_detected,
-                            .dispatched_nudge_sequence = plan.max_nudge_sequence,
-                        },
-                        at);
+  EXPECT_TRUE(apply_discussion_turn(discussion,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = plan.attempt_id,
+                                        .provider = plan.provider,
+                                        .role = plan.role,
+                                        .payload = std::move(payload),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = tool_denial_detected,
+                                        .dispatched_nudge_sequence = plan.max_nudge_sequence,
+                                    },
+                                    at));
 }
 
 TEST(DiscussionReducerTest, ConvergesAndVerifiesOnlyWithExplicitSupportFromAllParticipants) {
@@ -1155,6 +1156,86 @@ TEST(DiscussionReducerTest,
   EXPECT_EQ(d_race.state, AgentSessionState::WORKING);
   EXPECT_EQ(d_race.burst_number, 1U);
   EXPECT_EQ(d_race.burst_turns_completed, 2U);
+}
+
+TEST(DiscussionReducerTest, ActiveAttemptIdBlocksStaleResultsAfterArchiveCancelAndRestart) {
+  // M7 case 1: Late completion after archive MUST be ignored and never resurrect the discussion!
+  Discussion archived = make_test_discussion();
+  DiscussionDispatchPlan const a1 = require_dispatch(archived);
+  mark_turn_dispatched(archived, a1, DiscussionTimestamp(100));
+  archive_discussion(archived, DiscussionTimestamp(150));
+
+  ParsedDiscussionTurnPayload late_payload;
+  late_payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+  late_payload.brief = "Late result";
+  late_payload.points = {make_point("p1", 1U, "A", "B")};
+  EXPECT_FALSE(apply_discussion_turn(archived,
+                                     DiscussionTurnCommitInput{
+                                         .attempt_id = a1.attempt_id,
+                                         .provider = a1.provider,
+                                         .role = a1.role,
+                                         .payload = late_payload,
+                                         .stderr_diagnostics = {},
+                                         .tool_denial_detected = false,
+                                         .dispatched_nudge_sequence = a1.max_nudge_sequence,
+                                     },
+                                     DiscussionTimestamp(200)));
+  EXPECT_EQ(archived.state, AgentSessionState::ARCHIVED);
+  EXPECT_TRUE(archived.turns.empty());
+
+  EXPECT_FALSE(apply_discussion_turn_failure(archived,
+                                             DiscussionTurnFailureInput{
+                                                 .attempt_id = a1.attempt_id,
+                                                 .message = "Late failure",
+                                                 .stderr_diagnostics = "raw",
+                                                 .blocking_tool_denial = false,
+                                             },
+                                             DiscussionTimestamp(250)));
+  EXPECT_EQ(archived.state, AgentSessionState::ARCHIVED);
+
+  // M7 case 2: Canceled attempt followed by retry has SAME provider/role/turn_number, DIFFERENT
+  // attempt_id -> late completion from canceled attempt MUST be rejected!
+  Discussion retried = make_test_discussion();
+  DiscussionDispatchPlan const first = require_dispatch(retried);
+  mark_turn_dispatched(retried, first, DiscussionTimestamp(100));
+  cancel_active_discussion_turn(retried, DiscussionTimestamp(150));
+  resume_discussion(retried, DiscussionTimestamp(200));
+  DiscussionDispatchPlan const second = require_dispatch(retried);
+  EXPECT_EQ(second.provider, first.provider);
+  EXPECT_EQ(second.role, first.role);
+  EXPECT_EQ(second.turn_number, first.turn_number);
+  EXPECT_NE(second.attempt_id, first.attempt_id);
+  mark_turn_dispatched(retried, second, DiscussionTimestamp(250));
+
+  EXPECT_FALSE(apply_discussion_turn(retried,
+                                     DiscussionTurnCommitInput{
+                                         .attempt_id = first.attempt_id,
+                                         .provider = first.provider,
+                                         .role = first.role,
+                                         .payload = late_payload,
+                                         .stderr_diagnostics = {},
+                                         .tool_denial_detected = false,
+                                         .dispatched_nudge_sequence = first.max_nudge_sequence,
+                                     },
+                                     DiscussionTimestamp(300)));
+  EXPECT_TRUE(retried.turns.empty());
+  EXPECT_EQ(retried.active_attempt_id, second.attempt_id);
+
+  // P8: Relative workspace_path is rejected on creation.
+  EXPECT_THROW(static_cast<void>(create_discussion(
+                   DiscussionCreateRequest{
+                       .id = DiscussionId("disc-rel"),
+                       .topic = "Relative path test",
+                       .location =
+                           DiscussionLocation{
+                               .tray_key = "anonymous:1",
+                               .tray_label = "rel",
+                               .workspace_path = "relative/dir",
+                               .is_git_repository = false,
+                           },
+                   },
+                   DiscussionTimestamp(100))),
+               std::invalid_argument);
 }
 
 }  // namespace

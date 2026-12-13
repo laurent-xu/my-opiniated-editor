@@ -16,6 +16,9 @@ struct ProviderResponseInput {
   std::string_view stdout_bytes;
   std::string_view stderr_bytes;
   std::optional<std::string_view> last_message_file_bytes = std::nullopt;
+  std::optional<std::string_view> stdout_tail_lines = std::nullopt;
+  bool stdout_truncated = false;
+  bool stdout_oversized_line = false;
 };
 
 struct ProviderResponseExtraction {
@@ -60,5 +63,7 @@ struct ParsedDiscussionTurnResult {
 
 [[nodiscard]] ParsedDiscussionTurnResult parse_discussion_turn_trailer(
     AgentProvider provider, std::string_view response_text, std::uint32_t turn_number);
+
+[[nodiscard]] std::string extract_prose_before_terminal_fence(std::string_view response_text);
 
 }  // namespace moe::parent

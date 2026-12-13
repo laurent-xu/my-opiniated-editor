@@ -19,6 +19,8 @@
 namespace moe::parent {
 namespace {
 
+constexpr std::size_t MAX_FAILURE_DIAGNOSTICS_BYTES = std::size_t{64U} * 1024U;
+
 std::vector<AgentProvider> normalize_participants(std::vector<AgentProvider> const& participants) {
   if (participants.empty()) {
     return {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX};
@@ -321,9 +323,11 @@ void start_new_burst(Discussion& discussion, DiscussionTimestamp const now) {
   discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
   discussion.needs_action_reason = std::nullopt;
   discussion.status_detail = std::nullopt;
+  discussion.active_attempt_id = 0U;
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;
+  discussion.last_failure_diagnostics.clear();
   ++discussion.summary_revision;
   discussion.state_entered_at = now;
   discussion.last_activity_at = now;
@@ -336,8 +340,8 @@ Discussion create_discussion(DiscussionCreateRequest request, DiscussionTimestam
   if (trimmed_topic.empty()) {
     throw std::invalid_argument("discussion topic must not be empty");
   }
-  if (request.location.workspace_path.empty()) {
-    throw std::invalid_argument("discussion workspace path must not be empty");
+  if (request.location.workspace_path.empty() || !request.location.workspace_path.is_absolute()) {
+    throw std::invalid_argument("discussion workspace path must be an absolute path");
   }
   std::vector<AgentProvider> participants = normalize_participants(request.participants);
   Discussion discussion{
@@ -355,6 +359,8 @@ Discussion create_discussion(DiscussionCreateRequest request, DiscussionTimestam
       .brief_nudge_sequence = 0U,
       .summary_revision = 1U,
       .last_seen_summary_revision = 0U,
+      .next_attempt_id = 1U,
+      .active_attempt_id = 0U,
       .current_brief = {},
       .current_points = {},
       .current_stances = {},
@@ -364,6 +370,7 @@ Discussion create_discussion(DiscussionCreateRequest request, DiscussionTimestam
       .curated_trail = {},
       .turns = {},
       .nudges = {},
+      .last_failure_diagnostics = {},
       .state_entered_at = now,
       .last_activity_at = now,
   };
@@ -529,13 +536,14 @@ std::optional<std::string> validate_turn_payload_for_dispatch(
 
 std::optional<DiscussionDispatchPlan> next_discussion_dispatch(Discussion const& discussion) {
   if (discussion.state != AgentSessionState::WORKING || discussion.paused ||
-      discussion.active_turn_provider.has_value()) {
+      discussion.active_turn_provider.has_value() || discussion.active_attempt_id != 0U) {
     return std::nullopt;
   }
   if (discussion.burst_turns_completed >= MAX_DISCUSSION_TURNS_PER_BURST) {
     return std::nullopt;
   }
   return DiscussionDispatchPlan{
+      .attempt_id = std::max<std::uint64_t>(1U, discussion.next_attempt_id),
       .provider = pick_next_provider(discussion),
       .role = next_role_for_burst(discussion),
       .turn_number = static_cast<std::uint32_t>(discussion.turns.size() + 1U),
@@ -546,18 +554,27 @@ std::optional<DiscussionDispatchPlan> next_discussion_dispatch(Discussion const&
 
 void mark_turn_dispatched(Discussion& discussion, DiscussionDispatchPlan const& plan,
                           DiscussionTimestamp const now) {
+  std::uint64_t const attempt_id = plan.attempt_id != 0U
+                                       ? plan.attempt_id
+                                       : std::max<std::uint64_t>(1U, discussion.next_attempt_id);
   discussion.state = AgentSessionState::WORKING;
   discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
   discussion.needs_action_reason = std::nullopt;
   discussion.status_detail = std::nullopt;
+  discussion.active_attempt_id = attempt_id;
+  discussion.next_attempt_id = std::max(discussion.next_attempt_id, attempt_id) + 1U;
   discussion.active_turn_provider = plan.provider;
   discussion.active_turn_role = plan.role;
   discussion.active_turn_started_at = now;
   discussion.last_activity_at = now;
 }
 
-void apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput input,
+bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput input,
                            DiscussionTimestamp const now) {
+  if (discussion.state == AgentSessionState::ARCHIVED || discussion.active_attempt_id == 0U ||
+      input.attempt_id != discussion.active_attempt_id) {
+    return false;
+  }
   auto const turn_number = static_cast<std::uint32_t>(discussion.turns.size() + 1U);
   ParsedDiscussionTurnPayload& payload = input.payload;
 
@@ -814,9 +831,11 @@ void apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
   });
 
   ++discussion.burst_turns_completed;
+  discussion.active_attempt_id = 0U;
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;
+  discussion.last_failure_diagnostics.clear();
   ++discussion.summary_revision;
   discussion.last_activity_at = now;
 
@@ -840,15 +859,17 @@ void apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
                                                 : "Operational blocker - retry required";
       }
       discussion.status_detail = std::move(detail);
+      discussion.last_failure_diagnostics =
+          committed.stderr_diagnostics.substr(0U, MAX_FAILURE_DIAGNOSTICS_BYTES);
       discussion.state_entered_at = now;
-      return;
+      return true;
     }
 
     // Product hard block: process any user nudge that arrived after this turn was dispatched
     // before escalating.
     if (latest_nudge_sequence(discussion) > input.dispatched_nudge_sequence && !discussion.paused) {
       start_new_burst(discussion, now);
-      return;
+      return true;
     }
 
     discussion.burst_in_progress = false;
@@ -858,7 +879,7 @@ void apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
     discussion.status_detail =
         committed.hard_block_reason.value_or("Blocked - user input required");
     discussion.state_entered_at = now;
-    return;
+    return true;
   }
 
   std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
@@ -884,12 +905,12 @@ void apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
                                          : DiscussionResolutionStatus::UNVERIFIED_PENDING;
       discussion.status_detail = "Paused";
       discussion.state_entered_at = now;
-      return;
+      return true;
     }
     discussion.burst_in_progress = true;
     discussion.state = AgentSessionState::WORKING;
     discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
-    return;
+    return true;
   }
 
   // Burst reached sign-off, cap, or diminishing returns.
@@ -899,7 +920,7 @@ void apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
   // automatically start one follow-up burst.
   if (has_unaddressed_nudges(discussion) && !discussion.paused) {
     start_new_burst(discussion, now);
-    return;
+    return true;
   }
 
   if (!discussion.batched_user_decisions.empty()) {
@@ -909,7 +930,7 @@ void apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
     discussion.status_detail =
         std::to_string(discussion.batched_user_decisions.size()) + " batched decision(s) needed";
     discussion.state_entered_at = now;
-    return;
+    return true;
   }
 
   discussion.state = AgentSessionState::UNREAD_FINISHED;
@@ -927,11 +948,17 @@ void apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
     discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
     discussion.status_detail = "Ended with pending provider stances";
   }
+  return true;
 }
 
-void apply_discussion_turn_failure(Discussion& discussion,
+bool apply_discussion_turn_failure(Discussion& discussion,
                                    DiscussionTurnFailureInput const& failure,
                                    DiscussionTimestamp const now) {
+  if (discussion.state == AgentSessionState::ARCHIVED || discussion.active_attempt_id == 0U ||
+      failure.attempt_id != discussion.active_attempt_id) {
+    return false;
+  }
+  discussion.active_attempt_id = 0U;
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;
@@ -945,9 +972,12 @@ void apply_discussion_turn_failure(Discussion& discussion,
     detail = failure.blocking_tool_denial ? "Blocking tool denial" : "Turn execution failed";
   }
   discussion.status_detail = std::move(detail);
+  discussion.last_failure_diagnostics =
+      failure.stderr_diagnostics.substr(0U, MAX_FAILURE_DIAGNOSTICS_BYTES);
   ++discussion.summary_revision;
   discussion.state_entered_at = now;
   discussion.last_activity_at = now;
+  return true;
 }
 
 void append_discussion_nudge(Discussion& discussion, std::string message,
@@ -1035,10 +1065,11 @@ void resume_discussion(Discussion& discussion, DiscussionTimestamp const now) {
 }
 
 void cancel_active_discussion_turn(Discussion& discussion, DiscussionTimestamp const now) {
-  if (!discussion.active_turn_provider.has_value() &&
+  if (!discussion.active_turn_provider.has_value() && discussion.active_attempt_id == 0U &&
       discussion.state != AgentSessionState::WORKING) {
     return;
   }
+  discussion.active_attempt_id = 0U;
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;
@@ -1077,6 +1108,7 @@ bool reconcile_discussion_restart(Discussion& discussion, DiscussionTimestamp co
   if (discussion.state != AgentSessionState::WORKING) {
     return false;
   }
+  discussion.active_attempt_id = 0U;
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;
@@ -1106,9 +1138,11 @@ bool retry_discussion_turn(Discussion& discussion, DiscussionTimestamp const now
   discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
   discussion.needs_action_reason = std::nullopt;
   discussion.status_detail = std::nullopt;
+  discussion.active_attempt_id = 0U;
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;
+  discussion.last_failure_diagnostics.clear();
   ++discussion.summary_revision;
   discussion.state_entered_at = now;
   discussion.last_activity_at = now;
@@ -1116,6 +1150,7 @@ bool retry_discussion_turn(Discussion& discussion, DiscussionTimestamp const now
 }
 
 void archive_discussion(Discussion& discussion, DiscussionTimestamp const now) {
+  discussion.active_attempt_id = 0U;
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;

@@ -186,6 +186,8 @@ struct Discussion {
   std::uint32_t brief_nudge_sequence = 0U;
   std::uint64_t summary_revision = 1U;
   std::uint64_t last_seen_summary_revision = 0U;
+  std::uint64_t next_attempt_id = 1U;
+  std::uint64_t active_attempt_id = 0U;
   std::optional<AgentProvider> active_turn_provider = std::nullopt;
   std::optional<DiscussionTurnRole> active_turn_role = std::nullopt;
   std::optional<DiscussionTimestamp> active_turn_started_at = std::nullopt;
@@ -199,6 +201,7 @@ struct Discussion {
   std::vector<DiscussionTrailItem> curated_trail;
   std::vector<DiscussionTurn> turns;
   std::vector<DiscussionUserNudge> nudges;
+  std::string last_failure_diagnostics;
   DiscussionTimestamp state_entered_at = DiscussionTimestamp(0);
   DiscussionTimestamp last_activity_at = DiscussionTimestamp(0);
 

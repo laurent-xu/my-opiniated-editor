@@ -101,6 +101,7 @@ cc_library(
         ":discussion_model",
         ":discussion_reducer",
         ":discussion_store_cc_proto",
+        "//src/base:ascii_whitespace",
         "//src/base:file_descriptor",
         "//src/base:owned_file_descriptor",
     ],
@@ -113,6 +114,7 @@ cc_test(
     deps = [
         ":discussion_reducer",
         ":discussion_store",
+        ":discussion_store_cc_proto",
         "//src/parent/test/support:environment_guard",
         "@googletest//:gtest_main",
     ],
@@ -128,12 +130,15 @@ cc_library(
         ":discussion_prompt_builder",
         ":discussion_reducer",
         ":discussion_turn_parser",
+        ":discussion_wire_cc_proto",
         "//src/base:file_descriptor",
         "//src/base:owned_file_descriptor",
+        "//src/base:private_temp_file",
         "//src/base:process_id",
         "//src/parent/agent:agent_resume_command",
         "//src/process:process_exit_status",
         "//src/process:process_wait_status",
+        "@protobuf//src/google/protobuf/json",
     ],
 )
 

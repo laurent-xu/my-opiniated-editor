@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -10,7 +12,6 @@
 #include <string_view>
 #include <vector>
 
-#include "src/base/file_descriptor.h"
 #include "src/base/owned_file_descriptor.h"
 #include "src/base/process_id.h"
 #include "src/parent/agent/agent_resume_command.h"
@@ -39,9 +40,18 @@ struct BuiltProviderTurnCommand {
 struct SubprocessRunOutcome {
   std::optional<process::ProcessExitStatus> exit_status = std::nullopt;
   std::string stdout_bytes;
+  std::string stdout_tail_lines;
   std::string stderr_bytes;
+  bool stdout_truncated = false;
+  bool stdout_oversized_line = false;
   bool timed_out = false;
   bool canceled = false;
+};
+
+struct DiscussionTurnExecutionContext {
+  DiscussionTurnRole role = DiscussionTurnRole::PROPOSER;
+  std::vector<DiscussionDecisionPoint> current_points;
+  std::function<std::optional<std::string>(ParsedDiscussionTurnPayload const&)> semantic_validator;
 };
 
 struct DiscussionTurnExecutionResult {
@@ -73,7 +83,6 @@ class DiscussionSubprocess {
                                                   std::optional<std::string> stdin_payload);
 
   [[nodiscard]] base::ProcessId process_id() const noexcept { return child_pid; }
-  [[nodiscard]] std::vector<base::FileDescriptor> poll_descriptors() const;
 
   void pump_io();
   [[nodiscard]] bool try_reap();
@@ -87,6 +96,9 @@ class DiscussionSubprocess {
                        base::OwnedFileDescriptor stdout_fd_value,
                        base::OwnedFileDescriptor stderr_fd_value, std::string stdin_buffer_value);
 
+  void append_stdout_chunk(std::string_view chunk);
+  void flush_pending_stdout_tail_line();
+  [[nodiscard]] bool is_process_group_alive() noexcept;
   void terminate_process_group(int signal_number) noexcept;
   void reap_blocking() noexcept;
   void cleanup_owned_process() noexcept;
@@ -99,8 +111,15 @@ class DiscussionSubprocess {
   std::string stdin_buffer;
   std::size_t stdin_offset = 0U;
   std::string stdout_buffer;
+  bool stdout_truncated = false;
+  bool stdout_oversized_line = false;
+  std::string pending_stdout_line;
+  bool pending_stdout_line_oversized = false;
+  std::deque<std::string> stdout_tail_ring;
+  std::size_t stdout_tail_ring_bytes = 0U;
   std::string stderr_buffer;
   std::optional<process::ProcessExitStatus> reaped_status = std::nullopt;
+  bool group_confirmed_empty = false;
   bool canceled = false;
 };
 
@@ -108,8 +127,7 @@ class DiscussionSubprocess {
     AgentProvider provider, DiscussionLocation const& location, std::string_view prompt,
     std::uint32_t turn_number, DiscussionProviderCommandConfig const& config,
     std::atomic<bool> const* cancel_flag = nullptr,
-    std::function<std::optional<std::string>(ParsedDiscussionTurnPayload const&)> const&
-        semantic_validator = {});
+    DiscussionTurnExecutionContext const& context = {});
 
 void run_discussion_until_idle(Discussion& discussion,
                                DiscussionProviderCommandConfig const& config,

@@ -1,14 +1,10 @@
 #include "src/parent/agent/agent_resume_command.h"
 
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
-#include <cstdlib>
-#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <optional>
@@ -19,75 +15,20 @@
 #include <utility>
 #include <vector>
 
+#include "src/base/private_temp_file.h"
+
 namespace moe::parent {
 namespace {
 
-constexpr mode_t PROMPT_DIR_MODE = 0700;
-constexpr mode_t PROMPT_FILE_MODE = 0600;
 constexpr std::string_view PROMPT_FILE_PREFIX = "prompt-";
 
-bool has_non_empty_env(char const* const value) { return value != nullptr && value[0] != '\0'; }
-
-bool is_user_owned_directory(std::filesystem::path const& path) {
-  struct stat info{};
-  return ::lstat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::getuid();
-}
-
 std::filesystem::path default_prompt_directory() {
-  std::filesystem::path base;
-  if (char const* const runtime_dir = std::getenv("XDG_RUNTIME_DIR");
-      has_non_empty_env(runtime_dir)) {
-    std::filesystem::path const candidate(runtime_dir);
-    if (is_user_owned_directory(candidate)) {
-      base = candidate;
-    }
-  }
-  if (base.empty()) {
-    std::error_code error;
-    base = std::filesystem::temp_directory_path(error);
-    if (error != std::error_code{} || base.empty()) {
-      base = "/tmp";
-    }
-  }
-  return base / ("moe-prompts-" + std::to_string(::getuid()));
+  return base::default_user_private_directory("moe-prompts");
 }
 
 std::filesystem::path write_private_prompt_file(std::filesystem::path const& directory,
-                                                std::string_view bytes) {
-  std::filesystem::create_directories(directory);
-  if (!is_user_owned_directory(directory)) {
-    throw std::runtime_error("prompt directory is not owned by current user: " +
-                             directory.string());
-  }
-  static_cast<void>(::chmod(directory.c_str(), PROMPT_DIR_MODE));
-  std::string temp_template = (directory / "prompt-XXXXXX").string();
-  int const fd = ::mkostemp(temp_template.data(), O_CLOEXEC);
-  if (fd < 0) {
-    throw std::runtime_error(std::string("failed to create prompt file: ") + std::strerror(errno));
-  }
-  if (::fchmod(fd, PROMPT_FILE_MODE) != 0) {
-    int const saved = errno;
-    ::close(fd);
-    std::error_code remove_error;
-    std::filesystem::remove(temp_template, remove_error);
-    throw std::runtime_error(std::string("failed to chmod prompt file: ") + std::strerror(saved));
-  }
-  while (!bytes.empty()) {
-    ssize_t const written = ::write(fd, bytes.data(), bytes.size());
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      int const saved = errno;
-      ::close(fd);
-      std::error_code remove_error;
-      std::filesystem::remove(temp_template, remove_error);
-      throw std::runtime_error(std::string("failed to write prompt file: ") + std::strerror(saved));
-    }
-    bytes.remove_prefix(static_cast<std::size_t>(written));
-  }
-  ::close(fd);
-  return {temp_template};
+                                                std::string_view const bytes) {
+  return base::create_private_temp_file(directory, PROMPT_FILE_PREFIX, bytes);
 }
 
 void append_prompt_flag(std::vector<std::string>& command, AgentProvider const provider) {
@@ -195,7 +136,7 @@ std::size_t cleanup_stale_prompt_files(
     std::optional<std::filesystem::path> const& prompt_directory) {
   std::filesystem::path const dir =
       prompt_directory.has_value() ? *prompt_directory : default_prompt_directory();
-  if (!is_user_owned_directory(dir)) {
+  if (!base::is_user_owned_directory(dir)) {
     return 0U;
   }
   std::time_t const now = std::time(nullptr);

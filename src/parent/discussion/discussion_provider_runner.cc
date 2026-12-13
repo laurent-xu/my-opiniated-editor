@@ -3,7 +3,6 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -15,13 +14,11 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -30,104 +27,82 @@
 #include <utility>
 #include <vector>
 
+#include "google/protobuf/json/json.h"
 #include "src/base/file_descriptor.h"
 #include "src/base/owned_file_descriptor.h"
+#include "src/base/private_temp_file.h"
 #include "src/base/process_id.h"
 #include "src/parent/agent/agent_resume_command.h"
 #include "src/parent/discussion/discussion_prompt_builder.h"
 #include "src/parent/discussion/discussion_turn_parser.h"
+#include "src/parent/discussion/discussion_wire.pb.h"
 #include "src/process/process_exit_status.h"
 #include "src/process/process_wait_status.h"
 
 namespace moe::parent {
 namespace {
 
-constexpr mode_t SCRATCH_DIR_MODE = 0700;
-constexpr mode_t SCRATCH_FILE_MODE = 0600;
 constexpr std::size_t MAX_CAPTURED_STREAM_BYTES = std::size_t{4U} * 1024U * 1024U;
+constexpr std::size_t MAX_TAIL_RING_BYTES = std::size_t{2U} * 1024U * 1024U;
 constexpr std::size_t MAX_DRAIN_BYTES_PER_PUMP = std::size_t{64U} * 1024U;
 
-bool has_non_empty_env(char const* const value) { return value != nullptr && value[0] != '\0'; }
+struct BoundedFileReadResult {
+  std::optional<std::string> contents = std::nullopt;
+  std::optional<std::string> error = std::nullopt;
+};
 
-bool is_user_owned_directory(std::filesystem::path const& path) {
-  struct stat info{};
-  return ::lstat(path.c_str(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == ::getuid();
-}
-
-std::filesystem::path default_scratch_directory() {
-  std::filesystem::path base;
-  if (char const* const runtime_dir = std::getenv("XDG_RUNTIME_DIR");
-      has_non_empty_env(runtime_dir)) {
-    std::filesystem::path const candidate(runtime_dir);
-    if (is_user_owned_directory(candidate)) {
-      base = candidate;
-    }
-  }
-  if (base.empty()) {
-    std::error_code error;
-    base = std::filesystem::temp_directory_path(error);
-    if (error != std::error_code{} || base.empty()) {
-      base = "/tmp";
-    }
-  }
-  return base / ("moe-discussion-" + std::to_string(::getuid()));
-}
-
-std::filesystem::path create_private_temp_file(std::filesystem::path const& directory,
-                                               std::string_view const prefix,
-                                               std::string_view bytes) {
-  std::filesystem::create_directories(directory);
-  if (!is_user_owned_directory(directory)) {
-    throw std::runtime_error("discussion scratch directory is not owned by current user: " +
-                             directory.string());
-  }
-  static_cast<void>(::chmod(directory.c_str(), SCRATCH_DIR_MODE));
-
-  std::string temp_template = (directory / (std::string(prefix) + "XXXXXX")).string();
-  int const fd = ::mkostemp(temp_template.data(), O_CLOEXEC);
-  if (fd < 0) {
-    throw std::runtime_error(std::string("failed to create discussion scratch file: ") +
-                             std::strerror(errno));
-  }
-  base::OwnedFileDescriptor const owned{base::FileDescriptor(fd)};
-  if (::fchmod(owned.get().value(), SCRATCH_FILE_MODE) != 0) {
-    int const saved = errno;
-    std::error_code remove_error;
-    std::filesystem::remove(temp_template, remove_error);
-    throw std::runtime_error(std::string("failed to chmod discussion scratch file: ") +
-                             std::strerror(saved));
-  }
-  while (!bytes.empty()) {
-    ssize_t const written = ::write(owned.get().value(), bytes.data(), bytes.size());
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      int const saved = errno;
-      std::error_code remove_error;
-      std::filesystem::remove(temp_template, remove_error);
-      throw std::runtime_error(std::string("failed to write discussion scratch file: ") +
-                               std::strerror(saved));
-    }
-    bytes.remove_prefix(static_cast<std::size_t>(written));
-  }
-  return {temp_template};
-}
-
-std::optional<std::string> read_file_if_present(std::filesystem::path const& path) {
+BoundedFileReadResult read_bounded_file_if_present(std::filesystem::path const& path) {
   std::error_code error;
   if (!std::filesystem::exists(path, error) || error != std::error_code{}) {
-    return std::nullopt;
+    return {};
   }
   std::ifstream input(path, std::ios::binary);
   if (!input.is_open()) {
-    return std::nullopt;
+    return {};
   }
-  std::string contents((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  std::string contents;
+  std::array<char, 4096> chunk{};
+  while (input.good()) {
+    input.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    std::streamsize const count = input.gcount();
+    if (count > 0) {
+      auto const chunk_size = static_cast<std::size_t>(count);
+      if (contents.size() + chunk_size > MAX_CAPTURED_STREAM_BYTES) {
+        return {.error = "provider output file exceeded 4 MiB capture limit"};
+      }
+      contents.append(chunk.data(), chunk_size);
+    }
+  }
   if (input.bad()) {
-    return std::nullopt;
+    return {.error = "failed to read provider output file"};
   }
-  return contents;
+  return {.contents = std::move(contents), .error = std::nullopt};
+}
+
+std::string build_agy_readonly_settings_json(
+    std::optional<std::filesystem::path> const& allow_prompt_file) {
+  discussion_wire::AgySessionSettingsWire settings;
+  settings.set_tool_permission("request-review");
+  discussion_wire::AgyPermissionsConfigWire* const permissions = settings.mutable_permissions();
+  permissions->add_deny("write_file(*)");
+  permissions->add_deny("command(*)");
+  permissions->add_deny("read_url(*)");
+  permissions->add_deny("execute_url(*)");
+  permissions->add_deny("download_url(*)");
+  permissions->add_deny("mcp(*)");
+  if (allow_prompt_file.has_value() && !allow_prompt_file->empty()) {
+    permissions->add_allow("read_file(" + allow_prompt_file->string() + ")");
+  }
+  std::string serialized;
+  google::protobuf::json::PrintOptions options;
+  options.always_print_fields_with_no_presence = false;
+  absl::Status const status =
+      google::protobuf::json::MessageToJsonString(settings, &serialized, options);
+  if (!status.ok()) {
+    throw std::runtime_error("failed to serialize agy read-only settings JSON: " +
+                             std::string(status.message()));
+  }
+  return serialized;
 }
 
 void set_nonblocking(base::FileDescriptor const fd) {
@@ -169,8 +144,12 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
                                                 DiscussionLocation const& location,
                                                 std::string_view const prompt,
                                                 DiscussionProviderCommandConfig const& config,
+                                                std::chrono::milliseconds const timeout_budget,
                                                 std::atomic<bool> const* const cancel_flag) {
-  BuiltProviderTurnCommand built = build_provider_turn_command(provider, location, prompt, config);
+  DiscussionProviderCommandConfig attempt_config = config;
+  attempt_config.turn_timeout = timeout_budget;
+  BuiltProviderTurnCommand built =
+      build_provider_turn_command(provider, location, prompt, attempt_config);
   struct CleanupGuard {
     BuiltProviderTurnCommand const& ref;
     ~CleanupGuard() { cleanup_built_turn_command_files(ref); }
@@ -178,8 +157,7 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
 
   DiscussionSubprocess process =
       DiscussionSubprocess::start(built.argv, location.workspace_path, built.stdin_payload);
-  SubprocessRunOutcome const outcome =
-      process.wait_for_completion(config.turn_timeout, cancel_flag);
+  SubprocessRunOutcome const outcome = process.wait_for_completion(timeout_budget, cancel_flag);
 
   SingleAttemptResult attempt;
   attempt.stderr_diagnostics = outcome.stderr_bytes;
@@ -192,6 +170,7 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
   }
   if (outcome.timed_out) {
     attempt.failure = DiscussionTurnFailureInput{
+        .attempt_id = 0U,
         .message = std::string(agent_provider_display_name(provider)) + " turn timed out",
         .stderr_diagnostics = outcome.stderr_bytes,
         .blocking_tool_denial = false,
@@ -201,7 +180,18 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
 
   std::optional<std::string> last_message_contents;
   if (built.last_message_output_path.has_value()) {
-    last_message_contents = read_file_if_present(*built.last_message_output_path);
+    BoundedFileReadResult read_result =
+        read_bounded_file_if_present(*built.last_message_output_path);
+    if (read_result.error.has_value()) {
+      attempt.failure = DiscussionTurnFailureInput{
+          .attempt_id = 0U,
+          .message = std::move(*read_result.error),
+          .stderr_diagnostics = outcome.stderr_bytes,
+          .blocking_tool_denial = false,
+      };
+      return attempt;
+    }
+    last_message_contents = std::move(read_result.contents);
   }
   std::optional<std::string_view> const last_message_view =
       last_message_contents.has_value() ? std::optional<std::string_view>(*last_message_contents)
@@ -212,6 +202,11 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
       .stdout_bytes = outcome.stdout_bytes,
       .stderr_bytes = outcome.stderr_bytes,
       .last_message_file_bytes = last_message_view,
+      .stdout_tail_lines = outcome.stdout_tail_lines.empty()
+                               ? std::nullopt
+                               : std::optional<std::string_view>(outcome.stdout_tail_lines),
+      .stdout_truncated = outcome.stdout_truncated,
+      .stdout_oversized_line = outcome.stdout_oversized_line,
   });
   attempt.stderr_diagnostics = extraction.stderr_diagnostics;
   attempt.tool_denial_detected = extraction.tool_denial_detected;
@@ -228,6 +223,7 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
       detail += ": " + extraction.stderr_diagnostics;
     }
     attempt.failure = DiscussionTurnFailureInput{
+        .attempt_id = 0U,
         .message = std::move(detail),
         .stderr_diagnostics = extraction.stderr_diagnostics,
         .blocking_tool_denial = extraction.tool_denial_detected,
@@ -237,6 +233,7 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
 
   if (extraction.provider_error.has_value() || !extraction.response_text.has_value()) {
     attempt.failure = DiscussionTurnFailureInput{
+        .attempt_id = 0U,
         .message = extraction.provider_error.value_or("provider returned no response"),
         .stderr_diagnostics = extraction.stderr_diagnostics,
         .blocking_tool_denial = extraction.blocking_tool_denial,
@@ -256,10 +253,13 @@ BuiltProviderTurnCommand build_provider_turn_command(
   if (prompt.empty()) {
     throw std::invalid_argument("discussion turn prompt must not be empty");
   }
+  if (location.workspace_path.empty() || !location.workspace_path.is_absolute()) {
+    throw std::invalid_argument("discussion workspace path must be an absolute path");
+  }
   std::vector<std::string> base_command = agent_launch_command(provider, config.commands);
-  std::filesystem::path const scratch_dir = config.scratch_directory.has_value()
-                                                ? *config.scratch_directory
-                                                : default_scratch_directory();
+  std::filesystem::path const scratch_dir =
+      config.scratch_directory.has_value() ? *config.scratch_directory
+                                           : base::default_user_private_directory("moe-discussion");
 
   BuiltProviderTurnCommand built;
   built.argv = std::move(base_command);
@@ -267,7 +267,7 @@ BuiltProviderTurnCommand build_provider_turn_command(
   switch (provider) {
     case AgentProvider::CODEX: {
       std::filesystem::path const last_msg_path =
-          create_private_temp_file(scratch_dir, "codex-last-", "");
+          base::create_private_temp_file(scratch_dir, "codex-last-", "");
       built.argv.emplace_back("exec");
       built.argv.emplace_back("--sandbox");
       built.argv.emplace_back("read-only");
@@ -289,25 +289,29 @@ BuiltProviderTurnCommand build_provider_turn_command(
       return built;
     }
     case AgentProvider::ANTIGRAVITY: {
-      built.argv.emplace_back("--mode");
-      built.argv.emplace_back("plan");
+      std::optional<std::filesystem::path> oversized_prompt_file;
+      bool const has_nul = prompt.find('\0') != std::string_view::npos;
+      if (prompt.size() > MAX_EXECVE_AGENT_PROMPT_BYTES || has_nul) {
+        oversized_prompt_file = base::create_private_temp_file(scratch_dir, "agy-prompt-", prompt);
+        built.cleanup_files.push_back(*oversized_prompt_file);
+      }
+
+      built.argv.emplace_back("--disable-slash-commands");
       built.argv.emplace_back("--output-format");
       built.argv.emplace_back("stream-json");
       built.argv.emplace_back("--print-timeout");
       built.argv.push_back(format_timeout_seconds_arg(config.turn_timeout));
+      built.argv.emplace_back("--settings");
       if (config.agy_readonly_settings_path.has_value() &&
           !config.agy_readonly_settings_path->empty()) {
-        built.argv.emplace_back("--settings");
         built.argv.push_back(config.agy_readonly_settings_path->string());
+      } else {
+        built.argv.push_back(build_agy_readonly_settings_json(oversized_prompt_file));
       }
       built.argv.emplace_back("-p");
-      bool const has_nul = prompt.find('\0') != std::string_view::npos;
-      if (prompt.size() > MAX_EXECVE_AGENT_PROMPT_BYTES || has_nul) {
-        std::filesystem::path const prompt_file =
-            create_private_temp_file(scratch_dir, "agy-prompt-", prompt);
+      if (oversized_prompt_file.has_value()) {
         built.argv.push_back("Read and follow the full discussion prompt stored in: " +
-                             prompt_file.string());
-        built.cleanup_files.push_back(prompt_file);
+                             oversized_prompt_file->string());
       } else {
         built.argv.emplace_back(prompt);
       }
@@ -354,8 +358,15 @@ DiscussionSubprocess::DiscussionSubprocess(DiscussionSubprocess&& other) noexcep
       stdin_buffer(std::move(other.stdin_buffer)),
       stdin_offset(std::exchange(other.stdin_offset, 0U)),
       stdout_buffer(std::move(other.stdout_buffer)),
+      stdout_truncated(std::exchange(other.stdout_truncated, false)),
+      stdout_oversized_line(std::exchange(other.stdout_oversized_line, false)),
+      pending_stdout_line(std::move(other.pending_stdout_line)),
+      pending_stdout_line_oversized(std::exchange(other.pending_stdout_line_oversized, false)),
+      stdout_tail_ring(std::move(other.stdout_tail_ring)),
+      stdout_tail_ring_bytes(std::exchange(other.stdout_tail_ring_bytes, 0U)),
       stderr_buffer(std::move(other.stderr_buffer)),
       reaped_status(std::exchange(other.reaped_status, std::nullopt)),
+      group_confirmed_empty(std::exchange(other.group_confirmed_empty, false)),
       canceled(std::exchange(other.canceled, false)) {}
 
 DiscussionSubprocess& DiscussionSubprocess::operator=(DiscussionSubprocess&& other) noexcept {
@@ -371,17 +382,32 @@ DiscussionSubprocess& DiscussionSubprocess::operator=(DiscussionSubprocess&& oth
   stdin_buffer = std::move(other.stdin_buffer);
   stdin_offset = std::exchange(other.stdin_offset, 0U);
   stdout_buffer = std::move(other.stdout_buffer);
+  stdout_truncated = std::exchange(other.stdout_truncated, false);
+  stdout_oversized_line = std::exchange(other.stdout_oversized_line, false);
+  pending_stdout_line = std::move(other.pending_stdout_line);
+  pending_stdout_line_oversized = std::exchange(other.pending_stdout_line_oversized, false);
+  stdout_tail_ring = std::move(other.stdout_tail_ring);
+  stdout_tail_ring_bytes = std::exchange(other.stdout_tail_ring_bytes, 0U);
   stderr_buffer = std::move(other.stderr_buffer);
   reaped_status = std::exchange(other.reaped_status, std::nullopt);
+  group_confirmed_empty = std::exchange(other.group_confirmed_empty, false);
   canceled = std::exchange(other.canceled, false);
   return *this;
 }
 
+bool DiscussionSubprocess::is_process_group_alive() noexcept {
+  if (!process_group_pid.is_valid_parent_process() || group_confirmed_empty) {
+    return false;
+  }
+  if (::kill(-process_group_pid.value(), 0) != 0 && errno == ESRCH) {
+    group_confirmed_empty = true;
+    return false;
+  }
+  return true;
+}
+
 void DiscussionSubprocess::cleanup_owned_process() noexcept {
-  bool const has_live_group =
-      process_group_pid.is_valid_parent_process() &&
-      (!reaped_status.has_value() || stdout_fd.valid() || stderr_fd.valid());
-  if (has_live_group) {
+  if (!reaped_status.has_value() || is_process_group_alive()) {
     terminate_process_group(SIGKILL);
   }
   if (child_pid.is_valid_parent_process() && !reaped_status.has_value()) {
@@ -392,6 +418,7 @@ void DiscussionSubprocess::cleanup_owned_process() noexcept {
   stderr_fd.reset();
   child_pid = base::ProcessId{};
   process_group_pid = base::ProcessId{};
+  group_confirmed_empty = true;
 }
 
 DiscussionSubprocess::~DiscussionSubprocess() { cleanup_owned_process(); }
@@ -427,29 +454,39 @@ DiscussionSubprocess DiscussionSubprocess::start(std::vector<std::string> const&
   base::OwnedFileDescriptor parent_stderr_read{base::FileDescriptor(stderr_pipe[0])};
   base::OwnedFileDescriptor child_stderr_write{base::FileDescriptor(stderr_pipe[1])};
 
+  // Prepare exec argv and working-directory pointers BEFORE fork() so the child performs zero
+  // heap allocations between fork() and execvp().
+  std::vector<char*> exec_argv = build_exec_argv(argv);
+  std::string const cwd_storage = working_directory.string();
+  char const* const cwd_cstr = cwd_storage.empty() ? nullptr : cwd_storage.c_str();
+  int const child_stdin_fd = child_stdin_read.get().value();
+  int const child_stdout_fd = child_stdout_write.get().value();
+  int const child_stderr_fd = child_stderr_write.get().value();
+  int const parent_stdin_fd = parent_stdin_write.get().value();
+  int const parent_stdout_fd = parent_stdout_read.get().value();
+  int const parent_stderr_fd = parent_stderr_read.get().value();
+
   base::ProcessId const pid(::fork());
   if (pid.is_error()) {
     throw std::system_error(errno, std::generic_category(), "fork discussion subprocess");
   }
   if (pid.is_child_process()) {
     static_cast<void>(::setpgid(0, 0));
-    parent_stdin_write.reset();
-    parent_stdout_read.reset();
-    parent_stderr_read.reset();
+    static_cast<void>(::close(parent_stdin_fd));
+    static_cast<void>(::close(parent_stdout_fd));
+    static_cast<void>(::close(parent_stderr_fd));
 
-    if (::dup2(child_stdin_read.get().value(), STDIN_FILENO) < 0 ||
-        ::dup2(child_stdout_write.get().value(), STDOUT_FILENO) < 0 ||
-        ::dup2(child_stderr_write.get().value(), STDERR_FILENO) < 0) {
+    if (::dup2(child_stdin_fd, STDIN_FILENO) < 0 || ::dup2(child_stdout_fd, STDOUT_FILENO) < 0 ||
+        ::dup2(child_stderr_fd, STDERR_FILENO) < 0) {
       ::_exit(126);
     }
-    child_stdin_read.reset();
-    child_stdout_write.reset();
-    child_stderr_write.reset();
+    static_cast<void>(::close(child_stdin_fd));
+    static_cast<void>(::close(child_stdout_fd));
+    static_cast<void>(::close(child_stderr_fd));
 
-    if (!working_directory.empty() && ::chdir(working_directory.c_str()) != 0) {
+    if (cwd_cstr != nullptr && ::chdir(cwd_cstr) != 0) {
       ::_exit(126);
     }
-    std::vector<char*> exec_argv = build_exec_argv(argv);
     ::execvp(exec_argv[0], exec_argv.data());
     ::_exit(127);
   }
@@ -478,18 +515,64 @@ DiscussionSubprocess DiscussionSubprocess::start(std::vector<std::string> const&
   return process;
 }
 
-std::vector<base::FileDescriptor> DiscussionSubprocess::poll_descriptors() const {
-  std::vector<base::FileDescriptor> fds;
-  if (stdin_fd.valid()) {
-    fds.push_back(stdin_fd.get());
+void DiscussionSubprocess::flush_pending_stdout_tail_line() {
+  if (pending_stdout_line_oversized) {
+    stdout_oversized_line = true;
+    pending_stdout_line.clear();
+    pending_stdout_line_oversized = false;
+    return;
   }
-  if (stdout_fd.valid()) {
-    fds.push_back(stdout_fd.get());
+  if (pending_stdout_line.empty()) {
+    return;
   }
-  if (stderr_fd.valid()) {
-    fds.push_back(stderr_fd.get());
+  if (pending_stdout_line.size() > MAX_TAIL_RING_BYTES) {
+    stdout_oversized_line = true;
+    pending_stdout_line.clear();
+    return;
   }
-  return fds;
+  stdout_tail_ring_bytes += pending_stdout_line.size() + 1U;
+  stdout_tail_ring.push_back(std::move(pending_stdout_line));
+  pending_stdout_line.clear();
+  while (stdout_tail_ring_bytes > MAX_TAIL_RING_BYTES && stdout_tail_ring.size() > 1U) {
+    stdout_tail_ring_bytes -= stdout_tail_ring.front().size() + 1U;
+    stdout_tail_ring.pop_front();
+  }
+}
+
+void DiscussionSubprocess::append_stdout_chunk(std::string_view chunk) {
+  std::size_t const available = stdout_buffer.size() < MAX_CAPTURED_STREAM_BYTES
+                                    ? MAX_CAPTURED_STREAM_BYTES - stdout_buffer.size()
+                                    : 0U;
+  if (available > 0U) {
+    std::size_t const head_len = std::min(available, chunk.size());
+    stdout_buffer.append(chunk.substr(0U, head_len));
+    if (head_len < chunk.size()) {
+      stdout_truncated = true;
+    }
+  } else if (!chunk.empty()) {
+    stdout_truncated = true;
+  }
+
+  // Always track complete trailing lines in a bounded ring so large JSONL streams never drop
+  // terminal result/failure events when stdout_buffer fills up.
+  while (!chunk.empty()) {
+    std::size_t const nl = chunk.find('\n');
+    std::string_view const segment = nl == std::string_view::npos ? chunk : chunk.substr(0U, nl);
+    if (!pending_stdout_line_oversized) {
+      if (pending_stdout_line.size() + segment.size() > MAX_TAIL_RING_BYTES) {
+        pending_stdout_line.clear();
+        pending_stdout_line_oversized = true;
+        stdout_oversized_line = true;
+      } else {
+        pending_stdout_line.append(segment);
+      }
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    flush_pending_stdout_tail_line();
+    chunk.remove_prefix(nl + 1U);
+  }
 }
 
 void DiscussionSubprocess::pump_io() {
@@ -511,7 +594,6 @@ void DiscussionSubprocess::pump_io() {
       if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         break;
       }
-      // Broken pipe or write error: close stdin cleanly without raising SIGPIPE.
       stdin_fd.reset();
       break;
     }
@@ -520,26 +602,20 @@ void DiscussionSubprocess::pump_io() {
     }
   }
 
-  auto drain_stream = [](base::OwnedFileDescriptor& fd, std::string& dest) {
-    if (!fd.valid()) {
-      return;
-    }
+  if (stdout_fd.valid()) {
     std::array<char, 4096> chunk{};
     std::size_t bytes_drained = 0U;
     while (bytes_drained < MAX_DRAIN_BYTES_PER_PUMP) {
-      ssize_t const count = ::read(fd.get().value(), chunk.data(), chunk.size());
+      ssize_t const count = ::read(stdout_fd.get().value(), chunk.data(), chunk.size());
       if (count > 0) {
         auto const read_size = static_cast<std::size_t>(count);
         bytes_drained += read_size;
-        std::size_t const available =
-            dest.size() < MAX_CAPTURED_STREAM_BYTES ? MAX_CAPTURED_STREAM_BYTES - dest.size() : 0U;
-        if (available > 0U) {
-          dest.append(chunk.data(), std::min(available, read_size));
-        }
+        append_stdout_chunk(std::string_view(chunk.data(), read_size));
         continue;
       }
       if (count == 0) {
-        fd.reset();
+        flush_pending_stdout_tail_line();
+        stdout_fd.reset();
         break;
       }
       if (errno == EINTR) {
@@ -548,59 +624,103 @@ void DiscussionSubprocess::pump_io() {
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
         break;
       }
-      fd.reset();
+      flush_pending_stdout_tail_line();
+      stdout_fd.reset();
       break;
     }
-  };
+  }
 
-  drain_stream(stdout_fd, stdout_buffer);
-  drain_stream(stderr_fd, stderr_buffer);
+  if (stderr_fd.valid()) {
+    std::array<char, 4096> chunk{};
+    std::size_t bytes_drained = 0U;
+    while (bytes_drained < MAX_DRAIN_BYTES_PER_PUMP) {
+      ssize_t const count = ::read(stderr_fd.get().value(), chunk.data(), chunk.size());
+      if (count > 0) {
+        auto const read_size = static_cast<std::size_t>(count);
+        bytes_drained += read_size;
+        std::size_t const available = stderr_buffer.size() < MAX_CAPTURED_STREAM_BYTES
+                                          ? MAX_CAPTURED_STREAM_BYTES - stderr_buffer.size()
+                                          : 0U;
+        if (available > 0U) {
+          stderr_buffer.append(chunk.data(), std::min(available, read_size));
+        }
+        continue;
+      }
+      if (count == 0) {
+        stderr_fd.reset();
+        break;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        break;
+      }
+      stderr_fd.reset();
+      break;
+    }
+  }
 }
 
 bool DiscussionSubprocess::try_reap() {
-  if (reaped_status.has_value() || !child_pid.is_valid_parent_process()) {
+  if (reaped_status.has_value()) {
     return true;
   }
-  int wait_status = 0;
-  base::ProcessId waited;
-  do {
-    waited = base::ProcessId(::waitpid(child_pid.value(), &wait_status, WNOHANG));
-  } while (waited.is_error() && errno == EINTR);
-  if (waited == child_pid) {
+  if (!child_pid.is_valid_parent_process()) {
+    return true;
+  }
+  int raw_status = 0;
+  pid_t const result = ::waitpid(child_pid.value(), &raw_status, WNOHANG);
+  if (result == child_pid.value()) {
     reaped_status =
-        process::ProcessExitStatus::from_wait_status(process::ProcessWaitStatus(wait_status));
+        process::ProcessExitStatus::from_wait_status(process::ProcessWaitStatus(raw_status));
+    child_pid = base::ProcessId{};
+    return true;
+  }
+  if (result < 0 && errno == ECHILD) {
+    reaped_status = process::ProcessExitStatus::exited(1);
+    child_pid = base::ProcessId{};
     return true;
   }
   return false;
 }
 
 void DiscussionSubprocess::terminate_process_group(int const signal_number) noexcept {
-  if (!process_group_pid.is_valid_parent_process()) {
+  if (!process_group_pid.is_valid_parent_process() || group_confirmed_empty) {
     return;
   }
-  static_cast<void>(::kill(-process_group_pid.value(), signal_number));
+  if (::kill(-process_group_pid.value(), signal_number) != 0 && errno == ESRCH) {
+    group_confirmed_empty = true;
+  }
 }
 
 void DiscussionSubprocess::reap_blocking() noexcept {
-  if (reaped_status.has_value() || !child_pid.is_valid_parent_process()) {
+  if (!child_pid.is_valid_parent_process() || reaped_status.has_value()) {
     return;
   }
-  int wait_status = 0;
-  base::ProcessId waited;
-  do {
-    waited = base::ProcessId(::waitpid(child_pid.value(), &wait_status, 0));
-  } while (waited.is_error() && errno == EINTR);
-  if (waited == child_pid) {
-    reaped_status =
-        process::ProcessExitStatus::from_wait_status(process::ProcessWaitStatus(wait_status));
+  int raw_status = 0;
+  while (true) {
+    pid_t const result = ::waitpid(child_pid.value(), &raw_status, 0);
+    if (result == child_pid.value()) {
+      reaped_status =
+          process::ProcessExitStatus::from_wait_status(process::ProcessWaitStatus(raw_status));
+      child_pid = base::ProcessId{};
+      return;
+    }
+    if (result < 0 && errno == EINTR) {
+      continue;
+    }
+    reaped_status = process::ProcessExitStatus::exited(1);
+    child_pid = base::ProcessId{};
+    return;
   }
 }
 
 void DiscussionSubprocess::request_cancel(std::chrono::milliseconds const grace_period) {
   canceled = true;
   stdin_fd.reset();
-  bool const group_active = process_group_pid.is_valid_parent_process() &&
-                            (!reaped_status.has_value() || stdout_fd.valid() || stderr_fd.valid());
+  bool const group_active = !reaped_status.has_value() || stdout_fd.valid() || stderr_fd.valid() ||
+                            is_process_group_alive();
   if (!group_active) {
     return;
   }
@@ -608,7 +728,7 @@ void DiscussionSubprocess::request_cancel(std::chrono::milliseconds const grace_
   auto const deadline = std::chrono::steady_clock::now() + grace_period;
   while (std::chrono::steady_clock::now() < deadline) {
     pump_io();
-    if (try_reap() && !stdout_fd.valid() && !stderr_fd.valid()) {
+    if (try_reap() && !stdout_fd.valid() && !stderr_fd.valid() && !is_process_group_alive()) {
       return;
     }
     ::poll(nullptr, 0, 10);
@@ -617,7 +737,13 @@ void DiscussionSubprocess::request_cancel(std::chrono::milliseconds const grace_
   if (!reaped_status.has_value()) {
     reap_blocking();
   }
+  // Give the kernel a brief tick to finish tearing down SIGKILLed descendants so callers can
+  // immediately observe process-group termination.
+  for (int attempt = 0; attempt < 10 && is_process_group_alive(); ++attempt) {
+    ::poll(nullptr, 0, 5);
+  }
   pump_io();
+  flush_pending_stdout_tail_line();
   stdout_fd.reset();
   stderr_fd.reset();
 }
@@ -671,10 +797,23 @@ SubprocessRunOutcome DiscussionSubprocess::wait_for_completion(
     }
   }
 
+  flush_pending_stdout_tail_line();
+  std::string tail_lines;
+  if (stdout_truncated) {
+    tail_lines.reserve(stdout_tail_ring_bytes);
+    for (std::string const& line : stdout_tail_ring) {
+      tail_lines.append(line);
+      tail_lines.push_back('\n');
+    }
+  }
+
   return SubprocessRunOutcome{
       .exit_status = reaped_status,
       .stdout_bytes = std::move(stdout_buffer),
+      .stdout_tail_lines = std::move(tail_lines),
       .stderr_bytes = std::move(stderr_buffer),
+      .stdout_truncated = stdout_truncated,
+      .stdout_oversized_line = stdout_oversized_line,
       .timed_out = timed_out,
       .canceled = canceled,
   };
@@ -683,11 +822,20 @@ SubprocessRunOutcome DiscussionSubprocess::wait_for_completion(
 DiscussionTurnExecutionResult execute_discussion_turn(
     AgentProvider const provider, DiscussionLocation const& location, std::string_view const prompt,
     std::uint32_t const turn_number, DiscussionProviderCommandConfig const& config,
-    std::atomic<bool> const* const cancel_flag,
-    std::function<std::optional<std::string>(ParsedDiscussionTurnPayload const&)> const&
-        semantic_validator) {
+    std::atomic<bool> const* const cancel_flag, DiscussionTurnExecutionContext const& context) {
+  auto const overall_deadline = std::chrono::steady_clock::now() + config.turn_timeout;
+  auto remaining_budget = [&]() -> std::chrono::milliseconds {
+    auto const now = std::chrono::steady_clock::now();
+    if (now >= overall_deadline) {
+      return std::chrono::milliseconds(0);
+    }
+    return std::chrono::duration_cast<std::chrono::milliseconds>(overall_deadline - now);
+  };
+
+  std::chrono::milliseconds const first_budget =
+      std::max(std::chrono::milliseconds(1), remaining_budget());
   SingleAttemptResult first =
-      run_single_provider_attempt(provider, location, prompt, config, cancel_flag);
+      run_single_provider_attempt(provider, location, prompt, config, first_budget, cancel_flag);
   if (first.canceled) {
     return DiscussionTurnExecutionResult{
         .stderr_diagnostics = std::move(first.stderr_diagnostics),
@@ -708,8 +856,8 @@ DiscussionTurnExecutionResult execute_discussion_turn(
       [&](std::string_view const response_text) -> ParsedDiscussionTurnResult {
     ParsedDiscussionTurnResult result =
         parse_discussion_turn_trailer(provider, response_text, turn_number);
-    if (result.payload.has_value() && semantic_validator) {
-      if (std::optional<std::string> semantic_error = semantic_validator(*result.payload);
+    if (result.payload.has_value() && context.semantic_validator) {
+      if (std::optional<std::string> semantic_error = context.semantic_validator(*result.payload);
           semantic_error.has_value()) {
         return {.payload = std::nullopt, .error = std::move(semantic_error)};
       }
@@ -726,13 +874,34 @@ DiscussionTurnExecutionResult execute_discussion_turn(
     };
   }
 
-  // Single automatic format/contract-repair retry on structured trailer validation failure.
+  // Enforce one shared deadline per logical turn across initial attempt and repair retry.
+  std::chrono::milliseconds const repair_budget = remaining_budget();
+  if (repair_budget <= std::chrono::milliseconds(0)) {
+    return DiscussionTurnExecutionResult{
+        .failure =
+            DiscussionTurnFailureInput{
+                .attempt_id = 0U,
+                .message = std::string(agent_provider_display_name(provider)) +
+                           " turn timed out before repair retry",
+                .stderr_diagnostics = first.stderr_diagnostics,
+                .blocking_tool_denial = first.tool_denial_detected,
+            },
+        .stderr_diagnostics = std::move(first.stderr_diagnostics),
+        .tool_denial_detected = first.tool_denial_detected,
+        .timed_out = true,
+    };
+  }
+
+  // Single automatic format/contract-repair retry with full role, point, and schema context.
   std::string const repair_prompt = build_discussion_repair_prompt(DiscussionRepairPromptInput{
       .previous_response = *first.response_text,
       .parse_error = parsed.error.value_or("invalid structured trailer"),
+      .role = context.role,
+      .turn_number = turn_number,
+      .current_points = context.current_points,
   });
-  SingleAttemptResult repair =
-      run_single_provider_attempt(provider, location, repair_prompt, config, cancel_flag);
+  SingleAttemptResult repair = run_single_provider_attempt(provider, location, repair_prompt,
+                                                           config, repair_budget, cancel_flag);
 
   std::string combined_stderr = first.stderr_diagnostics;
   if (!repair.stderr_diagnostics.empty()) {
@@ -763,6 +932,9 @@ DiscussionTurnExecutionResult execute_discussion_turn(
 
   ParsedDiscussionTurnResult reparsed = parse_and_validate(*repair.response_text);
   if (reparsed.payload.has_value()) {
+    if (reparsed.payload->prose.empty()) {
+      reparsed.payload->prose = extract_prose_before_terminal_fence(*first.response_text);
+    }
     return DiscussionTurnExecutionResult{
         .payload = std::move(reparsed.payload),
         .stderr_diagnostics = std::move(combined_stderr),
@@ -774,6 +946,7 @@ DiscussionTurnExecutionResult execute_discussion_turn(
   return DiscussionTurnExecutionResult{
       .failure =
           DiscussionTurnFailureInput{
+              .attempt_id = 0U,
               .message = "structured trailer invalid after repair retry: " +
                          reparsed.error.value_or("parse failure"),
               .stderr_diagnostics = combined_stderr,
@@ -800,19 +973,26 @@ void run_discussion_until_idle(Discussion& discussion,
     try {
       std::string const prompt =
           build_discussion_turn_prompt(discussion, plan->provider, plan->role, plan->turn_number);
-      auto const validator = [&](ParsedDiscussionTurnPayload const& payload) {
-        return validate_turn_payload_for_dispatch(discussion, plan->role, payload);
+      DiscussionTurnExecutionContext context{
+          .role = plan->role,
+          .current_points = discussion.current_points,
+          .semantic_validator =
+              [&](ParsedDiscussionTurnPayload const& payload) {
+                return validate_turn_payload_for_dispatch(discussion, plan->role, payload);
+              },
       };
       result = execute_discussion_turn(plan->provider, discussion.location, prompt,
-                                       plan->turn_number, config, cancel_flag, validator);
+                                       plan->turn_number, config, cancel_flag, context);
     } catch (std::exception const& err) {
-      apply_discussion_turn_failure(discussion,
-                                    DiscussionTurnFailureInput{
-                                        .message = std::string("turn setup failed: ") + err.what(),
-                                        .stderr_diagnostics = {},
-                                        .blocking_tool_denial = false,
-                                    },
-                                    clock());
+      static_cast<void>(apply_discussion_turn_failure(
+          discussion,
+          DiscussionTurnFailureInput{
+              .attempt_id = plan->attempt_id,
+              .message = std::string("turn setup failed: ") + err.what(),
+              .stderr_diagnostics = {},
+              .blocking_tool_denial = false,
+          },
+          clock()));
       break;
     }
     DiscussionTimestamp const finish_time = clock();
@@ -822,26 +1002,29 @@ void run_discussion_until_idle(Discussion& discussion,
       break;
     }
     if (result.failure.has_value() || !result.payload.has_value()) {
-      apply_discussion_turn_failure(discussion,
-                                    result.failure.value_or(DiscussionTurnFailureInput{
-                                        .message = "turn produced no payload",
-                                        .stderr_diagnostics = result.stderr_diagnostics,
-                                        .blocking_tool_denial = result.tool_denial_detected,
-                                    }),
-                                    finish_time);
+      DiscussionTurnFailureInput failure = result.failure.value_or(DiscussionTurnFailureInput{
+          .attempt_id = plan->attempt_id,
+          .message = "turn produced no payload",
+          .stderr_diagnostics = result.stderr_diagnostics,
+          .blocking_tool_denial = result.tool_denial_detected,
+      });
+      failure.attempt_id = plan->attempt_id;
+      static_cast<void>(apply_discussion_turn_failure(discussion, failure, finish_time));
       break;
     }
 
-    apply_discussion_turn(discussion,
-                          DiscussionTurnCommitInput{
-                              .provider = plan->provider,
-                              .role = plan->role,
-                              .payload = std::move(*result.payload),
-                              .stderr_diagnostics = std::move(result.stderr_diagnostics),
-                              .tool_denial_detected = result.tool_denial_detected,
-                              .dispatched_nudge_sequence = plan->max_nudge_sequence,
-                          },
-                          finish_time);
+    static_cast<void>(
+        apply_discussion_turn(discussion,
+                              DiscussionTurnCommitInput{
+                                  .attempt_id = plan->attempt_id,
+                                  .provider = plan->provider,
+                                  .role = plan->role,
+                                  .payload = std::move(*result.payload),
+                                  .stderr_diagnostics = std::move(result.stderr_diagnostics),
+                                  .tool_denial_detected = result.tool_denial_detected,
+                                  .dispatched_nudge_sequence = plan->max_nudge_sequence,
+                              },
+                              finish_time));
   }
 }
 

@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iterator>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/base/ascii_whitespace.h"
 #include "src/base/file_descriptor.h"
 #include "src/base/owned_file_descriptor.h"
 #include "src/parent/discussion/discussion_reducer.h"
@@ -425,6 +427,50 @@ std::optional<std::string> optional_string(std::string const& value) {
   return value.empty() ? std::nullopt : std::optional<std::string>(value);
 }
 
+void validate_loaded_discussion(Discussion const& discussion,
+                                std::set<std::string>& seen_discussion_ids) {
+  if (!seen_discussion_ids.insert(discussion.id.value()).second) {
+    throw std::invalid_argument("duplicate persisted discussion id: " + discussion.id.value());
+  }
+  if (base::trim_ascii_whitespace(discussion.topic).empty()) {
+    throw std::invalid_argument("persisted discussion topic must not be empty");
+  }
+  if (discussion.location.workspace_path.empty() ||
+      !discussion.location.workspace_path.is_absolute()) {
+    throw std::invalid_argument("persisted discussion workspace path must be absolute");
+  }
+  if (discussion.participants.size() != 2U ||
+      discussion.participants[0] == discussion.participants[1]) {
+    throw std::invalid_argument("persisted discussion must have exactly two distinct participants");
+  }
+  if (discussion.burst_number == 0U) {
+    throw std::invalid_argument("persisted discussion burst_number must be >= 1");
+  }
+  if (discussion.burst_turns_completed > MAX_DISCUSSION_TURNS_PER_BURST) {
+    throw std::invalid_argument("persisted discussion burst_turns_completed exceeds ceiling");
+  }
+  if (discussion.next_attempt_id == 0U ||
+      (discussion.active_attempt_id != 0U &&
+       discussion.active_attempt_id >= discussion.next_attempt_id)) {
+    throw std::invalid_argument("persisted discussion has invalid attempt_id counters");
+  }
+  std::set<std::string> seen_point_ids;
+  for (DiscussionDecisionPoint const& point : discussion.current_points) {
+    if (!seen_point_ids.insert(point.id.value()).second) {
+      throw std::invalid_argument("persisted discussion has duplicate point_id: " +
+                                  point.id.value());
+    }
+    if (point.revision == 0U) {
+      throw std::invalid_argument("persisted discussion point has revision 0: " + point.id.value());
+    }
+  }
+  for (std::size_t idx = 0U; idx < discussion.turns.size(); ++idx) {
+    if (discussion.turns[idx].turn_number != static_cast<std::uint32_t>(idx + 1U)) {
+      throw std::invalid_argument("persisted discussion has non-sequential turn numbers");
+    }
+  }
+}
+
 }  // namespace
 
 DiscussionStore::DiscussionStore(std::filesystem::path file_path)
@@ -437,14 +483,25 @@ DiscussionStore::DiscussionStore(std::filesystem::path file_path)
 std::filesystem::path DiscussionStore::default_path() {
   if (char const* const state_dir = std::getenv(STATE_DIRECTORY_ENVIRONMENT);
       has_non_empty_env(state_dir)) {
-    return std::filesystem::path(state_dir) / STORE_FILENAME;
+    std::filesystem::path const state_path(state_dir);
+    if (!state_path.is_absolute()) {
+      throw std::runtime_error("MOE_STATE_DIRECTORY must be an absolute path");
+    }
+    return state_path / STORE_FILENAME;
   }
   if (char const* const xdg_state = std::getenv("XDG_STATE_HOME"); has_non_empty_env(xdg_state)) {
-    return std::filesystem::path(xdg_state) / "my-opiniated-editor" / STORE_FILENAME;
+    std::filesystem::path const state_home(xdg_state);
+    if (!state_home.is_absolute()) {
+      throw std::runtime_error("XDG_STATE_HOME must be an absolute path");
+    }
+    return state_home / "my-opiniated-editor" / STORE_FILENAME;
   }
   if (char const* const home = std::getenv("HOME"); has_non_empty_env(home)) {
-    return std::filesystem::path(home) / ".local" / "state" / "my-opiniated-editor" /
-           STORE_FILENAME;
+    std::filesystem::path const home_path(home);
+    if (!home_path.is_absolute()) {
+      throw std::runtime_error("HOME must be an absolute path");
+    }
+    return home_path / ".local" / "state" / "my-opiniated-editor" / STORE_FILENAME;
   }
   throw std::runtime_error(
       "unable to resolve discussion store path: set MOE_STATE_DIRECTORY, XDG_STATE_HOME, or HOME");
@@ -481,6 +538,7 @@ std::vector<Discussion> DiscussionStore::load() const {
 
   std::vector<Discussion> discussions;
   discussions.reserve(static_cast<std::size_t>(record.discussions_size()));
+  std::set<std::string> seen_discussion_ids;
   for (discussion_persistence::DiscussionRecord const& entry : record.discussions()) {
     Discussion discussion{
         .id = DiscussionId(entry.id()),
@@ -505,6 +563,8 @@ std::vector<Discussion> DiscussionStore::load() const {
         .brief_nudge_sequence = entry.brief_nudge_sequence(),
         .summary_revision = entry.summary_revision(),
         .last_seen_summary_revision = entry.last_seen_summary_revision(),
+        .next_attempt_id = entry.next_attempt_id(),
+        .active_attempt_id = entry.active_attempt_id(),
         .active_turn_provider = from_optional_provider(entry.active_turn_provider()),
         .active_turn_role = from_optional_role(entry.active_turn_role()),
         .active_turn_started_at = entry.has_active_turn_started_at()
@@ -524,6 +584,7 @@ std::vector<Discussion> DiscussionStore::load() const {
         .curated_trail = {},
         .turns = {},
         .nudges = {},
+        .last_failure_diagnostics = entry.last_failure_diagnostics(),
         .state_entered_at = DiscussionTimestamp(entry.state_entered_at_ms()),
         .last_activity_at = DiscussionTimestamp(entry.last_activity_at_ms()),
     };
@@ -616,6 +677,7 @@ std::vector<Discussion> DiscussionStore::load() const {
       discussion.turns.push_back(std::move(turn));
     }
 
+    validate_loaded_discussion(discussion, seen_discussion_ids);
     discussions.push_back(std::move(discussion));
   }
   return discussions;
@@ -659,6 +721,8 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
     entry->set_brief_nudge_sequence(discussion.brief_nudge_sequence);
     entry->set_summary_revision(discussion.summary_revision);
     entry->set_last_seen_summary_revision(discussion.last_seen_summary_revision);
+    entry->set_next_attempt_id(discussion.next_attempt_id);
+    entry->set_active_attempt_id(discussion.active_attempt_id);
     if (std::optional<AgentProvider> const provider = discussion.active_turn_provider;
         provider.has_value()) {
       entry->set_active_turn_provider(to_proto(provider.value()));
@@ -756,6 +820,7 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
       out_turn->set_brief_revision(tr.brief_revision);
       out_turn->set_created_at_ms(tr.created_at.milliseconds_since_epoch());
     }
+    entry->set_last_failure_diagnostics(discussion.last_failure_diagnostics);
     entry->set_state_entered_at_ms(discussion.state_entered_at.milliseconds_since_epoch());
     entry->set_last_activity_at_ms(discussion.last_activity_at.milliseconds_since_epoch());
   }

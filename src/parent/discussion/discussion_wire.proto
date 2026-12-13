@@ -69,6 +69,23 @@ message AgyResultPayloadWire {
   string error = 4;
 }
 
+message AgyStepToolErrorWire {
+  string type = 1;
+  string message = 2;
+}
+
+message AgyStepToolInfoWire {
+  string name = 1;
+  AgyStepToolErrorWire error = 2;
+}
+
+message AgyStepUpdateWire {
+  string state = 1;
+  string step_type = 2;
+  string tool_name = 3;
+  AgyStepToolInfoWire tool_info = 4;
+}
+
 message AgyEnvelopeWire {
   string event = 1;
   string conversation_id = 2;
@@ -76,6 +93,17 @@ message AgyEnvelopeWire {
   string response = 4;
   string error = 5;
   AgyResultPayloadWire result = 6;
+  AgyStepUpdateWire step_update = 7;
+}
+
+message AgyPermissionsConfigWire {
+  repeated string allow = 1;
+  repeated string deny = 2;
+}
+
+message AgySessionSettingsWire {
+  string tool_permission = 1 [json_name = "toolPermission"];
+  AgyPermissionsConfigWire permissions = 2;
 }
 
 message ClaudeJsonEnvelopeWire {

@@ -171,6 +171,9 @@ message DiscussionRecord {
   uint32 brief_nudge_sequence = 33;
   uint64 summary_revision = 34;
   uint64 last_seen_summary_revision = 35;
+  uint64 next_attempt_id = 36;
+  uint64 active_attempt_id = 37;
+  bytes last_failure_diagnostics = 38;
 }
 
 message DiscussionStoreRecord {

@@ -339,5 +339,70 @@ TEST(DiscussionTurnParserTest, RejectsDuplicatePointsDuplicateStancesMaxRevAndIn
   EXPECT_EQ(require_value(op_block.payload).hard_block_kind, DiscussionHardBlockKind::OPERATIONAL);
 }
 
+TEST(DiscussionTurnParserTest, CodexTurnFailedPrecedenceAndAgyStructuredStepToolDenial) {
+  // P4: Codex turn.failed after an earlier agent_message takes precedence even with -o file!
+  std::string const failed_jsonl =
+      "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Partial\"}}\n"
+      "{\"type\":\"turn.failed\",\"message\":\"rate limit exceeded\"}\n";
+  ProviderResponseExtraction const codex_failed = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::CODEX,
+      .stdout_bytes = failed_jsonl,
+      .stderr_bytes = "",
+      .last_message_file_bytes = "Stale partial file",
+  });
+  EXPECT_FALSE(codex_failed.response_text.has_value());
+  EXPECT_EQ(require_value(codex_failed.provider_error), "rate limit exceeded");
+
+  // M8: Agy structured step_update TOOL_ERROR detects permission denial without scraping prose.
+  std::string const step_denial_jsonl =
+      "{\"event\":\"step_update\",\"step_update\":{\"state\":\"ERROR\",\"step_type\":\"tool\","
+      "\"tool_name\":\"write_file\",\"tool_info\":{\"name\":\"write_file\",\"error\":"
+      "{\"type\":\"TOOL_ERROR\",\"message\":\"Permission denied for write_file(/tmp/a)\"}}}}\n"
+      "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+      "\"response\":\"Done\\n```json\\n{\\\"verdict\\\":\\\"AGREED\\\"}\\n```\"}}\n";
+  ProviderResponseExtraction const agy_step = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::ANTIGRAVITY,
+      .stdout_bytes = step_denial_jsonl,
+      .stderr_bytes = "",
+  });
+  ASSERT_TRUE(agy_step.response_text.has_value());
+  EXPECT_TRUE(agy_step.tool_denial_detected);
+  EXPECT_FALSE(agy_step.blocking_tool_denial);
+  EXPECT_NE(agy_step.stderr_diagnostics.find("Permission denied for write_file"),
+            std::string::npos);
+
+  // Assistant prose mentioning "permission denied" must NOT trigger tool_denial_detected!
+  std::string const prose_only_jsonl =
+      "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+      "\"response\":\"We should handle permission denied errors cleanly.\\n"
+      "```json\\n{\\\"verdict\\\":\\\"AGREED\\\"}\\n```\"}}\n";
+  ProviderResponseExtraction const agy_prose = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::ANTIGRAVITY,
+      .stdout_bytes = prose_only_jsonl,
+      .stderr_bytes = "",
+  });
+  ASSERT_TRUE(agy_prose.response_text.has_value());
+  EXPECT_FALSE(agy_prose.tool_denial_detected);
+
+  // P4: Truncated Agy stream recovers terminal result from complete stdout_tail_lines.
+  std::string const truncated_head = "{\"event\":\"init\",\"conversation_id\":\"c1\"}\n";
+  std::string const tail_result =
+      "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Recovered\"}}\n";
+  ProviderResponseExtraction const agy_tail = extract_provider_response(ProviderResponseInput{
+      .provider = AgentProvider::ANTIGRAVITY,
+      .stdout_bytes = truncated_head,
+      .stderr_bytes = "",
+      .last_message_file_bytes = std::nullopt,
+      .stdout_tail_lines = tail_result,
+      .stdout_truncated = true,
+      .stdout_oversized_line = false,
+  });
+  EXPECT_EQ(require_value(agy_tail.response_text), "Recovered");
+
+  // P2: extract_prose_before_terminal_fence strips broken trailing fence while preserving prose.
+  EXPECT_EQ(extract_prose_before_terminal_fence("Main analysis.\n```json\n{\"broken\": [\n```"),
+            "Main analysis.");
+}
+
 }  // namespace
 }  // namespace moe::parent

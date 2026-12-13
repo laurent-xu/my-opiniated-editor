@@ -273,6 +273,57 @@ ProviderResponseExtraction extract_codex_response(ProviderResponseInput const& i
   extraction.stderr_diagnostics = trim_sv(input.stderr_bytes);
   extraction.tool_denial_detected = detect_tool_denial_in_stderr(input.stderr_bytes);
 
+  std::optional<std::string> last_agent_message;
+  std::size_t last_agent_message_seq = 0U;
+  std::optional<std::string> last_error;
+  std::size_t last_error_seq = 0U;
+  bool saw_turn_failed = false;
+  std::size_t event_seq = 0U;
+
+  auto scan_codex_jsonl = [&](std::string_view const stream) {
+    std::size_t pos = 0U;
+    while (pos < stream.size()) {
+      std::size_t const end = stream.find('\n', pos);
+      std::size_t const next = end == std::string_view::npos ? stream.size() : end + 1U;
+      std::string const line = trim_sv(stream.substr(pos, next - pos));
+      pos = next;
+      if (line.empty() || !line.starts_with('{')) {
+        continue;
+      }
+      discussion_wire::CodexJsonlEventWire event;
+      std::string ignored_error;
+      if (!parse_json_message(line, event, ignored_error)) {
+        continue;
+      }
+      ++event_seq;
+      if (event.type() == "item.completed" && event.has_item() &&
+          event.item().type() == "agent_message" && !event.item().text().empty()) {
+        last_agent_message = event.item().text();
+        last_agent_message_seq = event_seq;
+      } else if (event.type() == "turn.failed" || event.type() == "error") {
+        if (event.type() == "turn.failed") {
+          saw_turn_failed = true;
+        }
+        last_error = event.message().empty() ? "codex turn failed" : event.message();
+        last_error_seq = event_seq;
+      }
+    }
+  };
+
+  scan_codex_jsonl(input.stdout_bytes);
+  if (input.stdout_truncated && input.stdout_tail_lines.has_value() &&
+      !input.stdout_tail_lines->empty()) {
+    scan_codex_jsonl(*input.stdout_tail_lines);
+  }
+
+  // A terminal turn.failed (or error occurring after the last assistant message) takes precedence
+  // over an earlier assistant message or stale -o output file.
+  if (saw_turn_failed || (last_error.has_value() && last_error_seq >= last_agent_message_seq)) {
+    extraction.provider_error = last_error.value_or("codex turn failed");
+    extraction.blocking_tool_denial = extraction.tool_denial_detected;
+    return extraction;
+  }
+
   if (input.last_message_file_bytes.has_value()) {
     if (std::optional<std::string> text = non_empty_trimmed(*input.last_message_file_bytes);
         text.has_value()) {
@@ -281,37 +332,13 @@ ProviderResponseExtraction extract_codex_response(ProviderResponseInput const& i
     }
   }
 
-  std::optional<std::string> last_agent_message;
-  std::optional<std::string> last_error;
-  std::size_t pos = 0U;
-  while (pos < input.stdout_bytes.size()) {
-    std::size_t const end = input.stdout_bytes.find('\n', pos);
-    std::size_t const next = end == std::string_view::npos ? input.stdout_bytes.size() : end + 1U;
-    std::string const line = trim_sv(input.stdout_bytes.substr(pos, next - pos));
-    pos = next;
-    if (line.empty() || !line.starts_with('{')) {
-      continue;
-    }
-    discussion_wire::CodexJsonlEventWire event;
-    std::string ignored_error;
-    if (!parse_json_message(line, event, ignored_error)) {
-      continue;
-    }
-    if (event.type() == "item.completed" && event.has_item() &&
-        event.item().type() == "agent_message" && !event.item().text().empty()) {
-      last_agent_message = event.item().text();
-    } else if ((event.type() == "error" || event.type() == "turn.failed") &&
-               !event.message().empty()) {
-      last_error = event.message();
-    }
-  }
-
   if (last_agent_message.has_value()) {
     extraction.response_text = std::move(last_agent_message);
-  } else if (last_error.has_value()) {
-    extraction.provider_error = std::move(last_error);
+  } else if (input.stdout_oversized_line) {
+    extraction.provider_error = "codex emitted oversized JSONL event exceeding capture limit";
   } else if (std::optional<std::string> fallback = non_empty_trimmed(input.stdout_bytes);
-             fallback.has_value() && !fallback->starts_with("{\"type\":")) {
+             !input.stdout_truncated && fallback.has_value() &&
+             !fallback->starts_with("{\"type\":")) {
     extraction.response_text = std::move(fallback);
   } else {
     extraction.provider_error = "codex produced no assistant message";
@@ -329,6 +356,7 @@ ProviderResponseExtraction extract_agy_response(ProviderResponseInput const& inp
   std::optional<std::string> response;
   std::optional<std::string> provider_error;
   bool saw_terminal_result = false;
+  std::vector<std::string> structured_tool_denials;
 
   auto handle_terminal_status = [&](AgyTerminalFields const& fields) {
     saw_terminal_result = true;
@@ -348,35 +376,63 @@ ProviderResponseExtraction extract_agy_response(ProviderResponseInput const& inp
     response = non_empty_trimmed(fields.response);
   };
 
-  std::size_t pos = 0U;
-  while (pos < input.stdout_bytes.size()) {
-    std::size_t const end = input.stdout_bytes.find('\n', pos);
-    std::size_t const next = end == std::string_view::npos ? input.stdout_bytes.size() : end + 1U;
-    std::string const line = trim_sv(input.stdout_bytes.substr(pos, next - pos));
-    pos = next;
-    if (line.empty() || !line.starts_with('{')) {
+  auto scan_agy_jsonl = [&](std::string_view const stream) {
+    std::size_t pos = 0U;
+    while (pos < stream.size()) {
+      std::size_t const end = stream.find('\n', pos);
+      std::size_t const next = end == std::string_view::npos ? stream.size() : end + 1U;
+      std::string const line = trim_sv(stream.substr(pos, next - pos));
+      pos = next;
+      if (line.empty() || !line.starts_with('{')) {
+        continue;
+      }
+      discussion_wire::AgyEnvelopeWire envelope;
+      std::string ignored_error;
+      if (!parse_json_message(line, envelope, ignored_error)) {
+        continue;
+      }
+      if (envelope.event() == "step_update" && envelope.has_step_update() &&
+          envelope.step_update().has_tool_info() &&
+          envelope.step_update().tool_info().has_error()) {
+        std::string const& msg = envelope.step_update().tool_info().error().message();
+        if (detect_tool_denial_in_stderr(msg)) {
+          extraction.tool_denial_detected = true;
+          if (structured_tool_denials.size() < 8U) {
+            structured_tool_denials.push_back(trim_sv(msg));
+          }
+        }
+      } else if (envelope.event() == "result" && envelope.has_result()) {
+        handle_terminal_status(AgyTerminalFields{
+            .status = envelope.result().status(),
+            .response = envelope.result().response(),
+            .error = envelope.result().error(),
+        });
+      } else if (envelope.event().empty() &&
+                 (!envelope.status().empty() || !envelope.response().empty() ||
+                  !envelope.error().empty())) {
+        handle_terminal_status(AgyTerminalFields{
+            .status = envelope.status(),
+            .response = envelope.response(),
+            .error = envelope.error(),
+        });
+      }
+    }
+  };
+
+  scan_agy_jsonl(input.stdout_bytes);
+  if (input.stdout_truncated && input.stdout_tail_lines.has_value() &&
+      !input.stdout_tail_lines->empty()) {
+    scan_agy_jsonl(*input.stdout_tail_lines);
+  }
+
+  for (std::string const& denial : structured_tool_denials) {
+    if (denial.empty()) {
       continue;
     }
-    discussion_wire::AgyEnvelopeWire envelope;
-    std::string ignored_error;
-    if (!parse_json_message(line, envelope, ignored_error)) {
-      continue;
+    if (!extraction.stderr_diagnostics.empty()) {
+      extraction.stderr_diagnostics.push_back('\n');
     }
-    if (envelope.event() == "result" && envelope.has_result()) {
-      handle_terminal_status(AgyTerminalFields{
-          .status = envelope.result().status(),
-          .response = envelope.result().response(),
-          .error = envelope.result().error(),
-      });
-    } else if (envelope.event().empty() &&
-               (!envelope.status().empty() || !envelope.response().empty() ||
-                !envelope.error().empty())) {
-      handle_terminal_status(AgyTerminalFields{
-          .status = envelope.status(),
-          .response = envelope.response(),
-          .error = envelope.error(),
-      });
-    }
+    extraction.stderr_diagnostics.append(denial);
   }
 
   if (provider_error.has_value()) {
@@ -385,6 +441,8 @@ ProviderResponseExtraction extract_agy_response(ProviderResponseInput const& inp
     extraction.response_text = std::move(response);
   } else if (saw_terminal_result) {
     extraction.provider_error = "agy returned empty response with SUCCESS status";
+  } else if (input.stdout_oversized_line) {
+    extraction.provider_error = "agy emitted oversized JSONL event exceeding capture limit";
   } else {
     extraction.provider_error = "agy produced no structured result payload";
   }
@@ -397,6 +455,12 @@ ProviderResponseExtraction extract_claude_response(ProviderResponseInput const& 
   ProviderResponseExtraction extraction;
   extraction.stderr_diagnostics = trim_sv(input.stderr_bytes);
   extraction.tool_denial_detected = detect_tool_denial_in_stderr(input.stderr_bytes);
+
+  if (input.stdout_truncated) {
+    extraction.provider_error = "claude output exceeded capture limit";
+    extraction.blocking_tool_denial = extraction.tool_denial_detected;
+    return extraction;
+  }
 
   std::string const trimmed = trim_sv(input.stdout_bytes);
   if (trimmed.empty()) {
@@ -648,6 +712,45 @@ ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const pro
   }
 
   return {.payload = std::move(payload), .error = std::nullopt};
+}
+
+std::string extract_prose_before_terminal_fence(std::string_view const response_text) {
+  std::size_t last_open_start = std::string_view::npos;
+  bool in_fence = false;
+  bool last_fence_is_json = false;
+  std::size_t last_close_end = 0U;
+
+  std::size_t pos = 0U;
+  while (pos < response_text.size()) {
+    std::size_t const line_start = pos;
+    std::size_t const line_end = response_text.find('\n', pos);
+    std::size_t const next_pos =
+        line_end == std::string_view::npos ? response_text.size() : line_end + 1U;
+    std::string const trimmed_line =
+        trim_sv(response_text.substr(line_start, next_pos - line_start));
+    if (!in_fence) {
+      if (trimmed_line.starts_with("```")) {
+        in_fence = true;
+        last_open_start = line_start;
+        last_fence_is_json = is_json_fence_tag(trimmed_line.substr(3U));
+      }
+    } else if (trimmed_line == "```") {
+      in_fence = false;
+      last_close_end = next_pos;
+    }
+    pos = next_pos;
+  }
+
+  if (last_open_start != std::string_view::npos && last_fence_is_json) {
+    if (in_fence || trim_sv(response_text.substr(last_close_end)).empty()) {
+      return trim_sv(response_text.substr(0U, last_open_start));
+    }
+  }
+  std::string trimmed = trim_sv(response_text);
+  if (trimmed.starts_with('{') && trimmed.ends_with('}')) {
+    return {};
+  }
+  return trimmed;
 }
 
 }  // namespace moe::parent

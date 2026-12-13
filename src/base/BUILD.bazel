@@ -83,3 +83,23 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "private_temp_file",
+    srcs = ["private_temp_file.cc"],
+    hdrs = ["private_temp_file.h"],
+    visibility = [":src_packages"],
+    deps = [
+        ":file_descriptor",
+        ":owned_file_descriptor",
+    ],
+)
+
+cc_test(
+    name = "private_temp_file_test",
+    srcs = ["private_temp_file_test.cc"],
+    deps = [
+        ":private_temp_file",
+        "@googletest//:gtest_main",
+    ],
+)

@@ -22,6 +22,7 @@ struct DiscussionCreateRequest {
 };
 
 struct DiscussionDispatchPlan {
+  std::uint64_t attempt_id = 0U;
   AgentProvider provider = AgentProvider::ANTIGRAVITY;
   DiscussionTurnRole role = DiscussionTurnRole::PROPOSER;
   std::uint32_t turn_number = 1U;
@@ -30,6 +31,7 @@ struct DiscussionDispatchPlan {
 };
 
 struct DiscussionTurnCommitInput {
+  std::uint64_t attempt_id = 0U;
   AgentProvider provider = AgentProvider::ANTIGRAVITY;
   DiscussionTurnRole role = DiscussionTurnRole::PROPOSER;
   ParsedDiscussionTurnPayload payload;
@@ -39,6 +41,7 @@ struct DiscussionTurnCommitInput {
 };
 
 struct DiscussionTurnFailureInput {
+  std::uint64_t attempt_id = 0U;
   std::string message;
   std::string stderr_diagnostics;
   bool blocking_tool_denial = false;
@@ -62,10 +65,10 @@ struct DiscussionTurnFailureInput {
 void mark_turn_dispatched(Discussion& discussion, DiscussionDispatchPlan const& plan,
                           DiscussionTimestamp now);
 
-void apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput input,
+bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput input,
                            DiscussionTimestamp now);
 
-void apply_discussion_turn_failure(Discussion& discussion,
+bool apply_discussion_turn_failure(Discussion& discussion,
                                    DiscussionTurnFailureInput const& failure,
                                    DiscussionTimestamp now);
 

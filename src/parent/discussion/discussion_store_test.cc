@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/discussion/discussion_store.pb.h"
 #include "src/parent/test/support/environment_guard.h"
 
 namespace moe::parent {
@@ -53,6 +54,17 @@ TEST(DiscussionStoreTest, DefaultPathResolvesOutsideProjectRepos) {
   ::setenv("HOME", "/tmp/user-home", 1);
   EXPECT_EQ(DiscussionStore::default_path(),
             "/tmp/user-home/.local/state/my-opiniated-editor/discussions.pb");
+
+  // P8: Reject relative state directory environment values so discussions.pb never lands inside a
+  // project working tree.
+  ::setenv("MOE_STATE_DIRECTORY", "relative/state", 1);
+  EXPECT_THROW(static_cast<void>(DiscussionStore::default_path()), std::runtime_error);
+  ::unsetenv("MOE_STATE_DIRECTORY");
+  ::setenv("XDG_STATE_HOME", "relative/xdg", 1);
+  EXPECT_THROW(static_cast<void>(DiscussionStore::default_path()), std::runtime_error);
+  ::unsetenv("XDG_STATE_HOME");
+  ::setenv("HOME", "relative/home", 1);
+  EXPECT_THROW(static_cast<void>(DiscussionStore::default_path()), std::runtime_error);
 }
 
 TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
@@ -120,16 +132,18 @@ TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
           .recommendation = "Yes",
       },
   };
-  apply_discussion_turn(working,
-                        DiscussionTurnCommitInput{
-                            .provider = p1.provider,
-                            .role = p1.role,
-                            .payload = std::move(t1),
-                            .stderr_diagnostics = std::string("raw non-utf8 \xff\xfe\x80 tail"),
-                            .tool_denial_detected = true,
-                            .dispatched_nudge_sequence = p1.max_nudge_sequence,
-                        },
-                        DiscussionTimestamp(1200));
+  EXPECT_TRUE(
+      apply_discussion_turn(working,
+                            DiscussionTurnCommitInput{
+                                .attempt_id = p1.attempt_id,
+                                .provider = p1.provider,
+                                .role = p1.role,
+                                .payload = std::move(t1),
+                                .stderr_diagnostics = std::string("raw non-utf8 \xff\xfe\x80 tail"),
+                                .tool_denial_detected = true,
+                                .dispatched_nudge_sequence = p1.max_nudge_sequence,
+                            },
+                            DiscussionTimestamp(1200)));
 
   // Queue a user nudge with explicit answered_decision_ids while turn 2 is in flight.
   std::optional<DiscussionDispatchPlan> const maybe_p2 = next_discussion_dispatch(working);
@@ -176,7 +190,8 @@ TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
   EXPECT_EQ(reconciled[0].turns.size(), 1U);
   EXPECT_FALSE(reconciled[0].location.is_git_repository);
   EXPECT_EQ(reconciled[1].state, AgentSessionState::UNREAD_FINISHED);
-  // Verify failure with raw non-UTF-8 stderr persists and reloads cleanly.
+  // P9: Verify failure with raw non-UTF-8 stderr persists BOTH sanitized status_detail AND raw
+  // bounded last_failure_diagnostics across save/load!
   Discussion failed = create_discussion(
       DiscussionCreateRequest{
           .id = DiscussionId("disc-failed"),
@@ -190,23 +205,29 @@ TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
               },
       },
       DiscussionTimestamp(3000));
-  apply_discussion_turn_failure(
+  std::optional<DiscussionDispatchPlan> const maybe_fp = next_discussion_dispatch(failed);
+  DiscussionDispatchPlan const& fp = require_value(maybe_fp);
+  mark_turn_dispatched(failed, fp, DiscussionTimestamp(3050));
+  std::string const raw_diag("\xff\xfe\x80\xed\xa0\x80 raw failure bytes");
+  EXPECT_TRUE(apply_discussion_turn_failure(
       failed,
       DiscussionTurnFailureInput{
+          .attempt_id = fp.attempt_id,
           .message = std::string(
               "codex exited: \xff\xfe\x80 surrogate \xed\xa0\x80 overlong \xe0\x80\xaf"),
-          .stderr_diagnostics = std::string("\xff\xfe\x80\xed\xa0\x80"),
+          .stderr_diagnostics = raw_diag,
           .blocking_tool_denial = false,
       },
-      DiscussionTimestamp(3100));
+      DiscussionTimestamp(3100)));
   store.save({failed});
   std::vector<Discussion> const loaded_failed = store.load();
   ASSERT_EQ(loaded_failed.size(), 1U);
   EXPECT_EQ(loaded_failed[0], failed);
   EXPECT_EQ(require_value(loaded_failed[0].status_detail).find("\xed\xa0\x80"), std::string::npos);
+  EXPECT_EQ(loaded_failed[0].last_failure_diagnostics, raw_diag);
 }
 
-TEST(DiscussionStoreTest, RejectsCorruptPayload) {
+TEST(DiscussionStoreTest, RejectsCorruptAndSemanticallyInvalidPersistedRecords) {
   std::filesystem::path const dir = unique_temp_dir("corrupt");
   std::filesystem::path const store_file = dir / "discussions.pb";
   std::ofstream out(store_file, std::ios::binary);
@@ -214,6 +235,57 @@ TEST(DiscussionStoreTest, RejectsCorruptPayload) {
   out.close();
 
   DiscussionStore const store(store_file);
+  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
+
+  // P8: Syntactically valid protobuf with zero participants must be rejected on load!
+  auto write_record = [&](discussion_persistence::DiscussionStoreRecord const& rec) {
+    std::string bytes;
+    ASSERT_TRUE(rec.SerializeToString(&bytes));
+    std::ofstream file(store_file, std::ios::binary | std::ios::trunc);
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    file.close();
+  };
+
+  auto make_valid_record = []() {
+    discussion_persistence::DiscussionStoreRecord rec;
+    rec.set_format_version(1U);
+    auto* const d = rec.add_discussions();
+    d->set_id("disc-1");
+    d->set_topic("Valid topic");
+    d->set_workspace_path("/tmp/project");
+    d->add_participants(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+    d->add_participants(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+    d->set_state(discussion_persistence::DISCUSSION_STATE_SEEN_IDLE);
+    d->set_resolution_status(discussion_persistence::DISCUSSION_RESOLUTION_STATUS_VERIFIED);
+    d->set_burst_number(1U);
+    d->set_next_attempt_id(1U);
+    return rec;
+  };
+
+  // Zero participants -> rejected.
+  discussion_persistence::DiscussionStoreRecord zero_participants = make_valid_record();
+  zero_participants.mutable_discussions(0)->clear_participants();
+  write_record(zero_participants);
+  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
+
+  // Relative workspace path -> rejected.
+  discussion_persistence::DiscussionStoreRecord rel_workspace = make_valid_record();
+  rel_workspace.mutable_discussions(0)->set_workspace_path("relative/path");
+  write_record(rel_workspace);
+  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
+
+  // Point revision 0 -> rejected.
+  discussion_persistence::DiscussionStoreRecord zero_rev = make_valid_record();
+  auto* const pt = zero_rev.mutable_discussions(0)->add_current_points();
+  pt->set_id("p1");
+  pt->set_revision(0U);
+  write_record(zero_rev);
+  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
+
+  // Duplicate discussion ID -> rejected.
+  discussion_persistence::DiscussionStoreRecord dup_ids = make_valid_record();
+  *dup_ids.add_discussions() = dup_ids.discussions(0);
+  write_record(dup_ids);
   EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
 }
 

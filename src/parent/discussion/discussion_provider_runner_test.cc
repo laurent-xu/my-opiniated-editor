@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -86,12 +87,11 @@ TEST(DiscussionProviderCommandBuilderTest, BuildsCodexGitAndNonGitCommands) {
   cleanup_built_turn_command_files(non_git_cmd);
 }
 
-TEST(DiscussionProviderCommandBuilderTest, BuildsAgyAndClaudeCommandsWithoutFragileFlags) {
+TEST(DiscussionProviderCommandBuilderTest, BuildsAgyAndClaudeCommandsWithVerifiedReadOnlySettings) {
   std::filesystem::path const scratch = unique_temp_dir("cmd_agy_claude");
   DiscussionProviderCommandConfig config;
   config.scratch_directory = scratch;
   config.turn_timeout = std::chrono::seconds(45);
-  config.agy_readonly_settings_path = scratch / "ro.json";
 
   DiscussionLocation loc{
       .tray_key = "worktree:/tmp/repo",
@@ -102,24 +102,38 @@ TEST(DiscussionProviderCommandBuilderTest, BuildsAgyAndClaudeCommandsWithoutFrag
 
   BuiltProviderTurnCommand const agy_cmd =
       build_provider_turn_command(AgentProvider::ANTIGRAVITY, loc, "design it", config);
-  EXPECT_TRUE(contains_arg(agy_cmd.argv, "--mode"));
-  EXPECT_TRUE(contains_arg(agy_cmd.argv, "plan"));
+  EXPECT_FALSE(contains_arg(agy_cmd.argv, "--mode"));
+  EXPECT_TRUE(contains_arg(agy_cmd.argv, "--disable-slash-commands"));
   EXPECT_TRUE(contains_arg(agy_cmd.argv, "--output-format"));
   EXPECT_TRUE(contains_arg(agy_cmd.argv, "stream-json"));
   EXPECT_TRUE(contains_arg(agy_cmd.argv, "--print-timeout"));
   EXPECT_TRUE(contains_arg(agy_cmd.argv, "45s"));
-  EXPECT_TRUE(contains_arg(agy_cmd.argv, "--settings"));
-  EXPECT_FALSE(contains_arg(agy_cmd.argv, "--disable-slash-commands"));
+  auto const settings_it = std::ranges::find(agy_cmd.argv, "--settings");
+  ASSERT_NE(settings_it, agy_cmd.argv.end());
+  ASSERT_NE(std::next(settings_it), agy_cmd.argv.end());
+  std::string const& settings_json = *std::next(settings_it);
+  EXPECT_NE(settings_json.find("\"toolPermission\":\"request-review\""), std::string::npos);
+  EXPECT_NE(settings_json.find("\"write_file(*)\""), std::string::npos);
+  EXPECT_NE(settings_json.find("\"command(*)\""), std::string::npos);
+  EXPECT_NE(settings_json.find("\"mcp(*)\""), std::string::npos);
   EXPECT_FALSE(contains_arg(agy_cmd.argv, "--json-schema"));
   EXPECT_EQ(agy_cmd.argv.back(), "design it");
   cleanup_built_turn_command_files(agy_cmd);
 
-  // Oversized prompt spills to a private temp file and cleans up cleanly.
+  // Oversized prompt spills to a private temp file and allows read_file on that exact file inside
+  // the session-only --settings JSON while keeping all write/command deny rules intact.
   std::string const huge_prompt(MAX_EXECVE_AGENT_PROMPT_BYTES + 1024U, 'x');
   BuiltProviderTurnCommand const huge_agy_cmd =
       build_provider_turn_command(AgentProvider::ANTIGRAVITY, loc, huge_prompt, config);
   ASSERT_EQ(huge_agy_cmd.cleanup_files.size(), 1U);
   EXPECT_TRUE(std::filesystem::exists(huge_agy_cmd.cleanup_files[0]));
+  auto const huge_settings_it = std::ranges::find(huge_agy_cmd.argv, "--settings");
+  ASSERT_NE(huge_settings_it, huge_agy_cmd.argv.end());
+  ASSERT_NE(std::next(huge_settings_it), huge_agy_cmd.argv.end());
+  std::string const& huge_settings_json = *std::next(huge_settings_it);
+  EXPECT_NE(huge_settings_json.find("read_file(" + huge_agy_cmd.cleanup_files[0].string() + ")"),
+            std::string::npos);
+  EXPECT_NE(huge_settings_json.find("\"write_file(*)\""), std::string::npos);
   cleanup_built_turn_command_files(huge_agy_cmd);
   EXPECT_FALSE(std::filesystem::exists(huge_agy_cmd.cleanup_files[0]));
 
@@ -588,6 +602,180 @@ TEST(DiscussionProviderRunnerTest, RoutesConflictingReviewerBriefRewriteThroughR
   std::string count_str;
   std::getline(cnt_in, count_str);
   EXPECT_EQ(count_str, "2");
+}
+
+TEST(DiscussionProviderRunnerTest, RepairIncludesSchemaPreservesProseAndSharesTurnDeadline) {
+  std::filesystem::path const root = unique_temp_dir("repair_prose_and_deadline");
+  std::filesystem::path const workspace = root / "ws";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::path const count_file = root / "calls";
+  std::filesystem::path const repair_prompt_file = root / "repair_prompt.txt";
+
+  // P2: Call 1 returns plain prose with no trailer; Call 2 logs the repair prompt and returns a
+  // JSON-only trailer -> original prose MUST be preserved AND repair prompt MUST include schema +
+  // active point context!
+  std::filesystem::path const fake_agy = write_executable_script(
+      root / "fake_agy_prose.sh",
+      "prompt_arg=''\n"
+      "while [ \"$#\" -gt 0 ]; do\n"
+      "  if [ \"$1\" = '-p' ]; then prompt_arg=\"$2\"; shift 2; continue; fi\n"
+      "  shift\n"
+      "done\n"
+      "count=0\n"
+      "if [ -f '" +
+          count_file.string() + "' ]; then count=$(cat '" + count_file.string() +
+          "'); fi\n"
+          "count=$((count + 1))\n"
+          "printf '%s' \"$count\" > '" +
+          count_file.string() +
+          "'\n"
+          "if [ \"$count\" -eq 1 ]; then\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"Detailed architecture rationale worth keeping.\"}}'\n"
+          "else\n"
+          "  printf '%s' \"$prompt_arg\" > '" +
+          repair_prompt_file.string() +
+          "'\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"```json\\n{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":"
+          "\\\"Keep prose\\\"}\\n```\"}}'\n"
+          "fi\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {fake_agy.string()};
+  config.scratch_directory = root / "scratch";
+  config.turn_timeout = std::chrono::seconds(10);
+
+  DiscussionLocation const loc{
+      .tray_key = "worktree:" + workspace.string(),
+      .tray_label = "ws",
+      .workspace_path = workspace,
+      .is_git_repository = true,
+  };
+  DiscussionTurnExecutionContext context{
+      .role = DiscussionTurnRole::PROPOSER,
+      .current_points =
+          {
+              DiscussionDecisionPoint{
+                  .id = DecisionPointId("p1"),
+                  .revision = 2U,
+                  .title = "Storage",
+                  .recommendation = "Protobuf",
+              },
+          },
+      .semantic_validator = {},
+  };
+
+  DiscussionTurnExecutionResult const repaired = execute_discussion_turn(
+      AgentProvider::ANTIGRAVITY, loc, "initial prompt", 3U, config, nullptr, context);
+  EXPECT_TRUE(repaired.used_repair_retry);
+  EXPECT_EQ(require_value(repaired.payload).brief, "Keep prose");
+  EXPECT_EQ(require_value(repaired.payload).prose,
+            "Detailed architecture rationale worth keeping.");
+
+  std::ifstream rp_in(repair_prompt_file);
+  std::string const repair_prompt((std::istreambuf_iterator<char>(rp_in)),
+                                  std::istreambuf_iterator<char>());
+  EXPECT_NE(repair_prompt.find("Required Output Trailer Schema"), std::string::npos);
+  EXPECT_NE(repair_prompt.find("(p1 rev 2)"), std::string::npos);
+
+  // P3: Two 250ms attempts under a 400ms total budget MUST time out (single shared deadline)!
+  std::filesystem::path const slow_count = root / "slow_calls";
+  std::filesystem::path const slow_agy = write_executable_script(
+      root / "slow_agy.sh",
+      "sleep 0.25\n"
+      "count=0\n"
+      "if [ -f '" +
+          slow_count.string() + "' ]; then count=$(cat '" + slow_count.string() +
+          "'); fi\n"
+          "count=$((count + 1))\n"
+          "printf '%s' \"$count\" > '" +
+          slow_count.string() +
+          "'\n"
+          "if [ \"$count\" -eq 1 ]; then\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"No trailer here\"}}'\n"
+          "else\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"```json\\n{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":\\\"Late\\\"}"
+          "\\n```\"}}'\n"
+          "fi\n");
+  config.commands.antigravity = {slow_agy.string()};
+  config.turn_timeout = std::chrono::milliseconds(400);
+  DiscussionTurnExecutionResult const budget_exceeded =
+      execute_discussion_turn(AgentProvider::ANTIGRAVITY, loc, "initial", 1U, config);
+  EXPECT_TRUE(budget_exceeded.timed_out);
+  EXPECT_FALSE(budget_exceeded.payload.has_value());
+}
+
+TEST(DiscussionProviderRunnerTest,
+     RecoversTerminalResultBeyondFourMiBAndKillsPipeClosingDescendant) {
+  std::filesystem::path const root = unique_temp_dir("large_stream_and_detached_desc");
+  std::filesystem::path const workspace = root / "ws";
+  std::filesystem::create_directories(workspace);
+
+  // P4: >4 MiB of Agy streaming stdout followed by terminal result event MUST still succeed!
+  std::filesystem::path const pad_file = root / "pad_line.jsonl";
+  {
+    std::ofstream pad_out(pad_file, std::ios::binary);
+    std::string const line =
+        std::string(R"({"event":"step_update","pad":")") + std::string(8192U, 'a') + "\"}\n";
+    for (int i = 0; i < 560; ++i) {
+      pad_out.write(line.data(), static_cast<std::streamsize>(line.size()));
+    }
+  }
+  std::filesystem::path const large_agy = write_executable_script(
+      root / "large_agy.sh",
+      "cat '" + pad_file.string() +
+          "'\n"
+          "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"```json\\n{\\\"verdict\\\":\\\"PROPOSAL\\\","
+          "\\\"brief\\\":\\\"Survived 4MiB\\\"}\\n```\"}}'\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {large_agy.string()};
+  config.scratch_directory = root / "scratch";
+  config.turn_timeout = std::chrono::seconds(15);
+
+  DiscussionLocation const loc{
+      .tray_key = "worktree:" + workspace.string(),
+      .tray_label = "ws",
+      .workspace_path = workspace,
+      .is_git_repository = true,
+  };
+  DiscussionTurnExecutionResult const large_res =
+      execute_discussion_turn(AgentProvider::ANTIGRAVITY, loc, "prompt", 1U, config);
+  EXPECT_FALSE(large_res.failure.has_value());
+  EXPECT_EQ(require_value(large_res.payload).brief, "Survived 4MiB");
+
+  // P7: Pipe-closing descendant that ignores SIGTERM MUST still be killed by SIGKILL on cancel!
+  std::filesystem::path const desc_pid_file = root / "desc.pid";
+  std::filesystem::path const pipe_closing_desc = write_executable_script(
+      root / "pipe_closing_desc.sh",
+      "sh -c 'trap \"\" TERM; exec </dev/null >/dev/null 2>&1; sleep 30' &\n"
+      "printf '%s' \"$!\" > '" +
+          desc_pid_file.string() +
+          "'\n"
+          "sleep 30\n");
+
+  DiscussionSubprocess proc =
+      DiscussionSubprocess::start({pipe_closing_desc.string()}, root, std::nullopt);
+  // Wait briefly until descendant PID file appears.
+  pid_t desc_pid = -1;
+  for (int i = 0; i < 40; ++i) {
+    if (std::filesystem::exists(desc_pid_file)) {
+      std::ifstream pid_in(desc_pid_file);
+      pid_in >> desc_pid;
+      if (desc_pid > 0) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_GT(desc_pid, 0);
+  proc.request_cancel(std::chrono::milliseconds(80));
+  EXPECT_EQ(::kill(desc_pid, 0), -1);
+  EXPECT_EQ(errno, ESRCH);
 }
 
 }  // namespace
