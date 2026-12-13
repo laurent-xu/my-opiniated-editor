@@ -484,6 +484,35 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('uiEvent.event === "hostResources"', mobile_js)
     test_case.assertIn("status.hostResources", mobile_js)
     test_case.assertIn("visualViewport", mobile_js)
+    test_case.assertIn("function defaultRawModeForTarget(target)", mobile_js)
+    test_case.assertIn(
+        "return Boolean(target && !target.session && target.pane);", mobile_js
+    )
+    test_case.assertIn("function desiredRawModeForTarget(target)", mobile_js)
+    test_case.assertIn("const paneRawModeOverrides = new Map();", mobile_js)
+    test_case.assertIn("function syncComposeInputAttributes(target)", mobile_js)
+    test_case.assertIn(
+        "function applyKeyboardMode(nextRawMode, options = {})", mobile_js
+    )
+    test_case.assertIn('helper.setAttribute("autocapitalize", "off");', mobile_js)
+    test_case.assertIn('helper.setAttribute("autocorrect", "off");', mobile_js)
+    test_case.assertIn("function submitComposeInput()", mobile_js)
+    test_case.assertIn(
+        "sendPaneInput(target.trayKey, target.paneId, `${buffered}${seq}`);",
+        mobile_js,
+    )
+    test_case.assertIn('if (event.key === "Tab")', mobile_js)
+    test_case.assertIn(
+        'if (event.key === "Backspace" && composeInput.value.length === 0)',
+        mobile_js,
+    )
+    test_case.assertIn(
+        'if (event.inputType === "deleteContentBackward" && composeInput.value.length === 0)',
+        mobile_js,
+    )
+    test_case.assertIn(
+        'sendPaneInput(target.trayKey, target.paneId, "\\x7f");', mobile_js
+    )
 
     manifest = json.loads(fetch_text(port, "/m/manifest.webmanifest"))
     test_case.assertEqual(manifest.get("start_url"), "/m")
