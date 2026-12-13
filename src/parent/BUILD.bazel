@@ -3,10 +3,12 @@ cc_library(
     srcs = ["workspace_parent_wire.cc"],
     hdrs = ["workspace_parent_wire.h"],
     deps = [
+        "//src/base:terminal_size",
         "//src/parent/agent:agent_session",
         "//src/parent/agent:provider_event_wire_cc_proto",
         "//src/parent/clipboard:clipboard_types",
         "//src/parent/clipboard:clipboard_wire_cc_proto",
+        "//src/parent/pane:pane_identity",
         "//src/parent/search:file_search_runner",
         "//src/parent/search:file_search_wire_cc_proto",
         "//src/parent/status:host_resources",

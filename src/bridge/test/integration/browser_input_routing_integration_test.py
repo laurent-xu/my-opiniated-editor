@@ -564,6 +564,7 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
 
         desktop_client = None
         mobile_client = None
+        reconnected_client = None
         try:
             wait_for_health(port, process)
             desktop_client = WebSocketClient(port)
@@ -571,7 +572,20 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             desktop_client.read_parent_status_until({"trayKey": "anonymous:1"})
             mobile_client.read_parent_status_until({"trayKey": "anonymous:1"})
 
+            def wait_for_pane_resized(ws_client: WebSocketClient, rows: int, cols: int):
+                for _ in range(10):
+                    event = ws_client.read_ui_event_until("paneResized")
+                    if (
+                        event.get("trayKey") == "anonymous:1"
+                        and event.get("paneId") == "1"
+                        and event.get("rows") == rows
+                        and event.get("cols") == cols
+                    ):
+                        return event
+                self.fail(f"did not receive paneResized {rows}x{cols}")
+
             desktop_client.send_pane_resize("anonymous:1", 1, 45, 160)
+            wait_for_pane_resized(mobile_client, 45, 160)
             desktop_client.send_pane_input(
                 "anonymous:1",
                 1,
@@ -581,6 +595,7 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             self.assertEqual(pane_id, 1)
 
             mobile_client.send_pane_resize("anonymous:1", 1, 30, 44)
+            wait_for_pane_resized(desktop_client, 30, 44)
             mobile_client.send_pane_input(
                 "anonymous:1",
                 1,
@@ -590,6 +605,7 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             self.assertEqual(pane_id, 1)
 
             desktop_client.send_pane_resize("anonymous:1", 1, 45, 160)
+            wait_for_pane_resized(mobile_client, 45, 160)
             desktop_client.send_pane_input(
                 "anonymous:1",
                 1,
@@ -599,6 +615,7 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             self.assertEqual(pane_id, 1)
 
             mobile_client.send_pane_resize("anonymous:1", 1, 30, 44)
+            wait_for_pane_resized(desktop_client, 30, 44)
             mobile_client.send_pane_input(
                 "anonymous:1",
                 1,
@@ -606,11 +623,18 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             )
             _, pane_id, _ = mobile_client.read_pane_output_until("__moe_mb2_30_44__")
             self.assertEqual(pane_id, 1)
+
+            reconnected_client = WebSocketClient(port)
+            sync_event = wait_for_pane_resized(reconnected_client, 30, 44)
+            self.assertEqual(sync_event.get("rows"), 30)
+            self.assertEqual(sync_event.get("cols"), 44)
         finally:
             if desktop_client is not None:
                 desktop_client.close()
             if mobile_client is not None:
                 mobile_client.close()
+            if reconnected_client is not None:
+                reconnected_client.close()
             stop_bridge(process)
 
 

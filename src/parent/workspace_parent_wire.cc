@@ -235,6 +235,21 @@ std::optional<std::string> serialize_host_resources_event(HostResourcesStatus co
   return serialize_ui_proto(message);
 }
 
+std::optional<std::string> serialize_pane_resized_event(std::string_view const tray_key,
+                                                        PaneId const pane_id,
+                                                        base::TerminalSize const size) {
+  if (tray_key.empty() || size.rows <= 0 || size.cols <= 0) {
+    return std::nullopt;
+  }
+  view_wire::PaneResizedEvent message;
+  message.set_event("paneResized");
+  message.set_tray_key(std::string(tray_key));
+  message.set_pane_id(std::to_string(pane_id.value()));
+  message.set_rows(size.rows);
+  message.set_cols(size.cols);
+  return serialize_ui_proto(message);
+}
+
 std::optional<std::string> serialize_clipboard_sync_payload(ClipboardEntry const& entry,
                                                             std::string_view const source_label) {
   clipboard_wire::ClipboardSyncPayload message;

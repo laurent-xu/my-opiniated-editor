@@ -131,5 +131,30 @@ TEST(WorkspaceParentWireTest, SerializesHostResourcesEventWithOptionalFields) {
   EXPECT_NE(both->find("\"memoryPercent\":61"), std::string::npos);
 }
 
+TEST(WorkspaceParentWireTest, SerializesPaneResizedEvent) {
+  std::optional<PaneId> const pane_id = PaneId::from_value(3U);
+  if (!pane_id.has_value()) {
+    FAIL() << "expected valid pane id";
+    return;
+  }
+  EXPECT_FALSE(serialize_pane_resized_event("", *pane_id, {.rows = 30, .cols = 44}).has_value());
+  EXPECT_FALSE(
+      serialize_pane_resized_event("anonymous:1", *pane_id, {.rows = 0, .cols = 44}).has_value());
+  EXPECT_FALSE(
+      serialize_pane_resized_event("anonymous:1", *pane_id, {.rows = 30, .cols = 0}).has_value());
+
+  std::optional<std::string> const json =
+      serialize_pane_resized_event("anonymous:1", *pane_id, {.rows = 30, .cols = 44});
+  if (!json.has_value()) {
+    FAIL() << "expected pane resized event JSON";
+    return;
+  }
+  EXPECT_NE(json->find("\"event\":\"paneResized\""), std::string::npos);
+  EXPECT_NE(json->find("\"trayKey\":\"anonymous:1\""), std::string::npos);
+  EXPECT_NE(json->find("\"paneId\":\"3\""), std::string::npos);
+  EXPECT_NE(json->find("\"rows\":30"), std::string::npos);
+  EXPECT_NE(json->find("\"cols\":44"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace moe::parent

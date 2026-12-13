@@ -12,6 +12,7 @@ cc_library(
         "pane_node_id.h",
     ],
     visibility = [
+        "//src/parent:__pkg__",
         "//src/parent/agent:__pkg__",
         "//src/parent/ipc:__pkg__",
         "//src/parent/pane/test:__pkg__",

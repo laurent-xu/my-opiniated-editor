@@ -6,8 +6,10 @@
 #include <string_view>
 #include <vector>
 
+#include "src/base/terminal_size.h"
 #include "src/parent/agent/agent_session.h"
 #include "src/parent/clipboard/clipboard_types.h"
+#include "src/parent/pane/pane_id.h"
 #include "src/parent/search/file_search_runner.h"
 #include "src/parent/status/host_resources.h"
 #include "src/parent/tray/tray_id.h"
@@ -93,6 +95,9 @@ std::optional<std::string> serialize_selection_search_history_event(
 std::optional<std::string> serialize_selection_search_history_picked_event(std::string_view text);
 
 std::optional<std::string> serialize_host_resources_event(HostResourcesStatus const& usage);
+
+std::optional<std::string> serialize_pane_resized_event(std::string_view tray_key, PaneId pane_id,
+                                                        base::TerminalSize size);
 
 std::optional<std::string> serialize_clipboard_sync_payload(ClipboardEntry const& entry,
                                                             std::string_view source_label);

@@ -111,7 +111,9 @@ std::string browser_client_js() {
   let worktreeOverlayStartRow = null;
   let localNotice = null;
   let localNoticeTimer = null;
+  let pendingDesktopClaimUntil = 0;
   const paneTerminals = new Map();
+  const knownPaneSizes = new Map();
 )JS" + browser_text_selection_js() +
          browser_mouse_selection_js() + browser_side_panels_js() +
          R"JS(
@@ -353,6 +355,7 @@ std::string browser_client_js() {
           row.title = "Click to reopen session";
         }
         row.addEventListener("click", () => {
+          armPendingDesktopClaim();
           sendAgentAction({ action: "focus", sessionId: session.id });
           focusActiveTerminal();
         });
@@ -564,8 +567,11 @@ std::string browser_client_js() {
       resizeBytes: 0,
     };
     element.addEventListener("pointerdown", () => {
-      if (activeOverlay !== "none" || paneMode !== "none" ||
-          agentQueue?.pendingArchiveSessionId || activePaneView === null) {
+      if (activeOverlay !== "none" || activePaneView === null) {
+        return;
+      }
+      claimPaneSize(record);
+      if (paneMode !== "none" || agentQueue?.pendingArchiveSessionId) {
         return;
       }
       if (record.trayKey === activeTrayKey && record.paneId !== activePaneView.focusedPane) {
@@ -646,6 +652,7 @@ std::string browser_client_js() {
     }
     view.setUint32(sizeOffset, record.terminal.rows);
     view.setUint32(sizeOffset + 4, record.terminal.cols);
+    recordKnownPaneSize(record.trayKey, record.paneId, record.terminal.rows, record.terminal.cols);
     socket.send(body);
   }
 
@@ -710,6 +717,7 @@ std::string browser_client_js() {
     if (socket.readyState !== WebSocket.OPEN) {
       return;
     }
+    claimPaneSize(record, false);
     if (record.resizeChunks !== null) {
       flushResizeCoalesce(record);
     }
@@ -724,6 +732,65 @@ std::string browser_client_js() {
     }
     body.set(inputBytes, inputOffset);
     socket.send(body);
+  }
+
+  function armPendingDesktopClaim() {
+    pendingDesktopClaimUntil = performance.now() + 1000;
+  }
+
+  function recordKnownPaneSize(trayKey, paneId, rows, cols) {
+    if (!trayKey || !paneId || !Number.isInteger(rows) || !Number.isInteger(cols) ||
+        rows <= 0 || cols <= 0) {
+      return;
+    }
+    knownPaneSizes.set(paneTerminalKey(trayKey, String(paneId)), { rows, cols });
+  }
+
+  function paneNeedsDesktopResize(record) {
+    if (!record || record.terminal === null) {
+      return false;
+    }
+    const known = knownPaneSizes.get(record.key);
+    return known !== undefined &&
+      (known.rows !== record.terminal.rows || known.cols !== record.terminal.cols);
+  }
+
+  function claimPaneSize(record, coalesce = true) {
+    if (!record || record.terminal === null || !paneRootElement.contains(record.element) ||
+        record.element.clientWidth < 4 || record.element.clientHeight < 4) {
+      return false;
+    }
+    record.fitAddon.fit();
+    const hadSize = record.lastRows > 0 && record.lastCols > 0;
+    const sizeChanged =
+      record.lastRows !== record.terminal.rows || record.lastCols !== record.terminal.cols;
+    if (!sizeChanged && !paneNeedsDesktopResize(record)) {
+      return false;
+    }
+    record.lastRows = record.terminal.rows;
+    record.lastCols = record.terminal.cols;
+    if (coalesce && hadSize) {
+      beginResizeCoalesce(record);
+    }
+    sendPaneResize(record);
+    return true;
+  }
+
+  function claimVisiblePaneSizes(coalesce = true) {
+    if (!surfaceElement.classList.contains("pane-view-active") &&
+        !surfaceElement.classList.contains("pane-overlay-background-active")) {
+      return 0;
+    }
+    let resizedCount = 0;
+    for (const record of paneTerminals.values()) {
+      if (claimPaneSize(record, coalesce)) {
+        resizedCount += 1;
+      }
+    }
+    if (resizedCount > 0 && paneTextSelection.isActive()) {
+      paneTextSelection.render();
+    }
+    return resizedCount;
   }
 
   function fitPaneTerminalsIn(rootElement, forceResize = false) {
@@ -999,6 +1066,7 @@ std::string browser_client_js() {
         }
         record.element.remove();
         paneTerminals.delete(key);
+        knownPaneSizes.delete(key);
       }
     }
 
@@ -1014,6 +1082,10 @@ std::string browser_client_js() {
       updatePaneNodeInPlace(paneRootElement.firstElementChild, renderedRoot, paneView, decorations);
       requestAnimationFrame(() => {
         fitVisiblePaneTerminals();
+        if (performance.now() <= pendingDesktopClaimUntil) {
+          pendingDesktopClaimUntil = 0;
+          claimVisiblePaneSizes();
+        }
         if (shouldAutoFocusTerminal()) {
           focusActiveTerminal();
         }
@@ -1033,6 +1105,10 @@ std::string browser_client_js() {
     fitVisiblePaneTerminals();
     requestAnimationFrame(() => {
       fitVisiblePaneTerminals();
+      if (performance.now() <= pendingDesktopClaimUntil) {
+        pendingDesktopClaimUntil = 0;
+        claimVisiblePaneSizes();
+      }
       restorePaneScrollTops(savedScrollTops);
       if (shouldAutoFocusTerminal()) {
         focusActiveTerminal();
@@ -1949,6 +2025,7 @@ std::string browser_client_js() {
 
     event.preventDefault();
     if (action.type === KeyActionType.SWITCH_TRAY) {
+      armPendingDesktopClaim();
       sendTraySwitch(action.trayNumber);
     } else if (action.type === KeyActionType.FIT_DISPLAY) {
       fitDisplayManually();
@@ -1959,13 +2036,21 @@ std::string browser_client_js() {
     } else if (action.type === KeyActionType.WORKTREE_PICKER_COMMAND) {
       sendWorktreePickerCommand(action.command);
     } else if (action.type === KeyActionType.WORKTREE_OVERLAY_NAVIGATION) {
+      if (action.navigation === "enter") {
+        armPendingDesktopClaim();
+      }
       sendWorktreeOverlayNavigation(action.navigation);
     } else if (action.type === KeyActionType.PANE_ACTION) {
+      armPendingDesktopClaim();
       sendPaneAction(action.action);
       if (focusInFileSearchPane()) {
         focusActiveTerminal();
       }
     } else if (action.type === KeyActionType.AGENT_ACTION) {
+      if (action.payload?.action === "quickJump" || action.payload?.action === "focus" ||
+          action.payload?.action === "launch") {
+        armPendingDesktopClaim();
+      }
       sendAgentAction(action.payload);
       if (action.payload?.action === "quickJump" && focusInFileSearchPane()) {
         focusActiveTerminal();
@@ -1975,6 +2060,7 @@ std::string browser_client_js() {
     } else if (action.type === KeyActionType.FILE_SEARCH_ACTION) {
       sendFileSearchAction(action.payload);
     } else if (action.type === KeyActionType.ENTER_TEXT_SELECTION) {
+      claimPaneSize(focusedPaneRecord());
       paneMouseSelection.hideOverlays();
       if (paneTextSelection.enter()) {
         sendClipboardAction({ action: "requestSelectionSearchHistory" });
@@ -2085,8 +2171,17 @@ std::string browser_client_js() {
   }
 
   window.addEventListener("blur", resetHeldEscape);
+  window.addEventListener("focus", () => {
+    if (document.visibilityState === "visible" && activeOverlay === "none") {
+      claimVisiblePaneSizes();
+    }
+  });
   document.addEventListener("visibilitychange", () => {
     reportRenderedPaneVisibility();
+    if (document.visibilityState === "visible" && document.hasFocus() &&
+        activeOverlay === "none") {
+      claimVisiblePaneSizes();
+    }
   });
   document.addEventListener("focusin", () => {
     if (!terminalShouldReceiveKey() && !focusInFileSearchPane()) {
@@ -2185,6 +2280,10 @@ std::string browser_client_js() {
         }
         if (uiEvent && uiEvent.event === "hostResources") {
           applyHostResources(uiEvent);
+          return;
+        }
+        if (uiEvent && uiEvent.event === "paneResized") {
+          recordKnownPaneSize(uiEvent.trayKey, uiEvent.paneId, uiEvent.rows, uiEvent.cols);
           return;
         }
         window.dispatchEvent(new CustomEvent("moe-ui-event", { detail: uiEvent }));

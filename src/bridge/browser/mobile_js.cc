@@ -126,6 +126,7 @@ std::string mobile_js() {
   const encoder = new TextEncoder();
   const statusDecoder = new TextDecoder();
   const paneTerminals = new Map();
+  const knownPaneSizes = new Map();
   const paneRawModeOverrides = new Map();
 
   let socket = null;
@@ -224,6 +225,10 @@ std::string mobile_js() {
     if (!socket || socket.readyState !== WebSocket.OPEN || !trayKey || !paneId) {
       return;
     }
+    const target = activePaneTarget();
+    if (target && target.trayKey === trayKey && String(target.paneId) === String(paneId)) {
+      claimActivePaneSize();
+    }
     const trayBytes = encoder.encode(trayKey);
     const inputBytes = encoder.encode(data);
     const body = new Uint8Array(1 + 2 + trayBytes.length + 8 + inputBytes.length);
@@ -251,6 +256,7 @@ std::string mobile_js() {
     }
     view.setUint32(offset, record.terminal.rows);
     view.setUint32(offset + 4, record.terminal.cols);
+    recordKnownPaneSize(record.trayKey, record.paneId, record.terminal.rows, record.terminal.cols);
     socket.send(body);
   }
 
@@ -573,6 +579,48 @@ std::string mobile_js() {
     sendAgentAction({ action: "mobileVisibility", visible, trayKey, panes });
   }
 
+  function recordKnownPaneSize(trayKey, paneId, rows, cols) {
+    if (!trayKey || !paneId || !Number.isInteger(rows) || !Number.isInteger(cols) ||
+        rows <= 0 || cols <= 0) {
+      return;
+    }
+    knownPaneSizes.set(paneMapKey(trayKey, String(paneId)), { rows, cols });
+  }
+
+  function paneNeedsMobileResize(record) {
+    if (!record || !record.terminal) {
+      return false;
+    }
+    const known = knownPaneSizes.get(record.key);
+    return known !== undefined &&
+      (known.rows !== record.terminal.rows || known.cols !== record.terminal.cols);
+  }
+
+  function claimActivePaneSize() {
+    if (document.visibilityState !== "visible" || anySheetOpen()) {
+      return false;
+    }
+    const target = activePaneTarget();
+    if (!target) {
+      return false;
+    }
+    const record = ensurePaneRecord(target.trayKey, target.paneId);
+    if (!terminalSlotEl.contains(record.element) ||
+        terminalSlotEl.clientWidth < 16 || terminalSlotEl.clientHeight < 16) {
+      return false;
+    }
+    record.fitAddon.fit();
+    const localChanged =
+      record.lastRows !== record.terminal.rows || record.lastCols !== record.terminal.cols;
+    if (!localChanged && !paneNeedsMobileResize(record)) {
+      return false;
+    }
+    record.lastRows = record.terminal.rows;
+    record.lastCols = record.terminal.cols;
+    sendPaneResize(record);
+    return true;
+  }
+
   function fitActiveTerminal(forceResize = false) {
     const target = activePaneTarget();
     if (!target) {
@@ -675,6 +723,7 @@ std::string mobile_js() {
     }
     renderHeader();
     mountSelectedPane();
+    claimActivePaneSize();
     if (rawKeyboardMode) {
       const target = activePaneTarget();
       if (target) {
@@ -699,6 +748,7 @@ std::string mobile_js() {
     }
     renderHeader();
     mountSelectedPane();
+    claimActivePaneSize();
     if (rawKeyboardMode) {
       const target = activePaneTarget();
       if (target) {
@@ -1499,6 +1549,8 @@ std::string mobile_js() {
           const uiEvent = JSON.parse(statusDecoder.decode(bytes.slice(1)));
           if (uiEvent && uiEvent.event === "hostResources") {
             applyHostResources(uiEvent);
+          } else if (uiEvent && uiEvent.event === "paneResized") {
+            recordKnownPaneSize(uiEvent.trayKey, uiEvent.paneId, uiEvent.rows, uiEvent.cols);
           }
         } catch (_) {}
       }
@@ -1535,6 +1587,9 @@ std::string mobile_js() {
   }
 
   composeInput.addEventListener("input", autoSizeComposeInput);
+  composeInput.addEventListener("focus", () => {
+    claimActivePaneSize();
+  });
 
   function submitComposeInput() {
     const text = composeInput.value;
@@ -1543,6 +1598,7 @@ std::string mobile_js() {
       showNotice("Select an agent first");
       return;
     }
+    claimActivePaneSize();
     if (!text.trim()) {
       sendPaneInput(target.trayKey, target.paneId, "\r");
       if (text.length > 0) {
@@ -1576,6 +1632,7 @@ std::string mobile_js() {
     if (!seq || !target) {
       return;
     }
+    claimActivePaneSize();
     if (!rawKeyboardMode && composeInput.value.length > 0) {
       if (name === "tab") {
         const buffered = composeInput.value;
@@ -2260,6 +2317,7 @@ std::string mobile_js() {
     if (!record) {
       return;
     }
+    claimActivePaneSize();
     const touch = event.touches[0];
     touchStartX = touch.clientX;
     touchStartY = touch.clientY;
@@ -2526,6 +2584,7 @@ std::string mobile_js() {
     queueSheet.hidden = true;
     pendingTrayConfirm = null;
     reportVisibility();
+    claimActivePaneSize();
     scheduleFit(60);
   });
 
@@ -2538,6 +2597,7 @@ std::string mobile_js() {
   newCloseBtn.addEventListener("click", () => {
     newSheet.hidden = true;
     reportVisibility();
+    claimActivePaneSize();
     scheduleFit(60);
   });
 
@@ -2832,6 +2892,7 @@ std::string mobile_js() {
   notifyCloseBtn.addEventListener("click", () => {
     notifySheet.hidden = true;
     reportVisibility();
+    claimActivePaneSize();
     scheduleFit(60);
   });
 
@@ -2939,6 +3000,7 @@ std::string mobile_js() {
     windowFocused = document.visibilityState === "visible";
     if (document.visibilityState === "visible") {
       connectSocket();
+      claimActivePaneSize();
       scheduleFit(120);
     }
     reportVisibility(true);
@@ -2947,6 +3009,7 @@ std::string mobile_js() {
   window.addEventListener("focus", () => {
     windowFocused = true;
     connectSocket();
+    claimActivePaneSize();
     reportVisibility(true);
   });
   window.addEventListener("blur", () => {
@@ -2956,6 +3019,9 @@ std::string mobile_js() {
   window.addEventListener("pageshow", () => {
     windowFocused = document.visibilityState === "visible";
     connectSocket();
+    if (document.visibilityState === "visible") {
+      claimActivePaneSize();
+    }
     reportVisibility(true);
   });
   window.addEventListener("pagehide", () => {

@@ -71,3 +71,11 @@ message HostResourcesEvent {
   optional int32 cpu_percent = 2;
   optional int32 memory_percent = 3;
 }
+
+message PaneResizedEvent {
+  string event = 1;
+  string tray_key = 2;
+  string pane_id = 3;
+  int32 rows = 4;
+  int32 cols = 5;
+}

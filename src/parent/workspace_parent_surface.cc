@@ -595,6 +595,15 @@ void send_host_resources_event(std::optional<base::FileDescriptor> const view_de
   send_optional_ui_event(view_descriptor, serialize_host_resources_event(usage));
 }
 
+void send_pane_resized_event(std::optional<base::FileDescriptor> const view_descriptor,
+                             std::string_view const tray_key, PaneId const pane_id,
+                             TerminalSize const size) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_pane_resized_event(tray_key, pane_id, size));
+}
+
 void broadcast_clipboard_change(WorkspaceServices& services,
                                 std::optional<base::FileDescriptor> const view_descriptor,
                                 ClipboardEntry const& entry,
