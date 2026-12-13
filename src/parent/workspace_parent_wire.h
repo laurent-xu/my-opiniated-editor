@@ -62,6 +62,26 @@ struct BrowserAgentActionPayload {
   bool submit = false;
   std::string repository_root;
   std::string branch;
+  std::string ledger_item_id;
+};
+
+struct BrowserLedgerActionPayload {
+  std::string action;
+  std::string item_id;
+  std::string title;
+  std::string details;
+  std::string repository_root;
+  std::string suggested_branch;
+  std::vector<std::string> tags;
+  std::string status;
+  std::string created_by;
+  std::string dispatch_mode;
+  std::string provider;
+  std::string tray_mode;
+  std::string target_tray_key;
+  std::string branch;
+  std::string initial_prompt;
+  bool focus = true;
 };
 
 std::optional<BrowserClipboardActionPayload> parse_browser_clipboard_action(
@@ -71,6 +91,8 @@ std::optional<BrowserFileSearchActionPayload> parse_browser_file_search_action(
     std::string_view payload);
 
 std::optional<BrowserAgentActionPayload> parse_browser_agent_action(std::string_view payload);
+
+std::optional<BrowserLedgerActionPayload> parse_browser_ledger_action(std::string_view payload);
 
 std::optional<std::string> serialize_open_prompt_composer_event(AgentProvider provider,
                                                                 TrayId const& tray_id,
@@ -101,5 +123,7 @@ std::optional<std::string> serialize_pane_resized_event(std::string_view tray_ke
 
 std::optional<std::string> serialize_clipboard_sync_payload(ClipboardEntry const& entry,
                                                             std::string_view source_label);
+
+std::optional<std::string> serialize_open_ledger_dispatch_event(std::string_view item_id);
 
 }  // namespace moe::parent

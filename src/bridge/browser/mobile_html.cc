@@ -125,6 +125,7 @@ std::string mobile_html() {
           <button id="mobile-tab-agents" type="button" class="seg-btn active" role="tab" aria-selected="true" data-tab="agents">Agents</button>
           <button id="mobile-tab-panes" type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="panes">Panes</button>
           <button id="mobile-tab-trays" type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="trays">Trays</button>
+          <button id="mobile-tab-ledger" type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="ledger">Ledger</button>
         </div>
         <div id="mobile-archive-confirm" class="confirm-banner" hidden>
           <span>Stop working agent and archive?</span>
@@ -165,6 +166,39 @@ std::string mobile_html() {
             </div>
           </div>
         </div>
+        <div id="mobile-ledger-controls" class="trays-controls" hidden>
+          <div class="trays-toolbar">
+            <div id="mobile-ledger-status-tabs" class="ledger-status-pills" role="tablist" aria-label="Ledger status filter">
+              <button type="button" class="seg-btn active" data-ledger-status="open">Open</button>
+              <button type="button" class="seg-btn" data-ledger-status="in_progress">Active</button>
+              <button type="button" class="seg-btn" data-ledger-status="done">Done</button>
+              <button type="button" class="seg-btn" data-ledger-status="all">All</button>
+            </div>
+            <button id="mobile-ledger-add-toggle" type="button" class="btn-primary btn-sm">+ Idea</button>
+          </div>
+          <div id="mobile-ledger-add-panel" class="tray-create-panel" hidden>
+            <div class="field-group">
+              <label class="field-label" for="mobile-ledger-add-title">Title</label>
+              <input id="mobile-ledger-add-title" type="text" class="text-input" placeholder="Feature or task idea..." autocomplete="off">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="mobile-ledger-add-details">Details (optional)</label>
+              <textarea id="mobile-ledger-add-details" rows="2" class="text-input" placeholder="Context, files, acceptance notes..."></textarea>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="mobile-ledger-add-repo">Repository</label>
+              <select id="mobile-ledger-add-repo" class="text-input"></select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="mobile-ledger-add-branch">Suggested branch (optional)</label>
+              <input id="mobile-ledger-add-branch" type="text" class="text-input" placeholder="feat/my-idea" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+            </div>
+            <div class="tray-create-actions">
+              <button id="mobile-ledger-add-cancel" type="button" class="btn-ghost btn-sm">Cancel</button>
+              <button id="mobile-ledger-add-submit" type="button" class="btn-primary btn-sm">Save Idea</button>
+            </div>
+          </div>
+        </div>
         <div id="mobile-queue-list" class="sheet-body" role="list"></div>
       </section>
 
@@ -177,6 +211,10 @@ std::string mobile_html() {
           <button id="mobile-new-close-btn" type="button" class="btn-ghost btn-sm">Close</button>
         </div>
         <div class="sheet-body new-agent-body">
+          <div id="mobile-new-ledger-banner" class="ledger-dispatch-banner" hidden>
+            <span id="mobile-new-ledger-text"></span>
+            <button id="mobile-new-ledger-clear" type="button" class="btn-ghost btn-sm">Detach</button>
+          </div>
           <div class="field-group">
             <label class="field-label">Type</label>
             <div id="mobile-provider-picker" class="segmented" role="radiogroup" aria-label="Session type">

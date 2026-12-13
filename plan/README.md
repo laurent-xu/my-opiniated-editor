@@ -52,6 +52,7 @@ Recommended first stack:
 - [Agent Feedback Workflows](product/agent-feedback-workflows.md)
 - [Agent Coding Workflow](product/agent-coding-workflow.md)
 - [Agent Session Queue](product/agent-session-queue.md)
+- [Idea Ledger and Agent-Initiated Tray Spawning](product/ledger-and-agent-spawning.md)
 - [System Architecture](architecture/system-architecture.md)
 - [Bridge Protocol](architecture/browser-bridge-protocol.md)
 - [Git Workspace Model](architecture/git-workspace-model.md)

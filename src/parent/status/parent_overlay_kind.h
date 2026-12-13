@@ -9,6 +9,7 @@ enum class ParentOverlayKind : std::uint8_t {
   WORKTREE_MANAGEMENT,
   AGENT_PICKER,
   CLIPBOARD_PICKER,
+  LEDGER_PICKER,
   SEARCH_EDITOR,
   SEARCH_HISTORY,
 };

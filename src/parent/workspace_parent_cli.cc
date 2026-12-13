@@ -1,0 +1,909 @@
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "google/protobuf/json/json.h"
+#include "src/base/ascii_whitespace.h"
+#include "src/parent/agent/agent_session.h"
+#include "src/parent/ipc/workspace_ipc_channel.h"
+#include "src/parent/ipc/workspace_ipc_client.h"
+#include "src/parent/ledger/ledger_manager.h"
+#include "src/parent/ledger/ledger_store.h"
+#include "src/parent/ledger/ledger_types.h"
+#include "src/parent/ledger/ledger_wire.pb.h"
+#include "src/parent/pane/pane_id.h"
+#include "src/parent/workspace_parent_internal.h"
+#include "src/parent/worktree/registry/worktree_registry_store.h"
+
+namespace moe::parent {
+namespace {
+
+bool env_non_empty(char const* const value) { return value != nullptr && value[0] != '\0'; }
+
+std::string read_file_contents(std::filesystem::path const& path) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) {
+    throw std::runtime_error("failed to open file: " + path.string());
+  }
+  return {(std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()};
+}
+
+std::string read_stdin_contents() {
+  return {(std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>()};
+}
+
+bool is_path_within(std::filesystem::path const& candidate, std::filesystem::path const& root) {
+  if (candidate.empty() || root.empty()) {
+    return false;
+  }
+  std::string const cand_str = candidate.lexically_normal().string();
+  std::string const root_str = root.lexically_normal().string();
+  if (cand_str == root_str) {
+    return true;
+  }
+  if (cand_str.size() <= root_str.size() || !cand_str.starts_with(root_str)) {
+    return false;
+  }
+  return root_str.back() == '/' || cand_str[root_str.size()] == '/';
+}
+
+std::optional<std::string> detect_registered_repository_root(std::filesystem::path const& cwd) {
+  try {
+    persistence::WorktreeRegistry const registry =
+        WorktreeRegistryStore(WorktreeRegistryStore::default_registry_path()).load();
+    for (persistence::Repository const& repo : registry.repositories()) {
+      std::filesystem::path const root(repo.root_path());
+      std::error_code repo_error;
+      std::filesystem::path const canon_root = std::filesystem::weakly_canonical(root, repo_error);
+      std::filesystem::path const& root_ref = repo_error == std::error_code{} ? canon_root : root;
+      if (is_path_within(cwd, root_ref)) {
+        return root_ref.string();
+      }
+      for (persistence::Worktree const& wt : repo.worktrees()) {
+        std::filesystem::path const wt_path(wt.path());
+        std::error_code wt_error;
+        std::filesystem::path const canon_wt = std::filesystem::weakly_canonical(wt_path, wt_error);
+        std::filesystem::path const& wt_ref = wt_error == std::error_code{} ? canon_wt : wt_path;
+        if (is_path_within(cwd, wt_ref)) {
+          return root_ref.string();
+        }
+      }
+    }
+  } catch (std::exception const&) {
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+std::string detect_repository_root_from_cwd() {
+  std::error_code cwd_error;
+  std::filesystem::path cwd = std::filesystem::current_path(cwd_error);
+  if (cwd_error != std::error_code{} || cwd.empty()) {
+    return {};
+  }
+  std::error_code canon_error;
+  std::filesystem::path const canonical_cwd = std::filesystem::weakly_canonical(cwd, canon_error);
+  if (canon_error == std::error_code{}) {
+    cwd = canonical_cwd;
+  }
+
+  if (std::optional<std::string> registered = detect_registered_repository_root(cwd);
+      registered.has_value()) {
+    return *registered;
+  }
+
+  std::filesystem::path current = cwd;
+  while (!current.empty()) {
+    std::error_code exists_error;
+    if (std::filesystem::exists(current / ".git", exists_error) &&
+        exists_error == std::error_code{}) {
+      return current.string();
+    }
+    if (current == current.root_path()) {
+      break;
+    }
+    current = current.parent_path();
+  }
+  return {};
+}
+
+std::string detect_default_author() {
+  if (char const* const provider_env = std::getenv("MOE_AGENT_PROVIDER");
+      env_non_empty(provider_env)) {
+    if (std::optional<AgentProvider> const parsed = parse_agent_provider_wire_name(provider_env);
+        parsed.has_value()) {
+      return std::string(agent_provider_display_name(*parsed));
+    }
+    return provider_env;
+  }
+  return "user";
+}
+
+std::uint32_t read_env_spawn_depth() {
+  char const* const raw = std::getenv("MOE_SPAWN_DEPTH");
+  if (!env_non_empty(raw)) {
+    return 0U;
+  }
+  std::string_view const view(raw);
+  std::uint32_t value = 0U;
+  auto const [ptr, ec] = std::from_chars(view.data(), view.data() + view.size(), value);
+  if (ec != std::errc{} || ptr != view.data() + view.size()) {
+    return 0U;
+  }
+  return value;
+}
+
+std::optional<PaneId> read_env_pane_id() {
+  char const* const raw = std::getenv("MOE_PANE_ID");
+  if (!env_non_empty(raw)) {
+    return std::nullopt;
+  }
+  std::string_view const view(raw);
+  std::uint64_t value = 0U;
+  auto const [ptr, ec] = std::from_chars(view.data(), view.data() + view.size(), value);
+  if (ec != std::errc{} || ptr != view.data() + view.size()) {
+    return std::nullopt;
+  }
+  return PaneId::from_value(value);
+}
+
+void print_ledger_usage(std::ostream& out) {
+  out << "usage:\n"
+         "  moe ledger add --title <text> [--details <text> | --details-file <path>]\n"
+         "                 [--repo <path> | --global] [--branch <name>] [--tag <tag>]...\n"
+         "                 [--by <author>] [--json]\n"
+         "  moe ledger list [--status open|in_progress|done|archived|all] [--repo <path>] "
+         "[--json]\n"
+         "  moe ledger show <id> [--json]\n"
+         "  moe ledger update <id> [--title <text>] [--details <text> | --details-file <path>]\n"
+         "                         [--repo <path> | --global] [--branch <name>]\n"
+         "                         [--tag <tag>]... [--status <status>] [--json]\n"
+         "  moe ledger done <id> [--json]\n"
+         "  moe ledger archive <id> [--json]\n"
+         "  moe ledger reopen <id> [--json]\n"
+         "  moe ledger delete <id> [--json]\n";
+}
+
+void print_spawn_usage(std::ostream& out) {
+  out << "usage:\n"
+         "  moe spawn [--branch <name> [--repo <path>] | --tray <tray-key-or-path>]\n"
+         "            [--provider codex|agy|claude|zsh] [--mode agent|discussion]\n"
+         "            [--prompt <text> | --prompt-file <path> | --prompt-stdin]\n"
+         "            [--ledger-id <ldg-id>] [--focus] [--json]\n";
+}
+
+void print_moe_usage(std::ostream& out) {
+  out << "usage: moe <ledger|spawn|trays|help> [args...]\n\n";
+  print_ledger_usage(out);
+  out << '\n';
+  print_spawn_usage(out);
+  out << "\n  moe trays [--json]\n";
+}
+
+void print_ledger_item_human(ledger_wire::LedgerItemWire const& item, bool const verbose) {
+  std::cout << item.id() << " [" << item.status_label() << "] " << item.title();
+  if (!item.created_by().empty()) {
+    std::cout << " (by " << item.created_by() << ")";
+  }
+  if (!item.repository_root().empty()) {
+    std::cout << " [" << std::filesystem::path(item.repository_root()).filename().string() << "]";
+  }
+  std::cout << '\n';
+  if (!verbose) {
+    return;
+  }
+  if (!item.repository_root().empty()) {
+    std::cout << "  repo: " << item.repository_root() << '\n';
+  }
+  if (!item.suggested_branch().empty()) {
+    std::cout << "  branch: " << item.suggested_branch() << '\n';
+  } else if (!item.auto_branch().empty()) {
+    std::cout << "  auto-branch: " << item.auto_branch() << '\n';
+  }
+  if (item.tags_size() > 0) {
+    std::cout << "  tags: ";
+    for (int i = 0; i < item.tags_size(); ++i) {
+      if (i > 0) {
+        std::cout << ", ";
+      }
+      std::cout << item.tags(i);
+    }
+    std::cout << '\n';
+  }
+  if (!item.linked_tray_key().empty()) {
+    std::cout << "  tray: " << item.linked_tray_key() << '\n';
+  }
+  if (!item.linked_session_id().empty()) {
+    std::cout << "  session: " << item.linked_session_id() << '\n';
+  }
+  if (!item.details().empty()) {
+    std::cout << "\n" << item.details() << "\n";
+  }
+}
+
+bool parse_item_wire(std::string_view const json, ledger_wire::LedgerItemWire& out) {
+  google::protobuf::json::ParseOptions options;
+  options.ignore_unknown_fields = true;
+  return google::protobuf::json::JsonStringToMessage(json, &out, options).ok();
+}
+
+bool parse_snapshot_wire(std::string_view const json, ledger_wire::LedgerSnapshotEvent& out) {
+  google::protobuf::json::ParseOptions options;
+  options.ignore_unknown_fields = true;
+  return google::protobuf::json::JsonStringToMessage(json, &out, options).ok();
+}
+
+int run_ledger_subcommands(std::span<std::string_view const> const args) {
+  if (args.empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+    print_ledger_usage(std::cout);
+    return 0;
+  }
+  std::string_view const subcmd = args[0];
+  std::span<std::string_view const> const rest = args.subspan(1U);
+
+  auto require_value = [&](std::size_t& idx,
+                           std::string_view const flag) -> std::optional<std::string_view> {
+    if (idx + 1U >= rest.size()) {
+      std::cerr << "moe ledger: missing value for " << flag << '\n';
+      return std::nullopt;
+    }
+    ++idx;
+    return rest[idx];
+  };
+
+  if (subcmd == "add") {
+    LedgerAddIpcRequest req;
+    bool global_scope = false;
+    bool json_output = false;
+    bool repo_explicit = false;
+    std::vector<std::string> positional;
+    for (std::size_t i = 0U; i < rest.size(); ++i) {
+      std::string_view const arg = rest[i];
+      if (arg == "--title" || arg == "-t") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.title = std::string(*val);
+      } else if (arg == "--details" || arg == "-d") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.details = std::string(*val);
+      } else if (arg == "--details-file") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        try {
+          req.details = read_file_contents(std::filesystem::path(*val));
+        } catch (std::exception const& err) {
+          std::cerr << "moe ledger: " << err.what() << '\n';
+          return 1;
+        }
+      } else if (arg == "--details-stdin") {
+        req.details = read_stdin_contents();
+      } else if (arg == "--repo") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.repository_root = std::string(*val);
+        repo_explicit = true;
+      } else if (arg == "--global") {
+        global_scope = true;
+        repo_explicit = true;
+        req.repository_root.clear();
+      } else if (arg == "--branch") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.suggested_branch = std::string(*val);
+      } else if (arg == "--tag") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.tags.emplace_back(*val);
+      } else if (arg == "--by") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.created_by = std::string(*val);
+      } else if (arg == "--json") {
+        json_output = true;
+      } else if (arg == "--help" || arg == "-h") {
+        print_ledger_usage(std::cout);
+        return 0;
+      } else if (!arg.starts_with('-')) {
+        positional.emplace_back(arg);
+      } else {
+        std::cerr << "moe ledger add: unknown flag: " << arg << '\n';
+        return 2;
+      }
+    }
+    if (req.title.empty() && !positional.empty()) {
+      for (std::size_t idx = 0U; idx < positional.size(); ++idx) {
+        if (idx > 0U) {
+          req.title.push_back(' ');
+        }
+        req.title.append(positional[idx]);
+      }
+    }
+    if (req.title.empty()) {
+      std::cerr << "moe ledger add: --title is required\n";
+      return 2;
+    }
+    if (!repo_explicit && !global_scope) {
+      req.repository_root = detect_repository_root_from_cwd();
+    }
+    if (req.created_by.empty()) {
+      req.created_by = detect_default_author();
+    }
+
+    if (std::optional<IpcJsonResult> const ipc = send_ledger_add_ipc(req); ipc.has_value()) {
+      if (!ipc->ok) {
+        std::cerr << "moe ledger add: " << ipc->error << '\n';
+        return 1;
+      }
+      if (json_output) {
+        std::cout << ipc->json << '\n';
+      } else {
+        ledger_wire::LedgerItemWire wire;
+        if (parse_item_wire(ipc->json, wire)) {
+          print_ledger_item_human(wire, false);
+        } else {
+          std::cout << ipc->json << '\n';
+        }
+      }
+      return 0;
+    }
+
+    LedgerManager manager = LedgerManager::load_or_recover(LedgerStore::default_directory());
+    LedgerMutationResult const added = manager.add(
+        LedgerAddRequest{
+            .title = req.title,
+            .details = req.details,
+            .repository_root = req.repository_root,
+            .suggested_branch = req.suggested_branch,
+            .tags = req.tags,
+            .created_by = req.created_by,
+        },
+        current_ledger_timestamp_ms());
+    if (!added.ok || !added.item.has_value()) {
+      std::cerr << "moe ledger add: " << added.error.value_or("failed") << '\n';
+      return 1;
+    }
+    std::string const json = serialize_ledger_item_json(*added.item).value_or("{}");
+    if (json_output) {
+      std::cout << json << '\n';
+    } else {
+      ledger_wire::LedgerItemWire wire;
+      if (parse_item_wire(json, wire)) {
+        print_ledger_item_human(wire, false);
+      }
+    }
+    return 0;
+  }
+
+  if (subcmd == "list" || subcmd == "ls") {
+    LedgerListIpcRequest req;
+    bool json_output = false;
+    for (std::size_t i = 0U; i < rest.size(); ++i) {
+      std::string_view const arg = rest[i];
+      if (arg == "--status") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.status = std::string(*val);
+      } else if (arg == "--repo") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.repository_root = std::string(*val);
+      } else if (arg == "--this-repo") {
+        std::string const detected = detect_repository_root_from_cwd();
+        if (!detected.empty()) {
+          req.repository_root = detected;
+        }
+      } else if (arg == "--json") {
+        json_output = true;
+      } else if (arg == "--help" || arg == "-h") {
+        print_ledger_usage(std::cout);
+        return 0;
+      } else {
+        std::cerr << "moe ledger list: unknown flag: " << arg << '\n';
+        return 2;
+      }
+    }
+
+    std::string snapshot_json;
+    if (std::optional<IpcJsonResult> const ipc = send_ledger_list_ipc(req); ipc.has_value()) {
+      if (!ipc->ok) {
+        std::cerr << "moe ledger list: " << ipc->error << '\n';
+        return 1;
+      }
+      snapshot_json = ipc->json;
+    } else {
+      LedgerManager const manager =
+          LedgerManager::load_or_recover(LedgerStore::default_directory());
+      std::optional<LedgerItemStatus> status_filter;
+      if (req.status.has_value() && !req.status->empty() && *req.status != "all") {
+        status_filter = parse_ledger_item_status(*req.status);
+        if (!status_filter.has_value()) {
+          std::cerr << "moe ledger list: invalid status: " << *req.status << '\n';
+          return 2;
+        }
+      }
+      std::optional<std::string_view> repo_filter =
+          req.repository_root.has_value() ? std::optional<std::string_view>(*req.repository_root)
+                                          : std::nullopt;
+      std::vector<LedgerItem> const items = manager.filter(status_filter, repo_filter);
+      snapshot_json = serialize_ledger_snapshot_json(manager.revision(), manager.counts(), items)
+                          .value_or("{}");
+    }
+
+    if (json_output) {
+      std::cout << snapshot_json << '\n';
+      return 0;
+    }
+    ledger_wire::LedgerSnapshotEvent snap;
+    if (!parse_snapshot_wire(snapshot_json, snap)) {
+      std::cout << snapshot_json << '\n';
+      return 0;
+    }
+    if (snap.items_size() == 0) {
+      std::cout << "(no ledger items)\n";
+      return 0;
+    }
+    for (ledger_wire::LedgerItemWire const& item : snap.items()) {
+      print_ledger_item_human(item, false);
+    }
+    return 0;
+  }
+
+  if (subcmd == "show") {
+    std::string item_id;
+    bool json_output = false;
+    for (std::string_view const arg : rest) {
+      if (arg == "--json") {
+        json_output = true;
+      } else if (arg == "--help" || arg == "-h") {
+        print_ledger_usage(std::cout);
+        return 0;
+      } else if (!arg.starts_with('-') && item_id.empty()) {
+        item_id = std::string(arg);
+      } else {
+        std::cerr << "moe ledger show: unexpected argument: " << arg << '\n';
+        return 2;
+      }
+    }
+    if (item_id.empty()) {
+      std::cerr << "moe ledger show: item id is required\n";
+      return 2;
+    }
+    std::string snapshot_json;
+    if (std::optional<IpcJsonResult> const ipc = send_ledger_list_ipc({});
+        ipc.has_value() && ipc->ok) {
+      snapshot_json = ipc->json;
+    } else {
+      LedgerManager const manager =
+          LedgerManager::load_or_recover(LedgerStore::default_directory());
+      snapshot_json =
+          serialize_ledger_snapshot_json(manager.revision(), manager.counts(), manager.items())
+              .value_or("{}");
+    }
+    ledger_wire::LedgerSnapshotEvent snap;
+    if (parse_snapshot_wire(snapshot_json, snap)) {
+      for (ledger_wire::LedgerItemWire const& item : snap.items()) {
+        if (item.id() == item_id) {
+          if (json_output) {
+            std::string json;
+            google::protobuf::json::PrintOptions opts;
+            opts.always_print_fields_with_no_presence = true;
+            static_cast<void>(google::protobuf::json::MessageToJsonString(item, &json, opts));
+            std::cout << json << '\n';
+          } else {
+            print_ledger_item_human(item, true);
+          }
+          return 0;
+        }
+      }
+    }
+    std::cerr << "moe ledger show: item not found: " << item_id << '\n';
+    return 1;
+  }
+
+  if (subcmd == "done" || subcmd == "archive" || subcmd == "reopen" || subcmd == "update") {
+    LedgerUpdateIpcRequest req;
+    bool json_output = false;
+    std::vector<std::string> tags;
+    bool tags_set = false;
+    if (subcmd == "done") {
+      req.status = "done";
+    } else if (subcmd == "archive") {
+      req.status = "archived";
+    } else if (subcmd == "reopen") {
+      req.status = "open";
+    }
+    for (std::size_t i = 0U; i < rest.size(); ++i) {
+      std::string_view const arg = rest[i];
+      if (arg == "--title" || arg == "-t") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.title = std::string(*val);
+      } else if (arg == "--details" || arg == "-d") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.details = std::string(*val);
+      } else if (arg == "--details-file") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        try {
+          req.details = read_file_contents(std::filesystem::path(*val));
+        } catch (std::exception const& err) {
+          std::cerr << "moe ledger: " << err.what() << '\n';
+          return 1;
+        }
+      } else if (arg == "--repo") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.repository_root = std::string(*val);
+      } else if (arg == "--global") {
+        req.repository_root = std::string{};
+      } else if (arg == "--branch") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.suggested_branch = std::string(*val);
+      } else if (arg == "--tag") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        tags_set = true;
+        tags.emplace_back(*val);
+      } else if (arg == "--status") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        req.status = std::string(*val);
+      } else if (arg == "--json") {
+        json_output = true;
+      } else if (arg == "--help" || arg == "-h") {
+        print_ledger_usage(std::cout);
+        return 0;
+      } else if (!arg.starts_with('-') && req.item_id.empty()) {
+        req.item_id = std::string(arg);
+      } else {
+        std::cerr << "moe ledger " << subcmd << ": unexpected argument: " << arg << '\n';
+        return 2;
+      }
+    }
+    if (tags_set) {
+      req.tags = std::move(tags);
+    }
+    if (req.item_id.empty()) {
+      std::cerr << "moe ledger " << subcmd << ": item id is required\n";
+      return 2;
+    }
+
+    if (std::optional<IpcJsonResult> const ipc = send_ledger_update_ipc(req); ipc.has_value()) {
+      if (!ipc->ok) {
+        std::cerr << "moe ledger " << subcmd << ": " << ipc->error << '\n';
+        return 1;
+      }
+      if (json_output) {
+        std::cout << ipc->json << '\n';
+      } else {
+        ledger_wire::LedgerItemWire wire;
+        if (parse_item_wire(ipc->json, wire)) {
+          print_ledger_item_human(wire, false);
+        } else {
+          std::cout << ipc->json << '\n';
+        }
+      }
+      return 0;
+    }
+
+    LedgerManager manager = LedgerManager::load_or_recover(LedgerStore::default_directory());
+    LedgerUpdateRequest update_req{
+        .id = LedgerItemId(req.item_id),
+        .title = req.title,
+        .details = req.details,
+        .repository_root = req.repository_root,
+        .suggested_branch = req.suggested_branch,
+        .tags = req.tags,
+    };
+    if (req.status.has_value()) {
+      std::optional<LedgerItemStatus> const parsed = parse_ledger_item_status(*req.status);
+      if (!parsed.has_value()) {
+        std::cerr << "moe ledger: invalid status: " << *req.status << '\n';
+        return 2;
+      }
+      update_req.status = parsed;
+    }
+    LedgerMutationResult const updated = manager.update(update_req, current_ledger_timestamp_ms());
+    if (!updated.ok || !updated.item.has_value()) {
+      std::cerr << "moe ledger " << subcmd << ": " << updated.error.value_or("failed") << '\n';
+      return 1;
+    }
+    std::string const json = serialize_ledger_item_json(*updated.item).value_or("{}");
+    if (json_output) {
+      std::cout << json << '\n';
+    } else {
+      ledger_wire::LedgerItemWire wire;
+      if (parse_item_wire(json, wire)) {
+        print_ledger_item_human(wire, false);
+      }
+    }
+    return 0;
+  }
+
+  if (subcmd == "delete" || subcmd == "rm") {
+    std::string item_id;
+    bool json_output = false;
+    for (std::string_view const arg : rest) {
+      if (arg == "--json") {
+        json_output = true;
+      } else if (!arg.starts_with('-') && item_id.empty()) {
+        item_id = std::string(arg);
+      } else {
+        std::cerr << "moe ledger delete: unexpected argument: " << arg << '\n';
+        return 2;
+      }
+    }
+    if (item_id.empty()) {
+      std::cerr << "moe ledger delete: item id is required\n";
+      return 2;
+    }
+    if (std::optional<IpcJsonResult> const ipc = send_ledger_delete_ipc(item_id); ipc.has_value()) {
+      if (!ipc->ok) {
+        std::cerr << "moe ledger delete: " << ipc->error << '\n';
+        return 1;
+      }
+      std::cout << (json_output ? ipc->json : ("Deleted " + item_id)) << '\n';
+      return 0;
+    }
+    LedgerManager manager = LedgerManager::load_or_recover(LedgerStore::default_directory());
+    if (!manager.remove(LedgerItemId(item_id))) {
+      std::cerr << "moe ledger delete: item not found: " << item_id << '\n';
+      return 1;
+    }
+    std::cout << (json_output ? R"({"deleted":true})" : ("Deleted " + item_id)) << '\n';
+    return 0;
+  }
+
+  std::cerr << "moe ledger: unknown subcommand: " << subcmd << '\n';
+  print_ledger_usage(std::cerr);
+  return 2;
+}
+
+int run_spawn_subcommand(std::span<std::string_view const> const args) {
+  SpawnAgentIpcRequest req;
+  req.provider = "codex";
+  req.dispatch_mode = "agent";
+  bool json_output = false;
+
+  auto require_value = [&](std::size_t& idx,
+                           std::string_view const flag) -> std::optional<std::string_view> {
+    if (idx + 1U >= args.size()) {
+      std::cerr << "moe spawn: missing value for " << flag << '\n';
+      return std::nullopt;
+    }
+    ++idx;
+    return args[idx];
+  };
+
+  for (std::size_t i = 0U; i < args.size(); ++i) {
+    std::string_view const arg = args[i];
+    if (arg == "--help" || arg == "-h") {
+      print_spawn_usage(std::cout);
+      return 0;
+    }
+    if (arg == "--repo") {
+      auto val = require_value(i, arg);
+      if (!val.has_value()) {
+        return 2;
+      }
+      req.repository_root = std::string(*val);
+    } else if (arg == "--branch" || arg == "-b") {
+      auto val = require_value(i, arg);
+      if (!val.has_value()) {
+        return 2;
+      }
+      req.branch = std::string(*val);
+    } else if (arg == "--tray") {
+      auto val = require_value(i, arg);
+      if (!val.has_value()) {
+        return 2;
+      }
+      req.target_tray_key = std::string(*val);
+    } else if (arg == "--provider" || arg == "-p") {
+      auto val = require_value(i, arg);
+      if (!val.has_value()) {
+        return 2;
+      }
+      req.provider = std::string(*val);
+    } else if (arg == "--mode") {
+      auto val = require_value(i, arg);
+      if (!val.has_value()) {
+        return 2;
+      }
+      req.dispatch_mode = std::string(*val);
+    } else if (arg == "--prompt") {
+      auto val = require_value(i, arg);
+      if (!val.has_value()) {
+        return 2;
+      }
+      req.prompt = std::string(*val);
+    } else if (arg == "--prompt-file") {
+      auto val = require_value(i, arg);
+      if (!val.has_value()) {
+        return 2;
+      }
+      try {
+        req.prompt = read_file_contents(std::filesystem::path(*val));
+      } catch (std::exception const& err) {
+        std::cerr << "moe spawn: " << err.what() << '\n';
+        return 1;
+      }
+    } else if (arg == "--prompt-stdin") {
+      req.prompt = read_stdin_contents();
+    } else if (arg == "--ledger-id") {
+      auto val = require_value(i, arg);
+      if (!val.has_value()) {
+        return 2;
+      }
+      req.ledger_item_id = std::string(*val);
+    } else if (arg == "--focus") {
+      req.focus = true;
+    } else if (arg == "--json") {
+      json_output = true;
+    } else {
+      std::cerr << "moe spawn: unknown argument: " << arg << '\n';
+      return 2;
+    }
+  }
+
+  if (char const* const provider_env = std::getenv("MOE_AGENT_PROVIDER");
+      env_non_empty(provider_env)) {
+    req.caller_provider = provider_env;
+  }
+  if (char const* const tray_env = std::getenv("MOE_TRAY_KEY"); env_non_empty(tray_env)) {
+    req.caller_tray_key = tray_env;
+  }
+  req.caller_pane_id = read_env_pane_id();
+  req.caller_spawn_depth = read_env_spawn_depth();
+
+  if (req.branch.empty() && req.target_tray_key.empty() && req.caller_tray_key.empty()) {
+    std::cerr << "moe spawn: pass --branch <name> (new worktree tray) or --tray <tray-key>\n";
+    return 2;
+  }
+  if (!req.branch.empty() && req.repository_root.empty()) {
+    req.repository_root = detect_repository_root_from_cwd();
+  }
+
+  std::optional<IpcJsonResult> const ipc = send_spawn_agent_ipc(req);
+  if (!ipc.has_value()) {
+    std::cerr << "moe spawn: unable to connect to MOE_WORKSPACE_SOCKET (run inside a live MOE "
+                 "session)\n";
+    return 1;
+  }
+  if (!ipc->ok) {
+    if (json_output && !ipc->json.empty()) {
+      std::cout << ipc->json << '\n';
+    }
+    std::cerr << "moe spawn: " << (ipc->error.empty() ? "request failed" : ipc->error) << '\n';
+    return 1;
+  }
+  std::cout << ipc->json << '\n';
+  return 0;
+}
+
+int run_trays_subcommand(std::span<std::string_view const> const args) {
+  for (std::string_view const arg : args) {
+    if (arg == "--help" || arg == "-h") {
+      std::cout << "usage: moe trays [--json]\n";
+      return 0;
+    }
+    if (arg != "--json") {
+      std::cerr << "moe trays: unknown argument: " << arg << '\n';
+      return 2;
+    }
+  }
+  std::optional<IpcJsonResult> const ipc = send_list_workspace_ipc();
+  if (!ipc.has_value()) {
+    std::cerr << "moe trays: unable to connect to MOE_WORKSPACE_SOCKET (run inside a live MOE "
+                 "session)\n";
+    return 1;
+  }
+  if (!ipc->ok) {
+    std::cerr << "moe trays: " << ipc->error << '\n';
+    return 1;
+  }
+  std::cout << ipc->json << '\n';
+  return 0;
+}
+
+std::vector<std::string_view> tail_views(std::span<char*> const arguments,
+                                         std::size_t const start_index) {
+  std::vector<std::string_view> out;
+  if (start_index >= arguments.size()) {
+    return out;
+  }
+  out.reserve(arguments.size() - start_index);
+  for (std::size_t i = start_index; i < arguments.size(); ++i) {
+    out.emplace_back(arguments[i]);
+  }
+  return out;
+}
+
+}  // namespace
+
+int run_ledger_cli_command(std::span<char*> const arguments) {
+  std::vector<std::string_view> const args = tail_views(arguments, 2U);
+  return run_ledger_subcommands(args);
+}
+
+int run_spawn_tray_cli_command(std::span<char*> const arguments) {
+  std::vector<std::string_view> const args = tail_views(arguments, 2U);
+  return run_spawn_subcommand(args);
+}
+
+int run_list_trays_cli_command(std::span<char*> const arguments) {
+  std::vector<std::string_view> const args = tail_views(arguments, 2U);
+  return run_trays_subcommand(args);
+}
+
+int run_moe_cli_command(std::span<char*> const arguments) {
+  std::vector<std::string_view> const args = tail_views(arguments, 2U);
+  if (args.empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
+    print_moe_usage(std::cout);
+    return 0;
+  }
+  std::span<std::string_view const> const rest =
+      std::span<std::string_view const>(args).subspan(1U);
+  if (args[0] == "ledger") {
+    return run_ledger_subcommands(rest);
+  }
+  if (args[0] == "spawn") {
+    return run_spawn_subcommand(rest);
+  }
+  if (args[0] == "trays") {
+    return run_trays_subcommand(rest);
+  }
+  std::cerr << "moe: unknown subcommand: " << args[0] << '\n';
+  print_moe_usage(std::cerr);
+  return 2;
+}
+
+}  // namespace moe::parent

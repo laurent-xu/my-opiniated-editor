@@ -157,6 +157,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
       clipboard.overlay.reset();
     } else {
       agent.overlay.reset();
+      services.ledger.overlay.reset();
       trays.clear_active_worktree_management_overlay();
       clipboard.manager.reload_if_changed();
       clipboard.manager.clear_notice();
@@ -241,6 +242,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
     agent.runtime.cancel_archive_confirmation();
     dispatcher.cancel_pending_pane_close();
     clipboard.overlay.reset();
+    services.ledger.overlay.reset();
     agent.overlay.reset();
     trays.clear_active_worktree_management_overlay();
     services.search_history_overlay.reset();
@@ -273,6 +275,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
       agent.runtime.cancel_archive_confirmation();
       dispatcher.cancel_pending_pane_close();
       clipboard.overlay.reset();
+      services.ledger.overlay.reset();
       agent.overlay.reset();
       trays.clear_active_worktree_management_overlay();
       services.search_editor_overlay.reset();
@@ -328,7 +331,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
             .language = {},
         };
         if (action.pick_tray) {
-          static_cast<void>(open_tray_selector_for_agent(trays, dispatcher, agent, clipboard,
+          static_cast<void>(open_tray_selector_for_agent(trays, dispatcher, agent, services,
                                                          *provider, std::move(quoted), size));
         } else {
           send_open_prompt_composer_event(channels.view, *provider, trays.active_id(), quoted);
@@ -354,7 +357,7 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
                 "Clipboard (" + format_clipboard_byte_size(item->metadata.byte_size) + ")",
             .language = {},
         };
-        open_agent_picker_for_quote(trays, dispatcher, agent, clipboard, std::move(quoted), size);
+        open_agent_picker_for_quote(trays, dispatcher, agent, services, std::move(quoted), size);
         publish = true;
         redraw = true;
         sources_invalidated = true;

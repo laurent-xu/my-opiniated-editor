@@ -81,6 +81,10 @@ class TrayManager {
       std::string_view tray_key, PaneId pane_id, TerminalPosition origin,
       base::TerminalSize region_size) const;
   [[nodiscard]] PaneId split_active_focused_pane(PaneSplitAxis axis, PaneInsertion insertion);
+  [[nodiscard]] std::optional<PaneId> split_tray_focused_pane(std::string_view tray_key,
+                                                              PaneSplitAxis axis,
+                                                              PaneInsertion insertion);
+  [[nodiscard]] std::optional<PaneId> tray_focused_pane_id(std::string_view tray_key) const;
   [[nodiscard]] bool focus_active_pane(PaneId pane_id);
   [[nodiscard]] bool focus_active_pane_direction(PaneFocusDirection direction);
   [[nodiscard]] bool close_active_focused_pane();
@@ -124,6 +128,8 @@ class TrayManager {
   [[nodiscard]] std::vector<std::string> take_destroyed_tray_keys();
   [[nodiscard]] TraySnapshot switch_to(TrayNumber number);
   [[nodiscard]] TraySnapshot switch_to_worktree(std::filesystem::path const& path);
+  [[nodiscard]] TraySnapshot open_in_background(TrayNumber number);
+  [[nodiscard]] TraySnapshot open_worktree_in_background(std::filesystem::path const& path);
   [[nodiscard]] bool switch_to_previous();
   [[nodiscard]] bool destroy_tray(TrayId const& id);
   [[nodiscard]] bool destroy_exited_trays();

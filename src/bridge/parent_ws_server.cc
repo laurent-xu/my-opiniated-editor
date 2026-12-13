@@ -185,6 +185,10 @@ void handle_websocket_payload(ParentPtySession const& session,
     session.write_view(parent::encode_pane_view_frame(*file_search_action));
     return;
   }
+  if (auto const* const ledger_action = std::get_if<parent::PaneViewLedgerAction>(&*message)) {
+    session.write_view(parent::encode_pane_view_frame(*ledger_action));
+    return;
+  }
   send_parent_input_command(session, std::get<parent::ParentInputCommand>(*message));
 }
 

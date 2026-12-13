@@ -510,4 +510,37 @@ TEST(ParentStatusTest, SerializesRepositoriesTrayFlagsAndTrayOperation) {
       << serialized;
 }
 
+TEST(ParentStatusTest, SerializesLedgerPickerOverlayAndStatus) {
+  moe::parent::ParentStatus const status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::LEDGER_PICKER,
+      .worktree_overlay_start_row = 10,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .ledger =
+          moe::parent::LedgerSidePaneStatus{
+              .open = false,
+              .open_count = 3U,
+              .in_progress_count = 1U,
+              .done_count = 2U,
+              .archived_count = 4U,
+              .revision = 9U,
+              .picker_view = std::string("active"),
+              .notice = std::string("Marked ldg-1 Done"),
+          },
+      .trays = {},
+      .panes = {},
+      .repositories = {},
+  };
+
+  std::string const serialized = moe::parent::serialize_parent_status(status);
+  EXPECT_NE(serialized.find(R"("overlay":"ledgerPicker")"), std::string::npos) << serialized;
+  EXPECT_NE(
+      serialized.find(
+          R"("ledger":{"open":false,"counts":{"open":3,"inProgress":1,"done":2,"archived":4},"revision":9,"pickerView":"active","notice":"Marked ldg-1 Done"})"),
+      std::string::npos)
+      << serialized;
+}
+
 }  // namespace

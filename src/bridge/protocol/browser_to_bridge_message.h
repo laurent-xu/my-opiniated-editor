@@ -23,6 +23,7 @@ struct BrowserToBridgeMessage {
     CLIPBOARD_ACTION,
     FILE_SEARCH_ACTION,
     USER_ACTIVITY,
+    LEDGER_ACTION,
   };
 
   Type type;

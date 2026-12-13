@@ -5,6 +5,7 @@ cc_library(
         "//src/parent:__pkg__",
         "//src/parent/agent:__pkg__",
         "//src/parent/clipboard:__pkg__",
+        "//src/parent/ledger:__pkg__",
         "//src/parent/worktree/overlay:__pkg__",
     ],
     deps = [
@@ -48,6 +49,7 @@ cc_library(
         "//src/parent:__pkg__",
         "//src/parent/agent:__pkg__",
         "//src/parent/clipboard:__pkg__",
+        "//src/parent/ledger:__pkg__",
         "//src/parent/worktree/overlay:__pkg__",
     ],
     deps = [

@@ -313,6 +313,12 @@ AgentSessionRegistry AgentSessionRegistryStore::load() const {
         .prompt_snippet = entry.prompt_snippet().empty()
                               ? std::nullopt
                               : std::optional<std::string>(entry.prompt_snippet()),
+        .spawned_by = entry.spawned_by().empty() ? std::nullopt
+                                                 : std::optional<std::string>(entry.spawned_by()),
+        .ledger_item_id = entry.ledger_item_id().empty()
+                              ? std::nullopt
+                              : std::optional<std::string>(entry.ledger_item_id()),
+        .spawn_depth = entry.spawn_depth(),
     });
   }
   snapshot.priorities.reserve(static_cast<std::size_t>(record.priority_session_ids_size()));
@@ -345,6 +351,15 @@ void AgentSessionRegistryStore::save(AgentSessionRegistry const& registry) const
     entry->set_last_activity_at_ms(session.last_activity_at.milliseconds_since_epoch());
     if (session.prompt_snippet.has_value()) {
       entry->set_prompt_snippet(*session.prompt_snippet);
+    }
+    if (session.spawned_by.has_value()) {
+      entry->set_spawned_by(*session.spawned_by);
+    }
+    if (session.ledger_item_id.has_value()) {
+      entry->set_ledger_item_id(*session.ledger_item_id);
+    }
+    if (session.spawn_depth > 0U) {
+      entry->set_spawn_depth(session.spawn_depth);
     }
   }
   for (AgentSessionId const& id : snapshot.priorities) {

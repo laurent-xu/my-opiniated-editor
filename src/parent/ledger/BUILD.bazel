@@ -1,0 +1,115 @@
+cc_library(
+    name = "ledger_types",
+    hdrs = ["ledger_types.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/ipc:__pkg__",
+        "//src/parent/status:__pkg__",
+    ],
+)
+
+proto_library(
+    name = "ledger_store_proto",
+    srcs = ["ledger_store.proto"],
+)
+
+cc_proto_library(
+    name = "ledger_store_cc_proto",
+    deps = [":ledger_store_proto"],
+)
+
+proto_library(
+    name = "ledger_wire_proto",
+    srcs = ["ledger_wire.proto"],
+)
+
+cc_proto_library(
+    name = "ledger_wire_cc_proto",
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/ipc:__pkg__",
+    ],
+    deps = [":ledger_wire_proto"],
+)
+
+cc_library(
+    name = "ledger_store",
+    srcs = ["ledger_store.cc"],
+    hdrs = ["ledger_store.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":ledger_store_cc_proto",
+        ":ledger_types",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+    ],
+)
+
+cc_test(
+    name = "ledger_store_test",
+    srcs = ["ledger_store_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":ledger_store",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "ledger_manager",
+    srcs = ["ledger_manager.cc"],
+    hdrs = ["ledger_manager.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/ipc:__pkg__",
+    ],
+    deps = [
+        ":ledger_store",
+        ":ledger_types",
+        ":ledger_wire_cc_proto",
+        "//src/base:ascii_whitespace",
+        "@protobuf//src/google/protobuf/json",
+    ],
+)
+
+cc_test(
+    name = "ledger_manager_test",
+    srcs = ["ledger_manager_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":ledger_manager",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "ledger_overlay",
+    srcs = ["ledger_overlay.cc"],
+    hdrs = ["ledger_overlay.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":ledger_manager",
+        ":ledger_store",
+        ":ledger_types",
+        "//src/base:file_descriptor",
+        "//src/base:terminal_size",
+        "//src/parent/overlay:overlay_core",
+        "//src/parent/overlay:path_picker_overlay",
+    ],
+)
+
+cc_test(
+    name = "ledger_overlay_test",
+    srcs = ["ledger_overlay_test.cc"],
+    data = ["//test/fixtures:fake_fzf"],
+    tags = ["integration"],
+    deps = [
+        ":ledger_manager",
+        ":ledger_overlay",
+        ":ledger_types",
+        "//src/parent/test/support:test_paths",
+        "@googletest//:gtest_main",
+    ],
+)

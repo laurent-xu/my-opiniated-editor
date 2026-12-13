@@ -86,6 +86,9 @@ struct AgentSessionRegistration {
   AgentProvider provider;
   std::optional<ProviderSessionId> provider_session_id;
   AgentSessionLocation location;
+  std::optional<std::string> spawned_by = std::nullopt;
+  std::optional<std::string> ledger_item_id = std::nullopt;
+  std::uint32_t spawn_depth = 0U;
 };
 
 struct AgentSession {
@@ -100,6 +103,9 @@ struct AgentSession {
   AgentSessionTimestamp state_entered_at;
   AgentSessionTimestamp last_activity_at;
   std::optional<std::string> prompt_snippet = std::nullopt;
+  std::optional<std::string> spawned_by = std::nullopt;
+  std::optional<std::string> ledger_item_id = std::nullopt;
+  std::uint32_t spawn_depth = 0U;
 };
 
 struct AgentAttentionCounts {

@@ -36,17 +36,16 @@ TEST(WorkspaceIpcChannelTest, HandlesClipboardCopyPasteAndEditorRpc) {
   std::string stored_clip;
   std::optional<EditorPaneIdentity> last_copy_sender;
   std::optional<EditorPaneIdentity> last_registered;
-  WorkspaceIpcCallbacks callbacks{
-      .on_clipboard_copy =
-          [&](std::string_view const text, std::string_view const,
-              std::optional<EditorPaneIdentity> const& sender) {
-            stored_clip = std::string(text);
-            last_copy_sender = sender;
-            return true;
-          },
-      .on_clipboard_paste = [&]() { return std::optional<std::string>(stored_clip); },
-      .on_editor_registered = [&](EditorPaneIdentity const& editor) { last_registered = editor; },
-      .on_register_cli_agent = {},
+  WorkspaceIpcCallbacks callbacks;
+  callbacks.on_clipboard_copy = [&](std::string_view const text, std::string_view const,
+                                    std::optional<EditorPaneIdentity> const& sender) {
+    stored_clip = std::string(text);
+    last_copy_sender = sender;
+    return true;
+  };
+  callbacks.on_clipboard_paste = [&]() { return std::optional<std::string>(stored_clip); };
+  callbacks.on_editor_registered = [&](EditorPaneIdentity const& editor) {
+    last_registered = editor;
   };
 
   // 1. Clipboard copy & paste RPC.
@@ -279,17 +278,13 @@ TEST(WorkspaceIpcChannelTest, RegistersCliAgentLaunchAndRepliesWithLaunchId) {
   std::string registered_provider;
   std::string registered_tray;
   std::optional<PaneId> registered_pane;
-  WorkspaceIpcCallbacks callbacks{
-      .on_clipboard_copy = {},
-      .on_clipboard_paste = {},
-      .on_editor_registered = {},
-      .on_register_cli_agent =
-          [&](CliAgentRegistrationRequest const& request) -> std::optional<std::string> {
-        registered_provider = std::string(request.provider);
-        registered_tray = std::string(request.tray_key);
-        registered_pane = request.pane_id;
-        return std::string("agent-42");
-      },
+  WorkspaceIpcCallbacks callbacks;
+  callbacks.on_register_cli_agent =
+      [&](CliAgentRegistrationRequest const& request) -> std::optional<std::string> {
+    registered_provider = std::string(request.provider);
+    registered_tray = std::string(request.tray_key);
+    registered_pane = request.pane_id;
+    return std::string("agent-42");
   };
 
   int const client = connect_unix(channel->socket_path());
@@ -324,6 +319,82 @@ TEST(WorkspaceIpcChannelTest, RegistersCliAgentLaunchAndRepliesWithLaunchId) {
   EXPECT_TRUE(reply.ok());
   EXPECT_EQ(reply.text(), "agent-42");
   ::close(client);
+}
+
+TEST(WorkspaceIpcChannelTest, HandlesLedgerAndSpawnAgentRpcs) {
+  std::filesystem::path const tmp =
+      test_support::required_environment_path("TEST_TMPDIR") / "ipc_ledger_spawn_test";
+  std::filesystem::remove_all(tmp);
+  std::unique_ptr<WorkspaceIpcChannel> channel = WorkspaceIpcChannel::start(tmp);
+
+  std::string added_title;
+  SpawnAgentIpcRequest captured_spawn;
+  bool spawned = false;
+  WorkspaceIpcCallbacks callbacks;
+  callbacks.on_ledger_add = [&](LedgerAddIpcRequest const& req) {
+    added_title = req.title;
+    return IpcJsonResult{.ok = true, .json = R"({"id":"ldg-1"})", .error = {}};
+  };
+  callbacks.on_spawn_agent = [&](SpawnAgentIpcRequest const& req) {
+    captured_spawn = req;
+    spawned = true;
+    return IpcJsonResult{.ok = true, .json = R"({"status":"provisioning"})", .error = {}};
+  };
+
+  auto send_and_read = [&](std::string const& line, bool const& done_flag) {
+    int const fd = connect_unix(channel->socket_path());
+    EXPECT_EQ(::write(fd, line.data(), line.size()), static_cast<ssize_t>(line.size()));
+    for (int i = 0; i < 20 && !done_flag; ++i) {
+      channel->process_readable(callbacks);
+      ::usleep(10000);
+    }
+    std::array<char, 1024> buf{};
+    ssize_t const n = ::read(fd, buf.data(), buf.size());
+    ::close(fd);
+    EXPECT_GT(n, 0);
+    std::string reply_line(buf.data(), static_cast<std::size_t>(std::max<ssize_t>(0, n)));
+    if (auto const nl = reply_line.find('\n'); nl != std::string::npos) {
+      reply_line.resize(nl);
+    }
+    ipc_wire::IpcEnvelope reply;
+    google::protobuf::json::ParseOptions opts;
+    opts.ignore_unknown_fields = true;
+    EXPECT_TRUE(google::protobuf::json::JsonStringToMessage(reply_line, &reply, opts).ok());
+    return reply;
+  };
+
+  bool add_done = false;
+  callbacks.on_ledger_add = [&](LedgerAddIpcRequest const& req) {
+    added_title = req.title;
+    add_done = true;
+    return IpcJsonResult{.ok = true, .json = R"({"id":"ldg-1"})", .error = {}};
+  };
+  ipc_wire::IpcEnvelope const add_reply = send_and_read(
+      R"({"op":"ledger_add","reqId":1,"title":"Idea A","details":"Body","source":"agy"})"
+      "\n",
+      add_done);
+  EXPECT_TRUE(add_reply.ok());
+  EXPECT_EQ(added_title, "Idea A");
+  EXPECT_EQ(add_reply.text(), R"({"id":"ldg-1"})");
+
+  ipc_wire::IpcEnvelope const spawn_reply = send_and_read(
+      R"({"op":"spawn_agent","reqId":2,"repositoryRoot":"/repo","branch":"feat/x","provider":"codex","prompt":"Do X","itemId":"ldg-1","source":"antigravity","trayKey":"worktree:/repo/master","paneId":3,"spawnDepth":0})"
+      "\n",
+      spawned);
+  EXPECT_TRUE(spawn_reply.ok());
+  EXPECT_EQ(captured_spawn.repository_root, "/repo");
+  EXPECT_EQ(captured_spawn.branch, "feat/x");
+  EXPECT_EQ(captured_spawn.provider, "codex");
+  EXPECT_EQ(captured_spawn.prompt, "Do X");
+  EXPECT_EQ(captured_spawn.ledger_item_id, "ldg-1");
+  EXPECT_EQ(captured_spawn.caller_provider, "antigravity");
+  EXPECT_EQ(captured_spawn.caller_tray_key, "worktree:/repo/master");
+  if (!captured_spawn.caller_pane_id.has_value()) {
+    FAIL() << "expected caller_pane_id";
+    return;
+  }
+  EXPECT_EQ(captured_spawn.caller_pane_id->value(), 3U);
+  EXPECT_EQ(captured_spawn.caller_spawn_depth, 0U);
 }
 
 }  // namespace

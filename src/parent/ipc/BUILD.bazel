@@ -28,6 +28,7 @@ cc_library(
     hdrs = ["workspace_ipc_client.h"],
     visibility = ["//src/parent:__pkg__"],
     deps = [
+        ":workspace_ipc_channel",
         ":workspace_ipc_wire_cc_proto",
         "//src/base:file_descriptor",
         "//src/base:owned_file_descriptor",

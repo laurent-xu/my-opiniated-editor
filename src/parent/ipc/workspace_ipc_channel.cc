@@ -397,6 +397,97 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
         }
         continue;
       }
+      if (op == "ledger_list" || op == "ledger_add" || op == "ledger_update" ||
+          op == "ledger_delete" || op == "list_workspace" || op == "spawn_agent") {
+        IpcJsonResult result{.ok = false, .json = {}, .error = "Operation not supported"};
+        if (op == "ledger_list" && callbacks.on_ledger_list) {
+          LedgerListIpcRequest req;
+          if (msg.has_status() && !msg.status().empty()) {
+            req.status = msg.status();
+          }
+          if (msg.has_repository_root() && !msg.repository_root().empty()) {
+            req.repository_root = msg.repository_root();
+          }
+          result = callbacks.on_ledger_list(req);
+        } else if (op == "ledger_add" && callbacks.on_ledger_add) {
+          LedgerAddIpcRequest req{
+              .title = msg.has_title() ? msg.title() : std::string{},
+              .details = msg.has_details() ? msg.details() : std::string{},
+              .repository_root = msg.has_repository_root() ? msg.repository_root() : std::string{},
+              .suggested_branch = msg.has_branch() ? msg.branch() : std::string{},
+              .tags = {},
+              .created_by = msg.source(),
+          };
+          req.tags.reserve(static_cast<std::size_t>(msg.tags_size()));
+          for (std::string const& tag : msg.tags()) {
+            req.tags.push_back(tag);
+          }
+          result = callbacks.on_ledger_add(req);
+        } else if (op == "ledger_update" && callbacks.on_ledger_update) {
+          LedgerUpdateIpcRequest req{.item_id = msg.item_id()};
+          if (msg.has_title()) {
+            req.title = msg.title();
+          }
+          if (msg.has_details()) {
+            req.details = msg.details();
+          }
+          if (msg.has_repository_root()) {
+            req.repository_root = msg.repository_root();
+          }
+          if (msg.has_branch()) {
+            req.suggested_branch = msg.branch();
+          }
+          if (msg.replace_tags()) {
+            std::vector<std::string> tags;
+            tags.reserve(static_cast<std::size_t>(msg.tags_size()));
+            for (std::string const& tag : msg.tags()) {
+              tags.push_back(tag);
+            }
+            req.tags = std::move(tags);
+          }
+          if (msg.has_status()) {
+            req.status = msg.status();
+          }
+          result = callbacks.on_ledger_update(req);
+        } else if (op == "ledger_delete" && callbacks.on_ledger_delete) {
+          result = callbacks.on_ledger_delete(msg.item_id());
+        } else if (op == "list_workspace" && callbacks.on_list_workspace) {
+          result = callbacks.on_list_workspace();
+        } else if (op == "spawn_agent" && callbacks.on_spawn_agent) {
+          SpawnAgentIpcRequest req{
+              .repository_root = msg.has_repository_root() ? msg.repository_root() : std::string{},
+              .branch = msg.has_branch() ? msg.branch() : std::string{},
+              .target_tray_key = msg.target_tray_key(),
+              .provider = msg.provider(),
+              .dispatch_mode = msg.dispatch_mode(),
+              .prompt = msg.prompt(),
+              .ledger_item_id = msg.item_id(),
+              .focus = msg.focus(),
+              .caller_provider = msg.source(),
+              .caller_tray_key = msg.tray_key(),
+              .caller_pane_id = PaneId::from_value(msg.pane_id()),
+              .caller_spawn_depth = msg.spawn_depth(),
+          };
+          result = callbacks.on_spawn_agent(req);
+        }
+        ipc_wire::IpcEnvelope reply;
+        reply.set_op("reply");
+        reply.set_req_id(msg.req_id());
+        reply.set_ok(result.ok);
+        if (!result.json.empty()) {
+          reply.set_text(result.json);
+        }
+        if (!result.error.empty()) {
+          reply.set_error(result.error);
+        }
+        static_cast<void>(queue_client_line(client, serialize_envelope_line(reply),
+                                            MAX_ONE_SHOT_REPLY_QUEUE_BYTES));
+        if (!client.is_editor) {
+          client.close_after_write = true;
+          break;
+        }
+        continue;
+      }
     }
 
     if (client.broken) {

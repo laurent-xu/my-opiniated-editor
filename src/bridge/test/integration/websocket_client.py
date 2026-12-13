@@ -128,6 +128,10 @@ class WebSocketClient:
     def send_clipboard_action(self, payload: dict):
         self.send_binary(b"D" + json.dumps(payload).encode())
 
+    def send_ledger_action(self, payload: dict):
+        encoded = json.dumps(payload, separators=(",", ":")).encode()
+        self.send_binary(b"G" + encoded)
+
     def _send_frame(self, opcode: int, payload: bytes):
         mask = os.urandom(4)
         first_byte = 0x80 | opcode
@@ -322,4 +326,31 @@ class WebSocketClient:
         raise AssertionError(
             f"timed out waiting for ui event {expected_event!r}; "
             f"events were {events!r}"
+        )
+
+    def read_ui_event_where(
+        self, predicate, description: str, timeout_seconds: float = 8.0
+    ) -> dict:
+        deadline = time.monotonic() + timeout_seconds
+        events = []
+
+        while time.monotonic() < deadline:
+            self.sock.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                opcode, payload = self.read_frame()
+            except TimeoutError:
+                break
+            if opcode == 0x8:
+                break
+            if opcode not in (0x1, 0x2) or not payload or payload[:1] != b"4":
+                continue
+
+            event = json.loads(payload[1:].decode())
+            events.append(event)
+            if predicate(event):
+                return event
+
+        raise AssertionError(
+            f"timed out waiting for ui event ({description}); "
+            f"events were {events[-5:]!r}"
         )

@@ -58,6 +58,9 @@ message AgentSessionRecord {
   int64 state_entered_at_ms = 12;
   int64 last_activity_at_ms = 13;
   string prompt_snippet = 14;
+  string spawned_by = 15;
+  string ledger_item_id = 16;
+  uint32 spawn_depth = 17;
 }
 
 message AgentSessionRegistryRecord {

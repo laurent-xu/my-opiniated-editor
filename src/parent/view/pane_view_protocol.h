@@ -65,10 +65,15 @@ struct PaneViewUiEvent {
   std::string payload;
 };
 
+struct PaneViewLedgerAction {
+  std::string payload;
+};
+
 using PaneViewMessage =
     std::variant<PaneViewOutput, PaneViewInput, PaneViewResize, PaneViewSyncRequest,
                  PaneViewCommand, PaneViewAgentAction, PaneViewFocus, PaneViewClipboardAction,
-                 PaneViewClipboardSync, PaneViewFileSearchAction, PaneViewUiEvent>;
+                 PaneViewClipboardSync, PaneViewFileSearchAction, PaneViewUiEvent,
+                 PaneViewLedgerAction>;
 
 [[nodiscard]] std::string encode_pane_view_frame(PaneViewMessage const& message);
 [[nodiscard]] std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer);

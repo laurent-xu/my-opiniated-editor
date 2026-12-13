@@ -125,6 +125,9 @@ void AgentSessionRegistry::add(AgentSessionRegistration const& registration,
       .state_entered_at = now,
       .last_activity_at = now,
       .prompt_snippet = std::nullopt,
+      .spawned_by = registration.spawned_by,
+      .ledger_item_id = registration.ledger_item_id,
+      .spawn_depth = registration.spawn_depth,
   };
   sessions.emplace(registration.id, std::move(session));
 }

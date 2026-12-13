@@ -102,6 +102,7 @@ TEST(ShellConfigurationTest, MaterializesSelfContainedPaneInitScriptsForZshBashA
   }
   EXPECT_TRUE(std::filesystem::exists(scripts->posix_script));
   EXPECT_TRUE(std::filesystem::exists(scripts->fish_script));
+  EXPECT_TRUE(std::filesystem::exists(scripts->bin_directory / "moe"));
 
   auto read_all = [](std::filesystem::path const& path) {
     std::ifstream in(path);

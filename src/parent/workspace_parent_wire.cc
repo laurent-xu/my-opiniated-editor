@@ -10,6 +10,7 @@
 #include "google/protobuf/json/json.h"
 #include "src/parent/agent/provider_event_wire.pb.h"
 #include "src/parent/clipboard/clipboard_wire.pb.h"
+#include "src/parent/ledger/ledger_wire.pb.h"
 #include "src/parent/search/file_search_wire.pb.h"
 #include "src/parent/view/ui_event_wire.pb.h"
 
@@ -97,10 +98,43 @@ std::optional<BrowserAgentActionPayload> parse_browser_agent_action(
       .submit = proto.submit(),
       .repository_root = proto.repository_root(),
       .branch = proto.branch(),
+      .ledger_item_id = proto.ledger_item_id(),
   };
   action.panes.reserve(static_cast<std::size_t>(proto.panes_size()));
   for (std::uint64_t const pane : proto.panes()) {
     action.panes.push_back(pane);
+  }
+  return action;
+}
+
+std::optional<BrowserLedgerActionPayload> parse_browser_ledger_action(
+    std::string_view const payload) {
+  ledger_wire::BrowserLedgerAction proto;
+  if (!google::protobuf::json::JsonStringToMessage(payload, &proto, browser_action_parse_options())
+           .ok()) {
+    return std::nullopt;
+  }
+  BrowserLedgerActionPayload action{
+      .action = proto.action(),
+      .item_id = proto.item_id(),
+      .title = proto.title(),
+      .details = proto.details(),
+      .repository_root = proto.repository_root(),
+      .suggested_branch = proto.suggested_branch(),
+      .tags = {},
+      .status = proto.status(),
+      .created_by = proto.created_by(),
+      .dispatch_mode = proto.dispatch_mode(),
+      .provider = proto.provider(),
+      .tray_mode = proto.tray_mode(),
+      .target_tray_key = proto.target_tray_key(),
+      .branch = proto.branch(),
+      .initial_prompt = proto.initial_prompt(),
+      .focus = proto.focus(),
+  };
+  action.tags.reserve(static_cast<std::size_t>(proto.tags_size()));
+  for (std::string const& tag : proto.tags()) {
+    action.tags.push_back(tag);
   }
   return action;
 }
@@ -263,6 +297,16 @@ std::optional<std::string> serialize_clipboard_sync_payload(ClipboardEntry const
     return std::nullopt;
   }
   return json;
+}
+
+std::optional<std::string> serialize_open_ledger_dispatch_event(std::string_view const item_id) {
+  if (item_id.empty()) {
+    return std::nullopt;
+  }
+  ledger_wire::OpenLedgerDispatchEvent message;
+  message.set_event("openLedgerDispatch");
+  message.set_item_id(std::string(item_id));
+  return serialize_ui_proto(message);
 }
 
 }  // namespace moe::parent

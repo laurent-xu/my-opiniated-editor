@@ -74,6 +74,9 @@ TEST(AgentSessionRegistryStoreTest, RoundTripsAllThreeProvidersPrioritiesAndReas
                   .workspace_path = std::filesystem::path("/repo/three"),
                   .pane_id = pane(3),
               },
+          .spawned_by = std::string("Agy @ master"),
+          .ledger_item_id = std::string("ldg-9"),
+          .spawn_depth = 1U,
       },
       AgentSessionTimestamp(300));
 
@@ -98,6 +101,9 @@ TEST(AgentSessionRegistryStoreTest, RoundTripsAllThreeProvidersPrioritiesAndReas
   EXPECT_EQ(agy->provider, AgentProvider::ANTIGRAVITY);
   EXPECT_EQ(agy->provider_session_id, ProviderSessionId("agy-conv-3"));
   EXPECT_EQ(agy->prompt_snippet, "Fix failing bazel test");
+  EXPECT_EQ(agy->spawned_by, std::optional<std::string>("Agy @ master"));
+  EXPECT_EQ(agy->ledger_item_id, std::optional<std::string>("ldg-9"));
+  EXPECT_EQ(agy->spawn_depth, 1U);
 
   AgentSession const* const claude = reloaded.find(AgentSessionId("s-claude"));
   ASSERT_NE(claude, nullptr);

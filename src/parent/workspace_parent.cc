@@ -42,6 +42,9 @@
 #include "src/parent/input/parent_input_decoder.h"
 #include "src/parent/ipc/workspace_ipc_channel.h"
 #include "src/parent/ipc/workspace_ipc_client.h"
+#include "src/parent/ledger/ledger_manager.h"
+#include "src/parent/ledger/ledger_overlay.h"
+#include "src/parent/ledger/ledger_store.h"
 #include "src/parent/runtime/parent_command_dispatcher.h"
 #include "src/parent/runtime/parent_command_dispatcher_config.h"
 #include "src/parent/runtime/raw_terminal_mode_guard.h"
@@ -130,11 +133,11 @@ void finish_search_editor_overlay(TrayManager const& trays,
   redraw_active_surface(trays, agent, services, browser_pane_view);
 }
 
-void process_workspace_ipc_events(TrayManager const& trays,
-                                  ParentCommandDispatcher const& command_dispatcher,
+void process_workspace_ipc_events(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,
                                   AgentContext& agent, WorkspaceServices& services,
-                                  ParentChannels const channels, bool const browser_pane_view,
-                                  bool const ipc_ready, bool const ipc_writable) {
+                                  TerminalSize const size, ParentChannels const channels,
+                                  bool const browser_pane_view, bool const ipc_ready,
+                                  bool const ipc_writable) {
   if (services.ipc == nullptr) {
     return;
   }
@@ -148,6 +151,8 @@ void process_workspace_ipc_events(TrayManager const& trays,
   ClipboardContext& clipboard = services.clipboard;
   bool clipboard_updated = false;
   bool agent_registered = false;
+  bool ledger_updated = false;
+  bool spawn_updated = false;
   services.ipc->process_readable(WorkspaceIpcCallbacks{
       .on_clipboard_copy =
           [&](std::string_view const text, std::string_view const source_str,
@@ -198,11 +203,45 @@ void process_workspace_ipc_events(TrayManager const& trays,
         agent_registered = true;
         return session_id.value();
       },
+      .on_ledger_list =
+          [&](LedgerListIpcRequest const& request) {
+            return handle_ledger_list_ipc(services, request);
+          },
+      .on_ledger_add =
+          [&](LedgerAddIpcRequest const& request) {
+            IpcJsonResult res = handle_ledger_add_ipc(services, request, channels);
+            if (res.ok) {
+              ledger_updated = true;
+            }
+            return res;
+          },
+      .on_ledger_update =
+          [&](LedgerUpdateIpcRequest const& request) {
+            IpcJsonResult res = handle_ledger_update_ipc(services, request, channels);
+            if (res.ok) {
+              ledger_updated = true;
+            }
+            return res;
+          },
+      .on_ledger_delete =
+          [&](std::string_view const item_id) {
+            IpcJsonResult res = handle_ledger_delete_ipc(services, item_id, channels);
+            if (res.ok) {
+              ledger_updated = true;
+            }
+            return res;
+          },
+      .on_list_workspace = [&]() { return handle_list_workspace_ipc(trays, services); },
+      .on_spawn_agent =
+          [&](SpawnAgentIpcRequest const& request) {
+            return handle_spawn_agent_ipc(trays, command_dispatcher, agent, services, request, size,
+                                          channels, spawn_updated);
+          },
   });
-  if (agent_registered) {
+  if (agent_registered || spawn_updated) {
     reload_agent_overlay_if_open(agent);
   }
-  if (clipboard_updated || agent_registered) {
+  if (clipboard_updated || agent_registered || ledger_updated || spawn_updated) {
     if (clipboard_updated && clipboard.overlay != nullptr) {
       ClipboardView const view = clipboard.overlay->view();
       clipboard.overlay->reload(
@@ -210,7 +249,8 @@ void process_workspace_ipc_events(TrayManager const& trays,
           build_clipboard_picker_rows(clipboard.manager, view, current_clipboard_timestamp_ms()),
           std::nullopt, clipboard_preview_command(clipboard));
       redraw_active_surface(trays, agent, services, browser_pane_view);
-    } else if (agent_registered && agent.overlay != nullptr) {
+    } else if ((ledger_updated && services.ledger.overlay != nullptr) ||
+               ((agent_registered || spawn_updated) && agent.overlay != nullptr)) {
       redraw_active_surface(trays, agent, services, browser_pane_view);
     }
     publish_parent_status(trays, command_dispatcher, agent, services, channels.status);
@@ -334,6 +374,43 @@ bool poll_clipboard_overlay(TrayManager& trays, ParentCommandDispatcher const& c
   }
   if (changed) {
     write_all(PARENT_OUTPUT_DESCRIPTOR, clipboard.overlay->redraw_output());
+  }
+  return false;
+}
+
+bool poll_ledger_overlay(TrayManager const& trays,
+                         ParentCommandDispatcher const& command_dispatcher,
+                         AgentContext const& agent, WorkspaceServices& services,
+                         pollfd const& descriptor, base::FileDescriptor const polled_overlay_fd,
+                         ParentChannels const channels, bool const browser_pane_view) {
+  LedgerContext& ledger = services.ledger;
+  if (ledger.overlay == nullptr) {
+    return false;
+  }
+  std::optional<base::FileDescriptor> const current_overlay_fd =
+      ledger.overlay->process_file_descriptor();
+  if (!current_overlay_fd.has_value() || current_overlay_fd->value() != polled_overlay_fd.value()) {
+    return false;
+  }
+  bool changed = false;
+  if ((descriptor.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+    changed = ledger.overlay->read_process_output();
+  }
+  changed = ledger.overlay->refresh_process_state() || changed;
+  if (ledger.overlay->finished()) {
+    std::optional<LedgerItemId> const selected = ledger.overlay->selected_item_id();
+    ledger.overlay.reset();
+    if (selected.has_value()) {
+      static_cast<void>(ledger.manager.reload_if_changed());
+      send_ledger_snapshot_event(channels.view, ledger.manager);
+      send_open_ledger_dispatch_event(channels.view, selected->value());
+    }
+    publish_parent_status(trays, command_dispatcher, agent, services, channels.status);
+    redraw_active_surface(trays, agent, services, browser_pane_view);
+    return true;
+  }
+  if (changed) {
+    write_all(PARENT_OUTPUT_DESCRIPTOR, ledger.overlay->redraw_output());
   }
   return false;
 }
@@ -474,7 +551,7 @@ void poll_worktree_overlays(TrayManager& trays, ParentCommandDispatcher const& c
         redraw_active_surface(trays, agent, services, browser_pane_view);
       } else if (services.search_editor_overlay == nullptr &&
                  services.search_history_overlay == nullptr && agent.overlay == nullptr &&
-                 services.clipboard.overlay == nullptr) {
+                 services.clipboard.overlay == nullptr && services.ledger.overlay == nullptr) {
         write_all(PARENT_OUTPUT_DESCRIPTOR,
                   browser_pane_view ? overlay->redraw_output()
                                     : trays.active_worktree_management_overlay_redraw_output(true));
@@ -573,6 +650,8 @@ int run_workspace_parent() {
   static_cast<void>(::unsetenv("MOE_TRAY_KEY"));
   static_cast<void>(::unsetenv("MOE_PANE_ID"));
   static_cast<void>(::unsetenv("MOE_ORIG_ZDOTDIR"));
+  static_cast<void>(::unsetenv("MOE_SPAWN_DEPTH"));
+  static_cast<void>(::unsetenv("MOE_LEDGER_ITEM_ID"));
 
   struct ShellIntegrationCleanupGuard {
     ~ShellIntegrationCleanupGuard() { cleanup_shell_integration_dir(); }
@@ -649,6 +728,16 @@ int run_workspace_parent() {
                                                    ? pane_init_scripts->fish_script
                                                    : pane_init_scripts->posix_script;
     shell_env.push_back("MOE_PANE_INIT_SCRIPT=" + init_script.string());
+    if (!pane_init_scripts->bin_directory.empty()) {
+      shell_env.push_back("MOE_BIN_DIR=" + pane_init_scripts->bin_directory.string());
+      char const* const existing_path = std::getenv("PATH");
+      if (has_value(existing_path)) {
+        shell_env.push_back("PATH=" + pane_init_scripts->bin_directory.string() + ":" +
+                            existing_path);
+      } else {
+        shell_env.push_back("PATH=" + pane_init_scripts->bin_directory.string());
+      }
+    }
   }
   std::filesystem::path const worktree_registry_path =
       WorktreeRegistryStore::default_registry_path();
@@ -659,6 +748,12 @@ int run_workspace_parent() {
               .manager = ClipboardManager::load_or_recover(ClipboardStore::default_directory()),
               .overlay = nullptr,
               .parent_executable = parent_executable,
+              .fzf_executable = fzf_executable,
+          },
+      .ledger =
+          LedgerContext{
+              .manager = LedgerManager::load_or_recover(LedgerStore::default_directory()),
+              .overlay = nullptr,
               .fzf_executable = fzf_executable,
           },
       .file_search = {},
@@ -677,7 +772,7 @@ int run_workspace_parent() {
       .known_repositories = {},
       .known_worktrees = {},
       .tracked_worktrees = {},
-      .pending_tray_provision = std::nullopt,
+      .pending_tray_provisions = {},
       .host_resources = HostResourceSampler(),
   };
   refresh_known_worktrees_if_changed(services);
@@ -713,7 +808,8 @@ int run_workspace_parent() {
     }
     process_pending_delayed_writes(*trays, agent);
     if (!browser_pane_view && agent.preview_redraw_dirty && clipboard.overlay == nullptr &&
-        services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr) {
+        services.ledger.overlay == nullptr && services.search_editor_overlay == nullptr &&
+        services.search_history_overlay == nullptr) {
       maybe_redraw_agent_picker_preview(*trays, agent, /*force=*/false);
     }
 
@@ -747,6 +843,7 @@ int run_workspace_parent() {
 
     if ((steady_now - last_clipboard_poll_at) >= CLIPBOARD_SYNC_POLL_INTERVAL) {
       last_clipboard_poll_at = steady_now;
+      bool external_state_changed = false;
       if (clipboard.manager.reload_if_changed()) {
         if (std::optional<ClipboardEntry> const top = clipboard.manager.latest(); top.has_value()) {
           broadcast_clipboard_change(services, parent_view_descriptor, *top,
@@ -760,6 +857,17 @@ int run_workspace_parent() {
                                     std::nullopt, clipboard_preview_command(clipboard));
           redraw_active_surface(*trays, agent, services, browser_pane_view);
         }
+        external_state_changed = true;
+      }
+      if (services.ledger.manager.reload_if_changed()) {
+        send_ledger_snapshot_event(parent_view_descriptor, services.ledger.manager);
+        if (services.ledger.overlay != nullptr) {
+          reload_ledger_overlay_if_open(services);
+          redraw_active_surface(*trays, agent, services, browser_pane_view);
+        }
+        external_state_changed = true;
+      }
+      if (external_state_changed) {
         publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
       }
@@ -821,6 +929,9 @@ int run_workspace_parent() {
         agent.overlay != nullptr ? agent.overlay->process_file_descriptor() : std::nullopt;
     std::optional<base::FileDescriptor> const clipboard_overlay_fd =
         clipboard.overlay != nullptr ? clipboard.overlay->process_file_descriptor() : std::nullopt;
+    std::optional<base::FileDescriptor> const ledger_overlay_fd =
+        services.ledger.overlay != nullptr ? services.ledger.overlay->process_file_descriptor()
+                                           : std::nullopt;
     std::optional<base::FileDescriptor> const search_editor_overlay_fd =
         services.search_editor_overlay != nullptr
             ? services.search_editor_overlay->process_file_descriptor()
@@ -829,17 +940,23 @@ int run_workspace_parent() {
         services.search_history_overlay != nullptr
             ? services.search_history_overlay->process_file_descriptor()
             : std::nullopt;
-    std::optional<base::FileDescriptor> const tray_provision_fd =
-        (services.pending_tray_provision.has_value() &&
-         services.pending_tray_provision->process != nullptr)
-            ? services.pending_tray_provision->process->file_descriptor()
-            : std::nullopt;
+    std::vector<base::FileDescriptor> tray_provision_fds;
+    tray_provision_fds.reserve(services.pending_tray_provisions.size());
+    for (PendingTrayProvision const& pending : services.pending_tray_provisions) {
+      if (pending.process != nullptr) {
+        if (std::optional<base::FileDescriptor> const fd = pending.process->file_descriptor();
+            fd.has_value()) {
+          tray_provision_fds.push_back(*fd);
+        }
+      }
+    }
     std::vector<TrayOutputSource> const overlay_sources =
         trays->worktree_management_overlay_output_sources();
     std::vector<TrayPaneOutputSource> const output_sources = trays->output_sources();
     std::vector<pollfd> descriptors;
     descriptors.reserve(agent_event_descriptors.size() + ipc_entries.size() +
-                        overlay_sources.size() + output_sources.size() + 8U);
+                        tray_provision_fds.size() + overlay_sources.size() + output_sources.size() +
+                        9U);
     descriptors.push_back(readable_descriptor(PARENT_INPUT_DESCRIPTOR));
     std::optional<std::size_t> view_descriptor_index;
     if (parent_view_descriptor.has_value()) {
@@ -867,6 +984,11 @@ int run_workspace_parent() {
       clipboard_overlay_index = descriptors.size();
       descriptors.push_back(readable_descriptor(*clipboard_overlay_fd));
     }
+    std::optional<std::size_t> ledger_overlay_index;
+    if (ledger_overlay_fd.has_value()) {
+      ledger_overlay_index = descriptors.size();
+      descriptors.push_back(readable_descriptor(*ledger_overlay_fd));
+    }
     std::optional<std::size_t> search_editor_overlay_index;
     if (search_editor_overlay_fd.has_value()) {
       search_editor_overlay_index = descriptors.size();
@@ -877,10 +999,9 @@ int run_workspace_parent() {
       search_history_overlay_index = descriptors.size();
       descriptors.push_back(readable_descriptor(*search_history_overlay_fd));
     }
-    std::optional<std::size_t> tray_provision_index;
-    if (tray_provision_fd.has_value()) {
-      tray_provision_index = descriptors.size();
-      descriptors.push_back(readable_descriptor(*tray_provision_fd));
+    std::size_t const tray_provision_start = descriptors.size();
+    for (base::FileDescriptor const fd : tray_provision_fds) {
+      descriptors.push_back(readable_descriptor(fd));
     }
     std::size_t const overlay_descriptor_start = descriptors.size();
     for (TrayOutputSource const& source : overlay_sources) {
@@ -915,9 +1036,8 @@ int run_workspace_parent() {
         finish_search_editor_overlay(*trays, command_dispatcher, agent, services, channels,
                                      browser_pane_view);
       }
-      static_cast<void>(poll_pending_tray_provision(*trays, command_dispatcher, agent, services,
-                                                    std::nullopt, std::nullopt, channels,
-                                                    browser_pane_view));
+      static_cast<void>(poll_pending_tray_provisions(*trays, command_dispatcher, agent, services,
+                                                     {}, {}, channels, browser_pane_view));
       continue;
     }
 
@@ -964,7 +1084,7 @@ int run_workspace_parent() {
         ipc_writable = true;
       }
     }
-    process_workspace_ipc_events(*trays, command_dispatcher, agent, services, channels,
+    process_workspace_ipc_events(*trays, command_dispatcher, agent, services, last_size, channels,
                                  browser_pane_view, ipc_ready, ipc_writable);
 
     if (view_descriptor_index.has_value() &&
@@ -1001,10 +1121,12 @@ int run_workspace_parent() {
       continue;
     }
 
-    if (tray_provision_index.has_value() && tray_provision_fd.has_value() &&
-        poll_pending_tray_provision(*trays, command_dispatcher, agent, services,
-                                    descriptors[*tray_provision_index], tray_provision_fd, channels,
-                                    browser_pane_view)) {
+    if (!tray_provision_fds.empty() &&
+        poll_pending_tray_provisions(
+            *trays, command_dispatcher, agent, services,
+            std::span<pollfd const>(descriptors.data() + tray_provision_start,
+                                    tray_provision_fds.size()),
+            tray_provision_fds, channels, browser_pane_view)) {
       continue;
     }
 
@@ -1012,6 +1134,13 @@ int run_workspace_parent() {
         poll_clipboard_overlay(*trays, command_dispatcher, agent, services,
                                descriptors[*clipboard_overlay_index], *clipboard_overlay_fd,
                                channels, browser_pane_view)) {
+      continue;
+    }
+
+    if (ledger_overlay_index.has_value() && ledger_overlay_fd.has_value() &&
+        poll_ledger_overlay(*trays, command_dispatcher, agent, services,
+                            descriptors[*ledger_overlay_index], *ledger_overlay_fd, channels,
+                            browser_pane_view)) {
       continue;
     }
 
@@ -1084,6 +1213,9 @@ int run_workspace_parent_command(std::span<char*> const arguments) {
   if (arguments.size() == 4 && std::string_view(arguments[1]) == "--clipboard-preview") {
     return run_clipboard_preview_command(arguments[2], arguments[3]);
   }
+  if (arguments.size() == 4 && std::string_view(arguments[1]) == "--ledger-preview") {
+    return run_ledger_preview_command(arguments[2], arguments[3]);
+  }
   if (arguments.size() == 4 && std::string_view(arguments[1]) == "--selection-search-preview") {
     std::string_view const index_arg(arguments[3]);
     std::size_t index = 0U;
@@ -1110,6 +1242,18 @@ int run_workspace_parent_command(std::span<char*> const arguments) {
   }
   if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--exec-agent") {
     return run_exec_agent_command(arguments);
+  }
+  if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--ledger") {
+    return run_ledger_cli_command(arguments);
+  }
+  if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--spawn-tray") {
+    return run_spawn_tray_cli_command(arguments);
+  }
+  if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--list-trays") {
+    return run_list_trays_cli_command(arguments);
+  }
+  if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--moe") {
+    return run_moe_cli_command(arguments);
   }
   if (arguments.size() != 1) {
     std::cerr << "usage: workspace_parent\n";

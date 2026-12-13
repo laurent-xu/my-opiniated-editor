@@ -491,7 +491,11 @@ std::vector<std::string> AgentProviderEventChannel::instrument_command(
       "MOE_AGENT_PROVIDER=" + std::string(agent_provider_wire_name(request.provider)),
       "MOE_TRAY_KEY=" + request.tray_key,
       "MOE_PANE_ID=" + std::to_string(request.pane_id.value()),
+      "MOE_SPAWN_DEPTH=" + std::to_string(request.spawn_depth),
   };
+  if (request.ledger_item_id.has_value() && !request.ledger_item_id->empty()) {
+    instrumented.push_back("MOE_LEDGER_ITEM_ID=" + *request.ledger_item_id);
+  }
   if (request.provider == AgentProvider::ANTIGRAVITY) {
     instrumented.emplace_back("AGY_CLI_OSC7501=on");
   }

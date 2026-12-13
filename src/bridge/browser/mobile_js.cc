@@ -19,6 +19,8 @@ std::string mobile_js() {
          protocol::browser_to_bridge_discriminator::CLIPBOARD_ACTION + R"JS(",
     USER_ACTIVITY: ")JS" +
          protocol::browser_to_bridge_discriminator::USER_ACTIVITY + R"JS(",
+    LEDGER_ACTION: ")JS" +
+         protocol::browser_to_bridge_discriminator::LEDGER_ACTION + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     PARENT_STATUS: ")JS" +
@@ -77,6 +79,7 @@ std::string mobile_js() {
   const tabAgentsBtn = document.getElementById("mobile-tab-agents");
   const tabPanesBtn = document.getElementById("mobile-tab-panes");
   const tabTraysBtn = document.getElementById("mobile-tab-trays");
+  const tabLedgerBtn = document.getElementById("mobile-tab-ledger");
   const queueListEl = document.getElementById("mobile-queue-list");
   const reloadBtn = document.getElementById("mobile-reload-btn");
   const queueNewBtn = document.getElementById("mobile-queue-new-btn");
@@ -100,9 +103,22 @@ std::string mobile_js() {
   const trayCreateEmptyEl = document.getElementById("mobile-tray-create-empty");
   const trayCreateCancelBtn = document.getElementById("mobile-tray-create-cancel");
   const trayCreateSubmitBtn = document.getElementById("mobile-tray-create-submit");
+  const ledgerControlsEl = document.getElementById("mobile-ledger-controls");
+  const ledgerStatusTabsEl = document.getElementById("mobile-ledger-status-tabs");
+  const ledgerAddToggleBtn = document.getElementById("mobile-ledger-add-toggle");
+  const ledgerAddPanelEl = document.getElementById("mobile-ledger-add-panel");
+  const ledgerAddTitleInput = document.getElementById("mobile-ledger-add-title");
+  const ledgerAddDetailsInput = document.getElementById("mobile-ledger-add-details");
+  const ledgerAddRepoSelect = document.getElementById("mobile-ledger-add-repo");
+  const ledgerAddBranchInput = document.getElementById("mobile-ledger-add-branch");
+  const ledgerAddCancelBtn = document.getElementById("mobile-ledger-add-cancel");
+  const ledgerAddSubmitBtn = document.getElementById("mobile-ledger-add-submit");
 
   const newSheet = document.getElementById("mobile-new-sheet");
   const newCloseBtn = document.getElementById("mobile-new-close-btn");
+  const newLedgerBannerEl = document.getElementById("mobile-new-ledger-banner");
+  const newLedgerTextEl = document.getElementById("mobile-new-ledger-text");
+  const newLedgerClearBtn = document.getElementById("mobile-new-ledger-clear");
   const providerPickerEl = document.getElementById("mobile-provider-picker");
   const trayModePickerEl = document.getElementById("mobile-tray-mode-picker");
   const existingTrayFieldsEl = document.getElementById("mobile-existing-tray-fields");
@@ -155,6 +171,12 @@ std::string mobile_js() {
   let pendingTrayConfirm = null;
   let lastTrayCreateReposSig = null;
   let lastNewTrayReposSig = null;
+  let lastLedgerAddReposSig = null;
+  let ledgerItems = [];
+  let ledgerStatusFilter = "open";
+  let ledgerAddPanelOpen = false;
+  let pendingDispatchLedgerItem = null;
+  let lastLedgerNotice = "";
   let wasTrayOpRunning = false;
   let fitTimer = null;
   let noticeTimer = null;
@@ -221,6 +243,13 @@ std::string mobile_js() {
       return;
     }
     socket.send(encoder.encode(`${BrowserToBridgeDiscriminator.CLIPBOARD_ACTION}${JSON.stringify(payload)}`));
+  }
+
+  function sendLedgerAction(payload) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    socket.send(encoder.encode(`${BrowserToBridgeDiscriminator.LEDGER_ACTION}${JSON.stringify(payload)}`));
   }
 
   const USER_ACTIVITY_THROTTLE_MS = 5000;
@@ -1246,6 +1275,238 @@ std::string mobile_js() {
     }
   }
 
+  function syncLedgerAddForm() {
+    if (!ledgerAddPanelEl) {
+      return;
+    }
+    const repos = repositoriesList();
+    const sig = repos.join("\0");
+    if (sig !== lastLedgerAddReposSig) {
+      lastLedgerAddReposSig = sig;
+      const previous = ledgerAddRepoSelect.value;
+      ledgerAddRepoSelect.replaceChildren();
+      const globalOpt = document.createElement("option");
+      globalOpt.value = "";
+      globalOpt.textContent = "Global (any repository)";
+      ledgerAddRepoSelect.append(globalOpt);
+      for (const repo of repos) {
+        const opt = document.createElement("option");
+        opt.value = repo;
+        opt.textContent = `${repoBaseName(repo)} (${repo})`;
+        ledgerAddRepoSelect.append(opt);
+      }
+      if (previous && repos.includes(previous)) {
+        ledgerAddRepoSelect.value = previous;
+      } else {
+        ledgerAddRepoSelect.value = preferredDefaultRepo(repos) || "";
+      }
+    }
+    ledgerAddPanelEl.hidden = !ledgerAddPanelOpen;
+    if (ledgerAddToggleBtn) {
+      ledgerAddToggleBtn.textContent = ledgerAddPanelOpen ? "Hide" : "+ Idea";
+    }
+  }
+
+  function syncNewLedgerBanner() {
+    if (!newLedgerBannerEl || !newLedgerTextEl) {
+      return;
+    }
+    if (pendingDispatchLedgerItem) {
+      newLedgerTextEl.textContent =
+        `Ledger ${pendingDispatchLedgerItem.id}: ${pendingDispatchLedgerItem.title}`;
+      newLedgerBannerEl.hidden = false;
+    } else {
+      newLedgerTextEl.textContent = "";
+      newLedgerBannerEl.hidden = true;
+    }
+  }
+
+  function openNewSheetForLedgerItem(item) {
+    if (!item) {
+      return;
+    }
+    pendingDispatchLedgerItem = item;
+    clearMobileSelection(true);
+    queueSheet.hidden = true;
+    notifySheet.hidden = true;
+    newSheet.hidden = false;
+    const repos = repositoriesList();
+    const preferredRepo = item.repositoryRoot || preferredDefaultRepo(repos);
+    if (repos.length > 0 && preferredRepo) {
+      newSheetTrayMode = "new";
+      lastNewTrayReposSig = syncRepoSelect(newTrayRepoSelect, lastNewTrayReposSig);
+      if (repos.includes(preferredRepo)) {
+        newTrayRepoSelect.value = preferredRepo;
+      }
+      newTrayBranchInput.value = item.autoBranch || item.suggestedBranch || "";
+    } else {
+      newSheetTrayMode = "existing";
+      if (!selectedTrayKey && latestStatus?.trayKey) {
+        selectedTrayKey = latestStatus.trayKey;
+      }
+    }
+    initialPromptInput.value = item.dispatchPrompt || item.title || "";
+    syncNewLedgerBanner();
+    renderTrayList();
+    syncNewTrayModeUi();
+    reportVisibility();
+  }
+
+  function renderLedgerTab() {
+    syncLedgerAddForm();
+    if (ledgerStatusTabsEl) {
+      for (const btn of ledgerStatusTabsEl.querySelectorAll("button[data-ledger-status]")) {
+        btn.classList.toggle("active", btn.dataset.ledgerStatus === ledgerStatusFilter);
+      }
+    }
+    const visible = ledgerItems.filter((item) => {
+      if (ledgerStatusFilter === "all") {
+        return true;
+      }
+      return item.status === ledgerStatusFilter;
+    });
+    queueListEl.replaceChildren();
+    if (visible.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "notify-status";
+      empty.textContent = ledgerItems.length === 0
+        ? "No ideas logged yet. Tap + Idea to capture work for later or dispatch straight to an agent."
+        : "No ledger items match this filter.";
+      queueListEl.append(empty);
+      return;
+    }
+
+    for (const item of visible) {
+      const card = document.createElement("div");
+      card.className = item.status === "in_progress"
+        ? "queue-card state-working"
+        : "queue-card";
+      card.setAttribute("role", "listitem");
+
+      const top = document.createElement("div");
+      top.className = "queue-card-top";
+      const badges = document.createElement("div");
+      badges.className = "queue-card-badges";
+
+      const idPill = document.createElement("span");
+      idPill.className = "pill pill-ledger";
+      idPill.textContent = item.id;
+      badges.append(idPill);
+
+      const statusPill = document.createElement("span");
+      statusPill.className = item.status === "in_progress"
+        ? "pill pill-working"
+        : (item.status === "done" ? "pill pill-desktop" : "pill pill-idle");
+      statusPill.textContent = item.statusLabel || item.status;
+      badges.append(statusPill);
+
+      if (item.createdBy) {
+        const byPill = document.createElement("span");
+        byPill.className = "pill";
+        byPill.textContent = item.createdBy;
+        badges.append(byPill);
+      }
+
+      if (item.repositoryRoot) {
+        const repoPill = document.createElement("span");
+        repoPill.className = "pill pill-shell";
+        repoPill.textContent = repoBaseName(item.repositoryRoot);
+        badges.append(repoPill);
+      }
+
+      top.append(badges);
+      card.append(top);
+
+      const meta = document.createElement("div");
+      meta.className = "queue-card-meta";
+      meta.textContent = item.title;
+      card.append(meta);
+
+      if (item.details) {
+        const details = document.createElement("div");
+        details.className = "queue-card-prompt";
+        details.textContent = item.details;
+        card.append(details);
+      }
+
+      if (Array.isArray(item.tags) && item.tags.length > 0) {
+        const tags = document.createElement("div");
+        tags.className = "ledger-card-tags";
+        for (const tag of item.tags) {
+          const pill = document.createElement("span");
+          pill.className = "pill";
+          pill.textContent = `#${tag}`;
+          tags.append(pill);
+        }
+        card.append(tags);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "queue-card-actions";
+
+      if (item.linkedSessionId && findSession(item.linkedSessionId)) {
+        const jumpBtn = document.createElement("button");
+        jumpBtn.type = "button";
+        jumpBtn.className = "btn-secondary btn-sm";
+        jumpBtn.textContent = "Jump";
+        jumpBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          selectSession(item.linkedSessionId, true);
+        });
+        actions.append(jumpBtn);
+      } else if (item.linkedTrayKey) {
+        const linkedTray = traysList().find((t) => t.key === item.linkedTrayKey);
+        if (linkedTray) {
+          const jumpBtn = document.createElement("button");
+          jumpBtn.type = "button";
+          jumpBtn.className = "btn-secondary btn-sm";
+          jumpBtn.textContent = "Jump";
+          jumpBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            openTrayFromList(linkedTray);
+          });
+          actions.append(jumpBtn);
+        }
+      }
+
+      const launchItemBtn = document.createElement("button");
+      launchItemBtn.type = "button";
+      launchItemBtn.className = "btn-primary btn-sm";
+      launchItemBtn.textContent = "Launch";
+      launchItemBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openNewSheetForLedgerItem(item);
+      });
+      actions.append(launchItemBtn);
+
+      const nextStatus = (item.status === "done" || item.status === "archived") ? "open" : "done";
+      const statusBtn = document.createElement("button");
+      statusBtn.type = "button";
+      statusBtn.className = "btn-ghost btn-sm";
+      statusBtn.textContent = nextStatus === "done" ? "Done" : "Reopen";
+      statusBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        sendLedgerAction({ action: "setStatus", itemId: item.id, status: nextStatus });
+      });
+      actions.append(statusBtn);
+
+      if (item.status !== "archived") {
+        const archBtn = document.createElement("button");
+        archBtn.type = "button";
+        archBtn.className = "btn-ghost btn-sm";
+        archBtn.textContent = "Archive";
+        archBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          sendLedgerAction({ action: "setStatus", itemId: item.id, status: "archived" });
+        });
+        actions.append(archBtn);
+      }
+
+      card.append(actions);
+      queueListEl.append(card);
+    }
+  }
+
   function renderQueue() {
     const sessions = sessionsList();
     const panes = panesList();
@@ -1253,9 +1514,16 @@ std::string mobile_js() {
     const liveTrays = trays.filter((t) => t.live).length;
     const worktreeTrays = trays.filter((t) => t.kind === "worktree").length;
     const counts = latestStatus?.agentQueue?.counts || { agents: 0, working: 0, action: 0, unread: 0 };
+    const ledgerCounts = latestStatus?.ledger?.counts || { open: 0, inProgress: 0, done: 0, archived: 0 };
+    const ledgerPending = (ledgerCounts.open || 0) + (ledgerCounts.inProgress || 0);
     tabAgentsBtn.textContent = `Agents (${sessions.length})`;
     tabPanesBtn.textContent = `Panes (${panes.length})`;
     tabTraysBtn.textContent = `Trays (${liveTrays})`;
+    if (tabLedgerBtn) {
+      tabLedgerBtn.textContent = `Ledger (${ledgerPending})`;
+      tabLedgerBtn.classList.toggle("active", queueSheetTab === "ledger");
+      tabLedgerBtn.setAttribute("aria-selected", String(queueSheetTab === "ledger"));
+    }
     tabAgentsBtn.classList.toggle("active", queueSheetTab === "agents");
     tabPanesBtn.classList.toggle("active", queueSheetTab === "panes");
     tabTraysBtn.classList.toggle("active", queueSheetTab === "trays");
@@ -1265,6 +1533,18 @@ std::string mobile_js() {
 
     renderTrayProgress();
     traysControlsEl.hidden = queueSheetTab !== "trays";
+    if (ledgerControlsEl) {
+      ledgerControlsEl.hidden = queueSheetTab !== "ledger";
+    }
+
+    if (queueSheetTab === "ledger") {
+      queueSummaryEl.textContent =
+        `${ledgerCounts.open || 0} open \u00b7 ${ledgerCounts.inProgress || 0} active \u00b7 ${ledgerCounts.done || 0} done`;
+      archiveConfirmEl.hidden = true;
+      trayConfirmEl.hidden = true;
+      renderLedgerTab();
+      return;
+    }
 
     if (queueSheetTab === "trays") {
       queueSummaryEl.textContent = `${liveTrays} live \u00b7 ${worktreeTrays} worktree${worktreeTrays === 1 ? "" : "s"}`;
@@ -1324,6 +1604,20 @@ std::string mobile_js() {
       prov.className = "pill";
       prov.textContent = session.providerLabel || session.provider;
       badges.append(prov);
+
+      if (session.spawnedBy) {
+        const spawnedPill = document.createElement("span");
+        spawnedPill.className = "pill pill-provenance";
+        spawnedPill.textContent = `via ${session.spawnedBy}`;
+        badges.append(spawnedPill);
+      }
+
+      if (session.ledgerItemId) {
+        const ledgerPill = document.createElement("span");
+        ledgerPill.className = "pill pill-ledger";
+        ledgerPill.textContent = session.ledgerItemId;
+        badges.append(ledgerPill);
+      }
 
       const age = document.createElement("span");
       age.className = "queue-card-age";
@@ -1547,6 +1841,13 @@ std::string mobile_js() {
     if (status.agentQueue?.notice) {
       showNotice(status.agentQueue.notice);
     }
+    const nextLedgerNotice = status.ledger?.notice || "";
+    if (nextLedgerNotice && nextLedgerNotice !== lastLedgerNotice) {
+      lastLedgerNotice = nextLedgerNotice;
+      showNotice(nextLedgerNotice);
+    } else if (!nextLedgerNotice) {
+      lastLedgerNotice = "";
+    }
 
     renderHeader();
     if (!queueSheet.hidden) {
@@ -1603,6 +1904,7 @@ std::string mobile_js() {
       }
       reportVisibility(true);
       flushPendingUserActivity();
+      sendLedgerAction({ action: "refresh" });
     });
 
     ws.addEventListener("message", (event) => {
@@ -1626,6 +1928,11 @@ std::string mobile_js() {
             applyHostResources(uiEvent);
           } else if (uiEvent && uiEvent.event === "paneResized") {
             recordKnownPaneSize(uiEvent.trayKey, uiEvent.paneId, uiEvent.rows, uiEvent.cols);
+          } else if (uiEvent && uiEvent.event === "ledgerSnapshot") {
+            ledgerItems = Array.isArray(uiEvent.items) ? uiEvent.items : [];
+            if (!queueSheet.hidden && queueSheetTab === "ledger") {
+              renderQueue();
+            }
           }
         } catch (_) {}
       }
@@ -2637,6 +2944,8 @@ std::string mobile_js() {
   }
 
   function openNewSheet() {
+    pendingDispatchLedgerItem = null;
+    syncNewLedgerBanner();
     clearMobileSelection(true);
     queueSheet.hidden = true;
     notifySheet.hidden = true;
@@ -2670,11 +2979,79 @@ std::string mobile_js() {
     window.location.reload();
   });
   newCloseBtn.addEventListener("click", () => {
+    pendingDispatchLedgerItem = null;
+    syncNewLedgerBanner();
     newSheet.hidden = true;
     reportVisibility();
     claimActivePaneSize();
     scheduleFit(60);
   });
+
+  if (newLedgerClearBtn) {
+    newLedgerClearBtn.addEventListener("click", () => {
+      pendingDispatchLedgerItem = null;
+      syncNewLedgerBanner();
+    });
+  }
+
+  if (ledgerStatusTabsEl) {
+    for (const btn of ledgerStatusTabsEl.querySelectorAll("button[data-ledger-status]")) {
+      btn.addEventListener("click", () => {
+        ledgerStatusFilter = btn.dataset.ledgerStatus || "open";
+        if (queueSheetTab === "ledger") {
+          renderLedgerTab();
+        }
+      });
+    }
+  }
+  if (ledgerAddToggleBtn) {
+    ledgerAddToggleBtn.addEventListener("click", () => {
+      ledgerAddPanelOpen = !ledgerAddPanelOpen;
+      syncLedgerAddForm();
+      if (ledgerAddPanelOpen && ledgerAddTitleInput) {
+        ledgerAddTitleInput.focus();
+      }
+    });
+  }
+  if (ledgerAddCancelBtn) {
+    ledgerAddCancelBtn.addEventListener("click", () => {
+      ledgerAddPanelOpen = false;
+      syncLedgerAddForm();
+    });
+  }
+  function submitMobileLedgerAdd() {
+    const title = (ledgerAddTitleInput?.value || "").trim();
+    if (!title) {
+      showNotice("Enter a title for the idea");
+      ledgerAddTitleInput?.focus();
+      return;
+    }
+    sendLedgerAction({
+      action: "add",
+      title,
+      details: (ledgerAddDetailsInput?.value || "").trim(),
+      repositoryRoot: (ledgerAddRepoSelect?.value || "").trim(),
+      suggestedBranch: (ledgerAddBranchInput?.value || "").trim(),
+      createdBy: "user",
+    });
+    ledgerAddTitleInput.value = "";
+    ledgerAddDetailsInput.value = "";
+    ledgerAddBranchInput.value = "";
+    ledgerAddPanelOpen = false;
+    syncLedgerAddForm();
+    showNotice("Saved idea to ledger");
+  }
+  if (ledgerAddSubmitBtn) {
+    ledgerAddSubmitBtn.addEventListener("click", submitMobileLedgerAdd);
+  }
+  if (ledgerAddTitleInput) {
+    ledgerAddTitleInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        submitMobileLedgerAdd();
+      }
+    });
+  }
 
   archiveYesBtn.addEventListener("click", () => {
     sendAgentAction({ action: "confirmArchive", confirmed: true });
@@ -2806,6 +3183,7 @@ std::string mobile_js() {
 
   launchBtn.addEventListener("click", () => {
     const initialPrompt = initialPromptInput.value.trim();
+    const linkedLedgerId = pendingDispatchLedgerItem ? pendingDispatchLedgerItem.id : "";
     if (newSheetTrayMode === "new") {
       const repositoryRoot = (newTrayRepoSelect.value || "").trim();
       const branch = (newTrayBranchInput.value || "").trim();
@@ -2817,15 +3195,6 @@ std::string mobile_js() {
         showNotice("Enter a branch name");
         newTrayBranchInput.focus();
         return;
-      }
-      const payload = {
-        action: "createTray",
-        repositoryRoot,
-        branch,
-        provider: selectedProvider,
-      };
-      if (initialPrompt) {
-        payload.initialPrompt = initialPrompt;
       }
       if (selectedProvider === "zsh") {
         pendingLaunchBaselineIds = null;
@@ -2839,7 +3208,32 @@ std::string mobile_js() {
         pendingLaunchBaselineIds = new Set(sessionsList().map((s) => s.id));
         pendingLaunchProvider = selectedProvider;
       }
-      sendAgentAction(payload);
+      if (linkedLedgerId) {
+        sendLedgerAction({
+          action: "dispatch",
+          itemId: linkedLedgerId,
+          dispatchMode: "single",
+          provider: selectedProvider,
+          trayMode: "new",
+          repositoryRoot,
+          branch,
+          initialPrompt,
+          focus: true,
+        });
+        pendingDispatchLedgerItem = null;
+        syncNewLedgerBanner();
+      } else {
+        const payload = {
+          action: "createTray",
+          repositoryRoot,
+          branch,
+          provider: selectedProvider,
+        };
+        if (initialPrompt) {
+          payload.initialPrompt = initialPrompt;
+        }
+        sendAgentAction(payload);
+      }
       initialPromptInput.value = "";
       newTrayBranchInput.value = "";
       newSheetTrayMode = "existing";
@@ -2858,14 +3252,29 @@ std::string mobile_js() {
         targetTrayKey,
         baselineKeys: new Set(panesList().map((p) => paneMapKey(p.trayKey, p.paneId))),
       };
-      const payload = {
-        action: "launchShell",
-        targetTrayKey,
-      };
-      if (initialPrompt) {
-        payload.initialPrompt = initialPrompt;
+      if (linkedLedgerId) {
+        sendLedgerAction({
+          action: "dispatch",
+          itemId: linkedLedgerId,
+          dispatchMode: "single",
+          provider: "zsh",
+          trayMode: "existing",
+          targetTrayKey,
+          initialPrompt,
+          focus: true,
+        });
+        pendingDispatchLedgerItem = null;
+        syncNewLedgerBanner();
+      } else {
+        const payload = {
+          action: "launchShell",
+          targetTrayKey,
+        };
+        if (initialPrompt) {
+          payload.initialPrompt = initialPrompt;
+        }
+        sendAgentAction(payload);
       }
-      sendAgentAction(payload);
       initialPromptInput.value = "";
       newSheet.hidden = true;
       showNotice(`Starting Zsh in ${targetTrayKey}...`);
@@ -2875,15 +3284,30 @@ std::string mobile_js() {
     pendingShellLaunch = null;
     pendingLaunchBaselineIds = new Set(sessionsList().map((s) => s.id));
     pendingLaunchProvider = selectedProvider;
-    const payload = {
-      action: "launch",
-      provider: selectedProvider,
-      targetTrayKey,
-    };
-    if (initialPrompt) {
-      payload.initialPrompt = initialPrompt;
+    if (linkedLedgerId) {
+      sendLedgerAction({
+        action: "dispatch",
+        itemId: linkedLedgerId,
+        dispatchMode: "single",
+        provider: selectedProvider,
+        trayMode: "existing",
+        targetTrayKey,
+        initialPrompt,
+        focus: true,
+      });
+      pendingDispatchLedgerItem = null;
+      syncNewLedgerBanner();
+    } else {
+      const payload = {
+        action: "launch",
+        provider: selectedProvider,
+        targetTrayKey,
+      };
+      if (initialPrompt) {
+        payload.initialPrompt = initialPrompt;
+      }
+      sendAgentAction(payload);
     }
-    sendAgentAction(payload);
     initialPromptInput.value = "";
     newSheet.hidden = true;
     showNotice(`Starting ${selectedProvider} in ${targetTrayKey}...`);

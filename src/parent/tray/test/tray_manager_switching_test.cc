@@ -226,4 +226,34 @@ TEST(TrayManagerTest, RejectsPathOutsideWorktree) {
   EXPECT_THROW(static_cast<void>(manager->switch_to_worktree(path)), std::invalid_argument);
 }
 
+TEST(TrayManagerTest, BackgroundWorktreeOpenAndSplitPreserveActiveFocus) {
+  std::unique_ptr<moe::parent::TrayManager> manager = start_manager();
+  moe::parent::TrayId const initial_active = manager->active_id();
+  moe::parent::PaneId const initial_pane = manager->active_focused_pane_id();
+  std::filesystem::path const root = create_fake_worktree("bg-worktree");
+
+  moe::parent::TraySnapshot const background = manager->open_worktree_in_background(root);
+  EXPECT_EQ(background.id.kind(), moe::parent::TrayIdKind::WORKTREE);
+  EXPECT_EQ(manager->active_id(), initial_active);
+  EXPECT_EQ(manager->active_focused_pane_id(), initial_pane);
+  EXPECT_TRUE(manager->has_tray(background.id));
+
+  std::optional<moe::parent::PaneId> const bg_pane =
+      manager->tray_focused_pane_id(background.id.key());
+  if (!bg_pane.has_value()) {
+    FAIL() << "expected background tray focused pane";
+    return;
+  }
+  std::optional<moe::parent::PaneId> const split_pane = manager->split_tray_focused_pane(
+      background.id.key(), moe::parent::PaneSplitAxis::LEFT_TO_RIGHT,
+      moe::parent::PaneInsertion::AFTER);
+  if (!split_pane.has_value()) {
+    FAIL() << "expected split pane in background tray";
+    return;
+  }
+  EXPECT_NE(*split_pane, *bg_pane);
+  EXPECT_EQ(manager->active_id(), initial_active);
+  EXPECT_EQ(manager->active_focused_pane_id(), initial_pane);
+}
+
 }  // namespace

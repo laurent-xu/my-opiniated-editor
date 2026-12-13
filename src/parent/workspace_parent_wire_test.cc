@@ -47,7 +47,7 @@ TEST(WorkspaceParentWireTest, ParsesBrowserActionsAndIgnoresUnknownFields) {
   EXPECT_TRUE(agent->submit);
 
   std::optional<BrowserAgentActionPayload> const create_tray = parse_browser_agent_action(
-      R"({"action":"createTray","repositoryRoot":"/tmp/repo","branch":"feat/mobile","provider":"claude","initialPrompt":"hello"})");
+      R"({"action":"createTray","repositoryRoot":"/tmp/repo","branch":"feat/mobile","provider":"claude","initialPrompt":"hello","ledgerItemId":"ldg-7"})");
   if (!create_tray.has_value()) {
     FAIL() << "expected createTray action to parse";
     return;
@@ -57,10 +57,29 @@ TEST(WorkspaceParentWireTest, ParsesBrowserActionsAndIgnoresUnknownFields) {
   EXPECT_EQ(create_tray->branch, "feat/mobile");
   EXPECT_EQ(create_tray->provider, "claude");
   EXPECT_EQ(create_tray->initial_prompt, "hello");
+  EXPECT_EQ(create_tray->ledger_item_id, "ldg-7");
+
+  std::optional<BrowserLedgerActionPayload> const ledger = parse_browser_ledger_action(
+      R"({"action":"dispatch","itemId":"ldg-3","dispatchMode":"single","provider":"codex","trayMode":"new","repositoryRoot":"/tmp/repo","branch":"feat/idea","initialPrompt":"Build it","tags":["ui","cli"],"focus":true,"unknownField":123})");
+  if (!ledger.has_value()) {
+    FAIL() << "expected ledger action to parse";
+    return;
+  }
+  EXPECT_EQ(ledger->action, "dispatch");
+  EXPECT_EQ(ledger->item_id, "ldg-3");
+  EXPECT_EQ(ledger->dispatch_mode, "single");
+  EXPECT_EQ(ledger->provider, "codex");
+  EXPECT_EQ(ledger->tray_mode, "new");
+  EXPECT_EQ(ledger->repository_root, "/tmp/repo");
+  EXPECT_EQ(ledger->branch, "feat/idea");
+  EXPECT_EQ(ledger->initial_prompt, "Build it");
+  EXPECT_EQ(ledger->tags, (std::vector<std::string>{"ui", "cli"}));
+  EXPECT_TRUE(ledger->focus);
 
   EXPECT_FALSE(parse_browser_clipboard_action("{invalid").has_value());
   EXPECT_FALSE(parse_browser_file_search_action("{invalid").has_value());
   EXPECT_FALSE(parse_browser_agent_action("{invalid").has_value());
+  EXPECT_FALSE(parse_browser_ledger_action("{invalid").has_value());
 }
 
 TEST(WorkspaceParentWireTest, SerializesSelectionSearchPasteTruncatingOnUtf8Boundary) {
@@ -154,6 +173,17 @@ TEST(WorkspaceParentWireTest, SerializesPaneResizedEvent) {
   EXPECT_NE(json->find("\"paneId\":\"3\""), std::string::npos);
   EXPECT_NE(json->find("\"rows\":30"), std::string::npos);
   EXPECT_NE(json->find("\"cols\":44"), std::string::npos);
+}
+
+TEST(WorkspaceParentWireTest, SerializesOpenLedgerDispatchEvent) {
+  EXPECT_FALSE(serialize_open_ledger_dispatch_event("").has_value());
+  std::optional<std::string> const json = serialize_open_ledger_dispatch_event("ldg-42");
+  if (!json.has_value()) {
+    FAIL() << "expected open ledger dispatch event JSON";
+    return;
+  }
+  EXPECT_NE(json->find("\"event\":\"openLedgerDispatch\""), std::string::npos);
+  EXPECT_NE(json->find("\"itemId\":\"ldg-42\""), std::string::npos);
 }
 
 }  // namespace

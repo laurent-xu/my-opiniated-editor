@@ -18,6 +18,7 @@
 #include "src/parent/input/command/parent_input_command.h"
 #include "src/parent/input/event/parent_input_event.h"
 #include "src/parent/input/parent_input_decoder.h"
+#include "src/parent/ledger/ledger_overlay.h"
 #include "src/parent/runtime/parent_command_dispatcher.h"
 #include "src/parent/tray/tray_manager.h"
 #include "src/parent/view/pane_view_protocol.h"
@@ -150,6 +151,56 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
       return false;
     }
   }
+  if (services.ledger.overlay != nullptr) {
+    if (std::holds_alternative<EscapeCommand>(command)) {
+      services.ledger.overlay.reset();
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+      status_published = true;
+      redraw_active_surface(trays, agent, services, browser_pane_view);
+      return true;
+    }
+    if (auto const* const nav = std::get_if<NavigateOverlayCommand>(&command); nav != nullptr) {
+      if (nav->navigation == OverlayNavigation::TAB) {
+        LedgerPickerView const next_view =
+            services.ledger.overlay->view() == LedgerPickerView::ACTIVE ? LedgerPickerView::ALL
+                                                                        : LedgerPickerView::ACTIVE;
+        static_cast<void>(services.ledger.manager.reload_if_changed());
+        services.ledger.overlay->reload(
+            next_view, build_ledger_picker_rows(services.ledger.manager, next_view), std::nullopt,
+            ledger_preview_command(services));
+        publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+        status_published = true;
+        redraw_active_surface(trays, agent, services, browser_pane_view);
+        return true;
+      }
+      switch (nav->navigation) {
+        case OverlayNavigation::UP:
+          services.ledger.overlay->write_input("\x1b[A");
+          break;
+        case OverlayNavigation::DOWN:
+          services.ledger.overlay->write_input("\x1b[B");
+          break;
+        case OverlayNavigation::RIGHT:
+          services.ledger.overlay->write_input("\x1b[C");
+          break;
+        case OverlayNavigation::LEFT:
+          services.ledger.overlay->write_input("\x1b[D");
+          break;
+        case OverlayNavigation::ENTER:
+          services.ledger.overlay->write_input("\r");
+          break;
+        case OverlayNavigation::TAB:
+        case OverlayNavigation::BACKTAB:
+          break;
+      }
+      return false;
+    }
+    if (std::holds_alternative<ToggleWorktreeOverlayCommand>(command)) {
+      services.ledger.overlay.reset();
+    } else {
+      return false;
+    }
+  }
   if (agent.overlay != nullptr) {
     if (std::holds_alternative<EscapeCommand>(command)) {
       bool closed_overlay = false;
@@ -241,7 +292,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
   bool const focused_onto_pane =
       (after_tray_key != before_tray_key || after_focused_pane != before_focused_pane) &&
       agent.overlay == nullptr && clipboard.overlay == nullptr &&
-      trays.active_worktree_management_overlay() == nullptr;
+      services.ledger.overlay == nullptr && trays.active_worktree_management_overlay() == nullptr;
   bool const acknowledged =
       focused_onto_pane && agent.runtime.acknowledge_focused_pane(
                                after_tray_key, after_focused_pane, current_agent_timestamp());
@@ -331,9 +382,12 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
           }
         }
         send_host_resources_event(view_descriptor, services.host_resources.latest());
+        static_cast<void>(services.ledger.manager.reload_if_changed());
+        send_ledger_snapshot_event(view_descriptor, services.ledger.manager);
         if (services.search_editor_overlay != nullptr ||
             services.search_history_overlay != nullptr || agent.overlay != nullptr ||
-            clipboard.overlay != nullptr || trays.active_worktree_management_overlay() != nullptr) {
+            clipboard.overlay != nullptr || services.ledger.overlay != nullptr ||
+            trays.active_worktree_management_overlay() != nullptr) {
           redraw_active_surface(trays, agent, services, true);
         }
       }
@@ -367,9 +421,17 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
               trays, command_dispatcher, agent, services, search_action->payload,
               ParentChannels{.status = status_descriptor, .view = view_descriptor}) ||
           sources_invalidated;
+    } else if (auto const* const ledger_action = std::get_if<PaneViewLedgerAction>(&*message);
+               ledger_action != nullptr) {
+      sources_invalidated =
+          handle_ledger_browser_action(
+              trays, command_dispatcher, agent, services, ledger_action->payload, size,
+              ParentChannels{.status = status_descriptor, .view = view_descriptor}) ||
+          sources_invalidated;
     } else if (auto const* const focus = std::get_if<PaneViewFocus>(&*message); focus != nullptr) {
       if (services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr &&
           agent.overlay == nullptr && clipboard.overlay == nullptr &&
+          services.ledger.overlay == nullptr &&
           trays.active_worktree_management_overlay() == nullptr &&
           !command_dispatcher.pane_close_pending() && !trays.active_pane_selection().has_value() &&
           !trays.active_pane_move_session().has_value() &&

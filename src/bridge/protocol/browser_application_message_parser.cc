@@ -236,6 +236,9 @@ std::optional<BrowserApplicationMessage> parse_browser_application_message(
         throw std::runtime_error("user activity message requires an empty payload");
       }
       return BrowserApplicationMessage{BrowserUserActivity{}};
+    case Type::LEDGER_ACTION:
+      return BrowserApplicationMessage{
+          parent::PaneViewLedgerAction{.payload = std::string(decoded->payload)}};
   }
   throw std::logic_error("invalid browser-to-bridge message type");
 }

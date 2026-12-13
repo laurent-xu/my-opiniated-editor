@@ -16,6 +16,7 @@ struct EditorIntegrationPaths {
 struct PaneInitScriptPaths {
   std::filesystem::path posix_script;
   std::filesystem::path fish_script;
+  std::filesystem::path bin_directory;
 };
 
 std::filesystem::path configured_home_directory();

@@ -26,8 +26,18 @@ inline constexpr std::int64_t AGENT_STALE_WORKING_MS =
     std::int64_t{6} * std::int64_t{60} * std::int64_t{60} * std::int64_t{1000};
 inline constexpr std::int64_t AGENT_PROCESS_LAUNCH_GRACE_MS = std::int64_t{2000};
 
+inline constexpr std::uint32_t DEFAULT_MAX_AGENT_SPAWN_DEPTH = 1U;
+inline constexpr std::uint32_t HARD_MAX_AGENT_SPAWN_DEPTH = 4U;
+
 [[nodiscard]] AgentProviderCommands configured_agent_provider_commands();
+[[nodiscard]] std::uint32_t configured_max_agent_spawn_depth();
 [[nodiscard]] AgentSessionTimestamp current_agent_timestamp();
+
+struct AgentLaunchProvenance {
+  std::optional<std::string> spawned_by = std::nullopt;
+  std::optional<std::string> ledger_item_id = std::nullopt;
+  std::uint32_t spawn_depth = 0U;
+};
 
 struct AgentLaunchPlan {
   std::optional<AgentSessionId> session_id;
@@ -67,7 +77,8 @@ class AgentSessionRuntime {
   [[nodiscard]] AgentLaunchPlan prepare_launch(
       AgentProvider provider, AgentSessionLocation const& location, bool pane_prompt_ready,
       AgentProviderEventChannel const& channel, AgentSessionTimestamp now,
-      std::optional<std::string> initial_prompt = std::nullopt);
+      std::optional<std::string> initial_prompt = std::nullopt,
+      AgentLaunchProvenance provenance = {});
   [[nodiscard]] AgentSessionId register_cli_launch(AgentProvider provider,
                                                    AgentSessionLocation const& location,
                                                    AgentSessionTimestamp now);

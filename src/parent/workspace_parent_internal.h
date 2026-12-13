@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,6 +32,9 @@
 #include "src/parent/input/command/parent_input_command.h"
 #include "src/parent/input/parent_input_decoder.h"
 #include "src/parent/ipc/workspace_ipc_channel.h"
+#include "src/parent/ledger/ledger_manager.h"
+#include "src/parent/ledger/ledger_overlay.h"
+#include "src/parent/ledger/ledger_types.h"
 #include "src/parent/overlay/path_picker_overlay.h"
 #include "src/parent/overlay/text_editor_overlay.h"
 #include "src/parent/runtime/parent_command_dispatcher.h"
@@ -87,18 +91,32 @@ struct ClipboardContext {
   std::string fzf_executable;
 };
 
+inline constexpr std::size_t MAX_CONCURRENT_TRAY_PROVISIONS = 4U;
+
+struct LedgerContext {
+  LedgerManager manager;
+  std::unique_ptr<LedgerOverlay> overlay;
+  std::string fzf_executable;
+};
+
 struct PendingTrayProvision {
   std::unique_ptr<WorktreeOverlayProcess> process;
   std::filesystem::path repository_root;
   std::string branch;
   std::filesystem::path worktree_path;
-  std::optional<AgentProvider> launch_provider;
+  std::optional<AgentProvider> launch_provider = std::nullopt;
   bool launch_shell = false;
   std::string initial_prompt;
+  bool focus_on_complete = true;
+  std::optional<std::string> spawned_by = std::nullopt;
+  std::optional<std::string> ledger_item_id = std::nullopt;
+  std::uint32_t spawn_depth = 0U;
+  LedgerDispatchMode dispatch_mode = LedgerDispatchMode::SINGLE_AGENT;
 };
 
 struct WorkspaceServices {
   ClipboardContext clipboard;
+  LedgerContext ledger;
   FileSearchContext file_search;
   std::unique_ptr<WorkspaceIpcChannel> ipc;
   std::optional<EditorIntegrationPaths> editor_scripts;
@@ -114,7 +132,7 @@ struct WorkspaceServices {
   std::vector<std::filesystem::path> known_repositories;
   std::vector<std::filesystem::path> known_worktrees;
   std::vector<std::filesystem::path> tracked_worktrees;
-  std::optional<PendingTrayProvision> pending_tray_provision;
+  std::vector<PendingTrayProvision> pending_tray_provisions;
   HostResourceSampler host_resources;
 };
 
@@ -193,6 +211,38 @@ struct AgentLaunchResult {
   bool launched = false;
   bool sources_invalidated = false;
   bool redraw = false;
+  std::optional<AgentSessionId> session_id = std::nullopt;
+  std::string tray_key;
+  std::optional<PaneId> pane_id = std::nullopt;
+  std::optional<std::string> error = std::nullopt;
+};
+
+struct TrayAgentSpawnRequest {
+  std::string repository_root;
+  std::string branch;
+  std::string target_tray_key;
+  std::string provider;
+  LedgerDispatchMode dispatch_mode = LedgerDispatchMode::SINGLE_AGENT;
+  std::string initial_prompt;
+  std::optional<std::string> ledger_item_id = std::nullopt;
+  bool focus = true;
+  bool from_agent = false;
+  std::string caller_provider;
+  std::string caller_tray_key;
+  std::uint32_t caller_spawn_depth = 0U;
+};
+
+struct TrayAgentSpawnResult {
+  bool ok = false;
+  std::string status;
+  std::string tray_key;
+  std::string branch;
+  std::string worktree_path;
+  std::string session_id;
+  std::string ledger_item_id;
+  std::string error;
+  bool sources_invalidated = false;
+  bool redraw = false;
 };
 
 struct TrayOutputDrawResult {
@@ -235,6 +285,10 @@ void send_host_resources_event(std::optional<base::FileDescriptor> view_descript
                                HostResourcesStatus const& usage);
 void send_pane_resized_event(std::optional<base::FileDescriptor> view_descriptor,
                              std::string_view tray_key, PaneId pane_id, base::TerminalSize size);
+void send_ledger_snapshot_event(std::optional<base::FileDescriptor> view_descriptor,
+                                LedgerManager const& ledger);
+void send_open_ledger_dispatch_event(std::optional<base::FileDescriptor> view_descriptor,
+                                     std::string_view item_id);
 void broadcast_clipboard_change(WorkspaceServices& services,
                                 std::optional<base::FileDescriptor> view_descriptor,
                                 ClipboardEntry const& entry,
@@ -304,25 +358,70 @@ bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
 bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, ClipboardContext& clipboard,
                         PanePasteRequest request);
 void open_agent_picker_for_quote(TrayManager& trays, ParentCommandDispatcher& dispatcher,
-                                 AgentContext& agent, ClipboardContext& clipboard,
+                                 AgentContext& agent, WorkspaceServices& services,
                                  QuotedPromptContext quoted, base::TerminalSize size);
 AgentLaunchResult launch_agent_in_active_tray(
     TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
     WorkspaceServices const& services, AgentProvider provider,
-    std::optional<std::string> initial_prompt, ParentChannels channels);
+    std::optional<std::string> initial_prompt, ParentChannels channels,
+    AgentLaunchProvenance provenance = {});
+AgentLaunchResult launch_agent_in_tray(TrayManager& trays,
+                                       ParentCommandDispatcher const& dispatcher,
+                                       AgentContext& agent, WorkspaceServices const& services,
+                                       std::string_view target_tray_key, AgentProvider provider,
+                                       std::optional<std::string> initial_prompt,
+                                       ParentChannels channels,
+                                       AgentLaunchProvenance provenance = {});
 bool open_tray_selector_for_agent(TrayManager& trays, ParentCommandDispatcher& dispatcher,
-                                  AgentContext& agent, ClipboardContext& clipboard,
+                                  AgentContext& agent, WorkspaceServices& services,
                                   AgentProvider provider, std::optional<QuotedPromptContext> quoted,
                                   base::TerminalSize size);
 bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                  AgentContext& agent, WorkspaceServices& services,
                                  std::string_view payload, base::TerminalSize size,
                                  ParentChannels channels);
-bool poll_pending_tray_provision(TrayManager& trays, ParentCommandDispatcher& dispatcher,
-                                 AgentContext& agent, WorkspaceServices& services,
-                                 std::optional<pollfd> descriptor,
-                                 std::optional<base::FileDescriptor> polled_fd,
-                                 ParentChannels channels, bool browser_pane_view);
+bool poll_pending_tray_provisions(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                  AgentContext& agent, WorkspaceServices& services,
+                                  std::span<pollfd const> descriptors,
+                                  std::span<base::FileDescriptor const> polled_fds,
+                                  ParentChannels channels, bool browser_pane_view);
+
+// Ledger actions, IPC handlers, and unified tray/agent spawning (workspace_parent_ledger.cc).
+std::string ledger_preview_command(WorkspaceServices const& services);
+void reload_ledger_overlay_if_open(WorkspaceServices& services,
+                                   std::optional<LedgerItemId> const& keep_id = std::nullopt);
+std::optional<std::filesystem::path> resolve_registered_repository_root(
+    WorkspaceServices const& services, std::filesystem::path const& candidate);
+TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
+                                              ParentCommandDispatcher& dispatcher,
+                                              AgentContext& agent, WorkspaceServices& services,
+                                              TrayAgentSpawnRequest const& request,
+                                              base::TerminalSize size, ParentChannels channels);
+bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                  AgentContext& agent, WorkspaceServices& services,
+                                  std::string_view payload, base::TerminalSize size,
+                                  ParentChannels channels);
+IpcJsonResult handle_ledger_list_ipc(WorkspaceServices& services,
+                                     LedgerListIpcRequest const& request);
+IpcJsonResult handle_ledger_add_ipc(WorkspaceServices& services, LedgerAddIpcRequest const& request,
+                                    ParentChannels channels);
+IpcJsonResult handle_ledger_update_ipc(WorkspaceServices& services,
+                                       LedgerUpdateIpcRequest const& request,
+                                       ParentChannels channels);
+IpcJsonResult handle_ledger_delete_ipc(WorkspaceServices& services, std::string_view item_id,
+                                       ParentChannels channels);
+IpcJsonResult handle_list_workspace_ipc(TrayManager const& trays,
+                                        WorkspaceServices const& services);
+IpcJsonResult handle_spawn_agent_ipc(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                     AgentContext& agent, WorkspaceServices& services,
+                                     SpawnAgentIpcRequest const& request, base::TerminalSize size,
+                                     ParentChannels channels, bool& status_dirty);
+
+// Standalone CLI commands (workspace_parent_cli.cc).
+int run_ledger_cli_command(std::span<char*> arguments);
+int run_spawn_tray_cli_command(std::span<char*> arguments);
+int run_list_trays_cli_command(std::span<char*> arguments);
+int run_moe_cli_command(std::span<char*> arguments);
 
 // Input routing and parent command dispatch (workspace_parent_commands.cc).
 bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,

@@ -108,6 +108,20 @@ AgentProviderCommands configured_agent_provider_commands() {
   };
 }
 
+std::uint32_t configured_max_agent_spawn_depth() {
+  char const* const raw = std::getenv("MOE_MAX_AGENT_SPAWN_DEPTH");
+  if (raw == nullptr || raw[0] == '\0') {
+    return DEFAULT_MAX_AGENT_SPAWN_DEPTH;
+  }
+  std::string_view const view(raw);
+  std::uint32_t value = 0U;
+  auto const [ptr, ec] = std::from_chars(view.data(), view.data() + view.size(), value);
+  if (ec != std::errc{} || ptr != view.data() + view.size()) {
+    return DEFAULT_MAX_AGENT_SPAWN_DEPTH;
+  }
+  return std::min(value, HARD_MAX_AGENT_SPAWN_DEPTH);
+}
+
 AgentSessionTimestamp current_agent_timestamp() {
   auto const now = std::chrono::system_clock::now().time_since_epoch();
   auto const ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
@@ -171,7 +185,8 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
                                                     bool const pane_prompt_ready,
                                                     AgentProviderEventChannel const& channel,
                                                     AgentSessionTimestamp const now,
-                                                    std::optional<std::string> initial_prompt) {
+                                                    std::optional<std::string> initial_prompt,
+                                                    AgentLaunchProvenance provenance) {
   notice.reset();
   if (!pane_prompt_ready) {
     notice = "Pane is busy or shell prompt is not ready";
@@ -193,6 +208,8 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
       .provider = provider,
       .tray_key = location.tray_key,
       .pane_id = location.pane_id,
+      .spawn_depth = provenance.spawn_depth,
+      .ledger_item_id = provenance.ledger_item_id,
   });
   if (initial_prompt.has_value() && !initial_prompt->empty()) {
     instrumented = attach_agent_initial_prompt(std::move(instrumented), provider, *initial_prompt);
@@ -204,6 +221,9 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
           .provider = provider,
           .provider_session_id = std::nullopt,
           .location = location,
+          .spawned_by = std::move(provenance.spawned_by),
+          .ledger_item_id = std::move(provenance.ledger_item_id),
+          .spawn_depth = provenance.spawn_depth,
       },
       now);
   if (initial_prompt.has_value() && !initial_prompt->empty()) {
@@ -657,6 +677,8 @@ AgentResumePlan AgentSessionRuntime::prepare_resume(AgentSessionId const& id,
       .provider = session->provider,
       .tray_key = target_location.tray_key,
       .pane_id = target_location.pane_id,
+      .spawn_depth = session->spawn_depth,
+      .ledger_item_id = session->ledger_item_id,
   });
   return {.session_id = id,
           .preferred_location = target_location,

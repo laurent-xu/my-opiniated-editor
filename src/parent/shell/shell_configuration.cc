@@ -547,6 +547,22 @@ agy() {
     command agy "$@"
   fi
 }
+
+moe() {
+  if [ -x "${MOE_WORKSPACE_HELPER:-}" ]; then
+    "$MOE_WORKSPACE_HELPER" --moe "$@"
+  else
+    printf 'moe: MOE_WORKSPACE_HELPER is not set\n' >&2
+    return 127
+  fi
+}
+
+if [ -n "${MOE_BIN_DIR:-}" ]; then
+  case ":${PATH:-}:" in
+    *":$MOE_BIN_DIR:"*) ;;
+    *) export PATH="$MOE_BIN_DIR${PATH:+:$PATH}" ;;
+  esac
+fi
 )SH";
 
 constexpr std::string_view MOE_PANE_INIT_FISH_CONTENT = R"FISH(
@@ -610,7 +626,30 @@ function agy --wraps agy
     command agy $argv
   end
 end
+
+function moe
+  if test -x "$MOE_WORKSPACE_HELPER"
+    "$MOE_WORKSPACE_HELPER" --moe $argv
+  else
+    echo "moe: MOE_WORKSPACE_HELPER is not set" >&2
+    return 127
+  end
+end
+
+if test -n "$MOE_BIN_DIR"
+  if not contains -- "$MOE_BIN_DIR" $PATH
+    set -gx PATH "$MOE_BIN_DIR" $PATH
+  end
+end
 )FISH";
+
+constexpr std::string_view MOE_CLI_WRAPPER_SCRIPT = R"SH(#!/bin/sh
+if [ -n "${MOE_WORKSPACE_HELPER:-}" ] && [ -x "${MOE_WORKSPACE_HELPER:-}" ]; then
+  exec "$MOE_WORKSPACE_HELPER" --moe "$@"
+fi
+printf 'moe: MOE_WORKSPACE_HELPER is not set\n' >&2
+exit 127
+)SH";
 
 std::string shell_single_quote(std::string_view const value) {
   std::string out("'");
@@ -648,11 +687,25 @@ std::optional<PaneInitScriptPaths> ensure_pane_init_scripts() {
   }
   std::filesystem::path const posix_path = *dir / "pane_init.sh";
   std::filesystem::path const fish_path = *dir / "pane_init.fish";
-  if (!write_integration_file(posix_path, MOE_PANE_INIT_POSIX_CONTENT) ||
-      !write_integration_file(fish_path, MOE_PANE_INIT_FISH_CONTENT)) {
+  std::filesystem::path const bin_dir = *dir / "bin";
+  std::error_code bin_error;
+  std::filesystem::create_directories(bin_dir, bin_error);
+  if (bin_error != std::error_code{} || !is_user_owned_directory(bin_dir)) {
     return std::nullopt;
   }
-  return PaneInitScriptPaths{.posix_script = posix_path, .fish_script = fish_path};
+  static_cast<void>(::chmod(bin_dir.c_str(), INTEGRATION_DIR_MODE));
+  std::filesystem::path const moe_wrapper = bin_dir / "moe";
+  if (!write_integration_file(posix_path, MOE_PANE_INIT_POSIX_CONTENT) ||
+      !write_integration_file(fish_path, MOE_PANE_INIT_FISH_CONTENT) ||
+      !write_integration_file(moe_wrapper, MOE_CLI_WRAPPER_SCRIPT)) {
+    return std::nullopt;
+  }
+  static_cast<void>(::chmod(moe_wrapper.c_str(), INTEGRATION_DIR_MODE));
+  return PaneInitScriptPaths{
+      .posix_script = posix_path,
+      .fish_script = fish_path,
+      .bin_directory = bin_dir,
+  };
 }
 
 void cleanup_shell_integration_dir() {
@@ -737,7 +790,7 @@ std::vector<std::string> interactive_shell_command(std::filesystem::path const& 
           "if [ -r " +
           quoted_init + " ]; then source " + quoted_init +
           "; fi\n"
-          "export -f nvim vim claude codex agy 2>/dev/null || true\n"
+          "export -f nvim vim claude codex agy moe 2>/dev/null || true\n"
           "if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then\n"
           "  PROMPT_COMMAND=(_moe_prompt_ready \"${PROMPT_COMMAND[@]}\")\n"
           "elif [ -n \"${PROMPT_COMMAND:-}\" ]; then\n"

@@ -1,0 +1,4 @@
+interface:
+  display_name: "MOE Ledger & Trays"
+  short_description: "Log ideas to MOE Ledger and spawn agent trays"
+  default_prompt: "Use $moe-ledger-and-trays to log follow-up ideas to the MOE Ledger or spawn a background MOE tray with an agent."

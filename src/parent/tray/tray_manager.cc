@@ -1,5 +1,6 @@
 #include "src/parent/tray/tray_manager.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -158,6 +159,24 @@ std::optional<std::string> TrayManager::pane_preview_output(
 PaneId TrayManager::split_active_focused_pane(PaneSplitAxis const axis,
                                               PaneInsertion const insertion) {
   return mutable_active_tray().split_focused_pane(axis, insertion);
+}
+
+std::optional<PaneId> TrayManager::split_tray_focused_pane(std::string_view const tray_key,
+                                                           PaneSplitAxis const axis,
+                                                           PaneInsertion const insertion) {
+  Tray* const target = find_tray(tray_key);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return target->split_focused_pane(axis, insertion);
+}
+
+std::optional<PaneId> TrayManager::tray_focused_pane_id(std::string_view const tray_key) const {
+  Tray const* const target = find_tray(tray_key);
+  if (target == nullptr) {
+    return std::nullopt;
+  }
+  return target->focused_pane_id();
 }
 
 bool TrayManager::focus_active_pane(PaneId const pane_id) {
@@ -389,6 +408,25 @@ TraySnapshot TrayManager::switch_to_worktree(std::filesystem::path const& path) 
   std::filesystem::path const root = worktree_root_for(path);
   Tray& tray = ensure_worktree_tray(root);
   activate_tray(tray);
+  return tray.snapshot();
+}
+
+TraySnapshot TrayManager::open_in_background(TrayNumber const number) {
+  Tray& tray = ensure_tray(number);
+  if (std::ranges::find(recent_tray_ids, tray.id()) == recent_tray_ids.end()) {
+    recent_tray_ids.push_back(tray.id());
+  }
+  refresh_active_overlay_session_trays();
+  return tray.snapshot();
+}
+
+TraySnapshot TrayManager::open_worktree_in_background(std::filesystem::path const& path) {
+  std::filesystem::path const root = worktree_root_for(path);
+  Tray& tray = ensure_worktree_tray(root);
+  if (std::ranges::find(recent_tray_ids, tray.id()) == recent_tray_ids.end()) {
+    recent_tray_ids.push_back(tray.id());
+  }
+  refresh_active_overlay_session_trays();
   return tray.snapshot();
 }
 

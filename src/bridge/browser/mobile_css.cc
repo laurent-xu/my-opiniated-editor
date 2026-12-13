@@ -763,20 +763,60 @@ button:disabled {
 .pill-priority { background: #fde047; color: #1f1903; }
 .pill-desktop { background: var(--accent-dark); color: var(--accent); border: 1px solid var(--accent); }
 .pill-shell { background: #1e2d38; color: #93c5fd; }
+.pill-provenance { background: #182b25; color: #86efac; border: 1px solid #2b4c40; }
+.pill-ledger { background: #1e293b; color: #93c5fd; border: 1px solid #334e70; }
 
 .sheet-tabs {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 8px;
-  padding: 10px 14px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  padding: 10px 10px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
 
 .sheet-tabs .seg-btn {
   min-height: 36px;
-  font-size: 13px;
+  font-size: 12px;
+  padding: 0 4px;
+}
+
+.ledger-status-pills {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  min-width: 0;
+}
+
+.ledger-status-pills .seg-btn {
+  min-height: 32px;
+  font-size: 11px;
+  padding: 0 4px;
+}
+
+.ledger-dispatch-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: #162e29;
+  border: 1px solid var(--accent);
+  color: var(--accent);
+  font-size: 12px;
+}
+
+.ledger-dispatch-banner[hidden] {
+  display: none;
+}
+
+.ledger-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .progress-banner {

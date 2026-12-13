@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package moe.parent.ledger_wire;
+
+message BrowserLedgerAction {
+  // "toggle", "open", "close", "refresh", "add", "update", "setStatus", "delete",
+  // "dispatch", "jump", "togglePicker", "pickerToggleDone", "pickerArchive",
+  // "pickerJump", "pickerQuickDispatch"
+  string action = 1;
+  string item_id = 2;
+  string title = 3;
+  string details = 4;
+  string repository_root = 5;
+  string suggested_branch = 6;
+  repeated string tags = 7;
+  string status = 8;
+  string created_by = 9;
+  string dispatch_mode = 10;
+  string provider = 11;
+  string tray_mode = 12;
+  string target_tray_key = 13;
+  string branch = 14;
+  string initial_prompt = 15;
+  bool focus = 16;
+}
+
+message LedgerItemWire {
+  string id = 1;
+  string title = 2;
+  string details = 3;
+  string repository_root = 4;
+  string suggested_branch = 5;
+  string auto_branch = 6;
+  repeated string tags = 7;
+  string created_by = 8;
+  string status = 9;
+  string status_label = 10;
+  int64 created_at_ms = 11;
+  int64 updated_at_ms = 12;
+  int64 dispatched_at_ms = 13;
+  string dispatch_mode = 14;
+  string dispatched_provider = 15;
+  string linked_tray_key = 16;
+  string linked_session_id = 17;
+  string linked_discussion_id = 18;
+  string dispatch_prompt = 19;
+}
+
+message LedgerCountsWire {
+  uint32 open = 1;
+  uint32 in_progress = 2;
+  uint32 done = 3;
+  uint32 archived = 4;
+}
+
+message LedgerSnapshotEvent {
+  string event = 1;
+  uint64 revision = 2;
+  LedgerCountsWire counts = 3;
+  repeated LedgerItemWire items = 4;
+}
+
+message OpenLedgerDispatchEvent {
+  string event = 1;
+  string item_id = 2;
+}

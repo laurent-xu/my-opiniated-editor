@@ -26,6 +26,8 @@ struct AgentCommandInstrumentation {
   AgentProvider provider;
   std::string tray_key;
   PaneId pane_id;
+  std::uint32_t spawn_depth = 0U;
+  std::optional<std::string> ledger_item_id = std::nullopt;
 };
 
 struct CliAgentExecCommandRequest {

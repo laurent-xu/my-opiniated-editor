@@ -23,6 +23,7 @@ constexpr std::uint8_t CLIPBOARD_ACTION_MESSAGE = 7;
 constexpr std::uint8_t CLIPBOARD_SYNC_MESSAGE = 8;
 constexpr std::uint8_t FILE_SEARCH_ACTION_MESSAGE = 9;
 constexpr std::uint8_t UI_EVENT_MESSAGE = 10;
+constexpr std::uint8_t LEDGER_ACTION_MESSAGE = 11;
 constexpr std::size_t FRAME_HEADER_SIZE = 4;
 constexpr std::size_t IDENTITY_SIZE_WITHOUT_TRAY = 2 + 8;
 constexpr std::size_t RESIZE_PAYLOAD_SIZE = 8;
@@ -148,6 +149,9 @@ std::string frame_body(PaneViewMessage const& message) {
         } else if constexpr (std::is_same_v<Message, PaneViewUiEvent>) {
           body.push_back(static_cast<char>(UI_EVENT_MESSAGE));
           body.append(value.payload);
+        } else if constexpr (std::is_same_v<Message, PaneViewLedgerAction>) {
+          body.push_back(static_cast<char>(LEDGER_ACTION_MESSAGE));
+          body.append(value.payload);
         } else {
           body.push_back(static_cast<char>(FOCUS_MESSAGE));
           append_identity(body, value.tray_key, value.pane_id);
@@ -253,6 +257,9 @@ std::optional<PaneViewMessage> decode_pane_view_frame(std::string& buffer) {
   }
   if (static_cast<unsigned char>(body.front()) == UI_EVENT_MESSAGE) {
     return PaneViewUiEvent{.payload = std::string(payload)};
+  }
+  if (static_cast<unsigned char>(body.front()) == LEDGER_ACTION_MESSAGE) {
+    return PaneViewLedgerAction{.payload = std::string(payload)};
   }
   throw std::runtime_error("invalid pane view message type");
 }

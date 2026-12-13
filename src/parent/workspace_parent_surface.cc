@@ -33,6 +33,7 @@
 #include "src/parent/agent/osc_program_status_parser.h"
 #include "src/parent/clipboard/clipboard_overlay.h"
 #include "src/parent/clipboard/clipboard_types.h"
+#include "src/parent/ledger/ledger_overlay.h"
 #include "src/parent/runtime/parent_command_dispatcher.h"
 #include "src/parent/search/file_search_runner.h"
 #include "src/parent/status/parent_status.h"
@@ -104,6 +105,9 @@ ParentOverlayKind active_overlay_kind(TrayManager const& trays, AgentContext con
   }
   if (services.clipboard.overlay != nullptr) {
     return ParentOverlayKind::CLIPBOARD_PICKER;
+  }
+  if (services.ledger.overlay != nullptr) {
+    return ParentOverlayKind::LEDGER_PICKER;
   }
   if (agent.overlay != nullptr) {
     return ParentOverlayKind::AGENT_PICKER;
@@ -189,6 +193,8 @@ AgentQueueStatus build_agent_queue_status(AgentContext const& agent) {
             now.milliseconds_since_epoch() - session->last_activity_at.milliseconds_since_epoch()),
         .resumable = session->provider_session_id.has_value(),
         .prompt_snippet = session->prompt_snippet,
+        .spawned_by = session->spawned_by,
+        .ledger_item_id = session->ledger_item_id,
     });
   }
   return status;
@@ -604,6 +610,23 @@ void send_pane_resized_event(std::optional<base::FileDescriptor> const view_desc
   send_optional_ui_event(view_descriptor, serialize_pane_resized_event(tray_key, pane_id, size));
 }
 
+void send_ledger_snapshot_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                LedgerManager const& ledger) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_ledger_snapshot_json(
+                                              ledger.revision(), ledger.counts(), ledger.items()));
+}
+
+void send_open_ledger_dispatch_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                     std::string_view const item_id) {
+  if (!view_descriptor.has_value() || item_id.empty()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_open_ledger_dispatch_event(item_id));
+}
+
 void broadcast_clipboard_change(WorkspaceServices& services,
                                 std::optional<base::FileDescriptor> const view_descriptor,
                                 ClipboardEntry const& entry,
@@ -675,7 +698,8 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
   ClipboardContext const& clipboard = services.clipboard;
   WorktreeManagementOverlay const* const worktree_overlay =
       (agent.overlay == nullptr && clipboard.overlay == nullptr &&
-       services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr)
+       services.ledger.overlay == nullptr && services.search_editor_overlay == nullptr &&
+       services.search_history_overlay == nullptr)
           ? trays.active_worktree_management_overlay()
           : nullptr;
   std::optional<int> overlay_start_row;
@@ -683,6 +707,8 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
     overlay_start_row = services.search_history_overlay->available_region_above().rows;
   } else if (clipboard.overlay != nullptr) {
     overlay_start_row = clipboard.overlay->opaque_region_start_row();
+  } else if (services.ledger.overlay != nullptr) {
+    overlay_start_row = services.ledger.overlay->opaque_region_start_row();
   } else if (agent.overlay != nullptr) {
     overlay_start_row = agent.overlay->available_region_above().rows;
   } else if (worktree_overlay != nullptr) {
@@ -699,13 +725,28 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
     repository_paths.push_back(repo.string());
   }
   std::optional<TrayOperationStatus> tray_operation;
-  if (services.pending_tray_provision.has_value()) {
+  if (!services.pending_tray_provisions.empty()) {
+    PendingTrayProvision const& first_provision = services.pending_tray_provisions.front();
     tray_operation = TrayOperationStatus{
         .state = "running",
-        .branch = services.pending_tray_provision->branch,
-        .repository_root = services.pending_tray_provision->repository_root.string(),
+        .branch = first_provision.branch,
+        .repository_root = first_provision.repository_root.string(),
     };
   }
+  LedgerCounts const ledger_counts = services.ledger.manager.counts();
+  LedgerSidePaneStatus const ledger_status{
+      .open = services.ledger.manager.side_pane_open(),
+      .open_count = ledger_counts.open,
+      .in_progress_count = ledger_counts.in_progress,
+      .done_count = ledger_counts.done,
+      .archived_count = ledger_counts.archived,
+      .revision = services.ledger.manager.revision(),
+      .picker_view = services.ledger.overlay == nullptr
+                         ? std::nullopt
+                         : std::optional<std::string>(
+                               ledger_picker_view_wire_name(services.ledger.overlay->view())),
+      .notice = services.ledger.manager.notice(),
+  };
   ParentStatus const status{
       .command_mode = dispatcher.command_mode(),
       .active_tray = trays.active_id(),
@@ -723,6 +764,7 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
                     agent_provider_display_name(agent.pending_tray_launch->provider))
               : std::nullopt,
       .file_search = build_file_search_status(trays, services.file_search),
+      .ledger = ledger_status,
       .trays = build_available_trays(trays, services),
       .panes = std::move(live_panes),
       .repositories = std::move(repository_paths),
@@ -737,7 +779,7 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
   bool using_active_tray_decorations = true;
 
   if (services.search_editor_overlay == nullptr && services.search_history_overlay == nullptr &&
-      clipboard.overlay == nullptr) {
+      clipboard.overlay == nullptr && services.ledger.overlay == nullptr) {
     if (agent.overlay != nullptr) {
       if (std::optional<AgentSessionId> const highlighted = agent.overlay->highlighted_session_id();
           highlighted.has_value()) {
@@ -806,6 +848,10 @@ void write_active_surface_input(TrayManager& trays, AgentContext& agent,
     services.clipboard.overlay->write_input(bytes);
     return;
   }
+  if (services.ledger.overlay != nullptr) {
+    services.ledger.overlay->write_input(bytes);
+    return;
+  }
   if (agent.overlay != nullptr) {
     agent.overlay->write_input(bytes);
     return;
@@ -860,6 +906,11 @@ void redraw_active_surface(TrayManager const& trays, AgentContext const& agent,
     write_all(PARENT_OUTPUT_DESCRIPTOR, services.clipboard.overlay->redraw_output());
     return;
   }
+  if (services.ledger.overlay != nullptr) {
+    write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
+    write_all(PARENT_OUTPUT_DESCRIPTOR, services.ledger.overlay->redraw_output());
+    return;
+  }
   if (agent.overlay != nullptr) {
     write_all(PARENT_OUTPUT_DESCRIPTOR, CLEAR_TERMINAL_SURFACE);
     if (!browser_pane_view) {
@@ -898,6 +949,13 @@ void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const&
     return;
   }
   if (services.clipboard.overlay != nullptr) {
+    if (!status_published) {
+      publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
+    }
+    redraw_active_surface(trays, agent, services, browser_pane_view);
+    return;
+  }
+  if (services.ledger.overlay != nullptr) {
     if (!status_published) {
       publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
     }
@@ -972,7 +1030,7 @@ TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
     return draw_result;
   }
   if (services.search_editor_overlay != nullptr || services.search_history_overlay != nullptr ||
-      clipboard.overlay != nullptr) {
+      clipboard.overlay != nullptr || services.ledger.overlay != nullptr) {
     return draw_result;
   }
   if (agent.overlay != nullptr) {
@@ -1019,6 +1077,9 @@ void synchronize_active_tray_size_if_changed(
   }
   if (services.clipboard.overlay != nullptr) {
     services.clipboard.overlay->resize(current_size);
+  }
+  if (services.ledger.overlay != nullptr) {
+    services.ledger.overlay->resize(current_size);
   }
   if (services.search_editor_overlay != nullptr) {
     services.search_editor_overlay->resize(current_size);

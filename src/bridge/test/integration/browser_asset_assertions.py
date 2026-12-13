@@ -122,6 +122,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     CLIPBOARD_ACTION: "D",
     FILE_SEARCH_ACTION: "E",
     USER_ACTIVITY: "F",
+    LEDGER_ACTION: "G",
   });"""
     expected_bridge_to_browser_discriminators = """\
   const BridgeToBrowserDiscriminator = Object.freeze({
@@ -260,7 +261,18 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     )
     test_case.assertIn('id="file-search-side-pane"', html)
     test_case.assertIn('id="file-search-preview"', html)
+    test_case.assertIn('id="ledger-side-pane"', html)
+    test_case.assertIn('id="ledger-open-picker"', html)
+    test_case.assertIn('id="ledger-toggle"', html)
+    test_case.assertIn('<dialog id="ledger-dispatch-dialog"', html)
     test_case.assertIn("<kbd>Esc+F</kbd>", html)
+    test_case.assertIn("<kbd>Esc+B</kbd>", html)
+    test_case.assertIn("<kbd>Esc+Shift+B</kbd>", html)
+    test_case.assertIn("createLedgerController", client_js)
+    test_case.assertIn('detail.event !== "ledgerSnapshot"', client_js)
+    test_case.assertIn('detail.event === "openLedgerDispatch"', client_js)
+    test_case.assertIn('overlay === "ledgerPicker"', client_js)
+    test_case.assertIn("agent-row-provenance", client_js)
     test_case.assertIn("<kbd>Esc+A</kbd>", html)
     test_case.assertNotIn("<kbd>Esc+Shift+F</kbd>", html)
     test_case.assertIn("function shouldAutoFocusTerminal()", client_js)
@@ -520,6 +532,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('id="mobile-queue-sheet"', mobile_html)
     test_case.assertIn('id="mobile-tab-panes"', mobile_html)
     test_case.assertIn('id="mobile-tab-trays"', mobile_html)
+    test_case.assertIn('id="mobile-tab-ledger"', mobile_html)
+    test_case.assertIn('id="mobile-ledger-controls"', mobile_html)
+    test_case.assertIn('id="mobile-ledger-add-panel"', mobile_html)
+    test_case.assertIn('id="mobile-new-ledger-banner"', mobile_html)
     test_case.assertIn('id="mobile-trays-controls"', mobile_html)
     test_case.assertIn('id="mobile-tray-create-panel"', mobile_html)
     test_case.assertIn('id="mobile-tray-confirm"', mobile_html)
@@ -575,6 +591,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("function attachHandleTouch(", mobile_js)
     test_case.assertIn('CLIPBOARD_ACTION: "D"', mobile_js)
     test_case.assertIn('USER_ACTIVITY: "F"', mobile_js)
+    test_case.assertIn('LEDGER_ACTION: "G"', mobile_js)
+    test_case.assertIn('uiEvent.event === "ledgerSnapshot"', mobile_js)
+    test_case.assertIn("function renderLedgerTab()", mobile_js)
+    test_case.assertIn("pill-provenance", mobile_js)
     test_case.assertIn("function noteUserActivity(event)", mobile_js)
     test_case.assertIn("if (event && event.isTrusted === false)", mobile_js)
     test_case.assertIn(

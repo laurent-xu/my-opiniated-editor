@@ -98,6 +98,9 @@ std::string browser_client_js() {
   let paneSelectedNodes = 0;
   let agentQueue = null;
   let clipboardStatus = null;
+  let ledgerStatus = null;
+  let latestRepositories = [];
+  let latestTrays = [];
   let hostResources = { cpuPercent: null, memoryPercent: null };
   let clipboardExtensionConnected = false;
   let worktreeLaunchProvider = null;
@@ -115,7 +118,7 @@ std::string browser_client_js() {
   const paneTerminals = new Map();
   const knownPaneSizes = new Map();
 )JS" + browser_text_selection_js() +
-         browser_mouse_selection_js() + browser_side_panels_js() +
+         browser_mouse_selection_js() + browser_side_panels_js() + browser_ledger_js() +
          R"JS(
   function focusedPaneRecord() {
     if (activePaneView === null) {
@@ -162,6 +165,7 @@ std::string browser_client_js() {
     AGENT_ACTION: "agentAction",
     CLIPBOARD_ACTION: "clipboardAction",
     FILE_SEARCH_ACTION: "fileSearchAction",
+    LEDGER_ACTION: "ledgerAction",
     ENTER_TEXT_SELECTION: "enterTextSelection",
     SCROLL_PANE: "scrollPane",
     TERMINAL_INPUT: "terminalInput",
@@ -197,6 +201,8 @@ std::string browser_client_js() {
          protocol::browser_to_bridge_discriminator::FILE_SEARCH_ACTION + R"JS(",
     USER_ACTIVITY: ")JS" +
          protocol::browser_to_bridge_discriminator::USER_ACTIVITY + R"JS(",
+    LEDGER_ACTION: ")JS" +
+         protocol::browser_to_bridge_discriminator::LEDGER_ACTION + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     TERMINAL_OUTPUT: ")JS" +
@@ -256,6 +262,12 @@ std::string browser_client_js() {
         "Clipboard",
         "Enter paste; Hold Esc + Y promote to top; Hold Esc + G/O/L/I quote; Esc close",
       );
+    } else if (activeOverlay === "ledgerPicker") {
+      const isAll = ledgerStatus?.pickerView === "all";
+      parts.push(
+        `Ledger Picker (${isAll ? "All" : "Active"})`,
+        "Enter dispatch; Tab Active/All; Hold Esc + O/G/L quick-dispatch; Hold Esc + J jump; Hold Esc + D done; Hold Esc + X archive; Esc close",
+      );
     } else if (activeOverlay === "agentPicker") {
       const isArchive = agentQueue?.pickerView === "archive";
       const isSendQuote = agentQueue?.pickerMode === "sendQuote";
@@ -302,6 +314,8 @@ std::string browser_client_js() {
       parts.push(clipboardStatus.notice);
     } else if (agentQueue?.notice) {
       parts.push(agentQueue.notice);
+    } else if (ledgerStatus?.notice) {
+      parts.push(ledgerStatus.notice);
     } else {
       parts.push("Hold Esc + W Worktrees; Q Queue; C Clipboard; T Select; Y/P Copy/Paste");
     }
@@ -404,6 +418,30 @@ std::string browser_client_js() {
           prompt.textContent = session.prompt;
           prompt.title = session.prompt;
           row.append(prompt);
+        }
+
+        if (session.spawnedBy || session.ledgerItemId) {
+          const provRow = document.createElement("div");
+          provRow.className = "agent-row-provenance";
+          if (session.spawnedBy) {
+            const chip = document.createElement("span");
+            chip.className = "agent-provenance-chip";
+            chip.textContent = `via ${session.spawnedBy}`;
+            provRow.append(chip);
+          }
+          if (session.ledgerItemId) {
+            const ledgerBtn = document.createElement("button");
+            ledgerBtn.type = "button";
+            ledgerBtn.className = "agent-provenance-ledger";
+            ledgerBtn.textContent = `Ledger ${session.ledgerItemId}`;
+            ledgerBtn.title = `Open ${session.ledgerItemId} in Ledger`;
+            ledgerBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              ledgerPanel.revealItem(session.ledgerItemId);
+            });
+            provRow.append(ledgerBtn);
+          }
+          row.append(provRow);
         }
 
         const meta = document.createElement("div");
@@ -1034,7 +1072,8 @@ std::string browser_client_js() {
 
   function overlayUsesTrayBackground(overlay) {
     return overlay === "worktreeManagement" || overlay === "agentPicker" ||
-      overlay === "searchHistory" || overlay === "clipboardPicker";
+      overlay === "searchHistory" || overlay === "clipboardPicker" ||
+      overlay === "ledgerPicker";
   }
 
   function renderPaneView(paneView) {
@@ -1224,6 +1263,13 @@ std::string browser_client_js() {
     worktreeControls = status.worktreeControls || null;
     agentQueue = status.agentQueue || null;
     clipboardStatus = status.clipboard || null;
+    ledgerStatus = status.ledger || null;
+    if (Array.isArray(status.repositories)) {
+      latestRepositories = status.repositories;
+    }
+    if (Array.isArray(status.trays)) {
+      latestTrays = status.trays;
+    }
     if (status.hostResources) {
       applyHostResources(status.hostResources);
     }
@@ -1231,6 +1277,7 @@ std::string browser_client_js() {
       ? status.worktreeLaunchProvider
       : null;
     sidePanels.applyFileSearchStatus(status.fileSearch || null);
+    ledgerPanel.applyLedgerStatus(ledgerStatus);
     if (typeof status.trayKey === "string" && status.trayKey.length > 0) {
       activeTrayKey = status.trayKey;
     }
@@ -1311,6 +1358,10 @@ std::string browser_client_js() {
 
   function sendFileSearchAction(payload) {
     sendCommand(BrowserToBridgeDiscriminator.FILE_SEARCH_ACTION, JSON.stringify(payload));
+  }
+
+  function sendLedgerAction(payload) {
+    sendCommand(BrowserToBridgeDiscriminator.LEDGER_ACTION, JSON.stringify(payload));
   }
 
   const USER_ACTIVITY_THROTTLE_MS = 5000;
@@ -1441,22 +1492,33 @@ std::string browser_client_js() {
     focusActiveTerminal,
   });
 
+  const ledgerPanel = createLedgerController({
+    workspaceBodyElement,
+    getActiveTray: () => ({ key: activeTrayKey, label: activeTrayLabel }),
+    getRepositories: () => latestRepositories,
+    getTrays: () => latestTrays,
+    sendLedgerAction,
+    armPendingDesktopClaim,
+    fitAndSendSize,
+    focusActiveTerminal,
+  });
+
   function focusInFileSearchPane() {
     return sidePanels.focusInFileSearchPane();
   }
 
   function shouldAutoFocusTerminal() {
-    if (sidePanels.isComposerOpen() || shortcutReference.open) {
+    if (sidePanels.isComposerOpen() || ledgerPanel.isDialogOpen() || shortcutReference.open) {
       return false;
     }
     if (activeOverlay !== "none") {
       return true;
     }
-    return !focusInFileSearchPane();
+    return !focusInFileSearchPane() && !ledgerPanel.focusInLedgerPane();
   }
 
   function terminalShouldReceiveKey() {
-    if (shortcutReference.open || sidePanels.isComposerOpen()) {
+    if (shortcutReference.open || sidePanels.isComposerOpen() || ledgerPanel.isDialogOpen()) {
       return false;
     }
     const activeElement = document.activeElement;
@@ -1775,7 +1837,13 @@ std::string browser_client_js() {
         }
         return { type: KeyActionType.FILE_SEARCH_ACTION, payload: { action: "toggle" } };
       }
+      if (lower === "b") {
+        return { type: KeyActionType.LEDGER_ACTION, payload: { action: "toggle" } };
+      }
       if (lower === "j") {
+        if (activeOverlay === "ledgerPicker") {
+          return { type: KeyActionType.LEDGER_ACTION, payload: { action: "pickerJump" } };
+        }
         return { type: KeyActionType.AGENT_ACTION, payload: { action: "quickJump" } };
       }
       if (lower === "i") {
@@ -1851,6 +1919,12 @@ std::string browser_client_js() {
             payload: { action: "quoteToAgent", provider: agentProvider, pickTray: false },
           };
         }
+        if (activeOverlay === "ledgerPicker") {
+          return {
+            type: KeyActionType.LEDGER_ACTION,
+            payload: { action: "pickerQuickDispatch", provider: agentProvider },
+          };
+        }
         if (activeOverlay === "none") {
           if (focusInFileSearchPane()) {
             const quote = sidePanels.selectedFileSearchQuoteContext();
@@ -1905,6 +1979,9 @@ std::string browser_client_js() {
     }
     if (event.shiftKey) {
       const lower = event.key?.toLowerCase();
+      if (lower === "b") {
+        return { type: KeyActionType.LEDGER_ACTION, payload: { action: "togglePicker" } };
+      }
       if (lower === "y" && focusInFileSearchPane()) {
         return { type: KeyActionType.FILE_SEARCH_ACTION, payload: { action: "copyAllPaths" } };
       }
@@ -1983,6 +2060,15 @@ std::string browser_client_js() {
       }
       if (lower === "x") {
         return { type: KeyActionType.AGENT_ACTION, payload: { action: "archive" } };
+      }
+    }
+    if (activeOverlay === "ledgerPicker" && !event.shiftKey) {
+      const lower = event.key?.toLowerCase();
+      if (lower === "d") {
+        return { type: KeyActionType.LEDGER_ACTION, payload: { action: "pickerToggleDone" } };
+      }
+      if (lower === "x") {
+        return { type: KeyActionType.LEDGER_ACTION, payload: { action: "pickerArchive" } };
       }
     }
     if (activeOverlay === "worktreeManagement" && !worktreeControls?.confirming) {
@@ -2084,6 +2170,14 @@ std::string browser_client_js() {
             navigation: "tab",
           };
       }
+      if (activeOverlay === "ledgerPicker") {
+        return (event.repeat || event.shiftKey)
+          ? { type: KeyActionType.CONSUME }
+          : {
+            type: KeyActionType.WORKTREE_OVERLAY_NAVIGATION,
+            navigation: "tab",
+          };
+      }
       return {
         type: KeyActionType.TERMINAL_INPUT,
         data: event.shiftKey ? "\x1b[Z" : "\t",
@@ -2133,6 +2227,12 @@ std::string browser_client_js() {
       sendClipboardAction(action.payload);
     } else if (action.type === KeyActionType.FILE_SEARCH_ACTION) {
       sendFileSearchAction(action.payload);
+    } else if (action.type === KeyActionType.LEDGER_ACTION) {
+      if (action.payload?.action === "pickerJump" ||
+          action.payload?.action === "pickerQuickDispatch") {
+        armPendingDesktopClaim();
+      }
+      sendLedgerAction(action.payload);
     } else if (action.type === KeyActionType.ENTER_TEXT_SELECTION) {
       claimPaneSize(focusedPaneRecord());
       paneMouseSelection.hideOverlays();

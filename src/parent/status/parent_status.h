@@ -42,6 +42,8 @@ struct AgentQueueStatusItem {
   std::string age_label;
   bool resumable = false;
   std::optional<std::string> prompt_snippet = std::nullopt;
+  std::optional<std::string> spawned_by = std::nullopt;
+  std::optional<std::string> ledger_item_id = std::nullopt;
 };
 
 struct AgentQueueStatus {
@@ -74,6 +76,17 @@ struct FileSearchSidePaneStatus {
   bool searching = false;
   std::optional<std::string> error;
   std::optional<std::string> notice;
+};
+
+struct LedgerSidePaneStatus {
+  bool open = false;
+  std::size_t open_count = 0U;
+  std::size_t in_progress_count = 0U;
+  std::size_t done_count = 0U;
+  std::size_t archived_count = 0U;
+  std::uint64_t revision = 0U;
+  std::optional<std::string> picker_view = std::nullopt;
+  std::optional<std::string> notice = std::nullopt;
 };
 
 struct TrayChoiceStatus {
@@ -114,6 +127,7 @@ struct ParentStatus {
   std::optional<ClipboardStatus> clipboard = std::nullopt;
   std::optional<std::string> worktree_launch_provider = std::nullopt;
   std::optional<FileSearchSidePaneStatus> file_search = std::nullopt;
+  std::optional<LedgerSidePaneStatus> ledger = std::nullopt;
   std::vector<TrayChoiceStatus> trays;
   std::vector<LivePaneStatus> panes;
   std::vector<std::string> repositories;

@@ -63,6 +63,53 @@ std::string browser_html() {
             <div id="file-search-preview-body"></div>
           </section>
         </aside>
+        <aside id="ledger-side-pane" aria-label="Idea ledger" aria-hidden="true">
+          <header id="ledger-header">
+            <div id="ledger-title-group">
+              <span id="ledger-title">Ledger</span>
+              <span id="ledger-summary"></span>
+            </div>
+            <div id="ledger-header-actions">
+              <button id="ledger-open-picker" type="button" title="Open fuzzy Ledger picker (Hold Esc + Shift + B)">Picker</button>
+              <button id="ledger-add-toggle" type="button" title="Log new idea">+ Idea</button>
+              <button id="ledger-refresh" type="button" title="Refresh ledger">Sync</button>
+              <button id="ledger-close" type="button" title="Close Ledger (Hold Esc + B)">&times;</button>
+            </div>
+          </header>
+          <div id="ledger-notice" role="status" aria-live="polite" hidden></div>
+          <form id="ledger-form" hidden>
+            <div class="ledger-form-row">
+              <input id="ledger-form-title" type="text" placeholder="Idea or feature title..." autocomplete="off">
+            </div>
+            <div class="ledger-form-row">
+              <textarea id="ledger-form-details" rows="3" placeholder="Details, context, acceptance notes (optional)..."></textarea>
+            </div>
+            <div class="ledger-form-row">
+              <select id="ledger-form-repo" aria-label="Repository"></select>
+            </div>
+            <div class="ledger-form-split">
+              <input id="ledger-form-branch" type="text" placeholder="Suggested branch (optional)" spellcheck="false" autocomplete="off">
+              <input id="ledger-form-tags" type="text" placeholder="Tags (comma-separated)" spellcheck="false" autocomplete="off">
+            </div>
+            <div id="ledger-form-actions">
+              <button id="ledger-form-cancel" type="button">Cancel</button>
+              <button id="ledger-form-submit" type="submit">Save Idea</button>
+            </div>
+          </form>
+          <div id="ledger-filters">
+            <div id="ledger-status-tabs" role="tablist" aria-label="Filter by status">
+              <button type="button" class="ledger-filter-btn active" data-status="open">Open</button>
+              <button type="button" class="ledger-filter-btn" data-status="in_progress">Active</button>
+              <button type="button" class="ledger-filter-btn" data-status="done">Done</button>
+              <button type="button" class="ledger-filter-btn" data-status="all">All</button>
+            </div>
+            <div class="ledger-filter-row">
+              <input id="ledger-search-input" type="search" placeholder="Filter ideas..." spellcheck="false" autocomplete="off">
+              <button id="ledger-repo-scope" type="button" aria-pressed="false" title="Toggle between all repositories and active tray repository">All Repos</button>
+            </div>
+          </div>
+          <div id="ledger-list" role="list"></div>
+        </aside>
         <div id="surface">
           <div id="pane-root" aria-label="workspace panes"></div>
           <div id="pane-staging" aria-hidden="true"></div>
@@ -115,6 +162,8 @@ std::string browser_html() {
             title="Fit panes to desktop display (Hold Escape and press 0)">Fit</button>
           <button id="file-search-toggle" type="button" aria-controls="file-search-side-pane"
             aria-expanded="false" title="Hold Escape and press F">Files</button>
+          <button id="ledger-toggle" type="button" aria-controls="ledger-side-pane"
+            aria-expanded="false" title="Hold Escape and press B">Ledger</button>
           <button id="agent-queue-toggle" type="button" aria-controls="agent-side-pane"
             aria-expanded="true" title="Hold Escape and press Q">Queue</button>
           <button id="shortcut-help" type="button" aria-haspopup="dialog"
@@ -141,6 +190,8 @@ std::string browser_html() {
                 <dt><kbd>Esc+T</kbd></dt><dd>Enter Pane Text Selection (see section below)</dd>
                 <dt><kbd>Esc+C</kbd></dt><dd>Open Clipboard Manager (Enter paste, Esc+Y promote, Esc+G/O/L/I quote)</dd>
                 <dt><kbd>Esc+F</kbd></dt><dd>Toggle File Search side pane (Tab switch file/content, Up/Down browse matches &amp; preview, Enter Neovim tab, Shift+Enter new pane, Esc+Y / Esc+Shift+Y copy path / all, Esc+G/O/L/I quote)</dd>
+                <dt><kbd>Esc+B</kbd></dt><dd>Toggle Idea Ledger side pane (log ideas, pick and dispatch to agents or trays)</dd>
+                <dt><kbd>Esc+Shift+B</kbd></dt><dd>Open fuzzy Idea Ledger picker (Tab Active/All, Enter dispatch dialog, Esc+O/G/L quick-dispatch, Esc+J jump, Esc+D done, Esc+X archive)</dd>
                 <dt><kbd>Esc+?</kbd></dt><dd>Open keyboard shortcuts</dd>
                 <dt><kbd>Esc</kbd></dt><dd>Cancel mode or confirmation, close overlay, or send Escape</dd>
               </dl>
@@ -239,6 +290,53 @@ std::string browser_html() {
               <button id="agent-composer-cancel" type="button">Cancel</button>
               <button id="agent-composer-paste-only" type="button" hidden>Paste Only</button>
               <button id="agent-composer-send" type="button">Send to Agent</button>
+            </div>
+          </footer>
+        </dialog>
+        <dialog id="ledger-dispatch-dialog" aria-label="Dispatch ledger item">
+          <header id="ledger-dispatch-header">
+            <div id="ledger-dispatch-title-group">
+              <h2>Send to Agent</h2>
+              <span id="ledger-dispatch-item-label"></span>
+            </div>
+            <div id="ledger-dispatch-modes" role="radiogroup" aria-label="Dispatch mode">
+              <button type="button" class="ledger-mode-pill active" data-mode="single">Single Agent</button>
+              <button type="button" class="ledger-mode-pill" data-mode="discussion">Multi-Agent Discussion</button>
+            </div>
+          </header>
+          <div id="ledger-dispatch-discussion-note" hidden>Multi-Provider Discussions activates automatically when the multi-agent engine merges into this build.</div>
+          <div class="ledger-dispatch-section" id="ledger-dispatch-provider-section">
+            <span class="ledger-dispatch-label">Provider</span>
+            <div id="ledger-dispatch-providers" role="radiogroup" aria-label="Agent provider">
+              <button type="button" class="ledger-provider-pill active" data-provider="codex">Codex</button>
+              <button type="button" class="ledger-provider-pill" data-provider="antigravity">Agy</button>
+              <button type="button" class="ledger-provider-pill" data-provider="claude">Claude</button>
+              <button type="button" class="ledger-provider-pill" data-provider="zsh">Zsh</button>
+            </div>
+          </div>
+          <div class="ledger-dispatch-section">
+            <span class="ledger-dispatch-label">Destination Tray</span>
+            <div id="ledger-dispatch-tray-modes" role="radiogroup" aria-label="Destination tray mode">
+              <button type="button" class="ledger-tray-mode-pill active" data-tray-mode="new">New Worktree Tray</button>
+              <button type="button" class="ledger-tray-mode-pill" data-tray-mode="existing">Existing Tray</button>
+            </div>
+            <div id="ledger-dispatch-new-tray-fields">
+              <select id="ledger-dispatch-repo" aria-label="Repository"></select>
+              <input id="ledger-dispatch-branch" type="text" placeholder="feat/branch-name" spellcheck="false" autocomplete="off">
+            </div>
+            <div id="ledger-dispatch-existing-tray-fields" hidden>
+              <select id="ledger-dispatch-tray-select" aria-label="Existing tray"></select>
+            </div>
+          </div>
+          <div class="ledger-dispatch-section">
+            <label class="ledger-dispatch-label" for="ledger-dispatch-prompt">Initial Prompt</label>
+            <textarea id="ledger-dispatch-prompt" rows="8" spellcheck="true"></textarea>
+          </div>
+          <footer id="ledger-dispatch-footer">
+            <span id="ledger-dispatch-hint"><kbd>Ctrl+Enter</kbd> launch &middot; <kbd>Esc</kbd> cancel</span>
+            <div id="ledger-dispatch-actions">
+              <button id="ledger-dispatch-cancel" type="button">Cancel</button>
+              <button id="ledger-dispatch-launch" type="button">Create Tray &amp; Launch</button>
             </div>
           </footer>
         </dialog>

@@ -112,6 +112,9 @@ editor is usable.
 - See [Agent Session Queue](product/agent-session-queue.md) for the A/B/C/D
   attention model, side pane, `Hold Esc` shortcuts, archive boundary, and
   restart contract.
+- See [Idea Ledger and Agent-Initiated Tray Spawning](product/ledger-and-agent-spawning.md)
+  for the global idea ledger, `moe` CLI, background tray spawning, provenance,
+  depth guardrails, and the Multi-Provider Discussions dispatch seam.
 
 ## Test Policy
 

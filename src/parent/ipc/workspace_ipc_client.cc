@@ -224,6 +224,136 @@ std::optional<std::string> register_cli_agent_launch(std::string_view const prov
   return reply.text();
 }
 
+namespace {
+
+std::optional<IpcJsonResult> send_json_rpc(ipc_wire::IpcEnvelope const& request,
+                                           int const timeout_seconds) {
+  std::optional<base::OwnedFileDescriptor> sock = connect_workspace_socket();
+  if (!sock.has_value()) {
+    return std::nullopt;
+  }
+  timeval timeout{.tv_sec = timeout_seconds, .tv_usec = 0};
+  static_cast<void>(
+      ::setsockopt(sock->get().value(), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
+  static_cast<void>(
+      ::setsockopt(sock->get().value(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+
+  std::string json;
+  if (!google::protobuf::json::MessageToJsonString(request, &json).ok()) {
+    return IpcJsonResult{.ok = false, .json = {}, .error = "Failed to serialize IPC request"};
+  }
+  json.push_back('\n');
+  if (!write_all(sock->get().value(), json)) {
+    return std::nullopt;
+  }
+  std::optional<std::string> const raw = read_line(sock->get().value());
+  if (!raw.has_value()) {
+    return std::nullopt;
+  }
+  ipc_wire::IpcEnvelope reply;
+  google::protobuf::json::ParseOptions options;
+  options.ignore_unknown_fields = true;
+  if (!google::protobuf::json::JsonStringToMessage(*raw, &reply, options).ok()) {
+    return IpcJsonResult{.ok = false, .json = {}, .error = "Invalid IPC reply"};
+  }
+  return IpcJsonResult{.ok = reply.ok(), .json = reply.text(), .error = reply.error()};
+}
+
+}  // namespace
+
+std::optional<IpcJsonResult> send_ledger_list_ipc(LedgerListIpcRequest const& request) {
+  ipc_wire::IpcEnvelope req;
+  req.set_op("ledger_list");
+  req.set_req_id(1U);
+  if (request.status.has_value()) {
+    req.set_status(*request.status);
+  }
+  if (request.repository_root.has_value()) {
+    req.set_repository_root(*request.repository_root);
+  }
+  return send_json_rpc(req, 5);
+}
+
+std::optional<IpcJsonResult> send_ledger_add_ipc(LedgerAddIpcRequest const& request) {
+  ipc_wire::IpcEnvelope req;
+  req.set_op("ledger_add");
+  req.set_req_id(1U);
+  req.set_title(request.title);
+  req.set_details(request.details);
+  req.set_repository_root(request.repository_root);
+  req.set_branch(request.suggested_branch);
+  for (std::string const& tag : request.tags) {
+    req.add_tags(tag);
+  }
+  req.set_source(request.created_by);
+  return send_json_rpc(req, 5);
+}
+
+std::optional<IpcJsonResult> send_ledger_update_ipc(LedgerUpdateIpcRequest const& request) {
+  ipc_wire::IpcEnvelope req;
+  req.set_op("ledger_update");
+  req.set_req_id(1U);
+  req.set_item_id(request.item_id);
+  if (request.title.has_value()) {
+    req.set_title(*request.title);
+  }
+  if (request.details.has_value()) {
+    req.set_details(*request.details);
+  }
+  if (request.repository_root.has_value()) {
+    req.set_repository_root(*request.repository_root);
+  }
+  if (request.suggested_branch.has_value()) {
+    req.set_branch(*request.suggested_branch);
+  }
+  if (request.tags.has_value()) {
+    req.set_replace_tags(true);
+    for (std::string const& tag : *request.tags) {
+      req.add_tags(tag);
+    }
+  }
+  if (request.status.has_value()) {
+    req.set_status(*request.status);
+  }
+  return send_json_rpc(req, 5);
+}
+
+std::optional<IpcJsonResult> send_ledger_delete_ipc(std::string_view const item_id) {
+  ipc_wire::IpcEnvelope req;
+  req.set_op("ledger_delete");
+  req.set_req_id(1U);
+  req.set_item_id(std::string(item_id));
+  return send_json_rpc(req, 5);
+}
+
+std::optional<IpcJsonResult> send_list_workspace_ipc() {
+  ipc_wire::IpcEnvelope req;
+  req.set_op("list_workspace");
+  req.set_req_id(1U);
+  return send_json_rpc(req, 5);
+}
+
+std::optional<IpcJsonResult> send_spawn_agent_ipc(SpawnAgentIpcRequest const& request) {
+  ipc_wire::IpcEnvelope req;
+  req.set_op("spawn_agent");
+  req.set_req_id(1U);
+  req.set_repository_root(request.repository_root);
+  req.set_branch(request.branch);
+  req.set_target_tray_key(request.target_tray_key);
+  req.set_provider(request.provider);
+  req.set_dispatch_mode(request.dispatch_mode);
+  req.set_prompt(request.prompt);
+  req.set_item_id(request.ledger_item_id);
+  req.set_focus(request.focus);
+  req.set_source(request.caller_provider);
+  req.set_tray_key(request.caller_tray_key);
+  if (request.caller_pane_id.has_value()) {
+    req.set_pane_id(request.caller_pane_id->value());
+  }
+  req.set_spawn_depth(request.caller_spawn_depth);
+  return send_json_rpc(req, 10);
+}
+
 int run_editor_bridge_command() {
   std::optional<base::OwnedFileDescriptor> sock = connect_workspace_socket();
   if (!sock.has_value()) {

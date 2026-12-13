@@ -43,6 +43,51 @@ struct CliAgentRegistrationRequest {
   PaneId pane_id;
 };
 
+struct IpcJsonResult {
+  bool ok = false;
+  std::string json;
+  std::string error;
+};
+
+struct LedgerListIpcRequest {
+  std::optional<std::string> status = std::nullopt;
+  std::optional<std::string> repository_root = std::nullopt;
+};
+
+struct LedgerAddIpcRequest {
+  std::string title;
+  std::string details;
+  std::string repository_root;
+  std::string suggested_branch;
+  std::vector<std::string> tags;
+  std::string created_by;
+};
+
+struct LedgerUpdateIpcRequest {
+  std::string item_id;
+  std::optional<std::string> title = std::nullopt;
+  std::optional<std::string> details = std::nullopt;
+  std::optional<std::string> repository_root = std::nullopt;
+  std::optional<std::string> suggested_branch = std::nullopt;
+  std::optional<std::vector<std::string>> tags = std::nullopt;
+  std::optional<std::string> status = std::nullopt;
+};
+
+struct SpawnAgentIpcRequest {
+  std::string repository_root;
+  std::string branch;
+  std::string target_tray_key;
+  std::string provider;
+  std::string dispatch_mode;
+  std::string prompt;
+  std::string ledger_item_id;
+  bool focus = false;
+  std::string caller_provider;
+  std::string caller_tray_key;
+  std::optional<PaneId> caller_pane_id = std::nullopt;
+  std::uint32_t caller_spawn_depth = 0U;
+};
+
 struct WorkspaceIpcCallbacks {
   std::function<bool(std::string_view text, std::string_view source,
                      std::optional<EditorPaneIdentity> const& sender)>
@@ -51,6 +96,12 @@ struct WorkspaceIpcCallbacks {
   std::function<void(EditorPaneIdentity const& editor)> on_editor_registered;
   std::function<std::optional<std::string>(CliAgentRegistrationRequest const& request)>
       on_register_cli_agent;
+  std::function<IpcJsonResult(LedgerListIpcRequest const& request)> on_ledger_list;
+  std::function<IpcJsonResult(LedgerAddIpcRequest const& request)> on_ledger_add;
+  std::function<IpcJsonResult(LedgerUpdateIpcRequest const& request)> on_ledger_update;
+  std::function<IpcJsonResult(std::string_view item_id)> on_ledger_delete;
+  std::function<IpcJsonResult()> on_list_workspace;
+  std::function<IpcJsonResult(SpawnAgentIpcRequest const& request)> on_spawn_agent;
 };
 
 struct WorkspaceIpcPollEntry {

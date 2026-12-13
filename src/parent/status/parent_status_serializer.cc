@@ -20,6 +20,8 @@ std::string_view overlay_name(ParentOverlayKind const overlay) {
       return "agentPicker";
     case ParentOverlayKind::CLIPBOARD_PICKER:
       return "clipboardPicker";
+    case ParentOverlayKind::LEDGER_PICKER:
+      return "ledgerPicker";
     case ParentOverlayKind::SEARCH_EDITOR:
       return "searchEditor";
     case ParentOverlayKind::SEARCH_HISTORY:
@@ -394,6 +396,14 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
       output.append(R"(,"prompt":)");
       append_json_string(output, *item.prompt_snippet);
     }
+    if (item.spawned_by.has_value()) {
+      output.append(R"(,"spawnedBy":)");
+      append_json_string(output, *item.spawned_by);
+    }
+    if (item.ledger_item_id.has_value()) {
+      output.append(R"(,"ledgerItemId":)");
+      append_json_string(output, *item.ledger_item_id);
+    }
     output.push_back('}');
   }
   output.append("]}");
@@ -483,6 +493,30 @@ std::string serialize_parent_status(ParentStatus const& status) {
     if (fs.notice.has_value()) {
       output.append(R"(,"notice":)");
       append_json_string(output, *fs.notice);
+    }
+    output.push_back('}');
+  }
+  if (status.ledger.has_value()) {
+    LedgerSidePaneStatus const& ledger = *status.ledger;
+    output.append(R"(,"ledger":{"open":)");
+    output.append(ledger.open ? "true" : "false");
+    output.append(R"(,"counts":{"open":)");
+    output.append(std::to_string(ledger.open_count));
+    output.append(R"(,"inProgress":)");
+    output.append(std::to_string(ledger.in_progress_count));
+    output.append(R"(,"done":)");
+    output.append(std::to_string(ledger.done_count));
+    output.append(R"(,"archived":)");
+    output.append(std::to_string(ledger.archived_count));
+    output.append(R"(},"revision":)");
+    output.append(std::to_string(ledger.revision));
+    if (ledger.picker_view.has_value()) {
+      output.append(R"(,"pickerView":)");
+      append_json_string(output, *ledger.picker_view);
+    }
+    if (ledger.notice.has_value()) {
+      output.append(R"(,"notice":)");
+      append_json_string(output, *ledger.notice);
     }
     output.push_back('}');
   }
