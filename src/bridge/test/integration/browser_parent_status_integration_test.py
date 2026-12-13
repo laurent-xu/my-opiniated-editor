@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import unittest
@@ -6,6 +7,7 @@ sys.path.append(os.path.dirname(__file__))
 
 from bridge_test_support import (
     WebSocketClient,
+    fetch_text,
     free_loopback_port,
     start_bridge,
     stop_bridge,
@@ -131,6 +133,49 @@ class BrowserParentStatusIntegrationTest(unittest.TestCase):
                 first_client.close()
             if reconnected_client is not None:
                 reconnected_client.close()
+            stop_bridge(process)
+
+    def test_api_status_tracks_explicit_user_activity_only(self):
+        port = free_loopback_port()
+        process = start_bridge(port)
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            # Non-activity messages (resize, visibility heartbeats, pane input) must not
+            # record user activity.
+            client.send_resize(100, 40)
+            client.send_agent_action(
+                {
+                    "action": "visibility",
+                    "visible": True,
+                    "trayKey": "anonymous:1",
+                    "panes": [1],
+                }
+            )
+            client.send_pane_input("anonymous:1", 1, b"echo script-output\n")
+            client.send_tray_switch(2)
+            client.read_parent_status_until({"trayKey": "anonymous:2"})
+
+            before_status = json.loads(fetch_text(port, "/api/status"))
+            self.assertNotIn("lastUserActivityAgeSeconds", before_status)
+
+            # Explicit user activity frame updates /api/status immediately.
+            client.send_user_activity()
+            client.send_tray_switch(1)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            after_status = json.loads(fetch_text(port, "/api/status"))
+            age = after_status.get("lastUserActivityAgeSeconds")
+            self.assertIsInstance(age, int)
+            self.assertGreaterEqual(age, 0)
+            self.assertLess(age, 10)
+        finally:
+            if client is not None:
+                client.close()
             stop_bridge(process)
 
 

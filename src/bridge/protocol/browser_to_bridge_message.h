@@ -22,6 +22,7 @@ struct BrowserToBridgeMessage {
     PANE_FOCUS,
     CLIPBOARD_ACTION,
     FILE_SEARCH_ACTION,
+    USER_ACTIVITY,
   };
 
   Type type;

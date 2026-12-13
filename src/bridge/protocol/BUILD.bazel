@@ -28,11 +28,17 @@ cc_library(
 )
 
 cc_library(
+    name = "browser_user_activity",
+    hdrs = ["browser_user_activity.h"],
+)
+
+cc_library(
     name = "browser_application_message",
     hdrs = ["browser_application_message.h"],
     deps = [
         ":browser_terminal_input",
         ":browser_terminal_resize",
+        ":browser_user_activity",
         "//src/parent/input/command:parent_input_commands",
         "//src/parent/view:pane_view_protocol",
     ],

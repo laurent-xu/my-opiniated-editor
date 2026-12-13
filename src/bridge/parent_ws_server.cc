@@ -33,6 +33,7 @@
 #include "src/bridge/protocol/browser_application_message.h"
 #include "src/bridge/protocol/browser_application_message_parser.h"
 #include "src/bridge/server/pty_websocket_hub.h"
+#include "src/bridge/server/user_activity_tracker.h"
 #include "src/bridge/socket_io.h"
 #include "src/bridge/websocket_protocol.h"
 #include "src/parent/input/command/parent_input_command.h"
@@ -137,13 +138,19 @@ void send_parent_input_command(ParentPtySession const& session,
   session.write_view(parent::encode_pane_view_frame(parent::PaneViewCommand{.command = command}));
 }
 
-void handle_websocket_payload(ParentPtySession const& session, std::string_view const payload) {
+void handle_websocket_payload(ParentPtySession const& session,
+                              server::UserActivityTracker& user_activity,
+                              std::string_view const payload) {
   std::optional<protocol::BrowserApplicationMessage> const message =
       protocol::parse_browser_application_message(payload);
   if (!message.has_value()) {
     return;
   }
 
+  if (std::holds_alternative<protocol::BrowserUserActivity>(*message)) {
+    user_activity.record();
+    return;
+  }
   if (auto const* const input = std::get_if<protocol::BrowserTerminalInput>(&*message)) {
     session.write(input->bytes);
     return;
@@ -188,7 +195,7 @@ void send_health(OwnedFileDescriptor const& client, ParentPtySession const& sess
 }
 
 void handle_client(OwnedFileDescriptor client, ParentPtySession const& session,
-                   server::PtyWebsocketHub& hub) {
+                   server::PtyWebsocketHub& hub, server::UserActivityTracker const& user_activity) {
   HttpRequest const request = read_http_request(client.get(), should_keep_running);
 
   if (request.path == "/") {
@@ -252,10 +259,8 @@ void handle_client(OwnedFileDescriptor client, ParentPtySession const& session,
     return;
   }
   if (request.path == "/api/status") {
-    std::string body = hub.latest_status();
-    if (body.empty()) {
-      body = "{}";
-    }
+    std::string body =
+        server::append_user_activity_to_status_json(hub.latest_status(), user_activity.age());
     body.push_back('\n');
     send_http_response(client.get(), "200 OK", "application/json; charset=utf-8", body,
                        "Cache-Control: no-store\r\n");
@@ -337,15 +342,15 @@ class ActiveClientThreads {
   ~ActiveClientThreads() { shutdown_and_join(); }
 
   void spawn(OwnedFileDescriptor client, ParentPtySession const& session,
-             server::PtyWebsocketHub& hub) {
+             server::PtyWebsocketHub& hub, server::UserActivityTracker const& user_activity) {
     reap_finished();
     auto worker = std::make_unique<Worker>();
     worker->raw_fd = client.get().value();
     Worker* const worker_ptr = worker.get();
-    worker->thread =
-        std::thread([worker_ptr, client = std::move(client), &session, &hub]() mutable {
+    worker->thread = std::thread(
+        [worker_ptr, client = std::move(client), &session, &hub, &user_activity]() mutable {
           try {
-            handle_client(std::move(client), session, hub);
+            handle_client(std::move(client), session, hub, user_activity);
           } catch (std::exception const& error) {
             if (should_keep_running()) {
               std::cerr << "client error: " << error.what() << '\n';
@@ -477,10 +482,12 @@ void run_server(ServerConfig const& config) {
             << '\n';
   std::cout.flush();
 
-  server::PtyWebsocketHub hub(*session, POLL_TIMEOUT, should_keep_running,
-                              [parent_session = session.get()](std::string_view const payload) {
-                                handle_websocket_payload(*parent_session, payload);
-                              });
+  server::UserActivityTracker user_activity;
+  server::PtyWebsocketHub hub(
+      *session, POLL_TIMEOUT, should_keep_running,
+      [parent_session = session.get(), &user_activity](std::string_view const payload) {
+        handle_websocket_payload(*parent_session, user_activity, payload);
+      });
   ActiveClientThreads client_threads;
   while (should_keep_running()) {
     client_threads.reap_finished();
@@ -497,7 +504,7 @@ void run_server(ServerConfig const& config) {
     }
 
     OwnedFileDescriptor client = accept_client(listener);
-    client_threads.spawn(std::move(client), *session, hub);
+    client_threads.spawn(std::move(client), *session, hub, user_activity);
   }
 }
 

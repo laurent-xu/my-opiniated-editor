@@ -17,6 +17,8 @@ std::string mobile_js() {
          protocol::browser_to_bridge_discriminator::PANE_FOCUS + R"JS(",
     CLIPBOARD_ACTION: ")JS" +
          protocol::browser_to_bridge_discriminator::CLIPBOARD_ACTION + R"JS(",
+    USER_ACTIVITY: ")JS" +
+         protocol::browser_to_bridge_discriminator::USER_ACTIVITY + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     PARENT_STATUS: ")JS" +
@@ -219,6 +221,78 @@ std::string mobile_js() {
       return;
     }
     socket.send(encoder.encode(`${BrowserToBridgeDiscriminator.CLIPBOARD_ACTION}${JSON.stringify(payload)}`));
+  }
+
+  const USER_ACTIVITY_THROTTLE_MS = 5000;
+  const USER_ACTIVITY_PENDING_MAX_AGE_MS = 30000;
+  const USER_ACTIVITY_EVENTS = [
+    "pointerdown",
+    "touchstart",
+    "click",
+    "keydown",
+    "beforeinput",
+    "input",
+    "paste",
+  ];
+  let lastUserActivitySentAt = -Infinity;
+  let lastLocalUserActivityAt = -Infinity;
+  let pendingUserActivity = false;
+  let userActivityTimer = null;
+
+  function sendUserActivity() {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      pendingUserActivity = true;
+      return false;
+    }
+    if (userActivityTimer !== null) {
+      clearTimeout(userActivityTimer);
+      userActivityTimer = null;
+    }
+    pendingUserActivity = false;
+    lastUserActivitySentAt = performance.now();
+    socket.send(encoder.encode(BrowserToBridgeDiscriminator.USER_ACTIVITY));
+    return true;
+  }
+
+  function flushPendingUserActivity() {
+    if (
+      pendingUserActivity &&
+      performance.now() - lastLocalUserActivityAt <= USER_ACTIVITY_PENDING_MAX_AGE_MS
+    ) {
+      sendUserActivity();
+      return;
+    }
+    pendingUserActivity = false;
+  }
+
+  function noteUserActivity(event) {
+    if (event && event.isTrusted === false) {
+      return;
+    }
+    const now = performance.now();
+    lastLocalUserActivityAt = now;
+    const elapsed = now - lastUserActivitySentAt;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      pendingUserActivity = true;
+      return;
+    }
+    if (elapsed >= USER_ACTIVITY_THROTTLE_MS) {
+      sendUserActivity();
+      return;
+    }
+    pendingUserActivity = true;
+    if (userActivityTimer === null) {
+      userActivityTimer = setTimeout(() => {
+        userActivityTimer = null;
+        if (pendingUserActivity) {
+          sendUserActivity();
+        }
+      }, Math.max(0, USER_ACTIVITY_THROTTLE_MS - elapsed));
+    }
+  }
+
+  for (const eventType of USER_ACTIVITY_EVENTS) {
+    window.addEventListener(eventType, noteUserActivity, { capture: true, passive: true });
   }
 
   function sendPaneInput(trayKey, paneId, data) {
@@ -1528,6 +1602,7 @@ std::string mobile_js() {
         fitActiveTerminal(true);
       }
       reportVisibility(true);
+      flushPendingUserActivity();
     });
 
     ws.addEventListener("message", (event) => {
@@ -2866,7 +2941,8 @@ std::string mobile_js() {
       const sub = reg ? await reg.pushManager.getSubscription() : null;
       if (sub) {
         notifyBtn.classList.add("notify-active");
-        notifyStatusEl.textContent = "Push notifications are enabled for this device.";
+        notifyStatusEl.textContent =
+          "Push notifications are enabled for this device. Alerts pause for 5 min after activity on desktop or mobile.";
         notifyEnableBtn.hidden = true;
         notifyTestBtn.hidden = false;
         notifyDisableBtn.hidden = false;
