@@ -969,7 +969,7 @@ printf '{{"conversationId":"cli-agy-1","hookEventName":"Stop","terminationReason
                 "MOE_AGENT_PROVIDER": "antigravity",
                 "MOE_CLAUDE_COMMAND": fake_claude,
                 "MOE_CODEX_COMMAND": fake_codex,
-                "MOE_AGY_COMMAND": f"{fake_agy} --remote-control",
+                "MOE_AGY_COMMAND": fake_agy,
             },
         )
         client = None
@@ -1036,9 +1036,10 @@ printf '{{"conversationId":"cli-agy-1","hookEventName":"Stop","terminationReason
             )
             self.assertNotIn("stale-outer-agent-99", logged)
             self.assertIn(
-                f"|osc=on|tray=anonymous:1|pane={first_pane}|args=--remote-control",
+                f"|osc=on|tray=anonymous:1|pane={first_pane}|args=\n",
                 logged,
             )
+            self.assertNotIn("--remote-control", logged)
 
             # Starting a CLI agent that has not emitted any hook yet still appears immediately in
             # the Agent Queue via register_cli_agent IPC.

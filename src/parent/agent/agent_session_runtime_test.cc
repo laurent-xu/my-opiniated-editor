@@ -345,12 +345,12 @@ TEST(AgentSessionRuntimeTest, OpensSidePaneByDefaultAndTogglesVisibility) {
   EXPECT_TRUE(recovered.side_pane_open());
 }
 
-TEST(AgentSessionRuntimeTest, ConfiguredAntigravityCommandDefaultsToRemoteControl) {
+TEST(AgentSessionRuntimeTest, ConfiguredAntigravityCommandDefaultsToAgy) {
   test_support::EnvironmentGuard const agy_guard("MOE_AGY_COMMAND");
   static_cast<void>(::unsetenv("MOE_AGY_COMMAND"));
 
   AgentProviderCommands const defaults = configured_agent_provider_commands();
-  EXPECT_EQ(defaults.antigravity, (std::vector<std::string>{"agy", "--remote-control"}));
+  EXPECT_EQ(defaults.antigravity, (std::vector<std::string>{"agy"}));
 
   static_cast<void>(::setenv("MOE_AGY_COMMAND", "/custom/agy --mode auto", 1));
   AgentProviderCommands const overridden = configured_agent_provider_commands();

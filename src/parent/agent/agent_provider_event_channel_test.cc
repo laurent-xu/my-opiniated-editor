@@ -398,29 +398,19 @@ TEST(AgentProviderEventChannelTest, BuildsCliAgentExecCommandsSafely) {
       });
   EXPECT_EQ(codex_login, (std::vector<std::string>{"codex", "login"}));
 
-  // Antigravity adds --remote-control by default but respects explicit flags and --help.
+  // Antigravity forwards user flags directly and drops configured flags on --help.
   std::vector<std::string> const agy_default =
       build_cli_agent_exec_command(CliAgentExecCommandRequest{
           .provider = AgentProvider::ANTIGRAVITY,
-          .configured_command = {"agy", "--remote-control"},
+          .configured_command = {"agy"},
           .user_args = {"--resume", "conv-1"},
           .event_forwarder_executable = forwarder,
       });
-  EXPECT_EQ(agy_default,
-            (std::vector<std::string>{"agy", "--remote-control", "--resume", "conv-1"}));
-
-  std::vector<std::string> const agy_no_rc =
-      build_cli_agent_exec_command(CliAgentExecCommandRequest{
-          .provider = AgentProvider::ANTIGRAVITY,
-          .configured_command = {"agy", "--remote-control"},
-          .user_args = {"--no-remote-control"},
-          .event_forwarder_executable = forwarder,
-      });
-  EXPECT_EQ(agy_no_rc, (std::vector<std::string>{"agy", "--no-remote-control"}));
+  EXPECT_EQ(agy_default, (std::vector<std::string>{"agy", "--resume", "conv-1"}));
 
   std::vector<std::string> const agy_help = build_cli_agent_exec_command(CliAgentExecCommandRequest{
       .provider = AgentProvider::ANTIGRAVITY,
-      .configured_command = {"agy", "--remote-control"},
+      .configured_command = {"agy", "--mode", "auto"},
       .user_args = {"--help"},
       .event_forwarder_executable = forwarder,
   });

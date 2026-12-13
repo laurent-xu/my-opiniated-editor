@@ -249,13 +249,6 @@ bool has_claude_settings_arg(std::vector<std::string> const& user_args) {
   });
 }
 
-bool has_remote_control_arg(std::vector<std::string> const& user_args) {
-  return std::ranges::any_of(user_args, [](std::string_view const arg) {
-    return arg == "--remote-control" || arg == "--no-remote-control" ||
-           arg.starts_with("--remote-control=");
-  });
-}
-
 bool is_resume_cli_invocation(AgentProvider const provider,
                               std::vector<std::string> const& user_args) {
   if (user_args.empty()) {
@@ -288,12 +281,7 @@ std::vector<std::string> build_cli_agent_exec_command(CliAgentExecCommandRequest
     return passthrough;
   }
 
-  std::vector<std::string> base_command;
-  if (request.provider == AgentProvider::ANTIGRAVITY && has_remote_control_arg(request.user_args)) {
-    base_command.push_back(request.configured_command.front());
-  } else {
-    base_command = request.configured_command;
-  }
+  std::vector<std::string> base_command = request.configured_command;
   base_command.insert(base_command.end(), request.user_args.begin(), request.user_args.end());
 
   if (request.provider == AgentProvider::CLAUDE_CODE &&

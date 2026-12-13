@@ -318,7 +318,7 @@ Direct adapters:
 - **Antigravity (`agy`)**: handles camelCase hook payloads (`conversationId`,
   `hookEventName`: `SessionStart`, `PreInvocation`, `PostInvocation`,
   `PostToolUse`, `Stop` with `terminationReason`, `error`, and `fullyIdle`),
-  plus `agy --remote-control` on launch and `agy --remote-control --resume <id>` on resume.
+  plus `agy` on launch and `agy --resume <id>` on resume.
 
 ## Reconnect And Restart Contract
 

@@ -57,14 +57,14 @@ TEST(AgentResumeCommandTest, BuildsNativeResumeCommandsForAllThreeProviders) {
             std::nullopt);
 }
 
-TEST(AgentResumeCommandTest, DefaultsAntigravityToRemoteControlForLaunchAndResume) {
+TEST(AgentResumeCommandTest, DefaultsAntigravityCommandForLaunchAndResume) {
   AgentProviderCommands const defaults{};
 
   EXPECT_EQ(agent_launch_command(AgentProvider::ANTIGRAVITY, defaults),
-            (std::vector<std::string>{"agy", "--remote-control"}));
+            (std::vector<std::string>{"agy"}));
   EXPECT_EQ(agent_resume_command(
                 make_session(AgentProvider::ANTIGRAVITY, ProviderSessionId("conv-4")), defaults),
-            (std::vector<std::string>{"agy", "--remote-control", "--resume", "conv-4"}));
+            (std::vector<std::string>{"agy", "--resume", "conv-4"}));
 }
 
 TEST(AgentResumeCommandTest, AttachesInlineTempFileAndLargeReferencePromptsSafely) {
@@ -77,10 +77,9 @@ TEST(AgentResumeCommandTest, AttachesInlineTempFileAndLargeReferencePromptsSafel
       attach_agent_initial_prompt({"codex"}, AgentProvider::CODEX, "explain this", temp_dir);
   EXPECT_EQ(inline_cmd, (std::vector<std::string>{"codex", "--", "explain this"}));
 
-  std::vector<std::string> const agy_inline = attach_agent_initial_prompt(
-      {"agy", "--remote-control"}, AgentProvider::ANTIGRAVITY, "explain this", temp_dir);
-  EXPECT_EQ(agy_inline, (std::vector<std::string>{"agy", "--remote-control", "--prompt-interactive",
-                                                  "explain this"}));
+  std::vector<std::string> const agy_inline =
+      attach_agent_initial_prompt({"agy"}, AgentProvider::ANTIGRAVITY, "explain this", temp_dir);
+  EXPECT_EQ(agy_inline, (std::vector<std::string>{"agy", "--prompt-interactive", "explain this"}));
 
   // Multi-line prompt uses a private 0600 temp file read via sh.
   std::vector<std::string> const multiline_cmd = attach_agent_initial_prompt(

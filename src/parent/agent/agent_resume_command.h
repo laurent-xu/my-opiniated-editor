@@ -19,7 +19,7 @@ inline constexpr std::chrono::seconds DEFAULT_STALE_PROMPT_FILE_AGE = std::chron
 struct AgentProviderCommands {
   std::vector<std::string> codex{"codex"};
   std::vector<std::string> claude_code{"claude"};
-  std::vector<std::string> antigravity{"agy", "--remote-control"};
+  std::vector<std::string> antigravity{"agy"};
 };
 
 [[nodiscard]] std::vector<std::string> agent_launch_command(AgentProvider provider,
