@@ -114,6 +114,7 @@ std::string mobile_js() {
   const encoder = new TextEncoder();
   const statusDecoder = new TextDecoder();
   const paneTerminals = new Map();
+  const paneRawModeOverrides = new Map();
 
   let socket = null;
   let reconnectTimer = null;
@@ -235,12 +236,70 @@ std::string mobile_js() {
     if (!helper) {
       return;
     }
+    helper.setAttribute("autocapitalize", "off");
+    helper.setAttribute("autocorrect", "off");
+    helper.setAttribute("autocomplete", "off");
+    helper.setAttribute("spellcheck", "false");
     if (rawKeyboardMode) {
       helper.removeAttribute("readonly");
       helper.removeAttribute("inputmode");
     } else {
       helper.setAttribute("readonly", "readonly");
       helper.setAttribute("inputmode", "none");
+    }
+  }
+
+  function defaultRawModeForTarget(target) {
+    return Boolean(target && !target.session && target.pane);
+  }
+
+  function desiredRawModeForTarget(target) {
+    if (!target) {
+      return false;
+    }
+    const key = paneMapKey(target.trayKey, target.paneId);
+    if (paneRawModeOverrides.has(key)) {
+      return paneRawModeOverrides.get(key);
+    }
+    return defaultRawModeForTarget(target);
+  }
+
+  function syncComposeInputAttributes(target) {
+    const isShell = Boolean(target && !target.session && target.pane);
+    if (isShell) {
+      composeInput.setAttribute("autocapitalize", "off");
+      composeInput.setAttribute("autocorrect", "off");
+      composeInput.setAttribute("autocomplete", "off");
+      composeInput.setAttribute("spellcheck", "false");
+    } else {
+      composeInput.removeAttribute("autocapitalize");
+      composeInput.removeAttribute("autocorrect");
+      composeInput.removeAttribute("autocomplete");
+      composeInput.removeAttribute("spellcheck");
+    }
+  }
+
+  function applyKeyboardMode(nextRawMode, options = {}) {
+    const { focus = false } = options;
+    const changed = rawKeyboardMode !== nextRawMode;
+    rawKeyboardMode = nextRawMode;
+    kbdModeBtn.setAttribute("aria-pressed", String(rawKeyboardMode));
+    composeForm.hidden = rawKeyboardMode;
+    for (const record of paneTerminals.values()) {
+      syncTerminalInputMode(record);
+    }
+    if (focus) {
+      if (rawKeyboardMode) {
+        const target = activePaneTarget();
+        if (target) {
+          ensurePaneRecord(target.trayKey, target.paneId).terminal.focus();
+        }
+      } else {
+        composeInput.focus();
+      }
+    }
+    if (changed) {
+      scheduleFit(80);
     }
   }
 
@@ -518,6 +577,8 @@ std::string mobile_js() {
 
   function mountSelectedPane() {
     const target = activePaneTarget();
+    syncComposeInputAttributes(target);
+    applyKeyboardMode(desiredRawModeForTarget(target), { focus: false });
     if (!target) {
       for (const record of paneTerminals.values()) {
         if (terminalSlotEl.contains(record.element)) {
@@ -1422,8 +1483,7 @@ std::string mobile_js() {
 
   composeInput.addEventListener("input", autoSizeComposeInput);
 
-  composeForm.addEventListener("submit", (event) => {
-    event.preventDefault();
+  function submitComposeInput() {
     const text = composeInput.value;
     const target = activePaneTarget();
     if (!target) {
@@ -1432,6 +1492,10 @@ std::string mobile_js() {
     }
     if (!text.trim()) {
       sendPaneInput(target.trayKey, target.paneId, "\r");
+      if (text.length > 0) {
+        composeInput.value = "";
+        autoSizeComposeInput();
+      }
       return;
     }
     if (target.session) {
@@ -1446,6 +1510,11 @@ std::string mobile_js() {
     }
     composeInput.value = "";
     autoSizeComposeInput();
+  }
+
+  composeForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submitComposeInput();
   });
 
   function sendKeyName(name) {
@@ -1454,8 +1523,61 @@ std::string mobile_js() {
     if (!seq || !target) {
       return;
     }
+    if (!rawKeyboardMode && composeInput.value.length > 0) {
+      if (name === "tab") {
+        const buffered = composeInput.value;
+        composeInput.value = "";
+        autoSizeComposeInput();
+        sendPaneInput(target.trayKey, target.paneId, `${buffered}${seq}`);
+        return;
+      }
+      if (name === "enter") {
+        submitComposeInput();
+        return;
+      }
+    }
     sendPaneInput(target.trayKey, target.paneId, seq);
   }
+
+  let composeBackspaceHandled = false;
+  composeInput.addEventListener("keydown", (event) => {
+    if (rawKeyboardMode || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) {
+      return;
+    }
+    if (event.key === "Tab") {
+      event.preventDefault();
+      sendKeyName("tab");
+      return;
+    }
+    if (event.key === "Backspace" && composeInput.value.length === 0) {
+      const target = activePaneTarget();
+      if (target) {
+        event.preventDefault();
+        composeBackspaceHandled = true;
+        setTimeout(() => {
+          composeBackspaceHandled = false;
+        }, 0);
+        sendPaneInput(target.trayKey, target.paneId, "\x7f");
+      }
+    }
+  });
+
+  composeInput.addEventListener("beforeinput", (event) => {
+    if (composeBackspaceHandled) {
+      composeBackspaceHandled = false;
+      return;
+    }
+    if (rawKeyboardMode || event.isComposing) {
+      return;
+    }
+    if (event.inputType === "deleteContentBackward" && composeInput.value.length === 0) {
+      const target = activePaneTarget();
+      if (target) {
+        event.preventDefault();
+        sendPaneInput(target.trayKey, target.paneId, "\x7f");
+      }
+    }
+  });
 
   let repeatDelayTimer = null;
   let repeatIntervalTimer = null;
@@ -1491,21 +1613,12 @@ std::string mobile_js() {
 
   kbdModeBtn.addEventListener("pointerdown", (event) => {
     event.preventDefault();
-    rawKeyboardMode = !rawKeyboardMode;
-    kbdModeBtn.setAttribute("aria-pressed", String(rawKeyboardMode));
-    composeForm.hidden = rawKeyboardMode;
-    for (const record of paneTerminals.values()) {
-      syncTerminalInputMode(record);
+    const target = activePaneTarget();
+    const nextRawMode = !rawKeyboardMode;
+    if (target) {
+      paneRawModeOverrides.set(paneMapKey(target.trayKey, target.paneId), nextRawMode);
     }
-    if (rawKeyboardMode) {
-      const target = activePaneTarget();
-      if (target) {
-        ensurePaneRecord(target.trayKey, target.paneId).terminal.focus();
-      }
-    } else {
-      composeInput.focus();
-    }
-    scheduleFit(80);
+    applyKeyboardMode(nextRawMode, { focus: true });
   });
 
   // Touch drag + momentum scrolling for iOS Safari on the active terminal pane.
