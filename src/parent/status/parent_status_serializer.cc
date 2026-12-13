@@ -503,9 +503,35 @@ std::string serialize_parent_status(ParentStatus const& status) {
       output.append(tray.active ? "true" : "false");
       output.append(R"(,"live":)");
       output.append(tray.live ? "true" : "false");
+      if (!tray.available) {
+        output.append(R"(,"available":false)");
+      }
+      if (tray.protected_tray) {
+        output.append(R"(,"protected":true)");
+      }
       output.push_back('}');
     }
     output.push_back(']');
+  }
+  if (!status.repositories.empty()) {
+    output.append(R"(,"repositories":[)");
+    for (std::size_t index = 0U; index < status.repositories.size(); ++index) {
+      if (index > 0U) {
+        output.push_back(',');
+      }
+      append_json_string(output, status.repositories[index]);
+    }
+    output.push_back(']');
+  }
+  if (status.tray_operation.has_value()) {
+    TrayOperationStatus const& op = *status.tray_operation;
+    output.append(R"(,"trayOperation":{"state":)");
+    append_json_string(output, op.state);
+    output.append(R"(,"branch":)");
+    append_json_string(output, op.branch);
+    output.append(R"(,"repositoryRoot":)");
+    append_json_string(output, op.repository_root);
+    output.push_back('}');
   }
   if (!status.panes.empty()) {
     output.append(R"(,"panes":[)");

@@ -11,12 +11,14 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include "src/base/ascii_whitespace.h"
 #include "src/base/file_descriptor.h"
 #include "src/base/process_id.h"
 #include "src/base/terminal_size.h"
@@ -36,6 +38,11 @@
 #include "src/parent/view/pane_view_protocol.h"
 #include "src/parent/workspace_parent_internal.h"
 #include "src/parent/workspace_parent_wire.h"
+#include "src/parent/worktree/overlay/worktree_management_overlay.h"
+#include "src/parent/worktree/overlay/worktree_overlay_process.h"
+#include "src/parent/worktree/provision/worktree_provisioner.h"
+#include "src/parent/worktree/removal/worktree_removal_request.h"
+#include "src/parent/worktree/removal/worktree_remover.h"
 
 namespace moe::parent {
 
@@ -129,11 +136,55 @@ bool switch_to_tray_by_key(TrayManager& trays, std::string_view const tray_key) 
     std::filesystem::path const root(tray_key.substr(WORKTREE_PREFIX.size()));
     std::error_code error;
     if (std::filesystem::exists(root, error)) {
-      static_cast<void>(trays.switch_to_worktree(root));
-      return true;
+      try {
+        static_cast<void>(trays.switch_to_worktree(root));
+        return true;
+      } catch (std::exception const&) {
+        return false;
+      }
     }
   }
   return false;
+}
+
+std::optional<TrayId> parse_tray_id_from_key(TrayManager const& trays,
+                                             std::string_view const tray_key) {
+  if (tray_key.empty()) {
+    return std::nullopt;
+  }
+  if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(tray_key); snap.has_value()) {
+    return snap->id;
+  }
+  if (std::optional<TrayNumber> const number = parse_anonymous_tray_number(tray_key);
+      number.has_value()) {
+    return TrayId::anonymous(*number);
+  }
+  constexpr std::string_view WORKTREE_PREFIX = "worktree:";
+  if (tray_key.starts_with(WORKTREE_PREFIX)) {
+    std::filesystem::path const raw_path(tray_key.substr(WORKTREE_PREFIX.size()));
+    if (raw_path.empty() || !raw_path.is_absolute()) {
+      return std::nullopt;
+    }
+    std::error_code error;
+    std::filesystem::path const normalized = std::filesystem::weakly_canonical(raw_path, error);
+    return TrayId::worktree(error == std::error_code{} ? normalized : raw_path);
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> last_non_empty_transcript_line(WorktreeOverlayProcess const& process) {
+  std::string current = base::trim_ascii_whitespace(process.transcript_line());
+  if (!current.empty()) {
+    return current;
+  }
+  std::vector<std::string> const& lines = process.transcript_lines();
+  for (std::string const& line : std::ranges::reverse_view(lines)) {
+    std::string trimmed = base::trim_ascii_whitespace(line);
+    if (!trimmed.empty()) {
+      return trimmed;
+    }
+  }
+  return std::nullopt;
 }
 
 std::optional<QuotedPromptContext> resolve_editor_quoted_context(
@@ -984,6 +1035,169 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       agent.mobile_visible_tray_key.clear();
       agent.mobile_visible_pane.reset();
     }
+  } else if (kind == "openTray") {
+    std::string_view const target_key = !action.tray_key.empty()
+                                            ? std::string_view(action.tray_key)
+                                            : std::string_view(action.target_tray_key);
+    agent.runtime.cancel_archive_confirmation();
+    dispatcher.cancel_pending_pane_close();
+    if (clipboard.overlay != nullptr) {
+      clipboard.overlay.reset();
+      sources_invalidated = true;
+      redraw = true;
+    }
+    if (agent.overlay != nullptr) {
+      agent.overlay.reset();
+      sources_invalidated = true;
+      redraw = true;
+    }
+    if (target_key.empty() || !switch_to_tray_by_key(trays, target_key)) {
+      agent.runtime.set_status_notice("Target tray is unavailable");
+    } else {
+      static_cast<void>(agent.runtime.acknowledge_focused_pane(
+          trays.active_id().key(), trays.active_focused_pane_id(), now));
+      sources_invalidated = true;
+      redraw = true;
+    }
+    publish = true;
+  } else if (kind == "clearTray") {
+    std::string_view const target_key = !action.tray_key.empty()
+                                            ? std::string_view(action.tray_key)
+                                            : std::string_view(action.target_tray_key);
+    agent.runtime.cancel_archive_confirmation();
+    dispatcher.cancel_pending_pane_close();
+    std::optional<TrayId> const tray_id = parse_tray_id_from_key(trays, target_key);
+    if (!tray_id.has_value() || !trays.has_tray(*tray_id)) {
+      agent.runtime.set_status_notice("Tray has no in-session content");
+      publish = true;
+    } else {
+      bool const destroyed = trays.destroy_tray(*tray_id);
+      static_cast<void>(reconcile_closed_or_missing_panes(trays, agent));
+      reload_agent_overlay_if_open(agent);
+      if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+          overlay != nullptr) {
+        overlay->refresh_worktree_picker();
+      }
+      agent.runtime.set_status_notice("Cleared " + tray_id->label());
+      sources_invalidated = destroyed || sources_invalidated;
+      redraw = true;
+      publish = true;
+    }
+  } else if (kind == "removeTray") {
+    std::string_view const target_key = !action.tray_key.empty()
+                                            ? std::string_view(action.tray_key)
+                                            : std::string_view(action.target_tray_key);
+    agent.runtime.cancel_archive_confirmation();
+    dispatcher.cancel_pending_pane_close();
+    std::optional<TrayId> const tray_id = parse_tray_id_from_key(trays, target_key);
+    if (!tray_id.has_value() || tray_id->kind() != TrayIdKind::WORKTREE) {
+      agent.runtime.set_status_notice(
+          "Only worktree trays can be deleted; use Clear for anonymous trays");
+      publish = true;
+    } else if (!services.protected_worktree_path.empty() &&
+               tray_id->worktree_root() == services.protected_worktree_path) {
+      agent.runtime.set_status_notice("Remove blocked: this worktree runs my-opiniated-editor");
+      publish = true;
+    } else {
+      bool remove_blocked = false;
+      std::optional<std::string> post_purge_error;
+      try {
+        WorktreeRemover(services.git_executable)
+            .remove(WorktreeRemovalRequest{
+                .registry_path = services.worktree_registry_path,
+                .worktree_path = tray_id->worktree_root(),
+                .protected_worktree_path = services.protected_worktree_path,
+            });
+      } catch (std::exception const& error) {
+        std::error_code exists_error;
+        bool const still_exists = std::filesystem::exists(tray_id->worktree_root(), exists_error);
+        if (still_exists || exists_error != std::error_code{}) {
+          agent.runtime.set_status_notice("Remove failed: " + std::string(error.what()));
+          remove_blocked = true;
+        } else {
+          post_purge_error = "Remove failed: " + std::string(error.what());
+        }
+      }
+      if (!remove_blocked) {
+        bool const destroyed = trays.destroy_tray(*tray_id);
+        std::string const removed_key = tray_id->key();
+        static_cast<void>(reconcile_closed_or_missing_panes(trays, agent, removed_key));
+        services.known_worktrees_mtime.reset();
+        refresh_known_worktrees_if_changed(services);
+        reload_agent_overlay_if_open(agent);
+        if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+            overlay != nullptr) {
+          overlay->refresh_worktree_picker();
+        }
+        agent.runtime.set_status_notice(post_purge_error.value_or("Deleted " + tray_id->label()));
+        sources_invalidated = destroyed || sources_invalidated;
+        redraw = true;
+      }
+      publish = true;
+    }
+  } else if (kind == "createTray") {
+    if (services.pending_tray_provision.has_value()) {
+      agent.runtime.set_status_notice("Tray creation already in progress");
+      publish = true;
+    } else {
+      std::string const repo_root_str = base::trim_ascii_whitespace(action.repository_root);
+      std::string const branch = base::trim_ascii_whitespace(action.branch);
+      bool const launch_shell = action.provider == "zsh";
+      std::optional<AgentProvider> launch_provider;
+      bool valid = true;
+      if (!action.provider.empty() && !launch_shell) {
+        launch_provider = parse_agent_provider_wire_name(action.provider);
+        if (!launch_provider.has_value()) {
+          agent.runtime.set_status_notice("Unknown agent provider");
+          valid = false;
+        }
+      }
+      if (valid && repo_root_str.empty()) {
+        agent.runtime.set_status_notice("Select a repository first");
+        valid = false;
+      }
+      if (valid && branch.empty()) {
+        agent.runtime.set_status_notice("Branch name must not be empty");
+        valid = false;
+      }
+      std::filesystem::path worktree_path;
+      if (valid) {
+        try {
+          worktree_path = derived_worktree_path(std::filesystem::path(repo_root_str), branch);
+        } catch (std::exception const& error) {
+          agent.runtime.set_status_notice(error.what());
+          valid = false;
+        }
+      }
+      if (valid) {
+        try {
+          std::vector<std::string> const command{
+              services.parent_executable.string(),
+              "--provision-worktree",
+              services.worktree_registry_path.string(),
+              repo_root_str,
+              branch,
+              worktree_path.string(),
+          };
+          auto process = std::make_unique<WorktreeOverlayProcess>();
+          process->start(command, trays.active_snapshot().working_directory, size);
+          services.pending_tray_provision = PendingTrayProvision{
+              .process = std::move(process),
+              .repository_root = std::filesystem::path(repo_root_str),
+              .branch = branch,
+              .worktree_path = std::move(worktree_path),
+              .launch_provider = launch_provider,
+              .launch_shell = launch_shell,
+              .initial_prompt = action.initial_prompt,
+          };
+          agent.runtime.set_status_notice("Creating worktree " + branch + "...");
+          sources_invalidated = true;
+        } catch (std::exception const& error) {
+          agent.runtime.set_status_notice("Create tray failed: " + std::string(error.what()));
+        }
+      }
+      publish = true;
+    }
   }
 
   if (publish) {
@@ -993,6 +1207,95 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     redraw_active_surface(trays, agent, services, true);
   }
   return sources_invalidated;
+}
+
+bool poll_pending_tray_provision(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                 AgentContext& agent, WorkspaceServices& services,
+                                 std::optional<pollfd> const descriptor,
+                                 std::optional<base::FileDescriptor> const polled_fd,
+                                 ParentChannels const channels, bool const browser_pane_view) {
+  if (!services.pending_tray_provision.has_value() ||
+      services.pending_tray_provision->process == nullptr) {
+    return false;
+  }
+  WorktreeOverlayProcess* const process = services.pending_tray_provision->process.get();
+  std::optional<base::FileDescriptor> const current_fd = process->file_descriptor();
+  if (polled_fd.has_value() &&
+      (!current_fd.has_value() || current_fd->value() != polled_fd->value())) {
+    return false;
+  }
+  if (!descriptor.has_value() || (descriptor->revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+    static_cast<void>(process->read_process_output());
+  }
+  if (!process->refresh_process_state()) {
+    return false;
+  }
+
+  // Drain the finished process handle while keeping pending_tray_provision populated during
+  // any follow-up agent launch so intermediate status frames still show trayOperation running.
+  std::unique_ptr<WorktreeOverlayProcess> finished_process =
+      std::move(services.pending_tray_provision->process);
+  std::string const branch = services.pending_tray_provision->branch;
+  std::filesystem::path const worktree_path = services.pending_tray_provision->worktree_path;
+  std::optional<AgentProvider> const launch_provider =
+      services.pending_tray_provision->launch_provider;
+  bool const launch_shell = services.pending_tray_provision->launch_shell;
+  std::string const initial_prompt = services.pending_tray_provision->initial_prompt;
+
+  if (!finished_process->result_succeeded()) {
+    std::string const error_message = last_non_empty_transcript_line(*finished_process)
+                                          .value_or("Failed to create worktree " + branch);
+    services.pending_tray_provision.reset();
+    agent.runtime.set_status_notice(error_message);
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
+    return true;
+  }
+
+  services.known_worktrees_mtime.reset();
+  refresh_known_worktrees_if_changed(services);
+  agent.runtime.cancel_archive_confirmation();
+  dispatcher.cancel_pending_pane_close();
+  services.clipboard.overlay.reset();
+  agent.overlay.reset();
+
+  bool switched_ok = false;
+  try {
+    static_cast<void>(trays.switch_to_worktree(worktree_path));
+    switched_ok = true;
+  } catch (std::exception const& error) {
+    agent.runtime.set_status_notice("Worktree created but switch failed: " +
+                                    std::string(error.what()));
+  }
+
+  if (switched_ok) {
+    if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+        overlay != nullptr) {
+      overlay->refresh_worktree_picker();
+    }
+    if (launch_provider.has_value()) {
+      std::optional<std::string> prompt =
+          initial_prompt.empty() ? std::nullopt : std::optional<std::string>(initial_prompt);
+      static_cast<void>(launch_agent_in_active_tray(trays, dispatcher, agent, services,
+                                                    *launch_provider, std::move(prompt), channels));
+    } else if (launch_shell) {
+      if (!initial_prompt.empty()) {
+        publish_parent_status(trays, dispatcher, agent, services, channels.status);
+        PaneId const target_pane = trays.active_focused_pane_id();
+        if (wait_for_pane_prompt_ready(trays, trays.active_id(), target_pane, channels.view)) {
+          static_cast<void>(
+              trays.write_pane_input(trays.active_id().key(), target_pane, initial_prompt + "\r"));
+        }
+      }
+      agent.runtime.set_status_notice("Created worktree " + branch);
+    } else {
+      agent.runtime.set_status_notice("Created worktree " + branch);
+    }
+  }
+
+  services.pending_tray_provision.reset();
+  publish_parent_status(trays, dispatcher, agent, services, channels.status);
+  redraw_active_surface(trays, agent, services, browser_pane_view);
+  return true;
 }
 
 }  // namespace moe::parent

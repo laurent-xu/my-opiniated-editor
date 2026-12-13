@@ -82,6 +82,14 @@ struct TrayChoiceStatus {
   std::string kind;
   bool active = false;
   bool live = false;
+  bool available = true;
+  bool protected_tray = false;
+};
+
+struct TrayOperationStatus {
+  std::string state;
+  std::string branch;
+  std::string repository_root;
 };
 
 struct LivePaneStatus {
@@ -108,6 +116,8 @@ struct ParentStatus {
   std::optional<FileSearchSidePaneStatus> file_search = std::nullopt;
   std::vector<TrayChoiceStatus> trays;
   std::vector<LivePaneStatus> panes;
+  std::vector<std::string> repositories;
+  std::optional<TrayOperationStatus> tray_operation = std::nullopt;
   std::optional<HostResourcesStatus> host_resources = std::nullopt;
 };
 

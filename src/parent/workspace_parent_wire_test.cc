@@ -46,6 +46,18 @@ TEST(WorkspaceParentWireTest, ParsesBrowserActionsAndIgnoresUnknownFields) {
   EXPECT_EQ(agent->panes, (std::vector<std::uint64_t>{1U, 2U}));
   EXPECT_TRUE(agent->submit);
 
+  std::optional<BrowserAgentActionPayload> const create_tray = parse_browser_agent_action(
+      R"({"action":"createTray","repositoryRoot":"/tmp/repo","branch":"feat/mobile","provider":"claude","initialPrompt":"hello"})");
+  if (!create_tray.has_value()) {
+    FAIL() << "expected createTray action to parse";
+    return;
+  }
+  EXPECT_EQ(create_tray->action, "createTray");
+  EXPECT_EQ(create_tray->repository_root, "/tmp/repo");
+  EXPECT_EQ(create_tray->branch, "feat/mobile");
+  EXPECT_EQ(create_tray->provider, "claude");
+  EXPECT_EQ(create_tray->initial_prompt, "hello");
+
   EXPECT_FALSE(parse_browser_clipboard_action("{invalid").has_value());
   EXPECT_FALSE(parse_browser_file_search_action("{invalid").has_value());
   EXPECT_FALSE(parse_browser_agent_action("{invalid").has_value());

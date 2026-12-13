@@ -95,10 +95,10 @@ std::string mobile_html() {
         </form>
       </section>
 
-      <section id="mobile-queue-sheet" class="sheet" aria-label="Agents and panes" hidden>
+      <section id="mobile-queue-sheet" class="sheet" aria-label="Agents, panes, and trays" hidden>
         <div class="sheet-header">
           <div>
-            <h2>Agents &amp; Panes</h2>
+            <h2>Agents &amp; Trays</h2>
             <p id="mobile-queue-summary" class="sheet-sub">0 active</p>
           </div>
           <div class="sheet-header-actions">
@@ -110,13 +110,46 @@ std::string mobile_html() {
         <div id="mobile-queue-host-bar" class="mobile-queue-host-bar" aria-label="Host CPU and memory usage">Host &middot; CPU --% &middot; MEM --%</div>
         <div id="mobile-queue-tabs" class="sheet-tabs" role="tablist" aria-label="List view">
           <button id="mobile-tab-agents" type="button" class="seg-btn active" role="tab" aria-selected="true" data-tab="agents">Agents</button>
-          <button id="mobile-tab-panes" type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="panes">All Panes</button>
+          <button id="mobile-tab-panes" type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="panes">Panes</button>
+          <button id="mobile-tab-trays" type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="trays">Trays</button>
         </div>
         <div id="mobile-archive-confirm" class="confirm-banner" hidden>
           <span>Stop working agent and archive?</span>
           <div class="confirm-actions">
             <button id="mobile-archive-yes" type="button" class="btn-danger btn-sm">Stop &amp; Archive</button>
             <button id="mobile-archive-no" type="button" class="btn-ghost btn-sm">Cancel</button>
+          </div>
+        </div>
+        <div id="mobile-tray-progress" class="progress-banner" hidden>
+          <span id="mobile-tray-progress-text">Creating worktree...</span>
+        </div>
+        <div id="mobile-tray-confirm" class="confirm-banner" hidden>
+          <span id="mobile-tray-confirm-text">Delete worktree?</span>
+          <div class="confirm-actions">
+            <button id="mobile-tray-confirm-yes" type="button" class="btn-danger btn-sm">Delete</button>
+            <button id="mobile-tray-confirm-no" type="button" class="btn-ghost btn-sm">Cancel</button>
+          </div>
+        </div>
+        <div id="mobile-trays-controls" class="trays-controls" hidden>
+          <div class="trays-toolbar">
+            <input id="mobile-trays-filter" type="search" class="text-input" placeholder="Filter trays or worktrees..." autocomplete="off">
+            <button id="mobile-tray-create-toggle" type="button" class="btn-primary btn-sm">+ New Tray</button>
+          </div>
+          <div id="mobile-tray-create-panel" class="tray-create-panel" hidden>
+            <div class="field-group">
+              <label class="field-label" for="mobile-tray-create-repo">Repository</label>
+              <select id="mobile-tray-create-repo" class="text-input"></select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="mobile-tray-create-branch">Branch</label>
+              <input id="mobile-tray-create-branch" type="text" class="text-input" placeholder="feat/my-branch" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+              <p id="mobile-tray-create-preview" class="sheet-sub" hidden></p>
+            </div>
+            <p id="mobile-tray-create-empty" class="notify-help" hidden>No registered repositories yet. Add a repository from desktop (Esc+W -&gt; Add repository).</p>
+            <div class="tray-create-actions">
+              <button id="mobile-tray-create-cancel" type="button" class="btn-ghost btn-sm">Cancel</button>
+              <button id="mobile-tray-create-submit" type="button" class="btn-primary btn-sm">Create Worktree</button>
+            </div>
           </div>
         </div>
         <div id="mobile-queue-list" class="sheet-body" role="list"></div>
@@ -141,9 +174,23 @@ std::string mobile_html() {
             </div>
           </div>
           <div class="field-group">
-            <label class="field-label" for="mobile-tray-filter">Tray / Worktree</label>
-            <input id="mobile-tray-filter" type="search" class="text-input" placeholder="Filter trays or worktrees..." autocomplete="off">
-            <div id="mobile-tray-list" class="tray-list" role="radiogroup" aria-label="Target tray"></div>
+            <label class="field-label">Tray / Worktree</label>
+            <div id="mobile-tray-mode-picker" class="segmented segmented-2" role="radiogroup" aria-label="Tray selection mode">
+              <button type="button" class="seg-btn active" data-tray-mode="existing">Existing Tray</button>
+              <button type="button" class="seg-btn" data-tray-mode="new">+ New Worktree</button>
+            </div>
+            <div id="mobile-existing-tray-fields" class="field-sub-group">
+              <input id="mobile-tray-filter" type="search" class="text-input" placeholder="Filter trays or worktrees..." autocomplete="off">
+              <div id="mobile-tray-list" class="tray-list" role="radiogroup" aria-label="Target tray"></div>
+            </div>
+            <div id="mobile-new-tray-fields" class="field-sub-group" hidden>
+              <label class="field-label" for="mobile-new-tray-repo">Repository</label>
+              <select id="mobile-new-tray-repo" class="text-input"></select>
+              <label class="field-label" for="mobile-new-tray-branch">Branch</label>
+              <input id="mobile-new-tray-branch" type="text" class="text-input" placeholder="feat/my-branch" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+              <p id="mobile-new-tray-preview" class="sheet-sub" hidden></p>
+              <p id="mobile-new-tray-empty" class="notify-help" hidden>No registered repositories yet. Add a repository from desktop (Esc+W -&gt; Add repository).</p>
+            </div>
           </div>
           <div class="field-group">
             <label id="mobile-initial-prompt-label" class="field-label" for="mobile-initial-prompt">Initial prompt (optional)</label>

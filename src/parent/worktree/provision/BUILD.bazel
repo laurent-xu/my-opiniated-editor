@@ -22,6 +22,7 @@ cc_library(
     srcs = ["worktree_provisioner.cc"],
     hdrs = ["worktree_provisioner.h"],
     visibility = [
+        "//src/parent:__pkg__",
         "//src/parent/worktree:__pkg__",
         "//src/parent/worktree/overlay:__pkg__",
     ],

@@ -39,6 +39,7 @@ TEST(ParentStatusTest, SerializesAnonymousTrayStatus) {
       .pane_selected_nodes = 2,
       .trays = {},
       .panes = {},
+      .repositories = {},
   };
 
   EXPECT_EQ(
@@ -56,6 +57,7 @@ TEST(ParentStatusTest, EscapesWorktreeStatusStrings) {
       .pane_selected_nodes = 1,
       .trays = {},
       .panes = {},
+      .repositories = {},
   };
 
   EXPECT_EQ(
@@ -86,6 +88,7 @@ TEST(ParentStatusTest, SerializesEveryPaneModeName) {
         .pane_selected_nodes = 3,
         .trays = {},
         .panes = {},
+        .repositories = {},
     };
     std::string const serialized = moe::parent::serialize_parent_status(status);
     EXPECT_NE(serialized.find("\"paneMode\":\"" + std::string(test_case.name) + "\""),
@@ -109,6 +112,7 @@ TEST(ParentStatusTest, SerializesBrowserPaneViewAsAnNAryTree) {
       .pane_selected_nodes = 0,
       .trays = {},
       .panes = {},
+      .repositories = {},
   };
 
   std::string const serialized =
@@ -139,6 +143,7 @@ TEST(ParentStatusTest, SerializesLivePanePreviewGeometryAndLayout) {
       .pane_selected_nodes = 0,
       .trays = {},
       .panes = {},
+      .repositories = {},
   };
 
   std::string const serialized =
@@ -204,6 +209,7 @@ TEST(ParentStatusTest, MapsMovePreviewSourceAndTargetNodesIntoRenderedLayout) {
       .pane_selected_nodes = 1,
       .trays = {},
       .panes = {},
+      .repositories = {},
   };
 
   std::string const serialized =
@@ -284,6 +290,7 @@ TEST(ParentStatusTest, SerializesAgentQueueSidePaneAndSessions) {
           },
       .trays = {},
       .panes = {},
+      .repositories = {},
   };
 
   std::string const serialized = moe::parent::serialize_parent_status(status);
@@ -309,6 +316,7 @@ TEST(ParentStatusTest, SerializesPaneViewTrayKeyOverrideWhenPreviewingAnotherTra
       .pane_selected_nodes = 0,
       .trays = {},
       .panes = {},
+      .repositories = {},
   };
   moe::parent::PaneLayout const layout = moe::parent::PaneLayout::single(pane_id(5));
   std::optional<moe::parent::PaneSelection> const no_selection;
@@ -353,6 +361,7 @@ TEST(ParentStatusTest, SerializesAvailableTraysList) {
               },
           },
       .panes = {},
+      .repositories = {},
   };
 
   std::string const serialized = moe::parent::serialize_parent_status(status);
@@ -392,6 +401,7 @@ TEST(ParentStatusTest, SerializesLivePanesList) {
                   .agent_session_id = std::nullopt,
               },
           },
+      .repositories = {},
   };
 
   std::string const serialized = moe::parent::serialize_parent_status(status);
@@ -411,6 +421,7 @@ TEST(ParentStatusTest, SerializesHostResourcesWhenPresent) {
       .pane_selected_nodes = 0,
       .trays = {},
       .panes = {},
+      .repositories = {},
       .host_resources =
           moe::parent::HostResourcesStatus{
               .cpu_percent = moe::parent::UsagePercent::from_int(37),
@@ -429,6 +440,7 @@ TEST(ParentStatusTest, SerializesHostResourcesWhenPresent) {
       .pane_selected_nodes = 0,
       .trays = {},
       .panes = {},
+      .repositories = {},
       .host_resources =
           moe::parent::HostResourcesStatus{
               .cpu_percent = std::nullopt,
@@ -438,6 +450,64 @@ TEST(ParentStatusTest, SerializesHostResourcesWhenPresent) {
   EXPECT_NE(moe::parent::serialize_parent_status(memory_only)
                 .find(R"("hostResources":{"memoryPercent":52})"),
             std::string::npos);
+}
+
+TEST(ParentStatusTest, SerializesRepositoriesTrayFlagsAndTrayOperation) {
+  moe::parent::ParentStatus const status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .trays =
+          {
+              moe::parent::TrayChoiceStatus{
+                  .key = "worktree:/tmp/repo/main",
+                  .label = "worktree /tmp/repo/main",
+                  .kind = "worktree",
+                  .active = false,
+                  .live = true,
+                  .available = true,
+                  .protected_tray = true,
+              },
+              moe::parent::TrayChoiceStatus{
+                  .key = "worktree:/tmp/repo/stale",
+                  .label = "worktree /tmp/repo/stale",
+                  .kind = "worktree",
+                  .active = false,
+                  .live = false,
+                  .available = false,
+                  .protected_tray = false,
+              },
+          },
+      .panes = {},
+      .repositories = {"/tmp/repo", "/tmp/other"},
+      .tray_operation =
+          moe::parent::TrayOperationStatus{
+              .state = "running",
+              .branch = "feat/mobile",
+              .repository_root = "/tmp/repo",
+          },
+  };
+
+  std::string const serialized = moe::parent::serialize_parent_status(status);
+  EXPECT_NE(
+      serialized.find(
+          R"({"key":"worktree:/tmp/repo/main","label":"worktree /tmp/repo/main","kind":"worktree","active":false,"live":true,"protected":true})"),
+      std::string::npos)
+      << serialized;
+  EXPECT_NE(
+      serialized.find(
+          R"({"key":"worktree:/tmp/repo/stale","label":"worktree /tmp/repo/stale","kind":"worktree","active":false,"live":false,"available":false})"),
+      std::string::npos)
+      << serialized;
+  EXPECT_NE(serialized.find(R"("repositories":["/tmp/repo","/tmp/other"])"), std::string::npos)
+      << serialized;
+  EXPECT_NE(
+      serialized.find(
+          R"("trayOperation":{"state":"running","branch":"feat/mobile","repositoryRoot":"/tmp/repo"})"),
+      std::string::npos)
+      << serialized;
 }
 
 }  // namespace

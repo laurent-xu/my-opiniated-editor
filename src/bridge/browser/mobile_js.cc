@@ -62,6 +62,7 @@ std::string mobile_js() {
   const queueTabsEl = document.getElementById("mobile-queue-tabs");
   const tabAgentsBtn = document.getElementById("mobile-tab-agents");
   const tabPanesBtn = document.getElementById("mobile-tab-panes");
+  const tabTraysBtn = document.getElementById("mobile-tab-trays");
   const queueListEl = document.getElementById("mobile-queue-list");
   const reloadBtn = document.getElementById("mobile-reload-btn");
   const queueNewBtn = document.getElementById("mobile-queue-new-btn");
@@ -69,12 +70,35 @@ std::string mobile_js() {
   const archiveConfirmEl = document.getElementById("mobile-archive-confirm");
   const archiveYesBtn = document.getElementById("mobile-archive-yes");
   const archiveNoBtn = document.getElementById("mobile-archive-no");
+  const trayProgressEl = document.getElementById("mobile-tray-progress");
+  const trayProgressTextEl = document.getElementById("mobile-tray-progress-text");
+  const trayConfirmEl = document.getElementById("mobile-tray-confirm");
+  const trayConfirmTextEl = document.getElementById("mobile-tray-confirm-text");
+  const trayConfirmYesBtn = document.getElementById("mobile-tray-confirm-yes");
+  const trayConfirmNoBtn = document.getElementById("mobile-tray-confirm-no");
+  const traysControlsEl = document.getElementById("mobile-trays-controls");
+  const traysFilterInput = document.getElementById("mobile-trays-filter");
+  const trayCreateToggleBtn = document.getElementById("mobile-tray-create-toggle");
+  const trayCreatePanelEl = document.getElementById("mobile-tray-create-panel");
+  const trayCreateRepoSelect = document.getElementById("mobile-tray-create-repo");
+  const trayCreateBranchInput = document.getElementById("mobile-tray-create-branch");
+  const trayCreatePreviewEl = document.getElementById("mobile-tray-create-preview");
+  const trayCreateEmptyEl = document.getElementById("mobile-tray-create-empty");
+  const trayCreateCancelBtn = document.getElementById("mobile-tray-create-cancel");
+  const trayCreateSubmitBtn = document.getElementById("mobile-tray-create-submit");
 
   const newSheet = document.getElementById("mobile-new-sheet");
   const newCloseBtn = document.getElementById("mobile-new-close-btn");
   const providerPickerEl = document.getElementById("mobile-provider-picker");
+  const trayModePickerEl = document.getElementById("mobile-tray-mode-picker");
+  const existingTrayFieldsEl = document.getElementById("mobile-existing-tray-fields");
+  const newTrayFieldsEl = document.getElementById("mobile-new-tray-fields");
   const trayFilterInput = document.getElementById("mobile-tray-filter");
   const trayListEl = document.getElementById("mobile-tray-list");
+  const newTrayRepoSelect = document.getElementById("mobile-new-tray-repo");
+  const newTrayBranchInput = document.getElementById("mobile-new-tray-branch");
+  const newTrayPreviewEl = document.getElementById("mobile-new-tray-preview");
+  const newTrayEmptyEl = document.getElementById("mobile-new-tray-empty");
   const initialPromptLabelEl = document.getElementById("mobile-initial-prompt-label");
   const initialPromptInput = document.getElementById("mobile-initial-prompt");
   const launchBtn = document.getElementById("mobile-launch-btn");
@@ -108,6 +132,12 @@ std::string mobile_js() {
   let rawKeyboardMode = false;
   let selectedProvider = "codex";
   let selectedTrayKey = "";
+  let newSheetTrayMode = "existing";
+  let trayCreatePanelOpen = false;
+  let pendingTrayConfirm = null;
+  let lastTrayCreateReposSig = null;
+  let lastNewTrayReposSig = null;
+  let wasTrayOpRunning = false;
   let fitTimer = null;
   let noticeTimer = null;
   let lastReportedVisibility = "";
@@ -281,6 +311,101 @@ std::string mobile_js() {
 
   function panesList() {
     return latestStatus?.panes || [];
+  }
+
+  function traysList() {
+    return latestStatus?.trays || [];
+  }
+
+  function repositoriesList() {
+    return latestStatus?.repositories || [];
+  }
+
+  function activeTrayOperation() {
+    return latestStatus?.trayOperation || null;
+  }
+
+  function trayWorktreePath(tray) {
+    if (!tray || tray.kind !== "worktree") {
+      return "";
+    }
+    if (typeof tray.key === "string" && tray.key.startsWith("worktree:")) {
+      return tray.key.slice("worktree:".length);
+    }
+    if (typeof tray.label === "string" && tray.label.startsWith("worktree ")) {
+      return tray.label.slice("worktree ".length);
+    }
+    return "";
+  }
+
+  function trayShortLabel(tray) {
+    if (!tray) {
+      return "";
+    }
+    if (tray.kind !== "worktree") {
+      return tray.label || tray.key;
+    }
+    const path = trayWorktreePath(tray);
+    const parts = path.split("/").filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+    }
+    return path || tray.label || tray.key;
+  }
+
+  function repoBaseName(repoPath) {
+    const parts = String(repoPath || "").split("/").filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : String(repoPath || "");
+  }
+
+  function preferredDefaultRepo(repos) {
+    if (!repos.length) {
+      return "";
+    }
+    const activeKey = latestStatus?.trayKey || "";
+    if (activeKey.startsWith("worktree:")) {
+      const activePath = activeKey.slice("worktree:".length);
+      const match = repos.find((repo) => activePath === repo || activePath.startsWith(`${repo}/`));
+      if (match) {
+        return match;
+      }
+    }
+    return repos[0];
+  }
+
+  function syncRepoSelect(selectEl, prevSig) {
+    const repos = repositoriesList();
+    const sig = repos.join("\0");
+    if (sig === prevSig) {
+      return sig;
+    }
+    const previousValue = selectEl.value;
+    selectEl.replaceChildren();
+    for (const repo of repos) {
+      const opt = document.createElement("option");
+      opt.value = repo;
+      opt.textContent = `${repoBaseName(repo)} (${repo})`;
+      selectEl.append(opt);
+    }
+    if (previousValue && repos.includes(previousValue)) {
+      selectEl.value = previousValue;
+    } else if (repos.length > 0) {
+      selectEl.value = preferredDefaultRepo(repos);
+    }
+    return sig;
+  }
+
+  function updateBranchPreview(repoSelectEl, branchInputEl, previewEl) {
+    const repo = repoSelectEl.value || "";
+    const branch = (branchInputEl.value || "").trim();
+    if (!repo || !branch) {
+      previewEl.hidden = true;
+      previewEl.textContent = "";
+      return;
+    }
+    const dirName = branch.replace(/\//g, "-");
+    previewEl.textContent = `Worktree: ${repoBaseName(repo)}/${dirName}`;
+    previewEl.hidden = false;
   }
 
   function findSession(sessionId) {
@@ -655,16 +780,264 @@ std::string mobile_js() {
     }
   }
 
+  function renderTrayProgress() {
+    const op = activeTrayOperation();
+    const running = op && op.state === "running";
+    trayProgressEl.hidden = !running;
+    if (running) {
+      trayProgressTextEl.textContent = op.branch
+        ? `Creating worktree ${op.branch}...`
+        : "Creating worktree...";
+    }
+  }
+
+  function renderTrayConfirm() {
+    if (!pendingTrayConfirm || queueSheetTab !== "trays") {
+      trayConfirmEl.hidden = true;
+      return;
+    }
+    const exists = traysList().some((t) => t.key === pendingTrayConfirm.trayKey);
+    if (!exists) {
+      pendingTrayConfirm = null;
+      trayConfirmEl.hidden = true;
+      return;
+    }
+    if (pendingTrayConfirm.kind === "clear") {
+      trayConfirmTextEl.textContent = `Clear ${pendingTrayConfirm.label}? Closes all panes in this tray.`;
+      trayConfirmYesBtn.textContent = "Clear Tray";
+    } else {
+      trayConfirmTextEl.textContent = `Delete worktree ${pendingTrayConfirm.label}? Permanently removes its directory, branch, and panes.`;
+      trayConfirmYesBtn.textContent = "Delete Worktree";
+    }
+    trayConfirmEl.hidden = false;
+  }
+
+  function syncTrayCreateForm() {
+    const repos = repositoriesList();
+    const op = activeTrayOperation();
+    const running = Boolean(op && op.state === "running");
+    lastTrayCreateReposSig = syncRepoSelect(trayCreateRepoSelect, lastTrayCreateReposSig);
+    trayCreatePanelEl.hidden = !trayCreatePanelOpen;
+    trayCreateToggleBtn.textContent = trayCreatePanelOpen ? "Hide Form" : "+ New Tray";
+    const hasRepos = repos.length > 0;
+    trayCreateRepoSelect.disabled = !hasRepos || running;
+    trayCreateBranchInput.disabled = !hasRepos || running;
+    trayCreateEmptyEl.hidden = hasRepos;
+    trayCreateSubmitBtn.disabled = !hasRepos || running;
+    trayCreateSubmitBtn.textContent = running ? "Creating..." : "Create Worktree";
+    updateBranchPreview(trayCreateRepoSelect, trayCreateBranchInput, trayCreatePreviewEl);
+  }
+
+  function openTrayFromList(tray) {
+    if (!tray || tray.available === false) {
+      showNotice("Tray is unavailable; delete it to clean up.");
+      return;
+    }
+    const trayPanes = panesList().filter((p) => p.trayKey === tray.key);
+    if (tray.live && trayPanes.length > 0) {
+      const preferred = trayPanes.find((p) => p.focused) || trayPanes[0];
+      selectPane(preferred.trayKey, preferred.paneId, true);
+      return;
+    }
+    pendingLaunchBaselineIds = null;
+    pendingLaunchProvider = null;
+    pendingShellLaunch = {
+      targetTrayKey: tray.key,
+      baselineKeys: new Set(panesList().map((p) => paneMapKey(p.trayKey, p.paneId))),
+    };
+    sendAgentAction({ action: "openTray", trayKey: tray.key });
+    queueSheet.hidden = true;
+    pendingTrayConfirm = null;
+    showNotice(`Opening ${trayShortLabel(tray)}...`);
+    reportVisibility();
+  }
+
+  function renderTraysTab() {
+    const trays = traysList();
+    const panes = panesList();
+    const query = (traysFilterInput.value || "").trim().toLowerCase();
+    const paneCounts = new Map();
+    for (const pane of panes) {
+      paneCounts.set(pane.trayKey, (paneCounts.get(pane.trayKey) || 0) + 1);
+    }
+
+    syncTrayCreateForm();
+    renderTrayConfirm();
+
+    queueListEl.replaceChildren();
+    const filtered = trays.filter((tray) => {
+      if (!query) {
+        return true;
+      }
+      return tray.label.toLowerCase().includes(query) ||
+        tray.key.toLowerCase().includes(query) ||
+        trayShortLabel(tray).toLowerCase().includes(query);
+    });
+    if (filtered.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "notify-status";
+      empty.textContent = "No matching trays.";
+      queueListEl.append(empty);
+      return;
+    }
+
+    for (const tray of filtered) {
+      const card = document.createElement("div");
+      card.className = "queue-card";
+      if (tray.active) {
+        card.classList.add("selected");
+      }
+      card.setAttribute("role", "listitem");
+
+      const top = document.createElement("div");
+      top.className = "queue-card-top";
+      const badges = document.createElement("div");
+      badges.className = "queue-card-badges";
+
+      if (tray.active) {
+        const activePill = document.createElement("span");
+        activePill.className = "pill pill-desktop";
+        activePill.textContent = "Active";
+        badges.append(activePill);
+      } else if (tray.live) {
+        const livePill = document.createElement("span");
+        livePill.className = "pill pill-working";
+        livePill.textContent = "Live";
+        badges.append(livePill);
+      } else if (tray.available === false) {
+        const unavailPill = document.createElement("span");
+        unavailPill.className = "pill pill-closed";
+        unavailPill.textContent = "Unavailable";
+        badges.append(unavailPill);
+      } else {
+        const idlePill = document.createElement("span");
+        idlePill.className = "pill pill-idle";
+        idlePill.textContent = "Idle";
+        badges.append(idlePill);
+      }
+
+      const kindPill = document.createElement("span");
+      kindPill.className = tray.kind === "worktree" ? "pill pill-shell" : "pill";
+      kindPill.textContent = tray.kind === "worktree" ? "Worktree" : "Anonymous";
+      badges.append(kindPill);
+
+      if (tray.protected) {
+        const protPill = document.createElement("span");
+        protPill.className = "pill pill-priority";
+        protPill.textContent = "Protected";
+        badges.append(protPill);
+      }
+
+      const count = paneCounts.get(tray.key) || 0;
+      if (count > 0) {
+        const countEl = document.createElement("span");
+        countEl.className = "queue-card-age";
+        countEl.textContent = `${count} pane${count === 1 ? "" : "s"}`;
+        top.append(badges, countEl);
+      } else {
+        top.append(badges);
+      }
+      card.append(top);
+
+      const meta = document.createElement("div");
+      meta.className = "queue-card-meta";
+      meta.textContent = trayShortLabel(tray);
+      card.append(meta);
+
+      const fullPath = trayWorktreePath(tray);
+      if (fullPath) {
+        const sub = document.createElement("div");
+        sub.className = "queue-card-sub";
+        sub.textContent = fullPath;
+        card.append(sub);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "queue-card-actions";
+      if (tray.available !== false) {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.className = "btn-secondary btn-sm";
+        openBtn.textContent = tray.live ? "Open" : "Start";
+        openBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          openTrayFromList(tray);
+        });
+        actions.append(openBtn);
+      }
+      if (tray.live) {
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "btn-ghost btn-sm";
+        clearBtn.textContent = "Clear";
+        clearBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          pendingTrayConfirm = {
+            kind: "clear",
+            trayKey: tray.key,
+            label: trayShortLabel(tray),
+          };
+          renderTrayConfirm();
+        });
+        actions.append(clearBtn);
+      }
+      if (tray.kind === "worktree" && !tray.protected) {
+        const deleteBtn = document.createElement("button");
+        deleteBtn.type = "button";
+        deleteBtn.className = "btn-danger-ghost btn-sm";
+        deleteBtn.textContent = "Delete";
+        deleteBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          pendingTrayConfirm = {
+            kind: "remove",
+            trayKey: tray.key,
+            label: trayShortLabel(tray),
+          };
+          renderTrayConfirm();
+        });
+        actions.append(deleteBtn);
+      }
+      if (actions.childElementCount > 0) {
+        card.append(actions);
+      }
+
+      if (tray.available !== false) {
+        card.addEventListener("click", () => {
+          openTrayFromList(tray);
+        });
+      }
+      queueListEl.append(card);
+    }
+  }
+
   function renderQueue() {
     const sessions = sessionsList();
     const panes = panesList();
+    const trays = traysList();
+    const liveTrays = trays.filter((t) => t.live).length;
+    const worktreeTrays = trays.filter((t) => t.kind === "worktree").length;
     const counts = latestStatus?.agentQueue?.counts || { agents: 0, working: 0, action: 0, unread: 0 };
     tabAgentsBtn.textContent = `Agents (${sessions.length})`;
-    tabPanesBtn.textContent = `All Panes (${panes.length})`;
+    tabPanesBtn.textContent = `Panes (${panes.length})`;
+    tabTraysBtn.textContent = `Trays (${liveTrays})`;
     tabAgentsBtn.classList.toggle("active", queueSheetTab === "agents");
     tabPanesBtn.classList.toggle("active", queueSheetTab === "panes");
+    tabTraysBtn.classList.toggle("active", queueSheetTab === "trays");
     tabAgentsBtn.setAttribute("aria-selected", String(queueSheetTab === "agents"));
     tabPanesBtn.setAttribute("aria-selected", String(queueSheetTab === "panes"));
+    tabTraysBtn.setAttribute("aria-selected", String(queueSheetTab === "trays"));
+
+    renderTrayProgress();
+    traysControlsEl.hidden = queueSheetTab !== "trays";
+
+    if (queueSheetTab === "trays") {
+      queueSummaryEl.textContent = `${liveTrays} live \u00b7 ${worktreeTrays} worktree${worktreeTrays === 1 ? "" : "s"}`;
+      archiveConfirmEl.hidden = true;
+      renderTraysTab();
+      return;
+    }
+
+    trayConfirmEl.hidden = true;
 
     if (queueSheetTab === "panes") {
       queueSummaryEl.textContent = `${panes.length} live pane${panes.length === 1 ? "" : "s"} across workspace`;
@@ -762,17 +1135,25 @@ std::string mobile_js() {
   }
 
   function renderTrayList() {
-    const trays = latestStatus?.trays || [];
+    const trays = traysList().filter((tray) => tray.available !== false);
     const query = (trayFilterInput.value || "").trim().toLowerCase();
-    if (!selectedTrayKey && latestStatus?.trayKey) {
-      selectedTrayKey = latestStatus.trayKey;
+    if (!selectedTrayKey || !trays.some((t) => t.key === selectedTrayKey)) {
+      if (latestStatus?.trayKey && trays.some((t) => t.key === latestStatus.trayKey)) {
+        selectedTrayKey = latestStatus.trayKey;
+      } else if (trays.length > 0) {
+        selectedTrayKey = trays[0].key;
+      } else {
+        selectedTrayKey = "";
+      }
     }
     trayListEl.replaceChildren();
     const filtered = trays.filter((tray) => {
       if (!query) {
         return true;
       }
-      return tray.label.toLowerCase().includes(query) || tray.key.toLowerCase().includes(query);
+      return tray.label.toLowerCase().includes(query) ||
+        tray.key.toLowerCase().includes(query) ||
+        trayShortLabel(tray).toLowerCase().includes(query);
     });
     if (filtered.length === 0) {
       const empty = document.createElement("p");
@@ -788,19 +1169,50 @@ std::string mobile_js() {
       if (tray.key === selectedTrayKey) {
         btn.classList.add("selected");
       }
+      const textWrap = document.createElement("span");
+      textWrap.className = "tray-option-text";
       const label = document.createElement("span");
       label.className = "tray-option-label";
-      label.textContent = tray.label;
+      label.textContent = trayShortLabel(tray);
+      textWrap.append(label);
+      const fullPath = trayWorktreePath(tray);
+      if (fullPath) {
+        const sub = document.createElement("span");
+        sub.className = "tray-option-sub";
+        sub.textContent = fullPath;
+        textWrap.append(sub);
+      }
       const tag = document.createElement("span");
       tag.className = "tray-option-tag";
       tag.textContent = tray.active ? "Active" : (tray.live ? "Live" : (tray.kind === "worktree" ? "Worktree" : "Idle"));
-      btn.append(label, tag);
+      btn.append(textWrap, tag);
       btn.addEventListener("click", () => {
         selectedTrayKey = tray.key;
         renderTrayList();
       });
       trayListEl.append(btn);
     }
+  }
+
+  function syncNewTrayModeUi() {
+    const isNew = newSheetTrayMode === "new";
+    for (const btn of trayModePickerEl.querySelectorAll("button[data-tray-mode]")) {
+      btn.classList.toggle("active", btn.dataset.trayMode === newSheetTrayMode);
+    }
+    existingTrayFieldsEl.hidden = isNew;
+    newTrayFieldsEl.hidden = !isNew;
+    if (isNew) {
+      const repos = repositoriesList();
+      const op = activeTrayOperation();
+      const running = Boolean(op && op.state === "running");
+      lastNewTrayReposSig = syncRepoSelect(newTrayRepoSelect, lastNewTrayReposSig);
+      const hasRepos = repos.length > 0;
+      newTrayRepoSelect.disabled = !hasRepos || running;
+      newTrayBranchInput.disabled = !hasRepos || running;
+      newTrayEmptyEl.hidden = hasRepos;
+      updateBranchPreview(newTrayRepoSelect, newTrayBranchInput, newTrayPreviewEl);
+    }
+    syncNewSheetLabels();
   }
 
   function applyParentStatus(status) {
@@ -833,17 +1245,40 @@ std::string mobile_js() {
     }
 
     if (pendingShellLaunch !== null) {
-      const created = panes.find(
-        (p) => !pendingShellLaunch.baselineKeys.has(paneMapKey(p.trayKey, p.paneId)) &&
-          p.trayKey === pendingShellLaunch.targetTrayKey,
-      ) || panes.find(
-        (p) => !pendingShellLaunch.baselineKeys.has(paneMapKey(p.trayKey, p.paneId)),
-      );
+      let created = null;
+      if (pendingShellLaunch.targetTrayKey) {
+        created = panes.find(
+          (p) => !pendingShellLaunch.baselineKeys.has(paneMapKey(p.trayKey, p.paneId)) &&
+            p.trayKey === pendingShellLaunch.targetTrayKey,
+        ) || panes.find(
+          (p) => !pendingShellLaunch.baselineKeys.has(paneMapKey(p.trayKey, p.paneId)),
+        );
+      } else {
+        created = panes.find(
+          (p) => !pendingShellLaunch.baselineKeys.has(paneMapKey(p.trayKey, p.paneId)) &&
+            p.trayKey.startsWith("worktree:"),
+        ) || panes.find(
+          (p) => !pendingShellLaunch.baselineKeys.has(paneMapKey(p.trayKey, p.paneId)),
+        );
+      }
       if (created) {
         pendingShellLaunch = null;
         selectPane(created.trayKey, created.paneId, false);
       }
     }
+
+    const trayOp = activeTrayOperation();
+    const trayOpRunning = Boolean(trayOp && trayOp.state === "running");
+    if (wasTrayOpRunning && !trayOpRunning) {
+      if (pendingLaunchBaselineIds !== null) {
+        pendingLaunchBaselineIds = null;
+        pendingLaunchProvider = null;
+      }
+      if (pendingShellLaunch !== null && !pendingShellLaunch.targetTrayKey) {
+        pendingShellLaunch = null;
+      }
+    }
+    wasTrayOpRunning = trayOpRunning;
 
     if (selectedSessionId && !findSession(selectedSessionId)) {
       selectedSessionId = null;
@@ -883,6 +1318,7 @@ std::string mobile_js() {
     }
     if (!newSheet.hidden) {
       renderTrayList();
+      syncNewTrayModeUi();
     }
     mountSelectedPane();
     if (isAppFocusedOnPane() && activeSession()?.state === "unread") {
@@ -1265,6 +1701,7 @@ std::string mobile_js() {
       selectedTrayKey = latestStatus.trayKey;
     }
     renderTrayList();
+    syncNewTrayModeUi();
     reportVisibility();
   }
 
@@ -1273,6 +1710,7 @@ std::string mobile_js() {
   emptyQueueBtn.addEventListener("click", openQueueSheet);
   queueCloseBtn.addEventListener("click", () => {
     queueSheet.hidden = true;
+    pendingTrayConfirm = null;
     reportVisibility();
     scheduleFit(60);
   });
@@ -1296,22 +1734,97 @@ std::string mobile_js() {
     sendAgentAction({ action: "confirmArchive", confirmed: false });
   });
 
+  trayConfirmYesBtn.addEventListener("click", () => {
+    if (!pendingTrayConfirm) {
+      return;
+    }
+    const action = pendingTrayConfirm.kind === "clear" ? "clearTray" : "removeTray";
+    const trayKey = pendingTrayConfirm.trayKey;
+    pendingTrayConfirm = null;
+    renderTrayConfirm();
+    sendAgentAction({ action, trayKey });
+  });
+  trayConfirmNoBtn.addEventListener("click", () => {
+    pendingTrayConfirm = null;
+    renderTrayConfirm();
+  });
+
+  traysFilterInput.addEventListener("input", () => {
+    if (queueSheetTab === "trays") {
+      renderTraysTab();
+    }
+  });
+  trayCreateToggleBtn.addEventListener("click", () => {
+    trayCreatePanelOpen = !trayCreatePanelOpen;
+    syncTrayCreateForm();
+    if (trayCreatePanelOpen && repositoriesList().length > 0) {
+      trayCreateBranchInput.focus();
+    }
+  });
+  trayCreateCancelBtn.addEventListener("click", () => {
+    trayCreatePanelOpen = false;
+    syncTrayCreateForm();
+  });
+  trayCreateRepoSelect.addEventListener("change", () => {
+    updateBranchPreview(trayCreateRepoSelect, trayCreateBranchInput, trayCreatePreviewEl);
+  });
+  trayCreateBranchInput.addEventListener("input", () => {
+    updateBranchPreview(trayCreateRepoSelect, trayCreateBranchInput, trayCreatePreviewEl);
+  });
+
+  function submitStandaloneTrayCreate() {
+    const repositoryRoot = (trayCreateRepoSelect.value || "").trim();
+    const branch = (trayCreateBranchInput.value || "").trim();
+    if (!repositoryRoot) {
+      showNotice("Select a repository first");
+      return;
+    }
+    if (!branch) {
+      showNotice("Enter a branch name");
+      trayCreateBranchInput.focus();
+      return;
+    }
+    sendAgentAction({ action: "createTray", repositoryRoot, branch });
+    trayCreateBranchInput.value = "";
+    trayCreatePanelOpen = false;
+    syncTrayCreateForm();
+    showNotice(`Creating worktree ${branch}...`);
+  }
+
+  trayCreateSubmitBtn.addEventListener("click", submitStandaloneTrayCreate);
+  trayCreateBranchInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submitStandaloneTrayCreate();
+    }
+  });
+
   for (const tabBtn of queueTabsEl.querySelectorAll("button[data-tab]")) {
     tabBtn.addEventListener("click", () => {
       queueSheetTab = tabBtn.dataset.tab;
+      pendingTrayConfirm = null;
       renderQueue();
     });
   }
 
   function syncNewSheetLabels() {
     const isShell = selectedProvider === "zsh";
+    const isNewTray = newSheetTrayMode === "new";
+    const op = activeTrayOperation();
+    const running = Boolean(op && op.state === "running");
     initialPromptLabelEl.textContent = isShell
       ? "Initial command (optional)"
       : "Initial prompt (optional)";
     initialPromptInput.placeholder = isShell
       ? "Optional command to run in zsh..."
       : "Optional first instruction...";
-    launchBtn.textContent = isShell ? "Start Zsh Pane" : "Start Agent";
+    if (isNewTray) {
+      launchBtn.textContent = isShell ? "Create Tray & Start Zsh" : "Create Tray & Start Agent";
+      launchBtn.disabled = repositoriesList().length === 0 || running;
+    } else {
+      launchBtn.textContent = isShell ? "Start Zsh Pane" : "Start Agent";
+      launchBtn.disabled = false;
+    }
   }
 
   for (const seg of providerPickerEl.querySelectorAll("button[data-provider]")) {
@@ -1323,13 +1836,72 @@ std::string mobile_js() {
       syncNewSheetLabels();
     });
   }
+  for (const modeBtn of trayModePickerEl.querySelectorAll("button[data-tray-mode]")) {
+    modeBtn.addEventListener("click", () => {
+      newSheetTrayMode = modeBtn.dataset.trayMode;
+      syncNewTrayModeUi();
+      if (newSheetTrayMode === "new" && repositoriesList().length > 0) {
+        newTrayBranchInput.focus();
+      }
+    });
+  }
+  newTrayRepoSelect.addEventListener("change", () => {
+    updateBranchPreview(newTrayRepoSelect, newTrayBranchInput, newTrayPreviewEl);
+  });
+  newTrayBranchInput.addEventListener("input", () => {
+    updateBranchPreview(newTrayRepoSelect, newTrayBranchInput, newTrayPreviewEl);
+  });
   syncNewSheetLabels();
 
   trayFilterInput.addEventListener("input", renderTrayList);
 
   launchBtn.addEventListener("click", () => {
-    const targetTrayKey = selectedTrayKey || latestStatus?.trayKey || "anonymous:1";
     const initialPrompt = initialPromptInput.value.trim();
+    if (newSheetTrayMode === "new") {
+      const repositoryRoot = (newTrayRepoSelect.value || "").trim();
+      const branch = (newTrayBranchInput.value || "").trim();
+      if (!repositoryRoot) {
+        showNotice("Select a repository first");
+        return;
+      }
+      if (!branch) {
+        showNotice("Enter a branch name");
+        newTrayBranchInput.focus();
+        return;
+      }
+      const payload = {
+        action: "createTray",
+        repositoryRoot,
+        branch,
+        provider: selectedProvider,
+      };
+      if (initialPrompt) {
+        payload.initialPrompt = initialPrompt;
+      }
+      if (selectedProvider === "zsh") {
+        pendingLaunchBaselineIds = null;
+        pendingLaunchProvider = null;
+        pendingShellLaunch = {
+          targetTrayKey: null,
+          baselineKeys: new Set(panesList().map((p) => paneMapKey(p.trayKey, p.paneId))),
+        };
+      } else {
+        pendingShellLaunch = null;
+        pendingLaunchBaselineIds = new Set(sessionsList().map((s) => s.id));
+        pendingLaunchProvider = selectedProvider;
+      }
+      sendAgentAction(payload);
+      initialPromptInput.value = "";
+      newTrayBranchInput.value = "";
+      newSheetTrayMode = "existing";
+      syncNewTrayModeUi();
+      newSheet.hidden = true;
+      showNotice(`Creating worktree ${branch} and starting ${selectedProvider}...`);
+      reportVisibility();
+      return;
+    }
+
+    const targetTrayKey = selectedTrayKey || latestStatus?.trayKey || "anonymous:1";
     if (selectedProvider === "zsh") {
       pendingLaunchBaselineIds = null;
       pendingLaunchProvider = null;

@@ -95,6 +95,8 @@ std::optional<BrowserAgentActionPayload> parse_browser_agent_action(
       .quoted_source = proto.quoted_source(),
       .quoted_language = proto.quoted_language(),
       .submit = proto.submit(),
+      .repository_root = proto.repository_root(),
+      .branch = proto.branch(),
   };
   action.panes.reserve(static_cast<std::size_t>(proto.panes_size()));
   for (std::uint64_t const pane : proto.panes()) {

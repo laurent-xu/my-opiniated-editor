@@ -53,7 +53,7 @@ html, body {
   -webkit-text-size-adjust: 100%;
 }
 
-button, input, textarea {
+button, input, textarea, select {
   font: inherit;
   color: inherit;
 }
@@ -61,6 +61,11 @@ button, input, textarea {
 button {
   touch-action: manipulation;
   cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 #mobile-app {
@@ -559,7 +564,7 @@ button {
   gap: 6px;
 }
 
-.btn-primary, .btn-secondary, .btn-ghost, .btn-danger {
+.btn-primary, .btn-secondary, .btn-ghost, .btn-danger, .btn-danger-ghost {
   border-radius: 10px;
   min-height: 40px;
   padding: 0 14px;
@@ -600,6 +605,12 @@ button {
 .btn-danger {
   background: var(--danger);
   color: #fff;
+}
+
+.btn-danger-ghost {
+  background: transparent;
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fca5a5;
 }
 
 .queue-card {
@@ -666,7 +677,7 @@ button {
 .sheet-tabs {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(3, 1fr);
   gap: 8px;
   padding: 10px 14px;
   background: var(--surface);
@@ -676,6 +687,77 @@ button {
 .sheet-tabs .seg-btn {
   min-height: 36px;
   font-size: 13px;
+}
+
+.progress-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: #162e29;
+  border-bottom: 1px solid var(--accent-dark);
+  font-size: 13px;
+  color: var(--accent);
+}
+
+.progress-banner[hidden] {
+  display: none;
+}
+
+.trays-controls {
+  flex: 0 0 auto;
+  padding: 10px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.trays-controls[hidden] {
+  display: none;
+}
+
+.trays-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.trays-toolbar .text-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 8px 10px;
+}
+
+.trays-toolbar button {
+  flex: 0 0 auto;
+}
+
+.tray-create-panel {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tray-create-panel[hidden] {
+  display: none;
+}
+
+.tray-create-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.queue-card-sub {
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
 }
 
 .queue-card-age {
@@ -722,6 +804,16 @@ button {
   gap: 8px;
 }
 
+.field-sub-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.field-sub-group[hidden] {
+  display: none;
+}
+
 .field-label {
   font-size: 12px;
   font-weight: 700;
@@ -734,6 +826,15 @@ button {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
   gap: 8px;
+}
+
+.segmented-2 {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.segmented-2 .seg-btn {
+  min-height: 38px;
+  font-size: 13px;
 }
 
 .seg-btn {
@@ -793,9 +894,24 @@ button {
   background: var(--accent-dark);
 }
 
+.tray-option-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .tray-option-label {
   font-size: 14px;
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tray-option-sub {
+  font-size: 11px;
+  color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

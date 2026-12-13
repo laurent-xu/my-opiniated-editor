@@ -40,6 +40,7 @@
 #include "src/parent/status/host_resource_sampler.h"
 #include "src/parent/tray/tray_manager.h"
 #include "src/parent/workspace_parent_wire.h"
+#include "src/parent/worktree/overlay/worktree_overlay_process.h"
 
 namespace moe::parent {
 
@@ -86,6 +87,16 @@ struct ClipboardContext {
   std::string fzf_executable;
 };
 
+struct PendingTrayProvision {
+  std::unique_ptr<WorktreeOverlayProcess> process;
+  std::filesystem::path repository_root;
+  std::string branch;
+  std::filesystem::path worktree_path;
+  std::optional<AgentProvider> launch_provider;
+  bool launch_shell = false;
+  std::string initial_prompt;
+};
+
 struct WorkspaceServices {
   ClipboardContext clipboard;
   FileSearchContext file_search;
@@ -95,10 +106,15 @@ struct WorkspaceServices {
   SelectionSearchHistory search_history;
   std::unique_ptr<PathPickerOverlay> search_history_overlay;
   std::vector<std::string> search_history_overlay_queries;
+  std::filesystem::path parent_executable;
+  std::filesystem::path protected_worktree_path;
   std::filesystem::path worktree_registry_path;
   std::string git_executable;
   std::optional<std::filesystem::file_time_type> known_worktrees_mtime;
+  std::vector<std::filesystem::path> known_repositories;
   std::vector<std::filesystem::path> known_worktrees;
+  std::vector<std::filesystem::path> tracked_worktrees;
+  std::optional<PendingTrayProvision> pending_tray_provision;
   HostResourceSampler host_resources;
 };
 
@@ -222,7 +238,7 @@ void broadcast_clipboard_change(WorkspaceServices& services,
                                 ClipboardEntry const& entry,
                                 ClipboardBroadcastOptions const& options);
 
-void refresh_known_worktrees_if_changed(WorkspaceServices& services);
+bool refresh_known_worktrees_if_changed(WorkspaceServices& services);
 void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,
                            AgentContext const& agent, WorkspaceServices const& services,
                            std::optional<base::FileDescriptor> status_descriptor);
@@ -300,6 +316,11 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
                                  AgentContext& agent, WorkspaceServices& services,
                                  std::string_view payload, base::TerminalSize size,
                                  ParentChannels channels);
+bool poll_pending_tray_provision(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                 AgentContext& agent, WorkspaceServices& services,
+                                 std::optional<pollfd> descriptor,
+                                 std::optional<base::FileDescriptor> polled_fd,
+                                 ParentChannels channels, bool browser_pane_view);
 
 // Input routing and parent command dispatch (workspace_parent_commands.cc).
 bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,

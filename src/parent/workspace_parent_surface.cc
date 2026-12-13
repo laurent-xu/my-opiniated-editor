@@ -43,6 +43,7 @@
 #include "src/parent/workspace_parent_internal.h"
 #include "src/parent/workspace_parent_wire.h"
 #include "src/parent/worktree/overlay/worktree_management_overlay.h"
+#include "src/parent/worktree/registry/worktree_registry_store.h"
 #include "src/parent/worktree/worktree_candidate_finder.h"
 
 namespace moe::parent {
@@ -212,6 +213,10 @@ std::vector<TrayChoiceStatus> build_available_trays(TrayManager const& trays,
   std::vector<TrayChoiceStatus> result;
   std::set<std::string> seen;
   TrayId const active_id = trays.active_id();
+  auto const is_protected_worktree = [&services](TrayId const& id) {
+    return id.kind() == TrayIdKind::WORKTREE && !services.protected_worktree_path.empty() &&
+           id.worktree_root() == services.protected_worktree_path;
+  };
 
   for (TraySnapshot const& snapshot : trays.tray_snapshots()) {
     std::string const key = snapshot.id.key();
@@ -224,6 +229,8 @@ std::vector<TrayChoiceStatus> build_available_trays(TrayManager const& trays,
         .kind = snapshot.id.kind() == TrayIdKind::WORKTREE ? "worktree" : "anonymous",
         .active = snapshot.id == active_id,
         .live = true,
+        .available = true,
+        .protected_tray = is_protected_worktree(snapshot.id),
     });
   }
 
@@ -239,6 +246,25 @@ std::vector<TrayChoiceStatus> build_available_trays(TrayManager const& trays,
         .kind = "worktree",
         .active = tray_id == active_id,
         .live = false,
+        .available = true,
+        .protected_tray = is_protected_worktree(tray_id),
+    });
+  }
+
+  for (std::filesystem::path const& worktree_path : services.tracked_worktrees) {
+    TrayId const tray_id = TrayId::worktree(worktree_path);
+    std::string const key = tray_id.key();
+    if (!seen.insert(key).second) {
+      continue;
+    }
+    result.push_back(TrayChoiceStatus{
+        .key = key,
+        .label = tray_id.label(),
+        .kind = "worktree",
+        .active = tray_id == active_id,
+        .live = false,
+        .available = false,
+        .protected_tray = is_protected_worktree(tray_id),
     });
   }
 
@@ -258,6 +284,8 @@ std::vector<TrayChoiceStatus> build_available_trays(TrayManager const& trays,
         .kind = "anonymous",
         .active = tray_id == active_id,
         .live = false,
+        .available = true,
+        .protected_tray = false,
     });
   }
   return result;
@@ -585,28 +613,47 @@ void broadcast_clipboard_change(WorkspaceServices& services,
   }
 }
 
-void refresh_known_worktrees_if_changed(WorkspaceServices& services) {
+bool refresh_known_worktrees_if_changed(WorkspaceServices& services) {
   if (services.worktree_registry_path.empty() || services.git_executable.empty()) {
-    return;
+    return false;
   }
   std::error_code error;
   std::filesystem::file_time_type const mtime =
       std::filesystem::last_write_time(services.worktree_registry_path, error);
   if (error != std::error_code{}) {
+    bool const had_any = services.known_worktrees_mtime.has_value() ||
+                         !services.known_repositories.empty() ||
+                         !services.known_worktrees.empty() || !services.tracked_worktrees.empty();
     services.known_worktrees_mtime.reset();
+    services.known_repositories.clear();
     services.known_worktrees.clear();
-    return;
+    services.tracked_worktrees.clear();
+    return had_any;
   }
   if (services.known_worktrees_mtime.has_value() && *services.known_worktrees_mtime == mtime) {
-    return;
+    return false;
   }
   services.known_worktrees_mtime = mtime;
+  services.known_repositories.clear();
+  services.known_worktrees.clear();
+  services.tracked_worktrees.clear();
   try {
+    persistence::WorktreeRegistry const registry =
+        WorktreeRegistryStore(services.worktree_registry_path).load();
+    for (persistence::Repository const& repository : registry.repositories()) {
+      services.known_repositories.emplace_back(repository.root_path());
+      for (persistence::Worktree const& worktree : repository.worktrees()) {
+        services.tracked_worktrees.emplace_back(worktree.path());
+      }
+    }
     WorktreeCandidateFinder const finder(services.git_executable);
     services.known_worktrees = finder.find_available(services.worktree_registry_path);
   } catch (std::exception const&) {
+    services.known_repositories.clear();
     services.known_worktrees.clear();
+    services.tracked_worktrees.clear();
   }
+  return true;
 }
 
 void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,
@@ -637,6 +684,19 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
   HostResourcesStatus const& host_usage = services.host_resources.latest();
   std::optional<HostResourcesStatus> const host_resources =
       host_usage.has_any() ? std::optional<HostResourcesStatus>(host_usage) : std::nullopt;
+  std::vector<std::string> repository_paths;
+  repository_paths.reserve(services.known_repositories.size());
+  for (std::filesystem::path const& repo : services.known_repositories) {
+    repository_paths.push_back(repo.string());
+  }
+  std::optional<TrayOperationStatus> tray_operation;
+  if (services.pending_tray_provision.has_value()) {
+    tray_operation = TrayOperationStatus{
+        .state = "running",
+        .branch = services.pending_tray_provision->branch,
+        .repository_root = services.pending_tray_provision->repository_root.string(),
+    };
+  }
   ParentStatus const status{
       .command_mode = dispatcher.command_mode(),
       .active_tray = trays.active_id(),
@@ -656,6 +716,8 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
       .file_search = build_file_search_status(trays, services.file_search),
       .trays = build_available_trays(trays, services),
       .panes = std::move(live_panes),
+      .repositories = std::move(repository_paths),
+      .tray_operation = std::move(tray_operation),
       .host_resources = host_resources,
   };
 

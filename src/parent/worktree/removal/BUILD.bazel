@@ -1,7 +1,10 @@
 cc_library(
     name = "worktree_removal_request",
     hdrs = ["worktree_removal_request.h"],
-    visibility = ["//src/parent/runtime:__pkg__"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/runtime:__pkg__",
+    ],
 )
 
 cc_library(
@@ -9,6 +12,7 @@ cc_library(
     srcs = ["worktree_remover.cc"],
     hdrs = ["worktree_remover.h"],
     visibility = [
+        "//src/parent:__pkg__",
         "//src/parent/runtime:__pkg__",
         "//src/parent/worktree:__pkg__",
     ],

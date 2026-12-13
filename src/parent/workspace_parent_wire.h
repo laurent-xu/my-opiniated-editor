@@ -58,6 +58,8 @@ struct BrowserAgentActionPayload {
   std::string quoted_source;
   std::string quoted_language;
   bool submit = false;
+  std::string repository_root;
+  std::string branch;
 };
 
 std::optional<BrowserClipboardActionPayload> parse_browser_clipboard_action(

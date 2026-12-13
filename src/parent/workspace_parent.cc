@@ -669,10 +669,15 @@ int run_workspace_parent() {
           SelectionSearchHistory::load_or_recover(SelectionSearchHistory::default_store_path()),
       .search_history_overlay = nullptr,
       .search_history_overlay_queries = {},
+      .parent_executable = parent_executable,
+      .protected_worktree_path = protected_worktree_path,
       .worktree_registry_path = worktree_registry_path,
       .git_executable = git_executable,
       .known_worktrees_mtime = std::nullopt,
+      .known_repositories = {},
       .known_worktrees = {},
+      .tracked_worktrees = {},
+      .pending_tray_provision = std::nullopt,
       .host_resources = HostResourceSampler(),
   };
   refresh_known_worktrees_if_changed(services);
@@ -723,14 +728,14 @@ int run_workspace_parent() {
     auto const steady_now = std::chrono::steady_clock::now();
     if ((steady_now - last_agent_process_poll_at) >= AGENT_PROCESS_POLL_INTERVAL) {
       last_agent_process_poll_at = steady_now;
-      refresh_known_worktrees_if_changed(services);
+      bool const worktrees_changed = refresh_known_worktrees_if_changed(services);
       bool const any_process_changed = drain_agent_provider_events(*trays, agent);
       std::size_t const exited = agent.runtime.reconcile_exited_pane_processes(
           [&trays](std::string_view const tray_key, PaneId const pane_id) {
             return trays->pane_has_foreground_process(tray_key, pane_id);
           },
           current_agent_timestamp());
-      if (any_process_changed || exited > 0U) {
+      if (worktrees_changed || any_process_changed || exited > 0U) {
         reload_agent_overlay_if_open(agent);
         publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
@@ -824,12 +829,17 @@ int run_workspace_parent() {
         services.search_history_overlay != nullptr
             ? services.search_history_overlay->process_file_descriptor()
             : std::nullopt;
+    std::optional<base::FileDescriptor> const tray_provision_fd =
+        (services.pending_tray_provision.has_value() &&
+         services.pending_tray_provision->process != nullptr)
+            ? services.pending_tray_provision->process->file_descriptor()
+            : std::nullopt;
     std::vector<TrayOutputSource> const overlay_sources =
         trays->worktree_management_overlay_output_sources();
     std::vector<TrayPaneOutputSource> const output_sources = trays->output_sources();
     std::vector<pollfd> descriptors;
     descriptors.reserve(agent_event_descriptors.size() + ipc_entries.size() +
-                        overlay_sources.size() + output_sources.size() + 7U);
+                        overlay_sources.size() + output_sources.size() + 8U);
     descriptors.push_back(readable_descriptor(PARENT_INPUT_DESCRIPTOR));
     std::optional<std::size_t> view_descriptor_index;
     if (parent_view_descriptor.has_value()) {
@@ -867,6 +877,11 @@ int run_workspace_parent() {
       search_history_overlay_index = descriptors.size();
       descriptors.push_back(readable_descriptor(*search_history_overlay_fd));
     }
+    std::optional<std::size_t> tray_provision_index;
+    if (tray_provision_fd.has_value()) {
+      tray_provision_index = descriptors.size();
+      descriptors.push_back(readable_descriptor(*tray_provision_fd));
+    }
     std::size_t const overlay_descriptor_start = descriptors.size();
     for (TrayOutputSource const& source : overlay_sources) {
       descriptors.push_back(readable_descriptor(source.file_descriptor));
@@ -900,6 +915,9 @@ int run_workspace_parent() {
         finish_search_editor_overlay(*trays, command_dispatcher, agent, services, channels,
                                      browser_pane_view);
       }
+      static_cast<void>(poll_pending_tray_provision(*trays, command_dispatcher, agent, services,
+                                                    std::nullopt, std::nullopt, channels,
+                                                    browser_pane_view));
       continue;
     }
 
@@ -980,6 +998,13 @@ int run_workspace_parent() {
         poll_search_history_overlay(*trays, command_dispatcher, agent, services,
                                     descriptors[*search_history_overlay_index],
                                     *search_history_overlay_fd, channels, browser_pane_view)) {
+      continue;
+    }
+
+    if (tray_provision_index.has_value() && tray_provision_fd.has_value() &&
+        poll_pending_tray_provision(*trays, command_dispatcher, agent, services,
+                                    descriptors[*tray_provision_index], tray_provision_fd, channels,
+                                    browser_pane_view)) {
       continue;
     }
 

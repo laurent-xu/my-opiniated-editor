@@ -11,6 +11,8 @@ sys.path.append(os.path.dirname(__file__))
 from bridge_test_support import (
     WebSocketClient,
     free_loopback_port,
+    register_worktree_repository,
+    runfile_path,
     start_bridge,
     stop_bridge,
     wait_for_health,
@@ -1422,6 +1424,208 @@ sleep 30
                 "focusPane switches focus back to desktop pane on anonymous:1",
             )
             self.assertEqual(focused_back["trayKey"], "anonymous:1")
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_mobile_tray_create_delete_clear_and_launch_agent_in_new_tray(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"mobile-trays-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        repository = tmp_dir / "repo"
+        main_worktree = repository / "main"
+        (repository / ".bare").mkdir(parents=True)
+        (repository / ".git").write_text("gitdir: ./.bare\n", encoding="utf-8")
+        main_worktree.mkdir()
+        (main_worktree / ".git").touch()
+        repository = repository.resolve()
+        main_worktree = main_worktree.resolve()
+        standalone_worktree = repository / "feat-mobile-standalone"
+        agent_worktree = repository / "feat-mobile-agent"
+
+        initial_porcelain = (
+            f"worktree {repository / '.bare'}\n"
+            "HEAD 111\n"
+            "bare\n\n"
+            f"worktree {main_worktree}\n"
+            "HEAD 222\n"
+            "branch refs/heads/main\n\n"
+        )
+        register_worktree_repository(port, repository, initial_porcelain)
+
+        runtime_porcelain = (
+            initial_porcelain + f"worktree {standalone_worktree}\n"
+            "HEAD 333\n"
+            "branch refs/heads/feat/mobile-standalone\n\n"
+            f"worktree {agent_worktree}\n"
+            "HEAD 444\n"
+            "branch refs/heads/feat/mobile-agent\n\n"
+        )
+
+        prompt_log = tmp_dir / "claude-args.log"
+        fake_claude = write_executable_script(
+            tmp_dir / "fake-claude-new-tray.sh",
+            f"""#!/bin/sh
+printf '%s\\n' "$*" >> "{prompt_log}"
+printf '{{"session_id":"claude-new-tray-1","hook_event_name":"Stop","prompt":"Build tray flow"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+sleep 30
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=main_worktree,
+            extra_environment={
+                "HOME": str(tmp_dir),
+                "MOE_CLAUDE_COMMAND": fake_claude,
+                "MOE_GIT_EXECUTABLE": runfile_path("test/fixtures/fake_git"),
+                "MOE_FAKE_GIT_WORKTREE_LIST": runtime_porcelain,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            self.assertIn(str(repository), initial.get("repositories", []))
+            main_tray = next(
+                (
+                    t
+                    for t in initial.get("trays", [])
+                    if t["key"] == f"worktree:{main_worktree}"
+                ),
+                None,
+            )
+            self.assertIsNotNone(main_tray)
+            self.assertTrue(main_tray.get("protected"))
+
+            # 1. Standalone createTray creates a new worktree tray and opens it.
+            client.send_agent_action(
+                {
+                    "action": "createTray",
+                    "repositoryRoot": str(repository),
+                    "branch": "feat/mobile-standalone",
+                }
+            )
+            standalone_key = f"worktree:{standalone_worktree}"
+            created_standalone = client.read_parent_status_where(
+                lambda s: s.get("trayKey") == standalone_key
+                and s.get("trayOperation") is None
+                and any(
+                    t["key"] == standalone_key and t["live"] is True
+                    for t in s.get("trays", [])
+                ),
+                "standalone createTray creates and opens worktree tray",
+            )
+            self.assertTrue(standalone_worktree.is_dir())
+            standalone_panes = [
+                p
+                for p in created_standalone.get("panes", [])
+                if p["trayKey"] == standalone_key
+            ]
+            self.assertEqual(len(standalone_panes), 1)
+
+            # 2. openTray opens an idle anonymous tray and does not split when already live.
+            client.send_agent_action({"action": "openTray", "trayKey": "anonymous:2"})
+            opened_anon2 = client.read_parent_status_where(
+                lambda s: s.get("trayKey") == "anonymous:2"
+                and any(p["trayKey"] == "anonymous:2" for p in s.get("panes", [])),
+                "openTray opens idle anonymous:2 tray",
+            )
+            self.assertEqual(
+                len(
+                    [p for p in opened_anon2["panes"] if p["trayKey"] == "anonymous:2"]
+                ),
+                1,
+            )
+            client.send_agent_action({"action": "openTray", "trayKey": "anonymous:2"})
+            reopened_anon2 = client.read_parent_status_where(
+                lambda s: s.get("trayKey") == "anonymous:2",
+                "openTray on live tray keeps single pane",
+            )
+            self.assertEqual(
+                len(
+                    [
+                        p
+                        for p in reopened_anon2["panes"]
+                        if p["trayKey"] == "anonymous:2"
+                    ]
+                ),
+                1,
+            )
+
+            # 3. clearTray destroys live session for anonymous:2 while leaving it idle.
+            client.send_agent_action({"action": "clearTray", "trayKey": "anonymous:2"})
+            cleared_anon2 = client.read_parent_status_where(
+                lambda s: not any(
+                    p["trayKey"] == "anonymous:2" for p in s.get("panes", [])
+                )
+                and any(
+                    t["key"] == "anonymous:2" and t["live"] is False
+                    for t in s.get("trays", [])
+                ),
+                "clearTray closes anonymous:2 session",
+            )
+            self.assertEqual(cleared_anon2["trayKey"], "anonymous:1")
+
+            # 4. createTray with provider + initialPrompt creates a new worktree and starts agent.
+            client.send_agent_action(
+                {
+                    "action": "createTray",
+                    "repositoryRoot": str(repository),
+                    "branch": "feat/mobile-agent",
+                    "provider": "claude",
+                    "initialPrompt": "Build tray flow",
+                }
+            )
+            agent_key = f"worktree:{agent_worktree}"
+            launched_in_new_tray = client.read_parent_status_where(
+                lambda s: s.get("trayOperation") is None
+                and any(
+                    item["provider"] == "claude"
+                    and item["trayKey"] == agent_key
+                    and item["state"] == "unread"
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "createTray with provider launches Claude inside newly created worktree tray",
+            )
+            self.assertTrue(agent_worktree.is_dir())
+            self.assertEqual(launched_in_new_tray["trayKey"], agent_key)
+            self.assertTrue(prompt_log.exists())
+            self.assertIn("Build tray flow", prompt_log.read_text(encoding="utf-8"))
+
+            # 5. removeTray deletes the worktree from disk, removes it from trays, and archives agent.
+            client.send_agent_action({"action": "removeTray", "trayKey": agent_key})
+            removed = client.read_parent_status_where(
+                lambda s: not any(t["key"] == agent_key for t in s.get("trays", []))
+                and not any(
+                    item["trayKey"] == agent_key
+                    for item in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "removeTray deletes worktree tray and archives its agent",
+            )
+            self.assertFalse(agent_worktree.exists())
+            self.assertEqual(removed["trayKey"], "anonymous:1")
+
+            # 6. removeTray rejects anonymous trays and protected worktrees safely.
+            client.send_agent_action({"action": "removeTray", "trayKey": "anonymous:1"})
+            client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("notice")
+                == "Only worktree trays can be deleted; use Clear for anonymous trays",
+                "removeTray rejects anonymous tray",
+            )
+
+            client.send_agent_action(
+                {"action": "removeTray", "trayKey": f"worktree:{main_worktree}"}
+            )
+            client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("notice")
+                == "Remove blocked: this worktree runs my-opiniated-editor",
+                "removeTray blocks protected worktree",
+            )
+            self.assertTrue(main_worktree.is_dir())
         finally:
             if client is not None:
                 client.close()

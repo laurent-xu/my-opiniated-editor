@@ -9,7 +9,10 @@ cc_library(
     name = "worktree_overlay_process",
     srcs = ["worktree_overlay_process.cc"],
     hdrs = ["worktree_overlay_process.h"],
-    visibility = ["//src/parent/worktree/overlay:__pkg__"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/worktree/overlay:__pkg__",
+    ],
     deps = [
         "//src/base:file_descriptor",
         "//src/base:terminal_size",
