@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -147,20 +148,59 @@ bool points_match_canonical_in_brief(Discussion const& discussion,
   return true;
 }
 
-bool reviewer_attempts_canonical_mutation(Discussion const& discussion,
-                                          ParsedDiscussionTurnPayload const& payload) {
+std::optional<std::string> reviewer_canonical_mutation_error(
+    Discussion const& discussion, ParsedDiscussionTurnPayload const& payload) {
   if (payload.brief.has_value() && trim_sv(*payload.brief) != trim_sv(discussion.current_brief)) {
-    return true;
+    return "reviewer must not modify canonical brief; express dissent via point_stances and "
+           "PUSHBACK";
   }
-  if (!payload.points.empty() && !points_match_canonical_in_brief(discussion, payload.points)) {
-    return true;
+  bool const supplied_points = payload.has_points || !payload.points.empty();
+  if (supplied_points && !points_match_canonical_in_brief(discussion, payload.points)) {
+    return "reviewer must not modify canonical in-brief points; express dissent via "
+           "point_stances/alternative or add new_points";
   }
-  if (!payload.working_assumptions.empty() &&
-      normalize_string_list(payload.working_assumptions) !=
-          normalize_string_list(discussion.working_assumptions)) {
-    return true;
+  bool const supplied_assumptions =
+      payload.has_working_assumptions || !payload.working_assumptions.empty();
+  if (supplied_assumptions && normalize_string_list(payload.working_assumptions) !=
+                                  normalize_string_list(discussion.working_assumptions)) {
+    return "reviewer must not modify proposer working_assumptions";
   }
-  return false;
+  return std::nullopt;
+}
+
+bool all_in_brief_points_supported_for_current_brief(Discussion const& discussion) {
+  if (!has_any_in_brief_point(discussion.current_points)) {
+    return false;
+  }
+  for (DiscussionDecisionPoint const& point : discussion.current_points) {
+    if (point.outside_signed_off_brief) {
+      continue;
+    }
+    for (AgentProvider const participant : discussion.participants) {
+      bool const supported =
+          std::ranges::any_of(discussion.current_stances, [&](DiscussionPointStance const& stance) {
+            return stance.point_id == point.id && stance.revision == point.revision &&
+                   stance.brief_revision == discussion.brief_revision &&
+                   stance.provider == participant &&
+                   stance.stance == DiscussionPointStanceKind::SUPPORT;
+          });
+      if (!supported) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool is_operational_recovery_required(Discussion const& discussion) noexcept {
+  if (discussion.state != AgentSessionState::NEEDS_ACTION ||
+      !discussion.needs_action_reason.has_value()) {
+    return false;
+  }
+  DiscussionNeedsActionReason const reason = *discussion.needs_action_reason;
+  return reason == DiscussionNeedsActionReason::OPERATIONAL_FAILURE ||
+         reason == DiscussionNeedsActionReason::INTERRUPTED ||
+         reason == DiscussionNeedsActionReason::BLOCKING_TOOL_DENIAL;
 }
 
 bool is_diminishing_returns_exchange(Discussion const& discussion) {
@@ -380,6 +420,8 @@ Discussion create_discussion(DiscussionCreateRequest request, DiscussionTimestam
 std::vector<DiscussionPointSummary> compute_point_summaries(Discussion const& discussion) {
   std::vector<DiscussionPointSummary> summaries;
   summaries.reserve(discussion.current_points.size());
+  bool const has_unincorporated_steering =
+      discussion.brief_nudge_sequence != latest_nudge_sequence(discussion);
 
   for (DiscussionDecisionPoint const& point : discussion.current_points) {
     DiscussionPointSummary summary{
@@ -410,7 +452,7 @@ std::vector<DiscussionPointSummary> compute_point_summaries(Discussion const& di
 
     if (has_dissent) {
       summary.consensus = DiscussionPointConsensus::CONTROVERSIAL;
-    } else if (!summary.pending_providers.empty()) {
+    } else if (!summary.pending_providers.empty() || has_unincorporated_steering) {
       summary.consensus = DiscussionPointConsensus::PENDING;
     } else {
       summary.consensus = DiscussionPointConsensus::AGREED;
@@ -462,6 +504,11 @@ bool is_brief_fully_verified(Discussion const& discussion) {
 std::optional<std::string> validate_turn_payload_for_dispatch(
     Discussion const& discussion, DiscussionTurnRole const role,
     ParsedDiscussionTurnPayload const& payload) {
+  // Operational hard blocks route directly to retryable failure without mutating state.
+  if (payload.hard_blocked && payload.hard_block_kind == DiscussionHardBlockKind::OPERATIONAL) {
+    return std::nullopt;
+  }
+
   std::set<std::string> seen_point_ids;
   for (DiscussionDecisionPoint const& point : payload.points) {
     if (!seen_point_ids.insert(point.id.value()).second) {
@@ -475,6 +522,13 @@ std::optional<std::string> validate_turn_payload_for_dispatch(
     if (!seen_point_ids.insert(point.id.value()).second) {
       return "duplicate decision point_id '" + point.id.value() + "' across points and new_points";
     }
+    bool const exists_in_discussion = std::ranges::any_of(
+        discussion.current_points,
+        [&](DiscussionDecisionPoint const& existing) { return existing.id == point.id; });
+    if (exists_in_discussion) {
+      return "new_points id '" + point.id.value() +
+             "' already exists in discussion; assign a distinct point_id";
+    }
     if (point.revision == 0U || point.revision == std::numeric_limits<std::uint32_t>::max()) {
       return "invalid revision for new_point '" + point.id.value() + "'";
     }
@@ -486,49 +540,85 @@ std::optional<std::string> validate_turn_payload_for_dispatch(
     }
   }
 
-  if (role == DiscussionTurnRole::REVIEWER) {
-    if (payload.brief.has_value() && trim_sv(*payload.brief) != trim_sv(discussion.current_brief)) {
-      return "reviewer must not modify canonical brief; express dissent via point_stances and "
-             "PUSHBACK";
-    }
-    if (!payload.points.empty() && !points_match_canonical_in_brief(discussion, payload.points)) {
-      return "reviewer must not modify canonical in-brief points; express dissent via "
-             "point_stances/alternative or add new_points";
-    }
-    if (!payload.working_assumptions.empty() &&
-        normalize_string_list(payload.working_assumptions) !=
-            normalize_string_list(discussion.working_assumptions)) {
-      return "reviewer must not modify proposer working_assumptions";
-    }
-    return std::nullopt;
+  if (payload.hard_blocked && payload.hard_block_kind == DiscussionHardBlockKind::USER_DECISION &&
+      payload.deferred_user_decisions.empty() && discussion.batched_user_decisions.empty()) {
+    return "hard_blocked with hard_block_kind 'user_decision' requires at least one "
+           "deferred_user_decisions question (or use hard_block_kind 'operational' with "
+           "hard_block_reason for tool/auth/runtime blockers)";
   }
 
-  if (!payload.hard_blocked) {
-    std::string const resulting_brief =
-        payload.brief.has_value() ? trim_sv(*payload.brief) : trim_sv(discussion.current_brief);
-    if (resulting_brief.empty()) {
-      return "proposer must supply a non-empty brief";
+  std::map<std::string, std::uint32_t> expected_point_revisions;
+  if (role == DiscussionTurnRole::REVIEWER) {
+    if (std::optional<std::string> err = reviewer_canonical_mutation_error(discussion, payload);
+        err.has_value()) {
+      return err;
     }
+    for (DiscussionDecisionPoint const& existing : discussion.current_points) {
+      expected_point_revisions[existing.id.value()] = existing.revision;
+    }
+    for (DiscussionDecisionPoint const& added : payload.new_points) {
+      expected_point_revisions[added.id.value()] = added.revision;
+    }
+  } else {
     bool const has_points_field = payload.has_points || !payload.points.empty();
-    bool const resulting_has_in_brief_point =
-        has_points_field ? !payload.points.empty()
-                         : has_any_in_brief_point(discussion.current_points);
-    if (!resulting_has_in_brief_point) {
-      return "proposer must supply at least one in-brief decision point";
+    if (!payload.hard_blocked) {
+      std::string const resulting_brief =
+          payload.brief.has_value() ? trim_sv(*payload.brief) : trim_sv(discussion.current_brief);
+      if (resulting_brief.empty()) {
+        return "proposer must supply a non-empty brief";
+      }
+      bool const resulting_has_in_brief_point =
+          has_points_field ? !payload.points.empty()
+                           : has_any_in_brief_point(discussion.current_points);
+      if (!resulting_has_in_brief_point) {
+        return "proposer must supply at least one in-brief decision point";
+      }
     }
-    for (DiscussionDecisionPoint const& incoming : payload.points) {
-      auto const existing_it = std::ranges::find_if(
-          discussion.current_points,
-          [&](DiscussionDecisionPoint const& existing) { return existing.id == incoming.id; });
-      if (existing_it != discussion.current_points.end()) {
-        bool const text_changed = trim_sv(incoming.title) != existing_it->title ||
-                                  trim_sv(incoming.recommendation) != existing_it->recommendation;
-        if (text_changed && incoming.revision <= existing_it->revision) {
-          return "point '" + incoming.id.value() +
-                 "' changed title or recommendation; increment revision above " +
-                 std::to_string(existing_it->revision);
+    if (has_points_field) {
+      for (DiscussionDecisionPoint const& incoming : payload.points) {
+        auto const existing_it = std::ranges::find_if(
+            discussion.current_points,
+            [&](DiscussionDecisionPoint const& existing) { return existing.id == incoming.id; });
+        if (existing_it != discussion.current_points.end()) {
+          bool const text_changed = trim_sv(incoming.title) != existing_it->title ||
+                                    trim_sv(incoming.recommendation) != existing_it->recommendation;
+          if (text_changed && incoming.revision <= existing_it->revision) {
+            return "point '" + incoming.id.value() +
+                   "' changed title or recommendation; increment revision above " +
+                   std::to_string(existing_it->revision);
+          }
+          if (incoming.revision < existing_it->revision) {
+            return "point '" + incoming.id.value() + "' revision cannot decrease below " +
+                   std::to_string(existing_it->revision);
+          }
+        }
+        expected_point_revisions[incoming.id.value()] = incoming.revision;
+      }
+      for (DiscussionDecisionPoint const& existing : discussion.current_points) {
+        if (existing.outside_signed_off_brief &&
+            !expected_point_revisions.contains(existing.id.value())) {
+          expected_point_revisions[existing.id.value()] = existing.revision;
         }
       }
+    } else {
+      for (DiscussionDecisionPoint const& existing : discussion.current_points) {
+        expected_point_revisions[existing.id.value()] = existing.revision;
+      }
+    }
+    for (DiscussionDecisionPoint const& added : payload.new_points) {
+      expected_point_revisions[added.id.value()] = added.revision;
+    }
+  }
+
+  for (DiscussionPointStance const& stance : payload.point_stances) {
+    auto const iter = expected_point_revisions.find(stance.point_id.value());
+    if (iter == expected_point_revisions.end()) {
+      return "point_stances references unknown point_id '" + stance.point_id.value() + "'";
+    }
+    if (iter->second != stance.revision) {
+      return "point_stances for '" + stance.point_id.value() + "' specifies revision " +
+             std::to_string(stance.revision) + " but expected revision " +
+             std::to_string(iter->second);
     }
   }
   return std::nullopt;
@@ -575,8 +665,40 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
       input.attempt_id != discussion.active_attempt_id) {
     return false;
   }
-  auto const turn_number = static_cast<std::uint32_t>(discussion.turns.size() + 1U);
   ParsedDiscussionTurnPayload& payload = input.payload;
+
+  // Classify operational hard blocks BEFORE mutating canonical state, marking nudges addressed,
+  // incrementing burst_turns_completed, or appending a committed turn so Retry re-runs this exact
+  // logical turn cleanly (even on Turn 1 or Turn 6).
+  bool const bare_unclassified_hard_block =
+      payload.hard_blocked && payload.hard_block_kind == DiscussionHardBlockKind::USER_DECISION &&
+      payload.deferred_user_decisions.empty() && discussion.batched_user_decisions.empty() &&
+      (!payload.hard_block_reason.has_value() || trim_sv(*payload.hard_block_reason).empty());
+  bool const operational_hard_block =
+      payload.hard_blocked &&
+      (payload.hard_block_kind == DiscussionHardBlockKind::OPERATIONAL ||
+       (input.tool_denial_detected && discussion.batched_user_decisions.empty() &&
+        payload.deferred_user_decisions.empty()) ||
+       bare_unclassified_hard_block);
+  if (operational_hard_block) {
+    std::string detail = payload.hard_block_reason.has_value()
+                             ? sanitize_utf8_display_text(*payload.hard_block_reason)
+                             : std::string();
+    if (detail.empty()) {
+      detail = input.tool_denial_detected ? "Tool denied - check permissions"
+                                          : "Operational blocker - retry required";
+    }
+    return apply_discussion_turn_failure(discussion,
+                                         DiscussionTurnFailureInput{
+                                             .attempt_id = input.attempt_id,
+                                             .message = std::move(detail),
+                                             .stderr_diagnostics = input.stderr_diagnostics,
+                                             .blocking_tool_denial = input.tool_denial_detected,
+                                         },
+                                         now);
+  }
+
+  auto const turn_number = static_cast<std::uint32_t>(discussion.turns.size() + 1U);
 
   // Mark nudges as addressed once a proposer turn has incorporated them (so a reviewer turn cannot
   // prematurely mark a nudge addressed before the proposer updates the canonical brief).
@@ -595,24 +717,29 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
         });
   };
 
-  auto append_new_points = [&]() {
+  auto append_new_points = [&]() -> bool {
+    bool had_collision = false;
     std::set<std::string> seen_new_ids;
     for (DiscussionDecisionPoint incoming_new : payload.new_points) {
       if (!seen_new_ids.insert(incoming_new.id.value()).second) {
+        had_collision = true;
         continue;
       }
       bool const already_present = std::ranges::any_of(
           discussion.current_points,
           [&](DiscussionDecisionPoint const& existing) { return existing.id == incoming_new.id; });
-      if (!already_present) {
-        incoming_new.outside_signed_off_brief = true;
-        incoming_new.raised_by = input.provider;
-        if (incoming_new.revision == 0U) {
-          incoming_new.revision = 1U;
-        }
-        discussion.current_points.push_back(std::move(incoming_new));
+      if (already_present) {
+        had_collision = true;
+        continue;
       }
+      incoming_new.outside_signed_off_brief = true;
+      incoming_new.raised_by = input.provider;
+      if (incoming_new.revision == 0U) {
+        incoming_new.revision = 1U;
+      }
+      discussion.current_points.push_back(std::move(incoming_new));
     }
+    return had_collision;
   };
 
   std::uint32_t committed_brief_revision = discussion.brief_revision;
@@ -717,7 +844,7 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
       });
     }
 
-    append_new_points();
+    static_cast<void>(append_new_points());
 
     std::set<std::string> seen_stance_ids;
     for (DiscussionPointStance stance : payload.point_stances) {
@@ -735,19 +862,26 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
     }
   } else {
     // REVIEWER turns NEVER mutate canonical brief, in-brief points, or working_assumptions.
-    bool const conflicting_rewrite = reviewer_attempts_canonical_mutation(discussion, payload);
-    if (conflicting_rewrite) {
-      committed_brief_revision = 0U;
-    }
-    append_new_points();
+    bool const conflicting_rewrite =
+        reviewer_canonical_mutation_error(discussion, payload).has_value();
+    bool const new_point_collision = append_new_points();
+    bool invalid_stance = false;
 
     if (!conflicting_rewrite) {
       std::set<std::string> seen_stance_ids;
       for (DiscussionPointStance stance : payload.point_stances) {
         if (!seen_stance_ids.insert(stance.point_id.value()).second) {
+          invalid_stance = true;
           continue;
         }
         if (!matches_exact_point_revision(stance)) {
+          invalid_stance = true;
+          // Erase any stale prior stance by this provider for the referenced point so an
+          // inconsistent stance (such as dissent on a mismatched revision) cannot leave green
+          // support intact.
+          std::erase_if(discussion.current_stances, [&](DiscussionPointStance const& existing) {
+            return existing.point_id == stance.point_id && existing.provider == input.provider;
+          });
           continue;
         }
         stance.brief_revision = discussion.brief_revision;
@@ -757,26 +891,54 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
         upsert_stance(discussion.current_stances, std::move(stance));
       }
     }
+    if (conflicting_rewrite || new_point_collision || invalid_stance) {
+      committed_brief_revision = 0U;
+    }
   }
 
   merge_unique_strings(discussion.current_refs, payload.refs);
 
   // Deferred user decisions are strictly user-owned; providers may raise or refine them, never
-  // resolve or withdraw them. Record commit-time latest_nudge_sequence so a nudge arriving before
-  // the question was visible cannot count as answering it.
+  // resolve or withdraw them. Ignore stale repetitions of questions explicitly answered after this
+  // attempt was dispatched so an in-flight provider cannot reopen an answered decision.
+  auto is_stale_answered_decision = [&](DiscussionUserDecision const& incoming) -> bool {
+    std::string const trimmed_question = trim_sv(incoming.question);
+    for (DiscussionTurn const& past_turn : discussion.turns) {
+      for (DiscussionUserDecision const& past : past_turn.deferred_user_decisions) {
+        if (past.id != incoming.id || trim_sv(past.question) != trimmed_question) {
+          continue;
+        }
+        bool const answered_after_dispatch =
+            std::ranges::any_of(discussion.nudges, [&](DiscussionUserNudge const& nudge) {
+              return nudge.sequence > past.raised_at_nudge_sequence &&
+                     nudge.sequence > input.dispatched_nudge_sequence &&
+                     std::ranges::find(nudge.answered_decision_ids, incoming.id) !=
+                         nudge.answered_decision_ids.end();
+            });
+        if (answered_after_dispatch) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  std::vector<DiscussionUserDecision> committed_deferred_decisions;
+  committed_deferred_decisions.reserve(payload.deferred_user_decisions.size());
   std::uint32_t const commit_nudge_seq = latest_nudge_sequence(discussion);
-  for (DiscussionUserDecision& incoming : payload.deferred_user_decisions) {
+  for (DiscussionUserDecision incoming : payload.deferred_user_decisions) {
     if (incoming.id.empty()) {
       incoming.id = allocate_unique_decision_id(discussion);
       incoming.raised_at_nudge_sequence = commit_nudge_seq;
       discussion.batched_user_decisions.push_back(incoming);
+      committed_deferred_decisions.push_back(std::move(incoming));
       continue;
     }
     auto const existing_it = std::ranges::find_if(
         discussion.batched_user_decisions,
         [&](DiscussionUserDecision const& existing) { return existing.id == incoming.id; });
     if (existing_it != discussion.batched_user_decisions.end()) {
-      if (existing_it->question == incoming.question) {
+      if (trim_sv(existing_it->question) == trim_sv(incoming.question)) {
         incoming.raised_at_nudge_sequence = existing_it->raised_at_nudge_sequence;
         *existing_it = incoming;
       } else {
@@ -784,6 +946,10 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
         incoming.raised_at_nudge_sequence = commit_nudge_seq;
         discussion.batched_user_decisions.push_back(incoming);
       }
+      committed_deferred_decisions.push_back(std::move(incoming));
+      continue;
+    }
+    if (is_stale_answered_decision(incoming)) {
       continue;
     }
     bool const collides_with_historical_id =
@@ -797,6 +963,7 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
     }
     incoming.raised_at_nudge_sequence = commit_nudge_seq;
     discussion.batched_user_decisions.push_back(incoming);
+    committed_deferred_decisions.push_back(std::move(incoming));
   }
 
   if (payload.has_trail || !payload.trail.empty()) {
@@ -819,7 +986,7 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
       .resolution_condition = std::move(payload.resolution_condition),
       .refs = std::move(payload.refs),
       .working_assumptions = std::move(payload.working_assumptions),
-      .deferred_user_decisions = std::move(payload.deferred_user_decisions),
+      .deferred_user_decisions = std::move(committed_deferred_decisions),
       .points = std::move(payload.points),
       .point_stances = std::move(committed_turn_stances),
       .new_points = std::move(payload.new_points),
@@ -842,34 +1009,22 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
   DiscussionTurn const& committed = discussion.turns.back();
 
   if (committed.hard_blocked) {
-    bool const operational_block =
-        committed.hard_block_kind == DiscussionHardBlockKind::OPERATIONAL ||
-        (committed.tool_denial_detected && discussion.batched_user_decisions.empty());
-    if (operational_block) {
-      discussion.state = AgentSessionState::NEEDS_ACTION;
-      discussion.resolution_status = DiscussionResolutionStatus::OPERATIONAL_FAILURE;
-      discussion.needs_action_reason = committed.tool_denial_detected
-                                           ? DiscussionNeedsActionReason::BLOCKING_TOOL_DENIAL
-                                           : DiscussionNeedsActionReason::OPERATIONAL_FAILURE;
-      std::string detail = committed.hard_block_reason.has_value()
-                               ? sanitize_utf8_display_text(*committed.hard_block_reason)
-                               : std::string();
-      if (detail.empty()) {
-        detail = committed.tool_denial_detected ? "Tool denied - check permissions"
-                                                : "Operational blocker - retry required";
-      }
-      discussion.status_detail = std::move(detail);
-      discussion.last_failure_diagnostics =
-          committed.stderr_diagnostics.substr(0U, MAX_FAILURE_DIAGNOSTICS_BYTES);
-      discussion.state_entered_at = now;
-      return true;
-    }
-
     // Product hard block: process any user nudge that arrived after this turn was dispatched
     // before escalating.
-    if (latest_nudge_sequence(discussion) > input.dispatched_nudge_sequence && !discussion.paused) {
-      start_new_burst(discussion, now);
-      return true;
+    if (latest_nudge_sequence(discussion) > input.dispatched_nudge_sequence) {
+      if (!discussion.paused) {
+        start_new_burst(discussion, now);
+        return true;
+      }
+      if (discussion.batched_user_decisions.empty()) {
+        discussion.burst_in_progress = false;
+        discussion.state = AgentSessionState::UNREAD_FINISHED;
+        discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
+        discussion.needs_action_reason = std::nullopt;
+        discussion.status_detail = "Pending re-review after user nudge";
+        discussion.state_entered_at = now;
+        return true;
+      }
     }
 
     discussion.burst_in_progress = false;
@@ -886,11 +1041,10 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
   bool const brief_agreed_by_providers =
       !discussion.current_brief.empty() && discussion.brief_revision > 0U &&
       discussion.brief_nudge_sequence == input.dispatched_nudge_sequence &&
-      has_any_in_brief_point(discussion.current_points) &&
       committed.role == DiscussionTurnRole::REVIEWER &&
       committed.verdict == DiscussionTurnVerdict::AGREED &&
       committed.brief_revision == discussion.brief_revision &&
-      !has_brief_point_not_agreed(summaries);
+      all_in_brief_points_supported_for_current_brief(discussion);
   bool const verified = is_brief_fully_verified(discussion);
   bool const hit_cap = discussion.burst_turns_completed >= MAX_DISCUSSION_TURNS_PER_BURST;
   bool const diminishing_returns = is_diminishing_returns_exchange(discussion);
@@ -944,6 +1098,9 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
     discussion.resolution_status = DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
     discussion.status_detail =
         diminishing_returns ? "Stopped on diminishing returns" : "Reached 6-turn ceiling";
+  } else if (discussion.brief_nudge_sequence != latest_nudge_sequence(discussion)) {
+    discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
+    discussion.status_detail = "Pending re-review after user nudge";
   } else {
     discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
     discussion.status_detail = "Ended with pending provider stances";
@@ -1010,8 +1167,10 @@ void append_discussion_nudge(Discussion& discussion, std::string message,
   discussion.last_activity_at = now;
 
   // Immediately invalidate Verified status until providers incorporate the new steering.
-  if (discussion.resolution_status == DiscussionResolutionStatus::VERIFIED) {
+  if (discussion.resolution_status == DiscussionResolutionStatus::VERIFIED ||
+      discussion.status_detail == "Verified") {
     discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
+    discussion.status_detail = "Pending re-review after user nudge";
   }
 
   if (discussion.state == AgentSessionState::WORKING || discussion.paused) {
@@ -1040,12 +1199,19 @@ void pause_discussion(Discussion& discussion) {
 }
 
 void resume_discussion(Discussion& discussion, DiscussionTimestamp const now) {
-  if (discussion.state == AgentSessionState::ARCHIVED) {
+  if (discussion.state == AgentSessionState::ARCHIVED || !discussion.paused) {
     return;
   }
   discussion.paused = false;
   discussion.last_activity_at = now;
-  if (discussion.state == AgentSessionState::WORKING) {
+  if (discussion.state == AgentSessionState::WORKING ||
+      is_operational_recovery_required(discussion)) {
+    return;
+  }
+  if (discussion.state == AgentSessionState::NEEDS_ACTION) {
+    if (has_unaddressed_nudges(discussion)) {
+      start_new_burst(discussion, now);
+    }
     return;
   }
   if (discussion.burst_in_progress &&

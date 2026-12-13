@@ -36,6 +36,47 @@ std::string_view verdict_label(DiscussionTurnVerdict const verdict) noexcept {
   return "UNKNOWN";
 }
 
+std::uint32_t latest_nudge_sequence(Discussion const& discussion) noexcept {
+  return discussion.nudges.empty() ? 0U : discussion.nudges.back().sequence;
+}
+
+DiscussionUserDecision const* find_committed_decision(Discussion const& discussion,
+                                                      std::string_view const decision_id,
+                                                      std::uint32_t const answered_at_sequence) {
+  DiscussionUserDecision const* found = nullptr;
+  for (DiscussionTurn const& turn : discussion.turns) {
+    for (DiscussionUserDecision const& dec : turn.deferred_user_decisions) {
+      if (dec.id == decision_id && dec.raised_at_nudge_sequence < answered_at_sequence) {
+        found = &dec;
+      }
+    }
+  }
+  return found;
+}
+
+void append_trailer_schema(std::ostringstream& out) {
+  out << "```json\n"
+      << "{\n"
+      << R"(  "verdict": "PROPOSAL|AGREED|PUSHBACK",)" << "\n"
+      << R"(  "hard_blocked": false,)" << "\n"
+      << R"(  "hard_block_kind": "user_decision|operational",)" << "\n"
+      << R"json(  "brief": "concise current recommendation (proposer only)",)json" << "\n"
+      << R"(  "disputed_decision": "required on PUSHBACK",)" << "\n"
+      << R"(  "evidence": "required on PUSHBACK",)" << "\n"
+      << R"(  "resolution_condition": "required on PUSHBACK",)" << "\n"
+      << R"(  "refs": ["path:line"],)" << "\n"
+      << R"json(  "working_assumptions": ["... (proposer only)"],)json" << "\n"
+      << R"(  "deferred_user_decisions": [{"id":"u1","question":"...","options":["A","B"],"recommendation":"A"}],)"
+      << "\n"
+      << R"(  "points": [{"point_id":"p1","revision":1,"title":"...","recommendation":"..."}],)"
+      << "\n"
+      << R"(  "point_stances": [{"point_id":"p1","revision":1,"stance":"support|dissent","rationale":"...","alternative":""}],)"
+      << "\n"
+      << R"(  "new_points": [],)" << "\n"
+      << R"(  "trail": [{"title":"...","attribution":"...","summary":"...","source_turns":[1,2]}])"
+      << "\n}\n```\n";
+}
+
 }  // namespace
 
 std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProvider const provider,
@@ -64,6 +105,24 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
         out << "]";
       }
       out << " " << nudge.message << "\n";
+      for (std::string const& answered_id : nudge.answered_decision_ids) {
+        if (DiscussionUserDecision const* dec =
+                find_committed_decision(discussion, answered_id, nudge.sequence);
+            dec != nullptr) {
+          out << "  - Answered [" << dec->id << "] " << dec->question;
+          if (!dec->options.empty()) {
+            out << " (options:";
+            for (std::size_t opt_idx = 0U; opt_idx < dec->options.size(); ++opt_idx) {
+              out << (opt_idx == 0U ? " " : " | ") << dec->options[opt_idx];
+            }
+            out << ")";
+          }
+          if (!dec->recommendation.empty()) {
+            out << " [recommended: " << dec->recommendation << "]";
+          }
+          out << "\n";
+        }
+      }
     }
     out << "\n";
   }
@@ -73,6 +132,8 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
         << discussion.current_brief << "\n\n";
   }
 
+  bool const has_unincorporated_steering =
+      discussion.brief_nudge_sequence != latest_nudge_sequence(discussion);
   std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
   if (!summaries.empty()) {
     out << "## Current Decision Points And Provider Stances\n";
@@ -93,6 +154,9 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
         }
         if (stance.alternative.has_value()) {
           out << " [alternative: " << *stance.alternative << "]";
+        }
+        if (has_unincorporated_steering) {
+          out << " (prior to latest user nudge)";
         }
         out << "\n";
       }
@@ -213,26 +277,7 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
   out << "\n## Required Output Trailer\n";
   out << "End your reply with one terminal fenced ```json block (no text after its closing ```) "
          "using snake_case keys:\n";
-  out << "```json\n"
-      << "{\n"
-      << R"(  "verdict": "PROPOSAL|AGREED|PUSHBACK",)" << "\n"
-      << R"(  "hard_blocked": false,)" << "\n"
-      << R"(  "hard_block_kind": "user_decision|operational",)" << "\n"
-      << R"json(  "brief": "concise current recommendation (proposer only)",)json" << "\n"
-      << R"(  "disputed_decision": "required on PUSHBACK",)" << "\n"
-      << R"(  "evidence": "required on PUSHBACK",)" << "\n"
-      << R"(  "resolution_condition": "required on PUSHBACK",)" << "\n"
-      << R"(  "refs": ["path:line"],)" << "\n"
-      << R"json(  "working_assumptions": ["... (proposer only)"],)json" << "\n"
-      << R"(  "deferred_user_decisions": [{"id":"u1","question":"...","options":["A","B"],"recommendation":"A"}],)"
-      << "\n"
-      << R"(  "points": [{"point_id":"p1","revision":1,"title":"...","recommendation":"..."}],)"
-      << "\n"
-      << R"(  "point_stances": [{"point_id":"p1","revision":1,"stance":"support|dissent","rationale":"...","alternative":""}],)"
-      << "\n"
-      << R"(  "new_points": [],)" << "\n"
-      << R"(  "trail": [{"title":"...","attribution":"...","summary":"...","source_turns":[1,2]}])"
-      << "\n}\n```\n";
+  append_trailer_schema(out);
   return out.str();
 }
 
@@ -259,27 +304,9 @@ std::string build_discussion_repair_prompt(DiscussionRepairPromptInput const& in
   }
   out << "- Trail items must have non-empty title, attribution, summary, and source_turns in 1.."
       << input.turn_number << ".\n\n";
-  out << "## Required Output Trailer Schema\n"
-      << "```json\n"
-      << "{\n"
-      << R"(  "verdict": "PROPOSAL|AGREED|PUSHBACK",)" << "\n"
-      << R"(  "hard_blocked": false,)" << "\n"
-      << R"(  "hard_block_kind": "user_decision|operational",)" << "\n"
-      << R"json(  "brief": "concise current recommendation (proposer only)",)json" << "\n"
-      << R"(  "disputed_decision": "required on PUSHBACK",)" << "\n"
-      << R"(  "evidence": "required on PUSHBACK",)" << "\n"
-      << R"(  "resolution_condition": "required on PUSHBACK",)" << "\n"
-      << R"(  "refs": ["path:line"],)" << "\n"
-      << R"json(  "working_assumptions": ["... (proposer only)"],)json" << "\n"
-      << R"(  "deferred_user_decisions": [{"id":"u1","question":"...","options":["A","B"],"recommendation":"A"}],)"
-      << "\n"
-      << R"(  "points": [{"point_id":"p1","revision":1,"title":"...","recommendation":"..."}],)"
-      << "\n"
-      << R"(  "point_stances": [{"point_id":"p1","revision":1,"stance":"support|dissent","rationale":"...","alternative":""}],)"
-      << "\n"
-      << R"(  "new_points": [],)" << "\n"
-      << R"(  "trail": [{"title":"...","attribution":"...","summary":"...","source_turns":[1]}])"
-      << "\n}\n```\n\n";
+  out << "## Required Output Trailer Schema\n";
+  append_trailer_schema(out);
+  out << "\n";
   out << "Preserve the substance of your previous reply and return ONLY a valid terminal fenced "
          "```json trailer block fixing the error above (no text after the closing ```). Do not "
          "edit any files.\n\n";

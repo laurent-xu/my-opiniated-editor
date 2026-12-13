@@ -413,14 +413,16 @@ any other git repository.
 2. **Repo-agnostic snapshot**: MOE computes a `DiscussionSnapshot` in the
    discussion's frozen git workspace (no Bazel hardcoding):
    - Resolved base commit reconciled with `plan/architecture/git-workspace-model.md`
-     (implementer session start commit when known, else merge-base with main,
-     else previous commit, plus reviewed `HEAD` identity) so already-committed
-     implementation work is never omitted.
-   - Captured staged and unstaged changes (including deletions, renames, and
-     file-mode changes) plus explicit, safe inclusion rules for non-ignored
-     untracked files (bounded and excluding binary/oversized/unreadable/symlink
-     hazards or requiring explicit selection so private credentials or datasets
-     in external repos are never silently uploaded).
+     (honoring an explicitly selected workspace diff base when set; otherwise
+     defaulting to the implementer session start commit when known, else
+     merge-base with main, else previous commit, plus reviewed `HEAD` identity).
+   - Captured **base-to-HEAD patch** (so already-committed implementation
+     changes are always included in the review) plus staged and unstaged
+     working-tree changes (including deletions, renames, and file-mode changes)
+     plus explicit, safe inclusion rules for non-ignored untracked files
+     (bounded and excluding binary/oversized/unreadable/symlink hazards or
+     requiring explicit selection so private credentials or datasets in external
+     repos are never silently uploaded).
    - Fingerprint computed over the exact captured review material; if important
      changes cannot be captured (oversized/binary/unreadable), mark the review
      explicitly incomplete rather than awarding `Verified`.
@@ -523,7 +525,9 @@ any other git repository.
 - **Browser disconnect / reload**: in-flight turns continue uninterrupted;
   `parent.status` carries compact queue summaries while reconnecting clients
   request an explicit thread-detail refresh (because bridge `ui_event` frames
-  are broadcast without replay), and full raw transcripts load on demand so
+  are broadcast without replay). Full raw transcripts load on demand via
+  **bounded, paginated** retrieval (for example by turn range / byte budget well
+  below the 20 MiB frame cap in `src/parent/view/pane_view_protocol.h`) so
   oversized UI events are never dropped by `workspace_parent_surface.cc`.
 - **Parent restart**: live headless turns are not promised to survive restart.
   Any discussion that was `C (Working)` on restart reconciles to
