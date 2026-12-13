@@ -281,8 +281,6 @@ std::string browser_client_js() {
     const counts = agentQueue?.counts || { agents: 0, working: 0, action: 0, unread: 0 };
     agentSideSummaryElement.textContent =
       `W:${counts.working} A:${counts.action} U:${counts.unread}`;
-    const archivedCount = agentQueue?.archivedCount || 0;
-    agentOpenPickerButton.textContent = archivedCount > 0 ? `Picker (${archivedCount})` : "Picker";
 
     if (agentQueue?.notice) {
       agentSideNoticeElement.textContent = agentQueue.notice;

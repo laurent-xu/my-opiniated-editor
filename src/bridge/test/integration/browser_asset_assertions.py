@@ -27,6 +27,11 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         'id="agent-side-pane" aria-label="Agent queue" aria-hidden="false"', html
     )
     test_case.assertIn('id="agent-queue-list"', html)
+    test_case.assertIn(
+        '<button id="agent-open-picker" type="button" '
+        'title="Open Recent/Archive picker (Hold Esc + A)">Picker</button>',
+        html,
+    )
     test_case.assertIn('id="agent-queue-toggle"', html)
     test_case.assertIn('id="host-resources"', html)
     test_case.assertIn('id="host-cpu-value"', html)
@@ -299,6 +304,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         client_js,
     )
     test_case.assertIn("function renderAgentSidePane()", client_js)
+    test_case.assertNotIn("agentOpenPickerButton.textContent", client_js)
+    test_case.assertNotIn("Picker (${archivedCount})", client_js)
     test_case.assertIn("let sidePaneWasOpen = true", client_js)
     test_case.assertIn('prompt.className = "agent-row-prompt"', client_js)
     test_case.assertIn("function reportRenderedPaneVisibility(", client_js)
