@@ -37,6 +37,7 @@ std::string mobile_html() {
           <span id="mobile-active-sub" class="hdr-active-sub">connecting</span>
         </button>
         <div class="hdr-actions">
+          <button id="mobile-fit-btn" type="button" class="hdr-btn" aria-label="Fit terminal to mobile display" title="Resize pane to mobile display" disabled>Fit</button>
           <button id="mobile-notify-btn" type="button" class="hdr-btn hdr-icon" aria-label="Notifications" title="Notifications">&#128276;</button>
           <button id="mobile-new-btn" type="button" class="hdr-btn hdr-primary" aria-label="New agent" title="New agent">+ New</button>
         </div>

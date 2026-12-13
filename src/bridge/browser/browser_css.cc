@@ -895,6 +895,7 @@ body {
   white-space: nowrap;
 }
 
+#fit-panes,
 #agent-queue-toggle,
 #shortcut-help,
 #shortcut-reference button {

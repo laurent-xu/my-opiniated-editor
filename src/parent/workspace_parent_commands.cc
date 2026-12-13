@@ -297,8 +297,12 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
           trays.pane_size(resize->tray_key, resize->pane_id);
       bool const found =
           trays.resize_pane_viewport(resize->tray_key, resize->pane_id, resize->size);
-      if (found && previous_size.has_value() && same_size(*previous_size, resize->size)) {
-        send_pane_snapshot(trays, view_descriptor, resize->tray_key, resize->pane_id);
+      if (found && previous_size.has_value()) {
+        if (same_size(*previous_size, resize->size)) {
+          send_pane_snapshot(trays, view_descriptor, resize->tray_key, resize->pane_id);
+        } else {
+          send_pane_resized_event(view_descriptor, resize->tray_key, resize->pane_id, resize->size);
+        }
       }
     } else if (auto const* const input = std::get_if<PaneViewInput>(&*message); input != nullptr) {
       bool const had_foreground =
@@ -311,9 +315,20 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
                sync != nullptr) {
       if (sync->tray_key.has_value() && sync->pane_id.has_value()) {
         send_pane_snapshot(trays, view_descriptor, *sync->tray_key, *sync->pane_id);
+        if (std::optional<TerminalSize> const pane_size =
+                trays.pane_size(*sync->tray_key, *sync->pane_id);
+            pane_size.has_value()) {
+          send_pane_resized_event(view_descriptor, *sync->tray_key, *sync->pane_id, *pane_size);
+        }
       } else {
         for (TrayPaneOutputSource const& source : trays.output_sources()) {
           send_pane_snapshot(trays, view_descriptor, source.tray_id.key(), source.pane_id);
+          if (std::optional<TerminalSize> const pane_size =
+                  trays.pane_size(source.tray_id.key(), source.pane_id);
+              pane_size.has_value()) {
+            send_pane_resized_event(view_descriptor, source.tray_id.key(), source.pane_id,
+                                    *pane_size);
+          }
         }
         send_host_resources_event(view_descriptor, services.host_resources.latest());
         if (services.search_editor_overlay != nullptr ||

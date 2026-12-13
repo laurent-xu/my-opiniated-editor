@@ -111,6 +111,8 @@ std::string browser_html() {
           </span>
         </div>
         <div id="footer-actions">
+          <button id="fit-panes" type="button"
+            title="Fit panes to desktop display (Hold Escape and press 0)">Fit</button>
           <button id="file-search-toggle" type="button" aria-controls="file-search-side-pane"
             aria-expanded="false" title="Hold Escape and press F">Files</button>
           <button id="agent-queue-toggle" type="button" aria-controls="agent-side-pane"
@@ -162,6 +164,7 @@ std::string browser_html() {
                 <dt><kbd>Esc+=</kbd> / <kbd>+</kbd> / <kbd>-</kbd></dt><dd>Grow / shrink pane or selection</dd>
                 <dt><kbd>Esc+E</kbd></dt><dd>Equalize sibling panes</dd>
                 <dt><kbd>Esc+R</kbd></dt><dd>Rotate pane layout</dd>
+                <dt><kbd>Esc+0</kbd></dt><dd>Fit visible panes to desktop display</dd>
                 <dt><kbd>Esc+X</kbd></dt><dd>Close pane (<kbd>Enter</kbd> confirms closing last pane)</dd>
               </dl>
             </section>

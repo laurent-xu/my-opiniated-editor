@@ -233,6 +233,8 @@ void send_selection_search_history_picked_event(std::optional<base::FileDescript
                                                 std::string_view text);
 void send_host_resources_event(std::optional<base::FileDescriptor> view_descriptor,
                                HostResourcesStatus const& usage);
+void send_pane_resized_event(std::optional<base::FileDescriptor> view_descriptor,
+                             std::string_view tray_key, PaneId pane_id, base::TerminalSize size);
 void broadcast_clipboard_change(WorkspaceServices& services,
                                 std::optional<base::FileDescriptor> view_descriptor,
                                 ClipboardEntry const& entry,
