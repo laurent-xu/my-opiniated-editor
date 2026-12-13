@@ -157,6 +157,7 @@ std::string browser_client_js() {
     CLIPBOARD_ACTION: "clipboardAction",
     FILE_SEARCH_ACTION: "fileSearchAction",
     ENTER_TEXT_SELECTION: "enterTextSelection",
+    SCROLL_PANE: "scrollPane",
     TERMINAL_INPUT: "terminalInput",
   });
   const BrowserToBridgeDiscriminator = Object.freeze({
@@ -1375,6 +1376,70 @@ std::string browser_client_js() {
     return directions[event.key] || directions[event.code] || null;
   }
 
+  const MOUSE_WHEEL_LINES_PER_STEP = 3;
+
+  function pageScrollDirectionFromKey(event) {
+    if (event.key === "PageUp" || event.code === "PageUp") {
+      return -1;
+    }
+    if (event.key === "PageDown" || event.code === "PageDown") {
+      return 1;
+    }
+    return 0;
+  }
+
+  function halfPageLineCount(term) {
+    const rows = Math.max(1, term?.rows || 24);
+    return Math.max(1, Math.floor(rows / 2));
+  }
+
+  function scrollTerminalHalfPage(term, direction, sendInput) {
+    if (!term || direction === 0) {
+      return false;
+    }
+    const halfPage = halfPageLineCount(term);
+    const mouseMode = term.modes?.mouseTrackingMode || "none";
+    if (mouseMode !== "none" && mouseMode !== "x10") {
+      const cols = Math.max(1, term.cols || 80);
+      const rows = Math.max(1, term.rows || 24);
+      const col = Math.max(1, Math.ceil(cols / 2));
+      const row = Math.max(1, Math.ceil(rows / 2));
+      const button = direction < 0 ? 64 : 65;
+      const steps = Math.max(1, Math.round(halfPage / MOUSE_WHEEL_LINES_PER_STEP));
+      sendInput(`\x1b[<${button};${col};${row}M`.repeat(steps));
+      return true;
+    }
+    if (term.buffer?.active?.type === "alternate") {
+      const appCursor = Boolean(term.modes?.applicationCursorKeysMode);
+      const seq = direction < 0
+        ? (appCursor ? "\x1bOA" : "\x1b[A")
+        : (appCursor ? "\x1bOB" : "\x1b[B");
+      sendInput(seq.repeat(halfPage));
+      return true;
+    }
+    term.scrollLines(direction * halfPage);
+    return true;
+  }
+
+  function scrollActivePaneHalfPage(direction) {
+    const record = focusedPaneRecord();
+    if (record?.terminal) {
+      return scrollTerminalHalfPage(
+        record.terminal,
+        direction,
+        (data) => sendPaneInput(record, data),
+      );
+    }
+    if (activePaneView === null) {
+      return scrollTerminalHalfPage(
+        terminal,
+        direction,
+        (data) => sendCommand(BrowserToBridgeDiscriminator.TERMINAL_INPUT, data),
+      );
+    }
+    return false;
+  }
+
   const heldEscapePaneBindings = new Map([
     ["v", "splitLeftToRight"],
     ["h", "splitAboveBelow"],
@@ -1785,6 +1850,12 @@ std::string browser_client_js() {
           return { type: KeyActionType.PANE_ACTION, action: direction };
         }
       }
+      if (paneMode === "none" && !event.shiftKey) {
+        const scrollDirection = pageScrollDirectionFromKey(event);
+        if (scrollDirection !== 0) {
+          return { type: KeyActionType.SCROLL_PANE, direction: scrollDirection };
+        }
+      }
       if (paneMode !== "none" && paneMode !== "selection" && event.key === "Enter") {
         return event.repeat
           ? { type: KeyActionType.CONSUME }
@@ -1852,6 +1923,8 @@ std::string browser_client_js() {
         sendClipboardAction({ action: "requestSelectionSearchHistory" });
         focusActiveTerminal();
       }
+    } else if (action.type === KeyActionType.SCROLL_PANE) {
+      scrollActivePaneHalfPage(action.direction);
     } else if (action.type === KeyActionType.TERMINAL_INPUT) {
       sendCommand(BrowserToBridgeDiscriminator.TERMINAL_INPUT, action.data);
     }

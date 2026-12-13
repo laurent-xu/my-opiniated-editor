@@ -842,9 +842,9 @@ std::string browser_text_selection_js() {
       } else if (key === "j" || key === "ArrowDown") {
         state.cursor.line = Math.min(length - 1, state.cursor.line + 1);
       } else if (key === "PageUp") {
-        state.cursor.line = Math.max(0, state.cursor.line - rows);
+        state.cursor.line = Math.max(0, state.cursor.line - Math.max(1, Math.floor(rows / 2)));
       } else if (key === "PageDown") {
-        state.cursor.line = Math.min(length - 1, state.cursor.line + rows);
+        state.cursor.line = Math.min(length - 1, state.cursor.line + Math.max(1, Math.floor(rows / 2)));
       } else if (key === "0" || key === "Home") {
         state.cursor.col = 0;
       } else if (key === "^") {

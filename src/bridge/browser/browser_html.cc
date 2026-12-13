@@ -156,6 +156,7 @@ std::string browser_html() {
               <h3 id="shortcuts-panes">Panes &amp; Splits</h3>
               <dl>
                 <dt><kbd>Shift+Arrow</kbd> / Click</dt><dd>Focus another pane</dd>
+                <dt><kbd>PageUp</kbd> / <kbd>PageDown</kbd></dt><dd>Scroll focused pane half a page up / down</dd>
                 <dt><kbd>Esc+V</kbd> / <kbd>Esc+H</kbd></dt><dd>Split right / below</dd>
                 <dt><kbd>Esc+Z</kbd></dt><dd>Maximize or restore pane</dd>
                 <dt><kbd>Esc+=</kbd> / <kbd>+</kbd> / <kbd>-</kbd></dt><dd>Grow / shrink pane or selection</dd>
@@ -178,7 +179,7 @@ std::string browser_html() {
             <section class="shortcut-group" aria-labelledby="shortcuts-text-selection">
               <h3 id="shortcuts-text-selection">Pane Text Selection (Esc+T)</h3>
               <dl>
-                <dt><kbd>hjkl</kbd> / <kbd>Arrows</kbd>, <kbd>w</kbd>/<kbd>b</kbd>/<kbd>e</kbd></dt><dd>Move cursor across pane and scrollback (<kbd>0</kbd>/<kbd>^</kbd>/<kbd>$</kbd>, <kbd>gg</kbd>/<kbd>G</kbd>, <kbd>Ctrl+U</kbd>/<kbd>D</kbd>)</dd>
+                <dt><kbd>hjkl</kbd> / <kbd>Arrows</kbd>, <kbd>w</kbd>/<kbd>b</kbd>/<kbd>e</kbd></dt><dd>Move cursor across pane and scrollback (<kbd>0</kbd>/<kbd>^</kbd>/<kbd>$</kbd>, <kbd>gg</kbd>/<kbd>G</kbd>, <kbd>PageUp</kbd>/<kbd>PageDown</kbd>, <kbd>Ctrl+U</kbd>/<kbd>D</kbd>)</dd>
                 <dt><kbd>v</kbd> / <kbd>V</kbd> / <kbd>Ctrl+V</kbd></dt><dd>Anchor charwise / linewise / block selection (repeat unanchors; <kbd>o</kbd> swaps ends)</dd>
                 <dt><kbd>/</kbd>, <kbd>n</kbd> / <kbd>N</kbd></dt><dd>Search pane buffer (multiline via <kbd>Shift+Enter</kbd> or paste; <kbd>Up</kbd>/<kbd>Down</kbd> history; <kbd>Esc+P</kbd> / <kbd>Ctrl+V</kbd> paste)</dd>
                 <dt><kbd>Esc+E</kbd></dt><dd>Edit <kbd>/</kbd> search query in Neovim/Vim (<kbd>:wq</kbd> apply, <kbd>:cq</kbd> cancel)</dd>

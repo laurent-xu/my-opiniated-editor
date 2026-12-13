@@ -62,6 +62,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "<kbd>Esc+C</kbd> / <kbd>Esc+D</kbd>",
         "<kbd>Y</kbd> / <kbd>N</kbd> / <kbd>Enter</kbd>",
         "<kbd>Shift+Arrow</kbd> / Click",
+        "<kbd>PageUp</kbd> / <kbd>PageDown</kbd>",
+        "Scroll focused pane half a page up / down",
         "<kbd>Esc+V</kbd> / <kbd>Esc+H</kbd>",
         "<kbd>Esc+Z</kbd>",
         "<kbd>Esc+=</kbd> / <kbd>+</kbd> / <kbd>-</kbd>",
@@ -393,6 +395,33 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('command: "r"', client_js)
     test_case.assertIn('ArrowUp: "up"', client_js)
     test_case.assertIn('ArrowDown: "down"', client_js)
+    test_case.assertIn('SCROLL_PANE: "scrollPane"', client_js)
+    test_case.assertIn("const MOUSE_WHEEL_LINES_PER_STEP = 3;", client_js)
+    test_case.assertIn("function pageScrollDirectionFromKey(event)", client_js)
+    test_case.assertIn("function halfPageLineCount(term)", client_js)
+    test_case.assertIn(
+        "function scrollTerminalHalfPage(term, direction, sendInput)", client_js
+    )
+    test_case.assertIn("function scrollActivePaneHalfPage(direction)", client_js)
+    test_case.assertIn(
+        'if (paneMode === "none" && !event.shiftKey) {\n'
+        "        const scrollDirection = pageScrollDirectionFromKey(event);\n"
+        "        if (scrollDirection !== 0) {\n"
+        "          return { type: KeyActionType.SCROLL_PANE, direction: scrollDirection };",
+        client_js,
+    )
+    test_case.assertIn(
+        "} else if (action.type === KeyActionType.SCROLL_PANE) {\n"
+        "      scrollActivePaneHalfPage(action.direction);",
+        client_js,
+    )
+    test_case.assertIn(
+        '} else if (key === "PageUp") {\n'
+        "        state.cursor.line = Math.max(0, state.cursor.line - Math.max(1, Math.floor(rows / 2)));\n"
+        '      } else if (key === "PageDown") {\n'
+        "        state.cursor.line = Math.min(length - 1, state.cursor.line + Math.max(1, Math.floor(rows / 2)));",
+        client_js,
+    )
     test_case.assertNotIn("toggleWorktreePicker()", client_js)
     test_case.assertNotIn("tray find not implemented", client_js)
     test_case.assertIn('event.key === "Tab"', client_js)
