@@ -151,6 +151,17 @@ an operational error):
   without user input or operational recovery).
 - `brief`: concise current design brief / recommendation (present on proposal
   and revision turns).
+- `points`: list of key decision points in the current brief, each with a
+  stable `point_id`, monotonic `revision` (incremented on any material change
+  to that recommendation), `title`, and `recommendation`. Listing a point in
+  the brief does not by itself count as provider support.
+- `point_stances`: explicit per-provider stances keyed by `(point_id,
+  revision)` with `stance` (`"support"` or `"dissent"`), a one-line
+  `rationale` (for `"dissent"`, stating what the provider prefers and why),
+  and optional `alternative` when proposing a different option for an existing
+  point. A provider may also raise a new point (`new_points`) on a critique
+  turn. No separate `supports_other` boolean is used (redundant with two
+  providers and ambiguous with three).
 - `disputed_decision`, `evidence`, `resolution_condition`: required on
   `PUSHBACK` turns so critique stays concrete and anti-sycophantic.
 - `refs`: list of `path:line` workspace files inspected.
@@ -179,8 +190,15 @@ convergence loop**:
 2. **Sign-off invariant**:
    - `AGREED` means the reviewer explicitly signs off on the **exact current
      brief** and verifies the curated trail for accuracy and fair attribution.
-   - Any material change to the brief requires a fresh reviewer sign-off before
-     earning **`Verified`**.
+   - Marking a brief **`Verified`** requires both reviewer `AGREED` **and**
+     explicit `support` from every participating provider on every current
+     decision point `(point_id, revision)` inside the brief (no red
+     `Controversial` or neutral `Pending` brief points). Any newly raised
+     questions remain `Pending` outside the signed-off brief for a follow-up
+     burst.
+   - Any material change to the brief or a decision recommendation increments
+     its `revision`, invalidating prior stances and requiring fresh sign-off
+     before earning **`Verified`**.
 3. **Bounds (no runaway loops)**:
    - Hard ceiling: **6 turns per burst**.
    - Diminishing-returns early stop: stop before the ceiling when a full
@@ -211,14 +229,19 @@ strict **defer-and-batch** policy:
   designed. Record explicit working assumptions, finish the rest of the burst,
   and batch only the product/scope questions that still matter at the end.
 - **Exact escalation bar**:
-  - **`Verified` -> `B (Unread)`**: Reviewer returned `AGREED` on the exact
-    current brief and no batched user decisions block proceeding.
-  - **`Recommendation with dissent` -> `B (Unread)`**: A pure technical split
-    (no change to user-facing UX, scope, security, or irreversible external
-    contracts) hit the 6-turn cap or diminishing returns. Providers select the
-    **simpler, more reversible** option as the default recommendation, record
-    the dissenting concern in one curated trail bullet, and land in `B` without
-    nagging the user with `Action required`.
+  - **`Verified` -> `B (Unread)`**: Full sign-off invariant is met (reviewer
+    returned `AGREED` on the exact current brief **and** every participant
+    emitted explicit `support` on every current decision point `(point_id,
+    revision)` in the brief), and no batched user decisions block proceeding.
+  - **`Recommendation with dissent` / unverified checkpoint -> `B (Unread)`**:
+    A pure technical split (no change to user-facing UX, scope, security, or
+    irreversible external contracts) hit the 6-turn cap or diminishing returns.
+    Providers select the **simpler, more reversible** option as the default
+    recommendation, record any dissenting concern in a curated trail bullet,
+    and land in `B` without nagging the user with `Action required`. Any point
+    with recorded dissent is shown in **Red (`Controversial`)**; if a capped
+    burst ends with missing stances and no dissent, it still lands in `B` with
+    those points shown as neutral **`Pending`** and the brief left unverified.
   - **`Needs action` -> `A (Action)`**: Reserved strictly for:
     1. Batched product/UX/scope/risk-tolerance decisions that code inspection
        alone cannot settle (emitted only once remaining unblocked work is done).
@@ -250,8 +273,31 @@ toggle (`Show full transcript (N turns)`):
 1. **Header**: status badge (`Working`, `Verified`, `Recommendation with dissent`,
    `Needs action`), participants, tray/project label, and actions (`Reply`,
    `Pause`/`Cancel`, `Hand off`, `Review diff`, `Archive`).
-2. **Current Brief**: the settled recommendation, explicit working assumptions,
-   and `path:line` references.
+2. **Current Brief And Per-Point Stance Breakdown**: the settled
+   recommendation, explicit working assumptions, `path:line` references, and a
+   scannable per-point stance list computed deterministically by the C++ parent
+   from each provider's explicit stances on the current `(point_id, revision)`
+   (requiring zero extra voting turns after the 6-turn ceiling):
+   - **Ordering**: **Controversial** first, then **Pending**, then **Agreed**,
+     so contentious items jump out immediately.
+   - **Red (`Controversial`)**: any participant recorded `dissent` on the
+     current `(point_id, revision)` (stays red even if another participant's
+     stance is pending). Shows each provider's name, stance, and one-line
+     rationale; if the reviewer proposed a new alternative on the final turn,
+     the original point is red (`Controversial`), the alternative is shown
+     alongside it, and the proposer's stance on that alternative is labeled
+     `Pending`.
+   - **Neutral (`Pending`)**: no dissent is recorded on the current revision,
+     but at least one participant has not yet emitted an explicit stance on
+     that `(point_id, revision)` (for example, a material revision invalidated
+     an earlier stance, the burst was paused/interrupted, or a brand-new
+     decision was raised on turn 6 showing who raised it for the next burst).
+   - **Green (`Agreed`)**: every participating provider emitted explicit
+     `support` on the exact current `(point_id, revision)`.
+   - **Accessibility**: visible text labels (`Controversial`, `Pending`,
+     `Agreed`, plus provider name and stance) always accompany color; color
+     alone never carries meaning. Scales naturally to 3+ providers when Claude
+     joins.
 3. **Batched Decisions Needed** (shown only when non-empty): each unresolved
    product choice with concrete options and a recommendation.
 4. **Curated Decision Trail ("Key shifts & compromises")**: up to 5 bullets
@@ -321,22 +367,38 @@ any other git repository.
      `MOE_PANE_ID`, so it works in external projects without assuming
      `workspace_parent` is on `PATH`.
    - Each reply is bound to `(session_id, checkpoint_id)` and carries:
-     `kind` (`fixed | rebuttal | need_user`), concise `summary`, and optional
+     `kind` (`fixed | rebuttal | need_user`), concise `summary`, per-finding
+     `finding_stances` keyed by `(finding_id, resolution_revision)` (each with
+     `stance: support | dissent` and a one-line `rationale`), and optional
      `refs` / `tests_run`.
-   - `rebuttal`: Reviewer evaluates the live implementer's reasoning against
-     the current snapshot and either signs off (`Verified`) or counters.
-   - `fixed`: MOE verifies the snapshot fingerprint changed and runs a fresh
-     review pass on the new snapshot.
+   - `rebuttal`: Reviewer evaluates the live implementer's reasoning and
+     `finding_stances` against the current snapshot and either accepts the
+     resolution or counters.
+   - `fixed`: MOE records that the implementer reported a change, verifies the
+     snapshot fingerprint changed, and runs a fresh review pass on the new
+     snapshot.
    - `need_user`: enters the same defer-and-batch policy -- if independent
      unblocked coding or review work remains, record the question/assumption
      and keep moving; transition the Discussion to `A (Needs action)` once
      unblocked work is exhausted or the blocker prevents further progress.
-   - **Review loop bounds**: apply the same **6-turn ceiling** and
-     **diminishing-returns early stop** to each coding review burst (counting
-     reviewer passes plus structured implementer replies/rechecks). At the
-     limit, stop looping and surface the unresolved findings in `B (Unread)`
-     (`Recommendation with dissent`) without marking the snapshot `Verified`;
-     reserve `A (Needs action)` for blockers that actually require user input.
+   - **Review loop bounds, per-finding stances, and `Agreed` vs `Verified`**:
+     apply the same **6-turn ceiling**, **diminishing-returns early stop**,
+     and per-item stance rules to each coding review burst (counting reviewer
+     passes plus structured implementer replies/rechecks) keyed by
+     `(finding_id, resolution_revision)`. Keep two statuses distinct:
+     - **Resolution agreement (`Agreed` vs `Controversial` vs `Pending`)**:
+       whether both the reviewer and the live implementer explicitly `support`
+       the finding's proposed resolution (for example, an accepted rebuttal or
+       an agreed fix plan).
+     - **Snapshot verification (`Verified`)**: whether the reviewer has
+       actually inspected the current workspace snapshot after any code edit
+       and confirmed the fix is cleanly applied. A `fixed` reply alone leaves
+       verification `Pending` until the reviewer signs off on the new snapshot.
+     At the burst limit, stop looping and surface unresolved findings in
+     `B (Unread)` ordered **Red (`Controversial`)** for recorded dissent, then
+     neutral **`Pending`** for missing stances or unverified fixes, then
+     **Green (`Agreed`)**, without marking the snapshot `Verified`; reserve
+     `A (Needs action)` for blockers that actually require user input.
 6. **Sandbox-safe fallback behavior**:
    - Because `MOE_WORKSPACE_SOCKET` lives in `$XDG_RUNTIME_DIR` or `/tmp`, both
      Codex and Agy live panes must be tested under their normal sandbox
@@ -373,8 +435,9 @@ alter MOE's repo-wide roadmap phases in `plan/testing/stage-test-plan.md`.
 ### Slice 1: Pure Core Engine And Provider Runner
 - Strong types (`DiscussionId`, `CheckpointId`, `SnapshotFingerprint`),
   discussion reducer/state machine (`AGREED`/`PUSHBACK`, cap=6,
-  diminishing-returns stop, escalation bar `Verified` vs
-  `Recommendation with dissent` vs `Needs action`, defer-and-batch policy).
+  diminishing-returns stop, per-point `(point_id, revision)` stance reduction,
+  escalation bar `Verified` vs `Recommendation with dissent` vs
+  `Needs action`, defer-and-batch policy).
 - Provider-neutral headless turn runner + Codex (including
   `--skip-git-repo-check` for non-Git directories), Agy, and Claude command
   builders, structured JSON trailer parser + single repair retry, stderr
@@ -382,8 +445,9 @@ alter MOE's repo-wide roadmap phases in `plan/testing/stage-test-plan.md`.
 - Persistence store outside project worktrees + restart reconciliation.
 - **Exit gate**: unit + fake-CLI subprocess tests pass under `bazel test //...`
   with deterministic multi-round convergence, late-nudge auto-follow-up,
-  technical-cap dissent, batched product escalation, non-Git adapter handling,
-  and restart recovery.
+  technical-cap dissent with per-point `Controversial`/`Pending`/`Agreed`
+  ordering, batched product escalation, non-Git adapter handling, and restart
+  recovery.
 
 ### Slice 2: Queue Integration, WebSocket Protocol, UI, And Handoff
 - Extend queue navigation (`PaneTarget | DiscussionTarget`) so `Hold Esc + Q`,
@@ -392,9 +456,11 @@ alter MOE's repo-wide roadmap phases in `plan/testing/stage-test-plan.md`.
 - Add parent-to-browser discussion state/thread messages and browser-to-parent
   discussion actions (new, open, reply/nudge, pause, cancel, retry, handoff,
   archive) over the existing WebSocket sideband.
-- Build executive-first desktop panel + mobile thread view (Brief, Batched
-  Decisions, Curated Trail with turn links, collapsed full transcript) and
-  editable brief preview handoff via `attach_agent_initial_prompt`.
+- Build executive-first desktop panel + mobile thread view (Brief, color +
+  label per-point stance list ordered `Controversial` [red] -> `Pending` ->
+  `Agreed` [green], Batched Decisions, Curated Trail with turn links,
+  collapsed full transcript) and editable brief preview handoff via
+  `attach_agent_initial_prompt`.
 - **Exit gate**: WebSocket integration tests + browser/mobile state sync tests
   pass; a fake `Agy + Codex` discussion can be started, nudged, summarized,
   survived across reconnect, and handed off to an interactive pane.
@@ -436,6 +502,13 @@ git workspaces with zero live provider credentials:
   split (`Recommendation with dissent` -> `B`), batched product decision
   escalation (`A`), operational failure recovery, and post-nudge alternate
   speaker ordering.
+- Per-point stance computation keyed by `(point_id, revision)`: explicit
+  `support` required from all participants for green `Agreed`, material
+  recommendation revision invalidating earlier stances to `Pending`, recorded
+  `dissent` staying red `Controversial` even with another provider `Pending`,
+  Turn-6 new alternative (`Controversial` + `Pending` proposer stance) and
+  Turn-6 new point (`Pending`), summary ordering (`Controversial` -> `Pending`
+  -> `Agreed`), and visible labels alongside colors.
 - Mid-burst nudge queuing, automatic follow-up for late nudges unless paused,
   pause, and subprocess cancellation without corrupting prior turns.
 - Provider command builders, including Codex `--skip-git-repo-check` for

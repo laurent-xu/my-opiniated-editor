@@ -115,7 +115,11 @@ Assertions:
 - Discussion state persists outside the repository working tree (`git status`
   remains clean).
 - Pure technical splits that hit the 6-turn cap or diminishing returns land in
-  `B (Unread)` as `Recommendation with dissent`, not `A (Needs action)`.
+  `B (Unread)` as `Recommendation with dissent`, not `A (Needs action)`, and
+  display per-point provider stances ordered `Controversial` (red) ->
+  `Pending` -> `Agreed` (green) with visible labels keyed by
+  `(point_id, revision)` (including Turn-6 new alternatives/points staying
+  unverified/pending without exceeding the 6-turn cap).
 - Batched product decisions trigger `A (Needs action)` only after unblocked
   work completes.
 - Discussion appears in the unified Agent Queue (`Hold Esc + Q`, `Hold Esc + J`)
@@ -133,11 +137,14 @@ Scenario:
 3. Findings are delivered into the live implementer pane via
    `enqueue_pane_paste`.
 4. Test all three reply/fallback paths:
-   - Live implementer posts a checkpoint-bound `rebuttal` through
+   - Live implementer posts a checkpoint-bound `rebuttal` with per-finding
+     `finding_stances` keyed by `(finding_id, resolution_revision)` through
      `WorkspaceIpcChannel` (`review_reply` via `MOE_WORKSPACE_SOCKET`) and the
-     reviewer re-evaluates.
-   - Live implementer edits code and sends `fixed`, triggering a fresh review
-     pass on the new snapshot.
+     reviewer re-evaluates (either accepting the resolution as `Agreed` or
+     leaving the finding `Controversial` [red]).
+   - Live implementer edits code and sends `fixed` with `finding_stances`,
+     leaving snapshot verification `Pending` until the reviewer completes a
+     fresh review pass on the new snapshot and marks it `Verified`.
    - Live implementer edits code and finishes via `Stop` without an explicit
      IPC reply; MOE marks the checkpoint ready for manual recheck rather than
      auto-launching a review in v1.
@@ -149,12 +156,17 @@ Assertions:
 - Both `Verified` verdicts and automatic findings paste apply only to the exact
   reviewed snapshot fingerprint; concurrent working-tree edits mark the review
   stale and suppress automatic paste.
+- Per-finding resolution agreement (`Agreed` vs `Controversial` vs `Pending`,
+  from explicit stances on `(finding_id, resolution_revision)`) is tracked
+  distinctly from snapshot verification (`Verified`, earned only when the
+  reviewer signs off on the updated snapshot).
 - Automatic pane delivery via `enqueue_pane_paste` is suppressed while the
   implementer pane is busy, showing an approval prompt, or has unknown prompt
   readiness; findings remain pending for explicit delivery.
 - Coding review bursts respect the 6-turn ceiling and diminishing-returns
-  early stop, surfacing unresolved findings without marking the snapshot
-  `Verified`.
+  early stop, surfacing findings with recorded dissent in red (`Controversial`)
+  and findings with missing stances in neutral (`Pending`), without marking
+  the snapshot `Verified`.
 - An unchanged diff with no structured reply on `Stop` surfaces a clear notice
   instead of scraping terminal output.
 - No fresh headless clone is spawned to speak for the live implementer.
