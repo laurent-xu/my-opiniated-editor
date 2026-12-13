@@ -195,6 +195,8 @@ std::string browser_client_js() {
          protocol::browser_to_bridge_discriminator::CLIPBOARD_ACTION + R"JS(",
     FILE_SEARCH_ACTION: ")JS" +
          protocol::browser_to_bridge_discriminator::FILE_SEARCH_ACTION + R"JS(",
+    USER_ACTIVITY: ")JS" +
+         protocol::browser_to_bridge_discriminator::USER_ACTIVITY + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     TERMINAL_OUTPUT: ")JS" +
@@ -1311,6 +1313,78 @@ std::string browser_client_js() {
     sendCommand(BrowserToBridgeDiscriminator.FILE_SEARCH_ACTION, JSON.stringify(payload));
   }
 
+  const USER_ACTIVITY_THROTTLE_MS = 5000;
+  const USER_ACTIVITY_PENDING_MAX_AGE_MS = 30000;
+  const USER_ACTIVITY_EVENTS = [
+    "pointerdown",
+    "touchstart",
+    "click",
+    "keydown",
+    "beforeinput",
+    "input",
+    "paste",
+  ];
+  let lastUserActivitySentAt = -Infinity;
+  let lastLocalUserActivityAt = -Infinity;
+  let pendingUserActivity = false;
+  let userActivityTimer = null;
+
+  function sendUserActivity() {
+    if (socket.readyState !== WebSocket.OPEN) {
+      pendingUserActivity = true;
+      return false;
+    }
+    if (userActivityTimer !== null) {
+      clearTimeout(userActivityTimer);
+      userActivityTimer = null;
+    }
+    pendingUserActivity = false;
+    lastUserActivitySentAt = performance.now();
+    socket.send(encoder.encode(BrowserToBridgeDiscriminator.USER_ACTIVITY));
+    return true;
+  }
+
+  function flushPendingUserActivity() {
+    if (
+      pendingUserActivity &&
+      performance.now() - lastLocalUserActivityAt <= USER_ACTIVITY_PENDING_MAX_AGE_MS
+    ) {
+      sendUserActivity();
+      return;
+    }
+    pendingUserActivity = false;
+  }
+
+  function noteUserActivity(event) {
+    if (event && event.isTrusted === false) {
+      return;
+    }
+    const now = performance.now();
+    lastLocalUserActivityAt = now;
+    const elapsed = now - lastUserActivitySentAt;
+    if (socket.readyState !== WebSocket.OPEN) {
+      pendingUserActivity = true;
+      return;
+    }
+    if (elapsed >= USER_ACTIVITY_THROTTLE_MS) {
+      sendUserActivity();
+      return;
+    }
+    pendingUserActivity = true;
+    if (userActivityTimer === null) {
+      userActivityTimer = setTimeout(() => {
+        userActivityTimer = null;
+        if (pendingUserActivity) {
+          sendUserActivity();
+        }
+      }, Math.max(0, USER_ACTIVITY_THROTTLE_MS - elapsed));
+    }
+  }
+
+  for (const eventType of USER_ACTIVITY_EVENTS) {
+    window.addEventListener(eventType, noteUserActivity, { capture: true, passive: true });
+  }
+
   function activeXtermMouseSelection() {
     if (activeOverlay !== "none" || activePaneView === null) {
       return "";
@@ -2206,6 +2280,7 @@ std::string browser_client_js() {
     setConnectionState("connected");
     fitAndSendSize();
     reportRenderedPaneVisibility(true);
+    flushPendingUserActivity();
     terminal.focus();
   });
 

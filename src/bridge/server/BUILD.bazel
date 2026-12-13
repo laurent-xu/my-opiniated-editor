@@ -50,3 +50,20 @@ cc_test(
     ],
     tags = ["unit"],
 )
+
+cc_library(
+    name = "user_activity_tracker",
+    srcs = ["user_activity_tracker.cc"],
+    hdrs = ["user_activity_tracker.h"],
+    visibility = ["//src/bridge:__pkg__"],
+)
+
+cc_test(
+    name = "user_activity_tracker_test",
+    srcs = ["user_activity_tracker_test.cc"],
+    deps = [
+        ":user_activity_tracker",
+        "@googletest//:gtest_main",
+    ],
+    tags = ["unit"],
+)

@@ -121,6 +121,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     PANE_FOCUS: "C",
     CLIPBOARD_ACTION: "D",
     FILE_SEARCH_ACTION: "E",
+    USER_ACTIVITY: "F",
   });"""
     expected_bridge_to_browser_discriminators = """\
   const BridgeToBrowserDiscriminator = Object.freeze({
@@ -146,6 +147,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "BrowserToBridgeDiscriminator.PANE_RESIZE.charCodeAt(0)",
         "BrowserToBridgeDiscriminator.PANE_FOCUS.charCodeAt(0)",
         "sendPaneFocus(record)",
+        "socket.send(encoder.encode(BrowserToBridgeDiscriminator.USER_ACTIVITY))",
+        "if (event && event.isTrusted === false)",
+        "window.addEventListener(eventType, noteUserActivity, { capture: true, passive: true })",
         "if (command === BridgeToBrowserDiscriminator.TERMINAL_OUTPUT)",
         "if (command === BridgeToBrowserDiscriminator.PARENT_STATUS)",
         "if (command === BridgeToBrowserDiscriminator.PANE_OUTPUT)",
@@ -570,6 +574,13 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("function writeMobileClipboard(", mobile_js)
     test_case.assertIn("function attachHandleTouch(", mobile_js)
     test_case.assertIn('CLIPBOARD_ACTION: "D"', mobile_js)
+    test_case.assertIn('USER_ACTIVITY: "F"', mobile_js)
+    test_case.assertIn("function noteUserActivity(event)", mobile_js)
+    test_case.assertIn("if (event && event.isTrusted === false)", mobile_js)
+    test_case.assertIn(
+        "window.addEventListener(eventType, noteUserActivity, { capture: true, passive: true })",
+        mobile_js,
+    )
     test_case.assertIn("LONG_PRESS_MS", mobile_js)
     test_case.assertIn('action: "mobileVisibility"', mobile_js)
     test_case.assertIn('action: "launchShell"', mobile_js)

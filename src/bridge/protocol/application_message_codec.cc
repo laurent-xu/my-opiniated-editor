@@ -81,6 +81,9 @@ std::optional<BrowserToBridgeMessage> decode_browser_to_bridge_message(
     case browser_to_bridge_discriminator::FILE_SEARCH_ACTION:
       type = BrowserToBridgeMessage::Type::FILE_SEARCH_ACTION;
       break;
+    case browser_to_bridge_discriminator::USER_ACTIVITY:
+      type = BrowserToBridgeMessage::Type::USER_ACTIVITY;
+      break;
     default:
       return std::nullopt;
   }

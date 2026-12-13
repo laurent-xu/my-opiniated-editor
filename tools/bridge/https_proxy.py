@@ -55,6 +55,7 @@ AUTHENTICATION_ATTEMPT_RETENTION_SECONDS = 90 * 24 * 60 * 60
 MAX_RETAINED_AUTHENTICATION_ATTEMPTS = 10_000
 MAX_LOGIN_BODY_BYTES = 8 * 1024
 MAX_PUSH_BODY_BYTES = 4 * 1024
+USER_ACTIVITY_SUPPRESSION_SECONDS = 5 * 60
 PUBLIC_PWA_PATHS = frozenset(
     {
         "/m/manifest.webmanifest",
@@ -958,6 +959,13 @@ def expired_session_cookie() -> str:
     )
 
 
+def _has_recent_user_activity(status: dict[str, object]) -> bool:
+    age = status.get("lastUserActivityAgeSeconds")
+    if isinstance(age, bool) or not isinstance(age, (int, float)):
+        return False
+    return 0 <= age < USER_ACTIVITY_SUPPRESSION_SECONDS
+
+
 def _build_agent_push_payload(session: dict[str, object]) -> dict[str, object] | None:
     session_id = str(session.get("id") or "")
     state = str(session.get("state") or "")
@@ -1099,6 +1107,7 @@ class ProxyServer(ThreadingHTTPServer):
             sessions = queue.get("sessions") if isinstance(queue, dict) else None
             if not isinstance(sessions, list):
                 continue
+            suppress_push = _has_recent_user_activity(status)
             current_states: dict[str, tuple[str, str]] = {}
             for item in sessions:
                 if not isinstance(item, dict):
@@ -1114,9 +1123,10 @@ class ProxyServer(ThreadingHTTPServer):
                     continue
                 previous = seen_states.get(session_id)
                 if previous != state_key and state in {"action", "unread"}:
-                    payload = _build_agent_push_payload(item)
-                    if payload is not None:
-                        self.broadcast_push(payload)
+                    if not suppress_push:
+                        payload = _build_agent_push_payload(item)
+                        if payload is not None:
+                            self.broadcast_push(payload)
             seen_states = current_states
 
     def server_close(self) -> None:

@@ -119,6 +119,9 @@ class WebSocketClient:
         )
         self.send_binary(payload)
 
+    def send_user_activity(self):
+        self.send_binary(b"F")
+
     def send_shell_marker(self, marker: str):
         self.send_terminal_input(shell_marker_command(marker))
 

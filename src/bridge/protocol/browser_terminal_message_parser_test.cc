@@ -15,6 +15,7 @@ namespace {
 using moe::bridge::protocol::BrowserApplicationMessage;
 using moe::bridge::protocol::BrowserTerminalInput;
 using moe::bridge::protocol::BrowserTerminalResize;
+using moe::bridge::protocol::BrowserUserActivity;
 using moe::bridge::protocol::test::expect_parse_error;
 
 moe::parent::PaneId pane_id(std::uint64_t const value) {
@@ -178,6 +179,19 @@ TEST(BrowserApplicationMessageParserTest, RejectsResizePayloadsMissingIntegerFie
     expect_parse_error(
         {.message = message, .expected_error = "resize payload requires columns and rows"});
   }
+}
+
+TEST(BrowserApplicationMessageParserTest, ParsesAndValidatesUserActivity) {
+  std::optional<BrowserApplicationMessage> const parsed =
+      moe::bridge::protocol::parse_browser_application_message("F");
+  if (!parsed.has_value()) {
+    FAIL() << "user activity was not parsed";
+    return;
+  }
+  EXPECT_TRUE(std::holds_alternative<BrowserUserActivity>(*parsed));
+
+  expect_parse_error(
+      {.message = "Fextra", .expected_error = "user activity message requires an empty payload"});
 }
 
 }  // namespace

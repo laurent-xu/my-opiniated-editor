@@ -25,9 +25,11 @@ from https_proxy import (
     SECURITY_SUMMARY_INTERVAL_SECONDS,
     SESSION_COOKIE_NAME,
     SESSION_DURATION_SECONDS,
+    USER_ACTIVITY_SUPPRESSION_SECONDS,
     ProxyHandler,
     ProxyServer,
     SessionStore,
+    _has_recent_user_activity,
     default_session_database,
     encode_password_record,
     parse_args,
@@ -1147,6 +1149,193 @@ class HttpsProxyTest(unittest.TestCase):
             )
             self.assertEqual(status, 200)
             self.assertEqual(session_store.push_subscription_count(), 0)
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_recent_user_activity_helper_enforces_five_minute_window(self):
+        self.assertEqual(USER_ACTIVITY_SUPPRESSION_SECONDS, 300)
+        self.assertFalse(_has_recent_user_activity({}))
+        self.assertFalse(
+            _has_recent_user_activity({"lastUserActivityAgeSeconds": None})
+        )
+        self.assertFalse(
+            _has_recent_user_activity({"lastUserActivityAgeSeconds": True})
+        )
+        self.assertFalse(_has_recent_user_activity({"lastUserActivityAgeSeconds": -1}))
+        self.assertTrue(_has_recent_user_activity({"lastUserActivityAgeSeconds": 0}))
+        self.assertTrue(_has_recent_user_activity({"lastUserActivityAgeSeconds": 299}))
+        self.assertFalse(_has_recent_user_activity({"lastUserActivityAgeSeconds": 300}))
+        self.assertFalse(_has_recent_user_activity({"lastUserActivityAgeSeconds": 600}))
+
+    def test_push_watcher_suppresses_notifications_within_five_minutes_of_user_activity(
+        self,
+    ):
+        current_status: list[dict[str, object]] = [
+            {
+                "trayKey": "anonymous:1",
+                "lastUserActivityAgeSeconds": 10,
+                "agentQueue": {
+                    "sessions": [
+                        {
+                            "id": "agent-12",
+                            "provider": "codex",
+                            "providerLabel": "Codex",
+                            "state": "working",
+                            "trayKey": "anonymous:1",
+                            "trayLabel": "tray 1",
+                            "paneId": "1",
+                            "prompt": "Run checks",
+                        }
+                    ]
+                },
+            }
+        ]
+
+        class StatusUpstreamHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps(current_status[0]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _format, *_args):
+                pass
+
+        sent_pushes: list[tuple[web_push.PushSubscription, dict[str, object]]] = []
+
+        def fake_sender(
+            sub: web_push.PushSubscription,
+            payload: dict[str, object],
+            _keys: web_push.VapidKeys,
+        ) -> web_push.PushSendResult:
+            sent_pushes.append((sub, payload))
+            return web_push.PushSendResult(ok=True, status_code=201)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), StatusUpstreamHandler)
+        priv, pub = web_push.generate_p256_keypair()
+        vapid_keys = web_push.VapidKeys(private_int=priv, public_bytes=pub)
+        session_store = SessionStore(":memory:", self.record)
+        proxy = ProxyServer(
+            ("127.0.0.1", 0),
+            upstream.server_port,
+            self.record,
+            session_store,
+            vapid_keys=vapid_keys,
+            push_sender=fake_sender,
+            status_poll_interval=0.05,
+        )
+        self.start(upstream, proxy)
+        token, _expires_at = session_store.create(USERNAME, SESSION_DURATION_SECONDS)
+        cookie = f"{SESSION_COOKIE_NAME}={token}"
+        _ua_priv, ua_pub = web_push.generate_p256_keypair()
+        sub_body = json.dumps(
+            {
+                "endpoint": "https://web.push.apple.com/QACTIVE123",
+                "keys": {
+                    "p256dh": web_push.b64url_encode(ua_pub),
+                    "auth": web_push.b64url_encode(b"0123456789abcdef"),
+                },
+            }
+        ).encode("utf-8")
+
+        try:
+            status, _h, _b = self.request(
+                proxy.server_port,
+                "POST",
+                "/push/subscribe",
+                body=sub_body,
+                headers={
+                    "Cookie": cookie,
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(sub_body)),
+                },
+            )
+            self.assertEqual(status, 200)
+
+            # Seed initial working state.
+            time.sleep(0.15)
+            self.assertEqual(len(sent_pushes), 0)
+
+            # Transition to action while user was active 299s ago -> suppressed.
+            current_status[0] = {
+                "trayKey": "anonymous:1",
+                "lastUserActivityAgeSeconds": USER_ACTIVITY_SUPPRESSION_SECONDS - 1,
+                "agentQueue": {
+                    "sessions": [
+                        {
+                            "id": "agent-12",
+                            "provider": "codex",
+                            "providerLabel": "Codex",
+                            "state": "action",
+                            "reason": "Approval required",
+                            "trayKey": "anonymous:1",
+                            "trayLabel": "tray 1",
+                            "paneId": "1",
+                            "prompt": "Run checks",
+                        }
+                    ]
+                },
+            }
+            time.sleep(0.2)
+            self.assertEqual(len(sent_pushes), 0)
+
+            # Crossing 300s without a new transition does not retroactively send.
+            current_status[0] = {
+                **current_status[0],
+                "lastUserActivityAgeSeconds": USER_ACTIVITY_SUPPRESSION_SECONDS,
+            }
+            time.sleep(0.2)
+            self.assertEqual(len(sent_pushes), 0)
+
+            # A new transition after 5 minutes of inactivity triggers a push.
+            current_status[0] = {
+                "trayKey": "anonymous:1",
+                "lastUserActivityAgeSeconds": USER_ACTIVITY_SUPPRESSION_SECONDS,
+                "agentQueue": {
+                    "sessions": [
+                        {
+                            "id": "agent-12",
+                            "provider": "codex",
+                            "providerLabel": "Codex",
+                            "state": "unread",
+                            "trayKey": "anonymous:1",
+                            "trayLabel": "tray 1",
+                            "paneId": "1",
+                            "prompt": "Run checks",
+                        }
+                    ]
+                },
+            }
+            deadline = time.monotonic() + 2.0
+            while len(sent_pushes) < 1 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(sent_pushes), 1)
+            self.assertIn("Codex finished", str(sent_pushes[0][1]["title"]))
+
+            # Explicit manual /push/test still succeeds even with immediate activity.
+            current_status[0] = {
+                **current_status[0],
+                "lastUserActivityAgeSeconds": 0,
+            }
+            status, _h, body = self.request(
+                proxy.server_port,
+                "POST",
+                "/push/test",
+                body=b"{}",
+                headers={
+                    "Cookie": cookie,
+                    "Content-Type": "application/json",
+                    "Content-Length": "2",
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)["ok"])
+            self.assertEqual(len(sent_pushes), 2)
         finally:
             proxy.shutdown()
             proxy.server_close()

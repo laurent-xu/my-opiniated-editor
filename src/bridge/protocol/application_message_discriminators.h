@@ -17,6 +17,7 @@ inline constexpr char AGENT_ACTION = 'B';
 inline constexpr char PANE_FOCUS = 'C';
 inline constexpr char CLIPBOARD_ACTION = 'D';
 inline constexpr char FILE_SEARCH_ACTION = 'E';
+inline constexpr char USER_ACTIVITY = 'F';
 
 }  // namespace moe::bridge::protocol::browser_to_bridge_discriminator
 

@@ -231,6 +231,11 @@ std::optional<BrowserApplicationMessage> parse_browser_application_message(
     case Type::FILE_SEARCH_ACTION:
       return BrowserApplicationMessage{
           parent::PaneViewFileSearchAction{.payload = std::string(decoded->payload)}};
+    case Type::USER_ACTIVITY:
+      if (!decoded->payload.empty()) {
+        throw std::runtime_error("user activity message requires an empty payload");
+      }
+      return BrowserApplicationMessage{BrowserUserActivity{}};
   }
   throw std::logic_error("invalid browser-to-bridge message type");
 }

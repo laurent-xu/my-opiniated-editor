@@ -80,6 +80,7 @@ cc_library(
         "//src/bridge/browser:browser_assets",
         "//src/bridge/protocol:browser_application_message_parser",
         "//src/bridge/server:pty_websocket_hub",
+        "//src/bridge/server:user_activity_tracker",
         "//src/parent/input/command:parent_input_commands",
         "//src/parent/view:pane_view_protocol",
         "//src/process:command_runner",

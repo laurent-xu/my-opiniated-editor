@@ -32,6 +32,9 @@ TEST(ApplicationMessageCodecTest, PreservesNamedWireDiscriminatorMapping) {
   EXPECT_EQ(browser_discriminator::ESCAPE, 'A');
   EXPECT_EQ(browser_discriminator::AGENT_ACTION, 'B');
   EXPECT_EQ(browser_discriminator::PANE_FOCUS, 'C');
+  EXPECT_EQ(browser_discriminator::CLIPBOARD_ACTION, 'D');
+  EXPECT_EQ(browser_discriminator::FILE_SEARCH_ACTION, 'E');
+  EXPECT_EQ(browser_discriminator::USER_ACTIVITY, 'F');
 
   EXPECT_EQ(bridge_discriminator::TERMINAL_OUTPUT, '0');
   EXPECT_EQ(bridge_discriminator::PARENT_STATUS, '1');
@@ -79,7 +82,7 @@ TEST(ApplicationMessageCodecTest, RejectsReservedAndUnknownBrowserDiscriminators
 
 TEST(ApplicationMessageCodecTest, DecodesEveryExistingBrowserMessageType) {
   using Type = BrowserToBridgeMessage::Type;
-  constexpr std::array<std::pair<char, Type>, 13> CASES{{
+  constexpr std::array<std::pair<char, Type>, 16> CASES{{
       {browser_discriminator::TERMINAL_INPUT, Type::TERMINAL_INPUT},
       {browser_discriminator::RESIZE, Type::RESIZE},
       {browser_discriminator::SWITCH_ANONYMOUS_TRAY, Type::SWITCH_ANONYMOUS_TRAY},
@@ -93,6 +96,9 @@ TEST(ApplicationMessageCodecTest, DecodesEveryExistingBrowserMessageType) {
       {browser_discriminator::ESCAPE, Type::ESCAPE},
       {browser_discriminator::AGENT_ACTION, Type::AGENT_ACTION},
       {browser_discriminator::PANE_FOCUS, Type::PANE_FOCUS},
+      {browser_discriminator::CLIPBOARD_ACTION, Type::CLIPBOARD_ACTION},
+      {browser_discriminator::FILE_SEARCH_ACTION, Type::FILE_SEARCH_ACTION},
+      {browser_discriminator::USER_ACTIVITY, Type::USER_ACTIVITY},
   }};
 
   for (auto const& [discriminator, expected_type] : CASES) {
