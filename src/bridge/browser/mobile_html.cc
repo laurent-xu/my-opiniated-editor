@@ -95,6 +95,8 @@ std::string mobile_html() {
           <button type="button" class="key-btn" data-key="tab">Tab</button>
           <button type="button" class="key-btn" data-key="esc">Esc</button>
           <button type="button" class="key-btn key-danger" data-key="ctrlc">^C</button>
+          <button type="button" class="key-btn" data-key="ctrlo" aria-label="Ctrl+O">^O</button>
+          <button type="button" class="key-btn" data-key="ctrlr" aria-label="Ctrl+R">^R</button>
           <button type="button" id="mobile-select-mode-btn" class="key-btn key-toggle" aria-pressed="false" title="Toggle touch drag text selection">Select</button>
           <button type="button" id="mobile-kbd-mode-btn" class="key-btn key-toggle" aria-pressed="false" title="Toggle direct terminal typing">Raw</button>
         </div>

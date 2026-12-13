@@ -491,6 +491,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     )
     test_case.assertIn('name="apple-mobile-web-app-capable" content="yes"', mobile_html)
     test_case.assertIn('id="mobile-keybar"', mobile_html)
+    test_case.assertIn('data-key="ctrlc">^C</button>', mobile_html)
+    test_case.assertIn('data-key="ctrlo" aria-label="Ctrl+O">^O</button>', mobile_html)
+    test_case.assertIn('data-key="ctrlr" aria-label="Ctrl+R">^R</button>', mobile_html)
     test_case.assertIn('id="mobile-host-bar"', mobile_html)
     test_case.assertIn('id="mobile-host-cpu-value"', mobile_html)
     test_case.assertIn('id="mobile-host-mem-value"', mobile_html)
@@ -563,6 +566,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('uiEvent.event === "hostResources"', mobile_js)
     test_case.assertIn("status.hostResources", mobile_js)
     test_case.assertIn("visualViewport", mobile_js)
+    test_case.assertIn('ctrlc: "\\x03",', mobile_js)
+    test_case.assertIn('ctrlo: "\\x0f",', mobile_js)
+    test_case.assertIn('ctrlr: "\\x12",', mobile_js)
     test_case.assertIn("function defaultRawModeForTarget(target)", mobile_js)
     test_case.assertIn(
         "return Boolean(target && !target.session && target.pane);", mobile_js
