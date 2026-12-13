@@ -37,20 +37,25 @@ browser workspace:
 
 ## Workspace Objects
 
-The queue distinguishes three objects:
+The queue distinguishes four objects:
 
 - **Tray**: the workspace or worktree container and the name shown to the user.
 - **Pane**: the exact terminal destination inside a tray (globally unique
   monotonic `PaneId`).
 - **Agent session**: a provider conversation attached to a pane, identified by
   a provider kind and provider session ID.
+- **Discussion**: a parent-owned multi-provider discussion thread tied to a
+  tray (without owning a terminal `PaneId`), opened in a desktop side/overlay
+  panel or mobile thread view. See
+  [Multi-Provider Discussions](multi-provider-discussions.md).
 
-One tray may own multiple agent sessions. One pane may own at most one live,
-interactive, top-level agent at a time. Historical sessions may remain
-associated with the tray and pane where they last ran.
+One tray may own multiple agent sessions and discussions. One pane may own at
+most one live, interactive, top-level agent at a time. Historical sessions may
+remain associated with the tray and pane where they last ran.
 
-The queue item identifies an agent session and its exact tray/pane destination.
-It is not merely a tray tab.
+Each queue item carries a tagged destination (`PaneTarget | DiscussionTarget`)
+identifying either an exact tray/pane or a tray-bound discussion panel. It is
+not merely a tray tab.
 
 ## State Model
 

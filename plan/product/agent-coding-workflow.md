@@ -161,6 +161,27 @@ Focused sub-agent examples:
 Sub-agent creation should be a shortcut-driven command that captures the current
 file, selection, diagnostics, active Bazel target, and workspace base commit.
 
+## Multi-Provider Discussions And Coding Review
+
+For complex work in MOE or any other repository, MOE supports first-class
+multi-provider discussions (`Agy + Codex`, later `Claude Code`) owned by the
+C++ parent and tied to a tray/worktree:
+
+- Before coding, two providers ping-pong in read-only headless turns until they
+  reach agreement (bounded convergence loop with defer-and-batch policy to keep
+  the user out of the bottleneck).
+- The default UI shows an executive summary first: current brief, batched user
+  decisions (only when required to proceed), and a short curated decision trail
+  attributing whose ideas and compromises shaped the plan, with the raw
+  transcript collapsed behind a toggle.
+- After a user nudge, providers loop until they agree again before returning.
+- Once handed off to one live interactive implementer pane via an editable
+  brief preview, the other provider reviews repo-agnostic git diff snapshots
+  and exchanges structured checkpoint-bound replies with the live implementer.
+
+See [Multi-Provider Discussions](multi-provider-discussions.md) for the full
+product contract, CLI adapter rules, IPC reply boundary, and phased roadmap.
+
 ## Essential Commands
 
 - `agent.find_with_fzf`

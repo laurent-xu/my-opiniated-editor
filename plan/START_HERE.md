@@ -115,6 +115,10 @@ editor is usable.
 - See [Idea Ledger and Agent-Initiated Tray Spawning](product/ledger-and-agent-spawning.md)
   for the global idea ledger, `moe` CLI, background tray spawning, provenance,
   depth guardrails, and the Multi-Provider Discussions dispatch seam.
+- See [Multi-Provider Discussions](product/multi-provider-discussions.md) for
+  first-class multi-provider (`Agy + Codex`, later `Claude`) design ping-pong,
+  executive summary + curated trail UX, and snapshot-bound coding review across
+  MOE and any external project.
 
 ## Test Policy
 

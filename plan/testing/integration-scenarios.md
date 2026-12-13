@@ -96,6 +96,69 @@ Assertions:
 
 Real Codex/Claude CLI tests should be manual or opt-in at first.
 
+## Multi-Provider Design Discussion
+
+Scenario:
+
+1. Open a generic temporary git repository (non-MOE, no Bazel) in a tray.
+2. Start a multi-provider discussion with two fake read-only provider CLIs.
+3. Provider 1 proposes a design with a working assumption; Provider 2 pushes
+   back with concrete file:line evidence; Provider 1 revises; Provider 2 signs
+   off (`AGREED`) and verifies the curated trail.
+4. User submits a nudge; providers loop (non-last speaker first) until they
+   reach agreement again.
+5. User triggers Handoff, edits the brief preview, and launches one interactive
+   fake implementer pane.
+
+Assertions:
+
+- Discussion state persists outside the repository working tree (`git status`
+  remains clean).
+- Pure technical splits that hit the 6-turn cap or diminishing returns land in
+  `B (Unread)` as `Recommendation with dissent`, not `A (Needs action)`.
+- Batched product decisions trigger `A (Needs action)` only after unblocked
+  work completes.
+- Discussion appears in the unified Agent Queue (`Hold Esc + Q`, `Hold Esc + J`)
+  via tagged destination without mutating `PaneLayout`, and survives browser
+  reconnect and parent restart reconciliation (`C -> A Interrupted`).
+
+## Coding-Phase Cross-Provider Review
+
+Scenario:
+
+1. In a temporary git repository, bind a live fake implementer pane to a
+   discussion and modify tracked and untracked files.
+2. Trigger `Review diff`; the fake reviewer inspects the snapshot and returns
+   actionable findings.
+3. Findings are delivered into the live implementer pane via
+   `enqueue_pane_paste`.
+4. Test all three reply/fallback paths:
+   - Live implementer posts a checkpoint-bound `rebuttal` through
+     `WorkspaceIpcChannel` (`review_reply` via `MOE_WORKSPACE_SOCKET`) and the
+     reviewer re-evaluates.
+   - Live implementer edits code and sends `fixed`, triggering a fresh review
+     pass on the new snapshot.
+   - Live implementer edits code and finishes via `Stop` without an explicit
+     IPC reply; MOE marks the checkpoint ready for manual recheck rather than
+     auto-launching a review in v1.
+5. Mutate a workspace file while a review pass is in flight (both on a clean
+   pass and on a findings pass).
+
+Assertions:
+
+- Both `Verified` verdicts and automatic findings paste apply only to the exact
+  reviewed snapshot fingerprint; concurrent working-tree edits mark the review
+  stale and suppress automatic paste.
+- Automatic pane delivery via `enqueue_pane_paste` is suppressed while the
+  implementer pane is busy, showing an approval prompt, or has unknown prompt
+  readiness; findings remain pending for explicit delivery.
+- Coding review bursts respect the 6-turn ceiling and diminishing-returns
+  early stop, surfacing unresolved findings without marking the snapshot
+  `Verified`.
+- An unchanged diff with no structured reply on `Stop` surfaces a clear notice
+  instead of scraping terminal output.
+- No fresh headless clone is spawned to speak for the live implementer.
+
 ## Agent Plan Views And Diffs
 
 Scenario:

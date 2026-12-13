@@ -64,6 +64,12 @@ Current owned bridge endpoints:
   parent tray and pane, followed by the child PTY bytes unchanged. The bridge
   keeps message boundaries and a bounded reconnect backlog but does not
   interpret pane topology.
+- Parent-owned side-panel workflows (agent queue actions, clipboard, file
+  search, and planned multi-provider discussions) travel over the same typed
+  WebSocket sideband (`parent.status` summaries, `ui_event` detail payloads,
+  and typed browser action commands). Discussions render in a desktop panel and
+  mobile thread view without adding non-PTY leaves to `PaneLayout` or moving
+  discussion state ownership into the bridge.
 - Parent status includes the active normalized N-ary `paneView`, focused pane,
   maximize state, selection, and move highlighting. The browser treats this as
   a view description and retains one xterm.js instance for each pane ID.
