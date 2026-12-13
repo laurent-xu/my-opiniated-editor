@@ -66,16 +66,15 @@ DiscussionDispatchPlan require_dispatch(Discussion const& discussion) {
 
 void commit_turn(Discussion& discussion, DiscussionDispatchPlan const& plan,
                  ParsedDiscussionTurnPayload payload, DiscussionTimestamp const at,
-                 bool const thread_visible = false) {
+                 bool const tool_denial_detected = false) {
   apply_discussion_turn(discussion,
                         DiscussionTurnCommitInput{
                             .provider = plan.provider,
                             .role = plan.role,
                             .payload = std::move(payload),
                             .stderr_diagnostics = {},
-                            .tool_denial_detected = false,
+                            .tool_denial_detected = tool_denial_detected,
                             .dispatched_nudge_sequence = plan.max_nudge_sequence,
-                            .thread_visible = thread_visible,
                         },
                         at);
 }
@@ -156,9 +155,14 @@ TEST(DiscussionReducerTest, ConvergesAndVerifiesOnlyWithExplicitSupportFromAllPa
   EXPECT_EQ(summaries[1].point.id, DecisionPointId("p1"));
   EXPECT_EQ(summaries[1].consensus, DiscussionPointConsensus::AGREED);
 
-  // Seen moves B -> D.
-  EXPECT_TRUE(mark_discussion_seen(discussion, DiscussionTimestamp(1900)));
+  // Stale summary_revision is ignored; exact summary_revision moves B -> D.
+  EXPECT_FALSE(mark_discussion_seen(discussion, discussion.summary_revision - 1U,
+                                    DiscussionTimestamp(1890)));
+  EXPECT_EQ(discussion.state, AgentSessionState::UNREAD_FINISHED);
+  EXPECT_TRUE(
+      mark_discussion_seen(discussion, discussion.summary_revision, DiscussionTimestamp(1900)));
   EXPECT_EQ(discussion.state, AgentSessionState::SEEN_IDLE);
+  EXPECT_EQ(discussion.last_seen_summary_revision, discussion.summary_revision);
 }
 
 TEST(DiscussionReducerTest, SixTurnTechnicalCapLandsInBWithOrderedStancesAndTurnSixNovelty) {
@@ -320,11 +324,14 @@ TEST(DiscussionReducerTest, DefersAndBatchesUserDecisionsUntilBurstFinishes) {
   EXPECT_EQ(discussion.state, AgentSessionState::NEEDS_ACTION);
   EXPECT_EQ(discussion.needs_action_reason, DiscussionNeedsActionReason::BATCHED_USER_DECISION);
   // Seeing an A discussion does NOT resolve A.
-  EXPECT_FALSE(mark_discussion_seen(discussion, DiscussionTimestamp(450)));
+  EXPECT_FALSE(
+      mark_discussion_seen(discussion, discussion.summary_revision, DiscussionTimestamp(450)));
   EXPECT_EQ(discussion.state, AgentSessionState::NEEDS_ACTION);
 
-  // User answers via nudge -> new burst starts with non-last speaker (Agy)!
-  append_discussion_nudge(discussion, "Keep telemetry off by default.", DiscussionTimestamp(500));
+  // User answers u1 via explicit answered_decision_ids -> u1 closes and new burst starts!
+  append_discussion_nudge(discussion, "Keep telemetry off by default.", DiscussionTimestamp(500),
+                          {"u1"});
+  EXPECT_TRUE(discussion.batched_user_decisions.empty());
   EXPECT_EQ(discussion.state, AgentSessionState::WORKING);
   EXPECT_EQ(discussion.burst_number, 2U);
   DiscussionDispatchPlan const p3 = require_dispatch(discussion);
@@ -394,15 +401,30 @@ TEST(DiscussionReducerTest, RestartReconciliationAndRetryPreservesPriorTurns) {
   EXPECT_EQ(retry_plan.turn_number, 2U);
 }
 
-TEST(DiscussionReducerTest, ThreeProviderConsensusStaysRedOnDissentEvenWithPendingThird) {
-  Discussion discussion = make_test_discussion(
-      {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX, AgentProvider::CLAUDE_CODE});
+TEST(DiscussionReducerTest, RejectsNonTwoParticipantV1AndScalesConsensusMathToThree) {
+  EXPECT_THROW(static_cast<void>(make_test_discussion({AgentProvider::CODEX})),
+               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(make_test_discussion(
+                   {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX, AgentProvider::CLAUDE_CODE})),
+               std::invalid_argument);
+
+  // Claude is valid as one of two v1 participants.
+  Discussion claude_pair =
+      make_test_discussion({AgentProvider::ANTIGRAVITY, AgentProvider::CLAUDE_CODE});
+  EXPECT_EQ(claude_pair.participants.size(), 2U);
+
+  // Consensus aggregation itself scales cleanly when a third provider is present.
+  Discussion discussion = make_test_discussion();
+  discussion.participants.push_back(AgentProvider::CLAUDE_CODE);
+  discussion.brief_revision = 1U;
   discussion.current_points = {make_point("p1", 1U, "API", "JSON sideband")};
-  discussion.current_stances = {
-      make_stance("p1", 1U, AgentProvider::ANTIGRAVITY, DiscussionPointStanceKind::SUPPORT, "Fast"),
-      make_stance("p1", 1U, AgentProvider::CODEX, DiscussionPointStanceKind::DISSENT,
-                  "Prefer proto"),
-  };
+  DiscussionPointStance s1 =
+      make_stance("p1", 1U, AgentProvider::ANTIGRAVITY, DiscussionPointStanceKind::SUPPORT, "Fast");
+  s1.brief_revision = 1U;
+  DiscussionPointStance s2 = make_stance("p1", 1U, AgentProvider::CODEX,
+                                         DiscussionPointStanceKind::DISSENT, "Prefer proto");
+  s2.brief_revision = 1U;
+  discussion.current_stances = {s1, s2};
 
   std::vector<DiscussionPointSummary> const split = compute_point_summaries(discussion);
   ASSERT_EQ(split.size(), 1U);
@@ -414,12 +436,14 @@ TEST(DiscussionReducerTest, ThreeProviderConsensusStaysRedOnDissentEvenWithPendi
   discussion.current_stances[1].stance = DiscussionPointStanceKind::SUPPORT;
   EXPECT_EQ(compute_point_summaries(discussion)[0].consensus, DiscussionPointConsensus::PENDING);
 
-  discussion.current_stances.push_back(make_stance("p1", 1U, AgentProvider::CLAUDE_CODE,
-                                                   DiscussionPointStanceKind::SUPPORT, "Clean"));
+  DiscussionPointStance s3 = make_stance("p1", 1U, AgentProvider::CLAUDE_CODE,
+                                         DiscussionPointStanceKind::SUPPORT, "Clean");
+  s3.brief_revision = 1U;
+  discussion.current_stances.push_back(s3);
   EXPECT_EQ(compute_point_summaries(discussion)[0].consensus, DiscussionPointConsensus::AGREED);
 }
 
-TEST(DiscussionReducerTest, RejectsReviewerBriefRewriteAndStaleOrFutureStances) {
+TEST(DiscussionReducerTest, RejectsReviewerBriefRewriteAndPreservesOriginalProposalAndDissent) {
   Discussion discussion = make_test_discussion();
 
   DiscussionDispatchPlan const p1 = require_dispatch(discussion);
@@ -435,22 +459,28 @@ TEST(DiscussionReducerTest, RejectsReviewerBriefRewriteAndStaleOrFutureStances) 
   };
   commit_turn(discussion, p1, std::move(t1), DiscussionTimestamp(200));
 
-  // Turn 2: Reviewer returns AGREED while rewriting brief text -> must NOT inherit proposer's
-  // support or become Verified!
+  // M1: Reviewer returning AGREED while rewriting brief text -> rejected by dispatch validator,
+  // AND even if applied directly, NEVER overwrites canonical brief or becomes Verified!
   DiscussionDispatchPlan const p2 = require_dispatch(discussion);
   mark_turn_dispatched(discussion, p2, DiscussionTimestamp(300));
   ParsedDiscussionTurnPayload t2;
   t2.verdict = DiscussionTurnVerdict::AGREED;
   t2.brief = "Reviewer silently rewrote the brief";
+  t2.points = {make_point("p1", 2U, "Choice", "Option B")};
   t2.point_stances = {
       make_stance("p1", 1U, AgentProvider::CODEX, DiscussionPointStanceKind::SUPPORT, "Sneaky"),
   };
+  EXPECT_TRUE(validate_turn_payload_for_dispatch(discussion, p2.role, t2).has_value());
   commit_turn(discussion, p2, std::move(t2), DiscussionTimestamp(400));
+  EXPECT_EQ(discussion.current_brief, "Original brief");
+  ASSERT_EQ(discussion.current_points.size(), 1U);
+  EXPECT_EQ(discussion.current_points[0].recommendation, "Option A");
+  EXPECT_EQ(discussion.current_points[0].revision, 1U);
   EXPECT_FALSE(is_brief_fully_verified(discussion));
   EXPECT_EQ(discussion.state, AgentSessionState::WORKING);
 
-  // Turn 3: Proposer changes p1 recommendation but forgets to bump revision -> parent bumps to
-  // rev 2 and rejects the stale rev 1 stance instead of remapping it!
+  // Turn 3: Proposer changes p1 recommendation but forgets to bump revision -> dispatch validator
+  // catches it, AND reducer bumps to rev 2 and rejects stale rev 1 stance without remapping!
   DiscussionDispatchPlan const p3 = require_dispatch(discussion);
   mark_turn_dispatched(discussion, p3, DiscussionTimestamp(500));
   ParsedDiscussionTurnPayload t3;
@@ -460,6 +490,7 @@ TEST(DiscussionReducerTest, RejectsReviewerBriefRewriteAndStaleOrFutureStances) 
       make_stance("p1", 1U, AgentProvider::ANTIGRAVITY, DiscussionPointStanceKind::SUPPORT,
                   "Forgot to bump rev"),
   };
+  EXPECT_TRUE(validate_turn_payload_for_dispatch(discussion, p3.role, t3).has_value());
   commit_turn(discussion, p3, std::move(t3), DiscussionTimestamp(600));
   ASSERT_EQ(discussion.current_points.size(), 1U);
   EXPECT_EQ(discussion.current_points[0].revision, 2U);
@@ -469,7 +500,7 @@ TEST(DiscussionReducerTest, RejectsReviewerBriefRewriteAndStaleOrFutureStances) 
   EXPECT_EQ(summaries[0].pending_providers.size(), 2U);
 }
 
-TEST(DiscussionReducerTest, PreservesUnansweredDecisionsAcrossTurnsAndUnrelatedNudges) {
+TEST(DiscussionReducerTest, PreservesUnansweredDecisionsAndRequiresUserOwnedAnswerIds) {
   Discussion discussion = make_test_discussion();
 
   DiscussionDispatchPlan const p1 = require_dispatch(discussion);
@@ -491,7 +522,7 @@ TEST(DiscussionReducerTest, PreservesUnansweredDecisionsAcrossTurnsAndUnrelatedN
   };
   commit_turn(discussion, p1, std::move(t1), DiscussionTimestamp(200));
 
-  // Turn 2 adds u2 without re-listing u1 -> BOTH u1 and u2 must survive!
+  // Turn 2 adds u2 without re-listing u1 -> BOTH u1 and u2 survive and prevent Verified!
   DiscussionDispatchPlan const p2 = require_dispatch(discussion);
   mark_turn_dispatched(discussion, p2, DiscussionTimestamp(300));
   ParsedDiscussionTurnPayload t2;
@@ -510,6 +541,7 @@ TEST(DiscussionReducerTest, PreservesUnansweredDecisionsAcrossTurnsAndUnrelatedN
   commit_turn(discussion, p2, std::move(t2), DiscussionTimestamp(400));
   ASSERT_EQ(discussion.batched_user_decisions.size(), 2U);
   EXPECT_EQ(discussion.state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_FALSE(is_brief_fully_verified(discussion));
 
   // Prompt must replay both outstanding batched decisions.
   std::string const prompt = build_discussion_turn_prompt(discussion, AgentProvider::ANTIGRAVITY,
@@ -517,19 +549,12 @@ TEST(DiscussionReducerTest, PreservesUnansweredDecisionsAcrossTurnsAndUnrelatedN
   EXPECT_NE(prompt.find("[u1] Allow telemetry?"), std::string::npos);
   EXPECT_NE(prompt.find("[u2] Default port?"), std::string::npos);
 
-  // Nudge resolving only u1 keeps u2 intact.
-  append_discussion_nudge(discussion, "Keep telemetry off (u1).", DiscussionTimestamp(500));
-  DiscussionDispatchPlan const p3 = require_dispatch(discussion);
-  mark_turn_dispatched(discussion, p3, DiscussionTimestamp(550));
-  ParsedDiscussionTurnPayload t3;
-  t3.verdict = DiscussionTurnVerdict::PROPOSAL;
-  t3.brief = "Draft updated";
-  t3.points = {make_point("p1", 1U, "Core", "Minimal")};
-  t3.point_stances = {
-      make_stance("p1", 1U, AgentProvider::ANTIGRAVITY, DiscussionPointStanceKind::SUPPORT, "OK"),
-  };
-  t3.resolved_user_decision_ids = {"u1"};
-  commit_turn(discussion, p3, std::move(t3), DiscussionTimestamp(600));
+  // M5: Free-text nudge WITHOUT answered_decision_ids closes NEITHER u1 nor u2!
+  append_discussion_nudge(discussion, "Also check memory footprint.", DiscussionTimestamp(450));
+  ASSERT_EQ(discussion.batched_user_decisions.size(), 2U);
+
+  // Explicit user answer for u1 closes ONLY u1; u2 remains open!
+  append_discussion_nudge(discussion, "Keep telemetry off.", DiscussionTimestamp(500), {"u1"});
   ASSERT_EQ(discussion.batched_user_decisions.size(), 1U);
   EXPECT_EQ(discussion.batched_user_decisions[0].id, "u2");
 }
@@ -664,8 +689,10 @@ TEST(DiscussionReducerTest, NudgeWhilePausedIdleStaysQueuedAndResolvedIdsAreNotR
   EXPECT_TRUE(discussion.paused);
   EXPECT_EQ(discussion.state, AgentSessionState::UNREAD_FINISHED);
 
-  // Nudge arriving AFTER the turn finished while still paused must stay queued and NOT unpause!
-  append_discussion_nudge(discussion, "Answered u1", DiscussionTimestamp(250));
+  // Nudge arriving AFTER the turn finished while still paused closes u1 (user-owned) and stays
+  // paused without unpausing!
+  append_discussion_nudge(discussion, "Answered u1", DiscussionTimestamp(250), {"u1"});
+  EXPECT_TRUE(discussion.batched_user_decisions.empty());
   EXPECT_TRUE(discussion.paused);
   EXPECT_EQ(discussion.state, AgentSessionState::UNREAD_FINISHED);
   EXPECT_FALSE(next_discussion_dispatch(discussion).has_value());
@@ -677,13 +704,12 @@ TEST(DiscussionReducerTest, NudgeWhilePausedIdleStaysQueuedAndResolvedIdsAreNotR
   EXPECT_EQ(p2.turn_number, 2U);
   mark_turn_dispatched(discussion, p2, DiscussionTimestamp(350));
 
-  // Turn 2 resolves u1 AND tries to explicitly name a brand-new question "u1" -> must allocate u2!
+  // Turn 2 tries to explicitly name a brand-new question "u1" -> historical ID is NOT reused -> u2!
   ParsedDiscussionTurnPayload t2;
   t2.verdict = DiscussionTurnVerdict::PUSHBACK;
   t2.disputed_decision = "scope";
   t2.evidence = "doc.md:1";
   t2.resolution_condition = "Clarify";
-  t2.resolved_user_decision_ids = {"u1"};
   t2.deferred_user_decisions = {
       DiscussionUserDecision{
           .id = "u1", .question = "Brand-new question?", .options = {}, .recommendation = ""},
@@ -693,6 +719,442 @@ TEST(DiscussionReducerTest, NudgeWhilePausedIdleStaysQueuedAndResolvedIdsAreNotR
   ASSERT_EQ(discussion.batched_user_decisions.size(), 1U);
   EXPECT_EQ(discussion.batched_user_decisions[0].id, "u2");
   EXPECT_EQ(discussion.batched_user_decisions[0].question, "Brand-new question?");
+}
+
+TEST(DiscussionReducerTest, MaterialBriefOrNudgeInvalidatesSupportAndZeroPointsCannotVerify) {
+  // M3: Zero-point brief (even with an outside_signed_off_brief point) must NOT verify!
+  Discussion empty_points = make_test_discussion();
+  DiscussionDispatchPlan const ep1 = require_dispatch(empty_points);
+  mark_turn_dispatched(empty_points, ep1, DiscussionTimestamp(100));
+  ParsedDiscussionTurnPayload et1;
+  et1.verdict = DiscussionTurnVerdict::PROPOSAL;
+  et1.brief = "Substantive brief with no in-brief points";
+  DiscussionDecisionPoint outside = make_point("p_ext", 1U, "Future", "Defer");
+  outside.outside_signed_off_brief = true;
+  et1.new_points = {outside};
+  EXPECT_TRUE(validate_turn_payload_for_dispatch(empty_points, ep1.role, et1).has_value());
+  commit_turn(empty_points, ep1, std::move(et1), DiscussionTimestamp(150));
+
+  DiscussionDispatchPlan const ep2 = require_dispatch(empty_points);
+  mark_turn_dispatched(empty_points, ep2, DiscussionTimestamp(200));
+  ParsedDiscussionTurnPayload et2;
+  et2.verdict = DiscussionTurnVerdict::AGREED;
+  commit_turn(empty_points, ep2, std::move(et2), DiscussionTimestamp(250));
+  EXPECT_FALSE(is_brief_fully_verified(empty_points));
+
+  // M3: Verify brief v1, then nudge + cancel -> MUST NOT remain Verified!
+  Discussion discussion = make_test_discussion();
+  DiscussionDispatchPlan const p1 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p1, DiscussionTimestamp(100));
+  ParsedDiscussionTurnPayload t1;
+  t1.verdict = DiscussionTurnVerdict::PROPOSAL;
+  t1.brief = "Draft";
+  t1.working_assumptions = {"No telemetry"};
+  t1.points = {
+      make_point("p1", 1U, "Core", "Simple"),
+      make_point("p2", 1U, "Store", "Protobuf"),
+  };
+  t1.point_stances = {
+      make_stance("p1", 1U, p1.provider, DiscussionPointStanceKind::SUPPORT, "OK"),
+      make_stance("p2", 1U, p1.provider, DiscussionPointStanceKind::SUPPORT, "OK"),
+  };
+  commit_turn(discussion, p1, std::move(t1), DiscussionTimestamp(200));
+
+  DiscussionDispatchPlan const p2 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p2, DiscussionTimestamp(300));
+  ParsedDiscussionTurnPayload t2;
+  t2.verdict = DiscussionTurnVerdict::AGREED;
+  t2.point_stances = {
+      make_stance("p1", 1U, p2.provider, DiscussionPointStanceKind::SUPPORT, "OK"),
+      make_stance("p2", 1U, p2.provider, DiscussionPointStanceKind::SUPPORT, "OK"),
+  };
+  commit_turn(discussion, p2, std::move(t2), DiscussionTimestamp(400));
+  ASSERT_TRUE(is_brief_fully_verified(discussion));
+
+  // User nudges -> immediately invalidates Verified even if Turn 3 is canceled!
+  append_discussion_nudge(discussion, "Add mandatory telemetry", DiscussionTimestamp(500));
+  EXPECT_FALSE(is_brief_fully_verified(discussion));
+  DiscussionDispatchPlan const p3 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p3, DiscussionTimestamp(550));
+  cancel_active_discussion_turn(discussion, DiscussionTimestamp(600));
+  EXPECT_FALSE(is_brief_fully_verified(discussion));
+  EXPECT_NE(discussion.resolution_status, DiscussionResolutionStatus::VERIFIED);
+
+  // Resume, proposer updates brief text without emitting new stances -> old Turn 1/2 stances are
+  // invalidated by brief_revision bump so Reviewer AGREED without fresh stances CANNOT verify!
+  resume_discussion(discussion, DiscussionTimestamp(650));
+  DiscussionDispatchPlan const p3_retry = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p3_retry, DiscussionTimestamp(700));
+  ParsedDiscussionTurnPayload t3;
+  t3.verdict = DiscussionTurnVerdict::PROPOSAL;
+  t3.brief = "Draft with mandatory telemetry";
+  t3.points = {
+      make_point("p1", 1U, "Core", "Simple"),
+      make_point("p2", 1U, "Store", "Protobuf"),
+  };
+  commit_turn(discussion, p3_retry, std::move(t3), DiscussionTimestamp(750));
+
+  DiscussionDispatchPlan const p4 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p4, DiscussionTimestamp(800));
+  ParsedDiscussionTurnPayload t4;
+  t4.verdict = DiscussionTurnVerdict::AGREED;
+  commit_turn(discussion, p4, std::move(t4), DiscussionTimestamp(850));
+  EXPECT_FALSE(is_brief_fully_verified(discussion));
+  EXPECT_EQ(discussion.state, AgentSessionState::WORKING);
+}
+
+TEST(DiscussionReducerTest, IsolatedPointEditPreservesUnaffectedPointSupport) {
+  Discussion discussion = make_test_discussion();
+  DiscussionDispatchPlan const p1 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p1, DiscussionTimestamp(100));
+  ParsedDiscussionTurnPayload t1;
+  t1.verdict = DiscussionTurnVerdict::PROPOSAL;
+  t1.brief = "Stable brief";
+  t1.points = {
+      make_point("p1", 1U, "Storage", "Protobuf"),
+      make_point("p2", 1U, "Timeout", "30s"),
+  };
+  t1.point_stances = {
+      make_stance("p1", 1U, p1.provider, DiscussionPointStanceKind::SUPPORT, "Simple"),
+      make_stance("p2", 1U, p1.provider, DiscussionPointStanceKind::SUPPORT, "Short"),
+  };
+  commit_turn(discussion, p1, std::move(t1), DiscussionTimestamp(200));
+
+  DiscussionDispatchPlan const p2 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p2, DiscussionTimestamp(300));
+  ParsedDiscussionTurnPayload t2;
+  t2.verdict = DiscussionTurnVerdict::PUSHBACK;
+  t2.disputed_decision = "p2";
+  t2.evidence = "runner.cc:1";
+  t2.resolution_condition = "Raise timeout to 180s";
+  t2.point_stances = {
+      make_stance("p1", 1U, p2.provider, DiscussionPointStanceKind::SUPPORT, "Agreed"),
+      make_stance("p2", 1U, p2.provider, DiscussionPointStanceKind::DISSENT, "Too short", "180s"),
+  };
+  commit_turn(discussion, p2, std::move(t2), DiscussionTimestamp(400));
+
+  // Turn 3 revises ONLY p2 (brief and working_assumptions unchanged) -> p1 stays Agreed!
+  DiscussionDispatchPlan const p3 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p3, DiscussionTimestamp(500));
+  ParsedDiscussionTurnPayload t3;
+  t3.verdict = DiscussionTurnVerdict::PROPOSAL;
+  t3.brief = "Stable brief";
+  t3.points = {
+      make_point("p1", 1U, "Storage", "Protobuf"),
+      make_point("p2", 2U, "Timeout", "180s"),
+  };
+  t3.point_stances = {
+      make_stance("p2", 2U, p3.provider, DiscussionPointStanceKind::SUPPORT, "Updated"),
+  };
+  commit_turn(discussion, p3, std::move(t3), DiscussionTimestamp(600));
+
+  std::vector<DiscussionPointSummary> const mid = compute_point_summaries(discussion);
+  ASSERT_EQ(mid.size(), 2U);
+  EXPECT_EQ(mid[0].point.id, DecisionPointId("p2"));
+  EXPECT_EQ(mid[0].consensus, DiscussionPointConsensus::PENDING);
+  EXPECT_EQ(mid[1].point.id, DecisionPointId("p1"));
+  EXPECT_EQ(mid[1].consensus, DiscussionPointConsensus::AGREED);
+}
+
+TEST(DiscussionReducerTest, PromptReplaysTrailStancesAndExplicitEmptyClearsStaleEntries) {
+  Discussion discussion = make_test_discussion();
+  DiscussionDispatchPlan const p1 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p1, DiscussionTimestamp(100));
+  ParsedDiscussionTurnPayload t1;
+  t1.verdict = DiscussionTurnVerdict::PROPOSAL;
+  t1.brief = "Initial";
+  t1.has_working_assumptions = true;
+  t1.working_assumptions = {"Temporary assumption"};
+  t1.points = {make_point("p1", 1U, "Transport", "Unix socket")};
+  t1.point_stances = {
+      make_stance("p1", 1U, p1.provider, DiscussionPointStanceKind::SUPPORT, "Local only"),
+  };
+  t1.has_trail = true;
+  t1.trail = {
+      DiscussionTrailItem{
+          .title = "Transport choice",
+          .attribution = "Agy",
+          .summary = "Proposed Unix socket",
+          .source_turns = {1U},
+      },
+  };
+  commit_turn(discussion, p1, std::move(t1), DiscussionTimestamp(200));
+
+  // Turn 2 reviewer prompt MUST contain the curated trail and current stance rationale!
+  std::string const reviewer_prompt = build_discussion_turn_prompt(
+      discussion, AgentProvider::CODEX, DiscussionTurnRole::REVIEWER, 2U);
+  EXPECT_NE(reviewer_prompt.find("Proposed Unix socket"), std::string::npos);
+  EXPECT_NE(reviewer_prompt.find("Local only"), std::string::npos);
+
+  // Turn 2 reviewer dissents with an alternative AND explicitly clears the trail with empty array.
+  DiscussionDispatchPlan const p2 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p2, DiscussionTimestamp(300));
+  ParsedDiscussionTurnPayload t2;
+  t2.verdict = DiscussionTurnVerdict::PUSHBACK;
+  t2.disputed_decision = "p1";
+  t2.evidence = "ipc.cc:10";
+  t2.resolution_condition = "Use pipe";
+  t2.point_stances = {
+      make_stance("p1", 1U, p2.provider, DiscussionPointStanceKind::DISSENT, "Simpler", "Use pipe"),
+  };
+  t2.has_trail = true;
+  t2.trail = {};
+  commit_turn(discussion, p2, std::move(t2), DiscussionTimestamp(400));
+  EXPECT_TRUE(discussion.curated_trail.empty());
+
+  // Turn 3 proposer prompt MUST replay the reviewer's structured alternative!
+  std::string const proposer_prompt = build_discussion_turn_prompt(
+      discussion, AgentProvider::ANTIGRAVITY, DiscussionTurnRole::PROPOSER, 3U);
+  EXPECT_NE(proposer_prompt.find("[alternative: Use pipe]"), std::string::npos);
+
+  // Explicit empty working_assumptions clears stale assumptions.
+  DiscussionDispatchPlan const p3 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p3, DiscussionTimestamp(500));
+  ParsedDiscussionTurnPayload t3;
+  t3.verdict = DiscussionTurnVerdict::PROPOSAL;
+  t3.brief = "Initial";
+  t3.has_working_assumptions = true;
+  t3.working_assumptions = {};
+  t3.points = {make_point("p1", 1U, "Transport", "Unix socket")};
+  commit_turn(discussion, p3, std::move(t3), DiscussionTimestamp(600));
+  EXPECT_TRUE(discussion.working_assumptions.empty());
+}
+
+TEST(DiscussionReducerTest, HardBlockProcessesLateNudgeAndKeepsDenialRetryable) {
+  // M6 case 1: User nudge arrives while reviewer is running and returns product hard_blocked ->
+  // must dispatch follow-up burst instead of stranding the user's answer!
+  Discussion d1 = make_test_discussion();
+  DiscussionDispatchPlan const p1 = require_dispatch(d1);
+  mark_turn_dispatched(d1, p1, DiscussionTimestamp(100));
+  ParsedDiscussionTurnPayload t1;
+  t1.verdict = DiscussionTurnVerdict::PROPOSAL;
+  t1.brief = "Draft";
+  t1.points = {make_point("p1", 1U, "Mode", "A or B")};
+  commit_turn(d1, p1, std::move(t1), DiscussionTimestamp(200));
+
+  DiscussionDispatchPlan const p2 = require_dispatch(d1);
+  mark_turn_dispatched(d1, p2, DiscussionTimestamp(300));
+  append_discussion_nudge(d1, "Choose B", DiscussionTimestamp(350));
+
+  ParsedDiscussionTurnPayload t2;
+  t2.verdict = DiscussionTurnVerdict::PUSHBACK;
+  t2.hard_blocked = true;
+  t2.hard_block_kind = DiscussionHardBlockKind::USER_DECISION;
+  t2.hard_block_reason = "Blocked until A or B is chosen";
+  commit_turn(d1, p2, std::move(t2), DiscussionTimestamp(400));
+  EXPECT_EQ(d1.state, AgentSessionState::WORKING);
+  EXPECT_EQ(d1.burst_number, 2U);
+  EXPECT_TRUE(next_discussion_dispatch(d1).has_value());
+
+  // M6 case 2: Soft permission denial + hard_blocked with zero user decisions -> retryable
+  // BLOCKING_TOOL_DENIAL instead of non-retryable NEEDS_USER_DECISION!
+  Discussion d2 = make_test_discussion();
+  DiscussionDispatchPlan const q1 = require_dispatch(d2);
+  mark_turn_dispatched(d2, q1, DiscussionTimestamp(100));
+  ParsedDiscussionTurnPayload qt1;
+  qt1.verdict = DiscussionTurnVerdict::PUSHBACK;
+  qt1.hard_blocked = true;
+  qt1.hard_block_reason = "Read permission denied";
+  commit_turn(d2, q1, std::move(qt1), DiscussionTimestamp(200), /*tool_denial_detected=*/true);
+  EXPECT_EQ(d2.state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_EQ(d2.resolution_status, DiscussionResolutionStatus::OPERATIONAL_FAILURE);
+  EXPECT_EQ(d2.needs_action_reason, DiscussionNeedsActionReason::BLOCKING_TOOL_DENIAL);
+  EXPECT_TRUE(retry_discussion_turn(d2, DiscussionTimestamp(300)));
+}
+
+TEST(DiscussionReducerTest, SymmetricDiminishingReturnsAndPauseOnCompletedBurst) {
+  // P5: New proposer evidence at same ref prevents premature early stop!
+  Discussion d_prog = make_test_discussion();
+  auto run_prop = [&](int const ts, std::string const& brief, std::optional<std::string> evidence) {
+    DiscussionDispatchPlan const plan = require_dispatch(d_prog);
+    mark_turn_dispatched(d_prog, plan, DiscussionTimestamp(ts));
+    ParsedDiscussionTurnPayload payload;
+    payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+    payload.brief = brief;
+    payload.evidence = std::move(evidence);
+    payload.refs = {"a.cc:1"};
+    payload.points = {make_point("p1", 1U, "Choice", "Option A")};
+    payload.point_stances = {
+        make_stance("p1", 1U, plan.provider, DiscussionPointStanceKind::SUPPORT, "Simpler"),
+    };
+    commit_turn(d_prog, plan, std::move(payload), DiscussionTimestamp(ts + 10));
+  };
+  auto run_rev = [&](int const ts) {
+    DiscussionDispatchPlan const plan = require_dispatch(d_prog);
+    mark_turn_dispatched(d_prog, plan, DiscussionTimestamp(ts));
+    ParsedDiscussionTurnPayload payload;
+    payload.verdict = DiscussionTurnVerdict::PUSHBACK;
+    payload.disputed_decision = "p1";
+    payload.evidence = "a.cc:1";
+    payload.resolution_condition = "Switch to B";
+    payload.refs = {"a.cc:1"};
+    payload.point_stances = {
+        make_stance("p1", 1U, plan.provider, DiscussionPointStanceKind::DISSENT, "Prefer B",
+                    "Option B"),
+    };
+    commit_turn(d_prog, plan, std::move(payload), DiscussionTimestamp(ts + 10));
+  };
+  run_prop(100, "Brief v1", "Initial benchmark");
+  run_rev(200);
+  run_prop(300, "Brief v1", "New lock-contention trace at a.cc:1");
+  run_rev(400);
+  EXPECT_EQ(d_prog.state, AgentSessionState::WORKING);
+
+  // P5: Trivial brief rewording without new points/evidence/alternatives DOES stop early!
+  Discussion d_reword = make_test_discussion();
+  auto rw_prop = [&](int const ts, std::string const& brief) {
+    DiscussionDispatchPlan const plan = require_dispatch(d_reword);
+    mark_turn_dispatched(d_reword, plan, DiscussionTimestamp(ts));
+    ParsedDiscussionTurnPayload payload;
+    payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+    payload.brief = brief;
+    payload.refs = {"a.cc:1"};
+    payload.points = {make_point("p1", 1U, "Choice", "Option A")};
+    payload.point_stances = {
+        make_stance("p1", 1U, plan.provider, DiscussionPointStanceKind::SUPPORT, "Simpler"),
+    };
+    commit_turn(d_reword, plan, std::move(payload), DiscussionTimestamp(ts + 10));
+  };
+  auto rw_rev = [&](int const ts) {
+    DiscussionDispatchPlan const plan = require_dispatch(d_reword);
+    mark_turn_dispatched(d_reword, plan, DiscussionTimestamp(ts));
+    ParsedDiscussionTurnPayload payload;
+    payload.verdict = DiscussionTurnVerdict::PUSHBACK;
+    payload.disputed_decision = "p1";
+    payload.evidence = "a.cc:1";
+    payload.resolution_condition = "Switch to B";
+    payload.refs = {"a.cc:1"};
+    payload.point_stances = {
+        make_stance("p1", 1U, plan.provider, DiscussionPointStanceKind::DISSENT, "Prefer B",
+                    "Option B"),
+    };
+    commit_turn(d_reword, plan, std::move(payload), DiscussionTimestamp(ts + 10));
+  };
+  rw_prop(100, "Use Option A.");
+  rw_rev(200);
+  rw_prop(300, "We should still use Option A.");
+  rw_rev(400);
+  EXPECT_EQ(d_reword.state, AgentSessionState::UNREAD_FINISHED);
+  EXPECT_EQ(d_reword.resolution_status, DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT);
+
+  // P6: Pausing between turns moves WORKING -> SEEN_IDLE while preserving burst_in_progress;
+  // pausing while reviewer finishes with batched decision must NOT reopen burst on resume!
+  Discussion d_pause = make_test_discussion();
+  DiscussionDispatchPlan const pp1 = require_dispatch(d_pause);
+  mark_turn_dispatched(d_pause, pp1, DiscussionTimestamp(100));
+  ParsedDiscussionTurnPayload pt1;
+  pt1.verdict = DiscussionTurnVerdict::PROPOSAL;
+  pt1.brief = "Draft";
+  pt1.points = {make_point("p1", 1U, "Core", "Minimal")};
+  pt1.point_stances = {
+      make_stance("p1", 1U, pp1.provider, DiscussionPointStanceKind::SUPPORT, "OK"),
+  };
+  pt1.deferred_user_decisions = {
+      DiscussionUserDecision{
+          .id = "u1", .question = "Telemetry?", .options = {"No", "Yes"}, .recommendation = "No"},
+  };
+  commit_turn(d_pause, pp1, std::move(pt1), DiscussionTimestamp(200));
+
+  // Pause between turns (no active turn).
+  pause_discussion(d_pause);
+  EXPECT_EQ(d_pause.state, AgentSessionState::SEEN_IDLE);
+  EXPECT_TRUE(d_pause.burst_in_progress);
+
+  // Resume continues burst 1; pause while reviewer completes sign-off with batched u1.
+  resume_discussion(d_pause, DiscussionTimestamp(250));
+  DiscussionDispatchPlan const pp2 = require_dispatch(d_pause);
+  mark_turn_dispatched(d_pause, pp2, DiscussionTimestamp(300));
+  pause_discussion(d_pause);
+  ParsedDiscussionTurnPayload pt2;
+  pt2.verdict = DiscussionTurnVerdict::AGREED;
+  pt2.point_stances = {
+      make_stance("p1", 1U, pp2.provider, DiscussionPointStanceKind::SUPPORT, "OK"),
+  };
+  commit_turn(d_pause, pp2, std::move(pt2), DiscussionTimestamp(400));
+  EXPECT_EQ(d_pause.state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_FALSE(d_pause.burst_in_progress);
+
+  // Resuming after burst completed without user answer must NOT restart WORKING!
+  resume_discussion(d_pause, DiscussionTimestamp(500));
+  EXPECT_EQ(d_pause.state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_FALSE(next_discussion_dispatch(d_pause).has_value());
+}
+
+TEST(DiscussionReducerTest,
+     TurnSixReviewerAlternativeKeepsOriginalPointRedAndInFlightNudgeCannotCloseNewDecision) {
+  // M1 Turn-6 scenario: Proposer recommends A (rev 1); Reviewer dissents on A and tries to
+  // supply B (rev 2) in `points` on turn 6. Original A must survive as Red (Controversial), NOT
+  // be silently overwritten by B!
+  Discussion discussion = make_test_discussion();
+  discussion.burst_turns_completed = 4U;  // Start at turn 5 of burst 1.
+
+  DiscussionDispatchPlan const p5 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p5, DiscussionTimestamp(100));
+  ParsedDiscussionTurnPayload t5;
+  t5.verdict = DiscussionTurnVerdict::PROPOSAL;
+  t5.brief = "Keep A";
+  t5.points = {make_point("p1", 1U, "Design", "Recommend A")};
+  t5.point_stances = {
+      make_stance("p1", 1U, p5.provider, DiscussionPointStanceKind::SUPPORT, "Simpler"),
+  };
+  commit_turn(discussion, p5, std::move(t5), DiscussionTimestamp(200));
+
+  DiscussionDispatchPlan const p6 = require_dispatch(discussion);
+  mark_turn_dispatched(discussion, p6, DiscussionTimestamp(300));
+  ParsedDiscussionTurnPayload t6;
+  t6.verdict = DiscussionTurnVerdict::PUSHBACK;
+  t6.disputed_decision = "p1";
+  t6.evidence = "src/core.cc:10";
+  t6.resolution_condition = "Adopt B";
+  t6.point_stances = {
+      make_stance("p1", 1U, p6.provider, DiscussionPointStanceKind::DISSENT, "Prefer B",
+                  "Recommend B"),
+  };
+  commit_turn(discussion, p6, std::move(t6), DiscussionTimestamp(400));
+
+  EXPECT_EQ(discussion.state, AgentSessionState::UNREAD_FINISHED);
+  EXPECT_EQ(discussion.resolution_status, DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT);
+  std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
+  ASSERT_EQ(summaries.size(), 1U);
+  EXPECT_EQ(summaries[0].point.recommendation, "Recommend A");
+  EXPECT_EQ(summaries[0].consensus, DiscussionPointConsensus::CONTROVERSIAL);
+  ASSERT_EQ(summaries[0].stances.size(), 2U);
+  EXPECT_EQ(summaries[0].stances[1].alternative, "Recommend B");
+
+  // M5 commit-time sequence check: nudge #1 arrives while Turn 1 is in flight generating unseen
+  // question u1 -> u1 records commit-time raised_at_nudge_sequence == 1, so nudge #1 CANNOT have
+  // answered u1 even if it preemptively listed "u1"!
+  Discussion d_race = make_test_discussion();
+  DiscussionDispatchPlan const r1 = require_dispatch(d_race);
+  mark_turn_dispatched(d_race, r1, DiscussionTimestamp(100));
+  append_discussion_nudge(d_race, "Preemptive answer", DiscussionTimestamp(150), {"u1"});
+  ParsedDiscussionTurnPayload rt1;
+  rt1.verdict = DiscussionTurnVerdict::PROPOSAL;
+  rt1.brief = "Draft";
+  rt1.points = {make_point("p1", 1U, "Core", "Minimal")};
+  rt1.deferred_user_decisions = {
+      DiscussionUserDecision{
+          .id = "u1", .question = "New unseen question?", .options = {}, .recommendation = ""},
+  };
+  commit_turn(d_race, r1, std::move(rt1), DiscussionTimestamp(200));
+  ASSERT_EQ(d_race.batched_user_decisions.size(), 1U);
+  EXPECT_EQ(d_race.batched_user_decisions[0].raised_at_nudge_sequence, 1U);
+
+  // Reviewer dispatched AFTER nudge #1 arrived during Turn 1 cannot finalize the old Turn 1 brief
+  // before a proposer turn incorporates nudge #1.
+  DiscussionDispatchPlan const r2 = require_dispatch(d_race);
+  EXPECT_EQ(r2.max_nudge_sequence, 1U);
+  mark_turn_dispatched(d_race, r2, DiscussionTimestamp(250));
+  ParsedDiscussionTurnPayload rt2;
+  rt2.verdict = DiscussionTurnVerdict::AGREED;
+  rt2.point_stances = {
+      make_stance("p1", 1U, r2.provider, DiscussionPointStanceKind::SUPPORT, "Old brief ok"),
+  };
+  commit_turn(d_race, r2, std::move(rt2), DiscussionTimestamp(300));
+  EXPECT_FALSE(is_brief_fully_verified(d_race));
+  EXPECT_EQ(d_race.state, AgentSessionState::WORKING);
+  EXPECT_EQ(d_race.burst_number, 1U);
+  EXPECT_EQ(d_race.burst_turns_completed, 2U);
 }
 
 }  // namespace

@@ -29,6 +29,7 @@ struct ProviderResponseExtraction {
 struct ParsedDiscussionTurnPayload {
   DiscussionTurnVerdict verdict = DiscussionTurnVerdict::PROPOSAL;
   bool hard_blocked = false;
+  DiscussionHardBlockKind hard_block_kind = DiscussionHardBlockKind::USER_DECISION;
   std::optional<std::string> hard_block_reason = std::nullopt;
   std::string prose;
   std::optional<std::string> brief = std::nullopt;
@@ -36,12 +37,14 @@ struct ParsedDiscussionTurnPayload {
   std::optional<std::string> evidence = std::nullopt;
   std::optional<std::string> resolution_condition = std::nullopt;
   std::vector<std::string> refs;
+  bool has_working_assumptions = false;
   std::vector<std::string> working_assumptions;
   std::vector<DiscussionUserDecision> deferred_user_decisions;
-  std::vector<std::string> resolved_user_decision_ids;
+  bool has_points = false;
   std::vector<DiscussionDecisionPoint> points;
   std::vector<DiscussionPointStance> point_stances;
   std::vector<DiscussionDecisionPoint> new_points;
+  bool has_trail = false;
   std::vector<DiscussionTrailItem> trail;
 };
 

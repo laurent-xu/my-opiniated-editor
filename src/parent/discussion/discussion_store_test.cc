@@ -112,6 +112,14 @@ TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
           .source_turns = {1U},
       },
   };
+  t1.deferred_user_decisions = {
+      DiscussionUserDecision{
+          .id = "u1",
+          .question = "Keep state outside repo?",
+          .options = {"Yes", "No"},
+          .recommendation = "Yes",
+      },
+  };
   apply_discussion_turn(working,
                         DiscussionTurnCommitInput{
                             .provider = p1.provider,
@@ -123,9 +131,10 @@ TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
                         },
                         DiscussionTimestamp(1200));
 
-  // Mark turn 2 in flight when saving.
+  // Queue a user nudge with explicit answered_decision_ids while turn 2 is in flight.
   std::optional<DiscussionDispatchPlan> const maybe_p2 = next_discussion_dispatch(working);
   mark_turn_dispatched(working, require_value(maybe_p2), DiscussionTimestamp(1300));
+  append_discussion_nudge(working, "Yes, external state only.", DiscussionTimestamp(1350), {"u1"});
   working.bound_implementer_session_id = AgentSessionId("sess-99");
 
   Discussion finished = create_discussion(

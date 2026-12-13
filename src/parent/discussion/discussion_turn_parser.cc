@@ -5,7 +5,9 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -65,14 +67,28 @@ struct ExtractedTrailerBlock {
   std::string json;
 };
 
+struct TerminalBlockExtraction {
+  std::optional<ExtractedTrailerBlock> block = std::nullopt;
+  std::optional<std::string> error = std::nullopt;
+};
+
 bool is_json_fence_tag(std::string_view const raw_tag) {
   std::string const lowered = lowercase_ascii(trim_sv(raw_tag));
   return lowered.empty() || lowered == "json";
 }
 
-std::optional<ExtractedTrailerBlock> extract_last_json_block(std::string_view const response_text) {
-  std::vector<std::pair<std::size_t, std::size_t>> fenced_ranges;
-  std::vector<std::string> fenced_bodies;
+TerminalBlockExtraction extract_terminal_json_block(std::string_view const response_text) {
+  struct FencedBlock {
+    std::size_t open_start = 0U;
+    std::size_t body_start = 0U;
+    std::size_t close_start = 0U;
+    std::size_t close_end = 0U;
+    std::string tag;
+  };
+
+  std::vector<FencedBlock> blocks;
+  bool in_fence = false;
+  FencedBlock current;
 
   std::size_t pos = 0U;
   while (pos < response_text.size()) {
@@ -80,52 +96,143 @@ std::optional<ExtractedTrailerBlock> extract_last_json_block(std::string_view co
     std::size_t const line_end = response_text.find('\n', pos);
     std::size_t const next_pos =
         line_end == std::string_view::npos ? response_text.size() : line_end + 1U;
-    std::string_view const line = response_text.substr(line_start, next_pos - line_start);
-    std::string const trimmed_line = trim_sv(line);
-    if (trimmed_line.starts_with("```") && is_json_fence_tag(trimmed_line.substr(3U))) {
-      std::size_t const body_start = next_pos;
-      std::size_t scan = body_start;
-      std::optional<std::size_t> close_start;
-      std::size_t close_end = response_text.size();
-      while (scan < response_text.size()) {
-        std::size_t const scan_end = response_text.find('\n', scan);
-        std::size_t const scan_next =
-            scan_end == std::string_view::npos ? response_text.size() : scan_end + 1U;
-        std::string_view const scan_line = response_text.substr(scan, scan_next - scan);
-        if (trim_sv(scan_line) == "```") {
-          close_start = scan;
-          close_end = scan_next;
-          break;
-        }
-        scan = scan_next;
+    std::string const trimmed_line =
+        trim_sv(response_text.substr(line_start, next_pos - line_start));
+
+    if (!in_fence) {
+      if (trimmed_line.starts_with("```")) {
+        in_fence = true;
+        current = FencedBlock{
+            .open_start = line_start,
+            .body_start = next_pos,
+            .close_start = response_text.size(),
+            .close_end = response_text.size(),
+            .tag = trimmed_line.substr(3U),
+        };
       }
-      if (close_start.has_value()) {
-        std::string body = trim_sv(response_text.substr(body_start, *close_start - body_start));
-        if (body.starts_with('{') && body.ends_with('}')) {
-          fenced_ranges.emplace_back(line_start, close_end);
-          fenced_bodies.push_back(std::move(body));
-        }
-        pos = close_end;
-        continue;
-      }
+    } else if (trimmed_line == "```") {
+      current.close_start = line_start;
+      current.close_end = next_pos;
+      blocks.push_back(std::move(current));
+      current = FencedBlock{};
+      in_fence = false;
     }
     pos = next_pos;
   }
 
-  if (!fenced_bodies.empty()) {
-    std::size_t const fence_start = fenced_ranges.back().first;
-    return ExtractedTrailerBlock{
-        .prose = trim_sv(response_text.substr(0U, fence_start)),
-        .json = std::move(fenced_bodies.back()),
+  if (in_fence) {
+    return {.error = "unclosed fenced trailer block at end of response"};
+  }
+
+  if (!blocks.empty()) {
+    FencedBlock const& last = blocks.back();
+    std::string const trailing_after_fence = trim_sv(response_text.substr(last.close_end));
+    if (!trailing_after_fence.empty()) {
+      return {.error = "missing terminal fenced JSON trailer block"};
+    }
+    if (!is_json_fence_tag(last.tag)) {
+      return {.error = "terminal fenced block is not a JSON trailer"};
+    }
+    std::string body =
+        trim_sv(response_text.substr(last.body_start, last.close_start - last.body_start));
+    if (!body.starts_with('{') || !body.ends_with('}')) {
+      return {.error = "terminal fenced JSON trailer must contain a JSON object"};
+    }
+    return {
+        .block =
+            ExtractedTrailerBlock{
+                .prose = trim_sv(response_text.substr(0U, last.open_start)),
+                .json = std::move(body),
+            },
+        .error = std::nullopt,
     };
   }
 
   std::string trimmed = trim_sv(response_text);
   if (trimmed.starts_with('{') && trimmed.ends_with('}')) {
-    return ExtractedTrailerBlock{
-        .prose = {},
-        .json = std::move(trimmed),
+    return {
+        .block =
+            ExtractedTrailerBlock{
+                .prose = {},
+                .json = std::move(trimmed),
+            },
+        .error = std::nullopt,
     };
+  }
+  return {.error = "missing fenced JSON trailer block"};
+}
+
+bool json_top_level_has_key(std::string_view const json, std::string_view const target_key) {
+  int depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  std::size_t idx = 0U;
+  while (idx < json.size()) {
+    char const ch = json[idx];
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch == '\\') {
+        escaped = true;
+      } else if (ch == '"') {
+        in_string = false;
+      }
+      ++idx;
+      continue;
+    }
+    if (ch == '"') {
+      if (depth == 1) {
+        ++idx;
+        std::string key;
+        bool key_escaped = false;
+        while (idx < json.size()) {
+          char const kch = json[idx];
+          if (key_escaped) {
+            key.push_back(kch);
+            key_escaped = false;
+          } else if (kch == '\\') {
+            key_escaped = true;
+          } else if (kch == '"') {
+            break;
+          } else {
+            key.push_back(kch);
+          }
+          ++idx;
+        }
+        if (idx >= json.size()) {
+          return false;
+        }
+        ++idx;
+        std::size_t look = idx;
+        while (look < json.size() && std::isspace(static_cast<unsigned char>(json[look])) != 0) {
+          ++look;
+        }
+        if (look < json.size() && json[look] == ':' && key == target_key) {
+          return true;
+        }
+        continue;
+      }
+      in_string = true;
+      ++idx;
+      continue;
+    }
+    if (ch == '{' || ch == '[') {
+      ++depth;
+    } else if (ch == '}' || ch == ']') {
+      --depth;
+    }
+    ++idx;
+  }
+  return false;
+}
+
+std::optional<DiscussionHardBlockKind> parse_hard_block_kind(std::string_view const raw) {
+  std::string const lower = lowercase_ascii(trim_sv(raw));
+  if (lower.empty() || lower == "user_decision") {
+    return DiscussionHardBlockKind::USER_DECISION;
+  }
+  if (lower == "operational") {
+    return DiscussionHardBlockKind::OPERATIONAL;
   }
   return std::nullopt;
 }
@@ -355,14 +462,15 @@ ProviderResponseExtraction extract_provider_response(ProviderResponseInput const
 ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const provider,
                                                          std::string_view const response_text,
                                                          std::uint32_t const turn_number) {
-  std::optional<ExtractedTrailerBlock> block = extract_last_json_block(response_text);
-  if (!block.has_value()) {
-    return {.error = "missing fenced JSON trailer block"};
+  TerminalBlockExtraction extracted = extract_terminal_json_block(response_text);
+  if (!extracted.block.has_value()) {
+    return {.error = extracted.error.value_or("missing fenced JSON trailer block")};
   }
+  ExtractedTrailerBlock& block = extracted.block.value();
 
   discussion_wire::DiscussionTurnTrailerWire wire;
   std::string json_error;
-  if (!parse_json_message(block->json, wire, json_error)) {
+  if (!parse_json_message(block.json, wire, json_error)) {
     return {.error = "invalid JSON trailer: " + json_error};
   }
 
@@ -370,16 +478,25 @@ ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const pro
   if (!verdict.has_value()) {
     return {.error = "verdict must be PROPOSAL, AGREED, or PUSHBACK"};
   }
+  std::optional<DiscussionHardBlockKind> const hard_block_kind =
+      parse_hard_block_kind(wire.hard_block_kind());
+  if (!hard_block_kind.has_value()) {
+    return {.error = "hard_block_kind must be user_decision or operational"};
+  }
 
   ParsedDiscussionTurnPayload payload;
-  payload.verdict = *verdict;
+  payload.verdict = verdict.value();
   payload.hard_blocked = wire.hard_blocked();
+  payload.hard_block_kind = hard_block_kind.value();
   payload.hard_block_reason = non_empty_trimmed(wire.hard_block_reason());
-  payload.prose = std::move(block->prose);
+  payload.prose = std::move(block.prose);
   payload.brief = non_empty_trimmed(wire.brief());
   payload.disputed_decision = non_empty_trimmed(wire.disputed_decision());
   payload.evidence = non_empty_trimmed(wire.evidence());
   payload.resolution_condition = non_empty_trimmed(wire.resolution_condition());
+  payload.has_working_assumptions = json_top_level_has_key(block.json, "working_assumptions");
+  payload.has_points = json_top_level_has_key(block.json, "points");
+  payload.has_trail = json_top_level_has_key(block.json, "trail");
 
   if (payload.verdict == DiscussionTurnVerdict::PUSHBACK && !payload.hard_blocked) {
     if (!payload.disputed_decision.has_value() || !payload.evidence.has_value() ||
@@ -419,12 +536,7 @@ ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const pro
     payload.deferred_user_decisions.push_back(std::move(decision));
   }
 
-  for (std::string const& resolved_id : wire.resolved_user_decision_ids()) {
-    if (std::optional<std::string> trimmed = non_empty_trimmed(resolved_id); trimmed.has_value()) {
-      payload.resolved_user_decision_ids.push_back(std::move(*trimmed));
-    }
-  }
-
+  std::set<std::string> seen_point_ids;
   auto parse_point = [&](discussion_wire::DiscussionDecisionPointWire const& wire_point,
                          bool const is_new_point,
                          std::vector<DiscussionDecisionPoint>& dest) -> std::optional<std::string> {
@@ -432,10 +544,16 @@ ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const pro
     if (!is_valid_discussion_identifier(id)) {
       return "decision point requires a valid point_id";
     }
+    if (!seen_point_ids.insert(id).second) {
+      return "duplicate decision point_id '" + id + "' in turn payload";
+    }
     std::uint32_t const revision =
         wire_point.revision() == 0U && is_new_point ? 1U : wire_point.revision();
     if (revision == 0U) {
       return "decision point '" + id + "' requires revision >= 1";
+    }
+    if (revision == std::numeric_limits<std::uint32_t>::max()) {
+      return "decision point '" + id + "' revision exceeds supported range";
     }
     std::optional<std::string> title = non_empty_trimmed(wire_point.title());
     std::optional<std::string> recommendation = non_empty_trimmed(wire_point.recommendation());
@@ -466,13 +584,21 @@ ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const pro
     }
   }
 
+  std::set<std::string> seen_stance_points;
   for (discussion_wire::DiscussionPointStanceWire const& wire_stance : wire.point_stances()) {
     std::string const point_id = trim_sv(wire_stance.point_id());
     if (!is_valid_discussion_identifier(point_id)) {
       return {.error = "point_stances entry requires a valid point_id"};
     }
+    if (!seen_stance_points.insert(point_id).second) {
+      return {.error = "duplicate point_stances entry for point_id '" + point_id + "'"};
+    }
     if (wire_stance.revision() == 0U) {
       return {.error = "point_stances entry for '" + point_id + "' requires revision >= 1"};
+    }
+    if (wire_stance.revision() == std::numeric_limits<std::uint32_t>::max()) {
+      return {.error =
+                  "point_stances entry for '" + point_id + "' revision exceeds supported range"};
     }
     std::optional<DiscussionPointStanceKind> const stance = parse_stance_kind(wire_stance.stance());
     if (!stance.has_value()) {
@@ -486,6 +612,7 @@ ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const pro
     payload.point_stances.push_back(DiscussionPointStance{
         .point_id = DecisionPointId(point_id),
         .revision = wire_stance.revision(),
+        .brief_revision = 0U,
         .provider = provider,
         .stance = *stance,
         .rationale = std::move(rationale),
@@ -499,20 +626,23 @@ ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const pro
       break;
     }
     std::optional<std::string> title = non_empty_trimmed(wire_item.title());
+    std::optional<std::string> attribution = non_empty_trimmed(wire_item.attribution());
     std::optional<std::string> summary = non_empty_trimmed(wire_item.summary());
-    if (!title.has_value() || !summary.has_value()) {
-      continue;
+    if (!title.has_value() || !attribution.has_value() || !summary.has_value()) {
+      return {.error = "trail item requires non-empty title, attribution, and summary"};
     }
     DiscussionTrailItem item{
         .title = std::move(*title),
-        .attribution = trim_sv(wire_item.attribution()),
+        .attribution = std::move(*attribution),
         .summary = std::move(*summary),
         .source_turns = {},
     };
     for (std::uint32_t const src : wire_item.source_turns()) {
-      if (src > 0U) {
-        item.source_turns.push_back(src);
+      if (src == 0U || (turn_number > 0U && src > turn_number)) {
+        return {.error = "trail item '" + item.title + "' cites invalid source turn " +
+                         std::to_string(src)};
       }
+      item.source_turns.push_back(src);
     }
     payload.trail.push_back(std::move(item));
   }

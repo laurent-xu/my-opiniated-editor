@@ -188,5 +188,156 @@ TEST(DiscussionTurnParserTest, RejectsInvalidPushbackAndEmptyDissentRationale) {
   ASSERT_TRUE(empty_dissent.error.has_value());
 }
 
+TEST(DiscussionTurnParserTest, ParsesTerminalTrailerAfterCodeFenceAndNeverFallsBackOnMalformed) {
+  // P1: Ordinary fenced C++ example followed by a valid terminal JSON trailer must succeed.
+  std::string const with_cpp_example = R"(
+Consider this helper:
+```cpp
+int add(int a, int b) { return a + b; }
+```
+
+Looks clean.
+```json
+{
+  "verdict": "AGREED",
+  "point_stances": [{"point_id": "p1", "revision": 1, "stance": "support", "rationale": "Simple"}],
+  "trail": [],
+  "working_assumptions": []
+}
+```
+)";
+  ParsedDiscussionTurnResult const ok =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, with_cpp_example, 2U);
+  ASSERT_FALSE(ok.error.has_value()) << ok.error.value_or("");
+  ParsedDiscussionTurnPayload const& ok_payload = require_value(ok.payload);
+  EXPECT_EQ(ok_payload.verdict, DiscussionTurnVerdict::AGREED);
+  EXPECT_TRUE(ok_payload.has_trail);
+  EXPECT_TRUE(ok_payload.trail.empty());
+  EXPECT_TRUE(ok_payload.has_working_assumptions);
+  EXPECT_TRUE(ok_payload.working_assumptions.empty());
+
+  // P1: Earlier valid AGREED illustration followed by malformed final PUSHBACK must FAIL instead
+  // of silently falling back to the earlier AGREED block!
+  std::string const earlier_agreed_broken_tail = R"(
+Example format:
+```json
+{"verdict": "AGREED"}
+```
+
+Actual verdict:
+```json
+{"verdict": "PUSHBACK", "broken": [
+```
+)";
+  ParsedDiscussionTurnResult const malformed_tail =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, earlier_agreed_broken_tail, 2U);
+  EXPECT_FALSE(malformed_tail.payload.has_value());
+  ASSERT_TRUE(malformed_tail.error.has_value());
+
+  // Non-whitespace prose after the final fence must also be rejected (trailer must be terminal).
+  std::string const non_terminal = R"(
+```json
+{"verdict": "AGREED"}
+```
+Trailing text after the block.
+)";
+  ParsedDiscussionTurnResult const trailing =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, non_terminal, 2U);
+  EXPECT_FALSE(trailing.payload.has_value());
+  ASSERT_TRUE(trailing.error.has_value());
+}
+
+TEST(DiscussionTurnParserTest, RejectsDuplicatePointsDuplicateStancesMaxRevAndInvalidTrail) {
+  // M2: Duplicate point_id across points.
+  ParsedDiscussionTurnResult const dup_points =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, R"(```json
+{
+  "verdict": "PROPOSAL",
+  "brief": "Draft",
+  "points": [
+    {"point_id": "p1", "revision": 1, "title": "A", "recommendation": "X"},
+    {"point_id": "p1", "revision": 1, "title": "B", "recommendation": "Y"}
+  ]
+}
+```)",
+                                    1U);
+  EXPECT_FALSE(dup_points.payload.has_value());
+  EXPECT_NE(require_value(dup_points.error).find("duplicate"), std::string::npos);
+
+  // M2: Duplicate point_id across points and new_points.
+  ParsedDiscussionTurnResult const overlap_points =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, R"(```json
+{
+  "verdict": "PROPOSAL",
+  "brief": "Draft",
+  "points": [{"point_id": "p1", "revision": 1, "title": "A", "recommendation": "X"}],
+  "new_points": [{"point_id": "p1", "title": "B", "recommendation": "Y"}]
+}
+```)",
+                                    1U);
+  EXPECT_FALSE(overlap_points.payload.has_value());
+
+  // M2: Duplicate stance key in single response.
+  ParsedDiscussionTurnResult const dup_stances =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, R"(```json
+{
+  "verdict": "AGREED",
+  "point_stances": [
+    {"point_id": "p1", "revision": 1, "stance": "dissent", "rationale": "No"},
+    {"point_id": "p1", "revision": 1, "stance": "support", "rationale": "Yes"}
+  ]
+}
+```)",
+                                    2U);
+  EXPECT_FALSE(dup_stances.payload.has_value());
+
+  // M2: UINT32_MAX revision rejected to prevent overflow.
+  ParsedDiscussionTurnResult const max_rev =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, R"(```json
+{
+  "verdict": "PROPOSAL",
+  "brief": "Draft",
+  "points": [{"point_id": "p1", "revision": 4294967295, "title": "A", "recommendation": "X"}]
+}
+```)",
+                                    1U);
+  EXPECT_FALSE(max_rev.payload.has_value());
+
+  // M4: Trail item with missing attribution or future source turn must be rejected.
+  ParsedDiscussionTurnResult const empty_attr =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, R"(```json
+{
+  "verdict": "AGREED",
+  "trail": [{"title": "T", "attribution": "   ", "summary": "S", "source_turns": [1]}]
+}
+```)",
+                                    2U);
+  EXPECT_FALSE(empty_attr.payload.has_value());
+
+  ParsedDiscussionTurnResult const future_turn =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, R"(```json
+{
+  "verdict": "AGREED",
+  "trail": [{"title": "T", "attribution": "Codex", "summary": "S", "source_turns": [9]}]
+}
+```)",
+                                    2U);
+  EXPECT_FALSE(future_turn.payload.has_value());
+
+  // M6: Operational hard_block_kind parses cleanly and invalid values fail.
+  ParsedDiscussionTurnResult const op_block =
+      parse_discussion_turn_trailer(AgentProvider::ANTIGRAVITY, R"(```json
+{
+  "verdict": "PUSHBACK",
+  "hard_blocked": true,
+  "hard_block_kind": "operational",
+  "hard_block_reason": "Read denied"
+}
+```)",
+                                    1U);
+  ASSERT_FALSE(op_block.error.has_value()) << op_block.error.value_or("");
+  EXPECT_EQ(require_value(op_block.payload).hard_block_kind, DiscussionHardBlockKind::OPERATIONAL);
+}
+
 }  // namespace
 }  // namespace moe::parent

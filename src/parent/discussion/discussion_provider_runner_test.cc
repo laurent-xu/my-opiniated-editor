@@ -149,6 +149,7 @@ TEST(DiscussionProviderRunnerTest, RunsFakeMultiRoundConvergenceInNonGitExternal
   }
 
   std::filesystem::path const codex_args_log = root / "codex_args.log";
+  std::filesystem::path const codex_last_prompt = root / "codex_last_prompt.txt";
   std::filesystem::path const agy_count_file = root / "agy_count";
   std::filesystem::path const codex_count_file = root / "codex_count";
 
@@ -197,7 +198,9 @@ TEST(DiscussionProviderRunnerTest, RunsFakeMultiRoundConvergenceInNonGitExternal
           "  if [ \"$1\" = '-o' ]; then out_file=\"$2\"; shift 2; continue; fi\n"
           "  shift\n"
           "done\n"
-          "cat >/dev/null\n"
+          "cat > '" +
+          codex_last_prompt.string() +
+          "'\n"
           "count=0\n"
           "if [ -f '" +
           codex_count_file.string() + "' ]; then count=$(cat '" + codex_count_file.string() +
@@ -250,19 +253,24 @@ TEST(DiscussionProviderRunnerTest, RunsFakeMultiRoundConvergenceInNonGitExternal
       DiscussionTimestamp(1000));
 
   std::int64_t tick = 2000;
-  run_discussion_until_idle(
-      discussion, config,
-      [&]() {
-        tick += 100;
-        return DiscussionTimestamp(tick);
-      },
-      false);
+  run_discussion_until_idle(discussion, config, [&]() {
+    tick += 100;
+    return DiscussionTimestamp(tick);
+  });
 
   EXPECT_EQ(discussion.turns.size(), 4U);
   EXPECT_EQ(discussion.state, AgentSessionState::UNREAD_FINISHED);
   EXPECT_EQ(discussion.resolution_status, DiscussionResolutionStatus::VERIFIED);
   EXPECT_EQ(discussion.current_brief, "Use atomic protobuf file");
   ASSERT_EQ(discussion.curated_trail.size(), 1U);
+
+  // Confirm Turn 4 Codex prompt actually replayed the curated trail and current stances!
+  std::ifstream prompt_in(codex_last_prompt);
+  std::string const replayed_prompt((std::istreambuf_iterator<char>(prompt_in)),
+                                    std::istreambuf_iterator<char>());
+  EXPECT_NE(replayed_prompt.find("## Current Curated Trail"), std::string::npos);
+  EXPECT_NE(replayed_prompt.find("Simplified from SQLite to protobuf file"), std::string::npos);
+  EXPECT_NE(replayed_prompt.find("Even simpler"), std::string::npos);
 
   std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
   ASSERT_EQ(summaries.size(), 1U);
@@ -493,6 +501,93 @@ TEST(DiscussionProviderRunnerTest, SetupFailureMapsToRetryableOperationalFailure
   EXPECT_EQ(discussion.needs_action_reason, DiscussionNeedsActionReason::OPERATIONAL_FAILURE);
   EXPECT_FALSE(discussion.active_turn_provider.has_value());
   EXPECT_TRUE(retry_discussion_turn(discussion, DiscussionTimestamp(3000)));
+}
+
+TEST(DiscussionProviderRunnerTest, RoutesConflictingReviewerBriefRewriteThroughRepairRetry) {
+  std::filesystem::path const root = unique_temp_dir("reviewer_rewrite_repair");
+  std::filesystem::path const workspace = root / "ws";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::path const codex_count_file = root / "codex_calls";
+
+  std::filesystem::path const fake_agy = write_executable_script(
+      root / "fake_agy.sh",
+      "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+      "\"response\":\"Propose A\\n```json\\n"
+      "{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":\\\"Use A\\\","
+      "\\\"points\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+      "\\\"title\\\":\\\"Choice\\\",\\\"recommendation\\\":\\\"Use A\\\"}],"
+      "\\\"point_stances\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+      "\\\"stance\\\":\\\"support\\\",\\\"rationale\\\":\\\"Simpler\\\"}]}\\n```\"}}'\n");
+
+  // Call 1 (reviewer) attempts to silently rewrite brief to "Use B" alongside AGREED -> must be
+  // rejected through repair retry! Call 2 (repair) fixes it and signs off without rewriting brief.
+  std::filesystem::path const fake_codex = write_executable_script(
+      root / "fake_codex.sh",
+      "out_file=''\n"
+      "while [ \"$#\" -gt 0 ]; do\n"
+      "  if [ \"$1\" = '-o' ]; then out_file=\"$2\"; shift 2; continue; fi\n"
+      "  shift\n"
+      "done\n"
+      "cat >/dev/null\n"
+      "count=0\n"
+      "if [ -f '" +
+          codex_count_file.string() + "' ]; then count=$(cat '" + codex_count_file.string() +
+          "'); fi\n"
+          "count=$((count + 1))\n"
+          "printf '%s' \"$count\" > '" +
+          codex_count_file.string() +
+          "'\n"
+          "if [ \"$count\" -eq 1 ]; then\n"
+          "  cat <<'EOF' > \"$out_file\"\n"
+          "```json\n"
+          "{\"verdict\":\"AGREED\",\"brief\":\"Use B\","
+          "\"point_stances\":[{\"point_id\":\"p1\",\"revision\":1,\"stance\":\"support\","
+          "\"rationale\":\"Swapped\"}]}\n"
+          "```\n"
+          "EOF\n"
+          "else\n"
+          "  cat <<'EOF' > \"$out_file\"\n"
+          "```json\n"
+          "{\"verdict\":\"AGREED\","
+          "\"point_stances\":[{\"point_id\":\"p1\",\"revision\":1,\"stance\":\"support\","
+          "\"rationale\":\"Endorse A as written\"}]}\n"
+          "```\n"
+          "EOF\n"
+          "fi\n"
+          "printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"t\"}'\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {fake_agy.string()};
+  config.commands.codex = {fake_codex.string()};
+  config.scratch_directory = root / "scratch";
+  config.turn_timeout = std::chrono::seconds(10);
+
+  Discussion discussion = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-repair-rewrite"),
+          .topic = "Pick A or B",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "demo",
+                  .workspace_path = workspace,
+                  .is_git_repository = false,
+              },
+      },
+      DiscussionTimestamp(1000));
+
+  std::int64_t tick = 2000;
+  run_discussion_until_idle(discussion, config, [&]() {
+    tick += 100;
+    return DiscussionTimestamp(tick);
+  });
+
+  EXPECT_EQ(discussion.current_brief, "Use A");
+  EXPECT_EQ(discussion.resolution_status, DiscussionResolutionStatus::VERIFIED);
+  std::ifstream cnt_in(codex_count_file);
+  std::string count_str;
+  std::getline(cnt_in, count_str);
+  EXPECT_EQ(count_str, "2");
 }
 
 }  // namespace

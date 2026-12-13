@@ -107,12 +107,13 @@ class DiscussionSubprocess {
 [[nodiscard]] DiscussionTurnExecutionResult execute_discussion_turn(
     AgentProvider provider, DiscussionLocation const& location, std::string_view prompt,
     std::uint32_t turn_number, DiscussionProviderCommandConfig const& config,
-    std::atomic<bool> const* cancel_flag = nullptr);
+    std::atomic<bool> const* cancel_flag = nullptr,
+    std::function<std::optional<std::string>(ParsedDiscussionTurnPayload const&)> const&
+        semantic_validator = {});
 
 void run_discussion_until_idle(Discussion& discussion,
                                DiscussionProviderCommandConfig const& config,
                                std::function<DiscussionTimestamp()> const& clock,
-                               bool thread_visible = false,
                                std::atomic<bool> const* cancel_flag = nullptr);
 
 }  // namespace moe::parent

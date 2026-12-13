@@ -1,12 +1,15 @@
 #include "src/parent/discussion/discussion_prompt_builder.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "src/parent/agent/agent_session.h"
 #include "src/parent/discussion/discussion.h"
+#include "src/parent/discussion/discussion_reducer.h"
 
 namespace moe::parent {
 namespace {
@@ -52,25 +55,50 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
   if (!discussion.nudges.empty()) {
     out << "## User Nudges And Decisions\n";
     for (DiscussionUserNudge const& nudge : discussion.nudges) {
-      out << "- [" << (nudge.addressed ? "addressed" : "NEW") << " #" << nudge.sequence << "] "
-          << nudge.message << "\n";
+      out << "- [" << (nudge.addressed ? "addressed" : "NEW") << " #" << nudge.sequence << "]";
+      if (!nudge.answered_decision_ids.empty()) {
+        out << " [answers:";
+        for (std::size_t idx = 0U; idx < nudge.answered_decision_ids.size(); ++idx) {
+          out << (idx == 0U ? " " : ", ") << nudge.answered_decision_ids[idx];
+        }
+        out << "]";
+      }
+      out << " " << nudge.message << "\n";
     }
     out << "\n";
   }
 
   if (!discussion.current_brief.empty()) {
-    out << "## Current Brief\n" << discussion.current_brief << "\n\n";
+    out << "## Current Brief (brief_revision " << discussion.brief_revision << ")\n"
+        << discussion.current_brief << "\n\n";
   }
 
-  if (!discussion.current_points.empty()) {
-    out << "## Current Decision Points\n";
-    for (DiscussionDecisionPoint const& point : discussion.current_points) {
-      out << "- (" << point.id.value() << " rev " << point.revision << ") " << point.title << ": "
+  std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
+  if (!summaries.empty()) {
+    out << "## Current Decision Points And Provider Stances\n";
+    for (DiscussionPointSummary const& summary : summaries) {
+      DiscussionDecisionPoint const& point = summary.point;
+      out << "- [" << discussion_point_consensus_label(summary.consensus) << "] ("
+          << point.id.value() << " rev " << point.revision << ") " << point.title << ": "
           << point.recommendation;
       if (point.outside_signed_off_brief) {
         out << " [pending outside brief]";
       }
       out << "\n";
+      for (DiscussionPointStance const& stance : summary.stances) {
+        out << "  - " << agent_provider_display_name(stance.provider) << ": "
+            << discussion_stance_label(stance.stance);
+        if (!stance.rationale.empty()) {
+          out << " -- " << stance.rationale;
+        }
+        if (stance.alternative.has_value()) {
+          out << " [alternative: " << *stance.alternative << "]";
+        }
+        out << "\n";
+      }
+      for (AgentProvider const pending : summary.pending_providers) {
+        out << "  - " << agent_provider_display_name(pending) << ": Pending\n";
+      }
     }
     out << "\n";
   }
@@ -91,6 +119,24 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
     out << "\n";
   }
 
+  out << "## Current Curated Trail\n";
+  if (discussion.curated_trail.empty()) {
+    out << "(empty)\n\n";
+  } else {
+    for (DiscussionTrailItem const& item : discussion.curated_trail) {
+      out << "- [" << item.attribution << "] " << item.title << ": " << item.summary;
+      if (!item.source_turns.empty()) {
+        out << " (turns:";
+        for (std::size_t idx = 0U; idx < item.source_turns.size(); ++idx) {
+          out << (idx == 0U ? " " : ", ") << item.source_turns[idx];
+        }
+        out << ")";
+      }
+      out << "\n";
+    }
+    out << "\n";
+  }
+
   if (!discussion.batched_user_decisions.empty()) {
     out << "## Outstanding Batched User Decisions\n";
     for (DiscussionUserDecision const& dec : discussion.batched_user_decisions) {
@@ -107,8 +153,8 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
       }
       out << "\n";
     }
-    out << "Only remove an outstanding question by listing its id in "
-           "`resolved_user_decision_ids` once the user has actually answered it.\n\n";
+    out << "User decisions are closed only by explicit user answers; continue all unblocked work "
+           "using explicit working_assumptions.\n\n";
   }
 
   if (!discussion.turns.empty()) {
@@ -137,41 +183,49 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
 
   out << "## Role Instructions\n";
   if (role == DiscussionTurnRole::PROPOSER) {
+    out << "- You exclusively own the canonical brief, in-brief points, and working_assumptions.\n";
     out << "- Propose or revise the simplest viable design (simpler is better) and state its "
            "most fragile assumption.\n";
     out << "- Keep the user out of the bottleneck: make explicit working assumptions and finish "
            "all unblocked design work before batching only irreducible product/scope decisions.\n";
-    out << "- Assign stable point_id values (p1, p2, ...) to key decisions; increment revision "
-           "on any material change to a recommendation; emit explicit point_stances for yourself "
-           "on every current (point_id, revision).\n";
-    out << "- Draft up to 5 curated trail bullets attributing whose ideas and compromises "
-           "mattered.\n";
+    out << "- Supply a non-empty brief and the complete current set of at least one in-brief "
+           "decision point (unique point_id values p1, p2, ...); increment revision on any "
+           "material change to a recommendation; emit explicit point_stances for yourself on "
+           "every current (point_id, revision).\n";
+    out << "- Draft up to 5 curated trail bullets (non-empty title, attribution, summary, and "
+           "valid source_turns <= "
+        << next_turn_number << "); pass `\"trail\": []` to clear stale entries.\n";
   } else {
     out << "- Inspect cited workspace files directly and return AGREED only if you endorse the "
-           "exact current brief, every current brief decision point, and the curated trail.\n";
+           "exact current brief, every current brief decision point, and the replayed curated "
+           "trail.\n";
+    out << "- Do NOT modify canonical brief, in-brief points, or working_assumptions (omit them "
+           "or echo them unchanged); express dissent and alternatives in point_stances or add "
+           "brand-new points under new_points.\n";
     out << "- Otherwise return PUSHBACK with concrete disputed_decision, evidence (path:line), "
            "and resolution_condition.\n";
     out << "- Emit explicit point_stances (support or dissent + one-line rationale; optional "
-           "alternative) for every current (point_id, revision). Raise any brand-new decision "
-           "under new_points.\n";
-    out << "- Fact-check trail attribution and prune trivial history.\n";
+           "alternative) for every current (point_id, revision).\n";
+    out << "- Fact-check the replayed curated trail attribution and prune trivial history (or "
+           "pass `\"trail\": []` to clear).\n";
   }
 
   out << "\n## Required Output Trailer\n";
-  out << "End your reply with one fenced ```json block using snake_case keys:\n";
+  out << "End your reply with one terminal fenced ```json block (no text after its closing ```) "
+         "using snake_case keys:\n";
   out << "```json\n"
       << "{\n"
       << R"(  "verdict": "PROPOSAL|AGREED|PUSHBACK",)" << "\n"
       << R"(  "hard_blocked": false,)" << "\n"
-      << R"(  "brief": "concise current recommendation",)" << "\n"
+      << R"(  "hard_block_kind": "user_decision|operational",)" << "\n"
+      << R"json(  "brief": "concise current recommendation (proposer only)",)json" << "\n"
       << R"(  "disputed_decision": "required on PUSHBACK",)" << "\n"
       << R"(  "evidence": "required on PUSHBACK",)" << "\n"
       << R"(  "resolution_condition": "required on PUSHBACK",)" << "\n"
       << R"(  "refs": ["path:line"],)" << "\n"
-      << R"(  "working_assumptions": ["..."],)" << "\n"
+      << R"json(  "working_assumptions": ["... (proposer only)"],)json" << "\n"
       << R"(  "deferred_user_decisions": [{"id":"u1","question":"...","options":["A","B"],"recommendation":"A"}],)"
       << "\n"
-      << R"(  "resolved_user_decision_ids": [],)" << "\n"
       << R"(  "points": [{"point_id":"p1","revision":1,"title":"...","recommendation":"..."}],)"
       << "\n"
       << R"(  "point_stances": [{"point_id":"p1","revision":1,"stance":"support|dissent","rationale":"...","alternative":""}],)"
@@ -186,8 +240,8 @@ std::string build_discussion_repair_prompt(DiscussionRepairPromptInput const& in
   std::ostringstream out;
   out << "Your previous discussion reply failed structured trailer validation:\n";
   out << "Error: " << input.parse_error << "\n\n";
-  out << "Preserve the substance of your previous reply and return ONLY a valid fenced ```json "
-         "trailer block fixing the error above. Do not edit any files.\n\n";
+  out << "Preserve the substance of your previous reply and return ONLY a valid terminal fenced "
+         "```json trailer block fixing the error above. Do not edit any files.\n\n";
   out << "Previous reply:\n" << input.previous_response << "\n";
   return out.str();
 }

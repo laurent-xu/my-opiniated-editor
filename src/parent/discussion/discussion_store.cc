@@ -186,6 +186,29 @@ std::optional<DiscussionTurnRole> from_optional_role(
   return from_proto(role);
 }
 
+discussion_persistence::DiscussionHardBlockKindProto to_proto(DiscussionHardBlockKind const kind) {
+  switch (kind) {
+    case DiscussionHardBlockKind::USER_DECISION:
+      return discussion_persistence::DISCUSSION_HARD_BLOCK_KIND_USER_DECISION;
+    case DiscussionHardBlockKind::OPERATIONAL:
+      return discussion_persistence::DISCUSSION_HARD_BLOCK_KIND_OPERATIONAL;
+  }
+  throw std::logic_error("unknown discussion hard block kind");
+}
+
+DiscussionHardBlockKind from_proto(
+    discussion_persistence::DiscussionHardBlockKindProto const kind) {
+  switch (kind) {
+    case discussion_persistence::DISCUSSION_HARD_BLOCK_KIND_UNSPECIFIED:
+    case discussion_persistence::DISCUSSION_HARD_BLOCK_KIND_USER_DECISION:
+      return DiscussionHardBlockKind::USER_DECISION;
+    case discussion_persistence::DISCUSSION_HARD_BLOCK_KIND_OPERATIONAL:
+      return DiscussionHardBlockKind::OPERATIONAL;
+    default:
+      throw std::invalid_argument("invalid persisted discussion hard block kind");
+  }
+}
+
 discussion_persistence::DiscussionPointStanceKindProto to_proto(
     DiscussionPointStanceKind const stance) {
   switch (stance) {
@@ -320,6 +343,7 @@ void write_stance_proto(DiscussionPointStance const& stance,
                         discussion_persistence::DiscussionPointStanceRecord* const out) {
   out->set_point_id(stance.point_id.value());
   out->set_revision(stance.revision);
+  out->set_brief_revision(stance.brief_revision);
   out->set_provider(to_proto(stance.provider));
   out->set_stance(to_proto(stance.stance));
   out->set_rationale(stance.rationale);
@@ -334,6 +358,7 @@ DiscussionPointStance read_stance_proto(
   return DiscussionPointStance{
       .point_id = DecisionPointId(record.point_id()),
       .revision = record.revision(),
+      .brief_revision = record.brief_revision(),
       .provider = from_proto(record.provider()),
       .stance = from_proto(record.stance()),
       .rationale = record.rationale(),
@@ -377,6 +402,7 @@ void write_user_decision_proto(DiscussionUserDecision const& decision,
     out->add_options(opt);
   }
   out->set_recommendation(decision.recommendation);
+  out->set_raised_at_nudge_sequence(decision.raised_at_nudge_sequence);
 }
 
 DiscussionUserDecision read_user_decision_proto(
@@ -386,6 +412,7 @@ DiscussionUserDecision read_user_decision_proto(
       .question = record.question(),
       .options = {},
       .recommendation = record.recommendation(),
+      .raised_at_nudge_sequence = record.raised_at_nudge_sequence(),
   };
   decision.options.reserve(static_cast<std::size_t>(record.options_size()));
   for (std::string const& opt : record.options()) {
@@ -471,8 +498,13 @@ std::vector<Discussion> DiscussionStore::load() const {
         .needs_action_reason = from_proto(entry.needs_action_reason()),
         .status_detail = optional_string(entry.status_detail()),
         .paused = entry.paused(),
+        .burst_in_progress = entry.burst_in_progress(),
         .burst_number = entry.burst_number(),
         .burst_turns_completed = entry.burst_turns_completed(),
+        .brief_revision = entry.brief_revision(),
+        .brief_nudge_sequence = entry.brief_nudge_sequence(),
+        .summary_revision = entry.summary_revision(),
+        .last_seen_summary_revision = entry.last_seen_summary_revision(),
         .active_turn_provider = from_optional_provider(entry.active_turn_provider()),
         .active_turn_role = from_optional_role(entry.active_turn_role()),
         .active_turn_started_at = entry.has_active_turn_started_at()
@@ -520,12 +552,17 @@ std::vector<Discussion> DiscussionStore::load() const {
       discussion.curated_trail.push_back(read_trail_proto(tr));
     }
     for (discussion_persistence::DiscussionUserNudgeRecord const& nd : entry.nudges()) {
-      discussion.nudges.push_back(DiscussionUserNudge{
+      DiscussionUserNudge nudge{
           .sequence = nd.sequence(),
           .message = nd.message(),
+          .answered_decision_ids = {},
           .created_at = DiscussionTimestamp(nd.created_at_ms()),
           .addressed = nd.addressed(),
-      });
+      };
+      for (std::string const& answered_id : nd.answered_decision_ids()) {
+        nudge.answered_decision_ids.push_back(answered_id);
+      }
+      discussion.nudges.push_back(std::move(nudge));
     }
     for (discussion_persistence::DiscussionTurnRecord const& tr : entry.turns()) {
       DiscussionTurn turn{
@@ -535,6 +572,7 @@ std::vector<Discussion> DiscussionStore::load() const {
           .role = from_proto(tr.role()),
           .verdict = from_proto(tr.verdict()),
           .hard_blocked = tr.hard_blocked(),
+          .hard_block_kind = from_proto(tr.hard_block_kind()),
           .hard_block_reason = optional_string(tr.hard_block_reason()),
           .prose = tr.prose(),
           .brief = optional_string(tr.brief()),
@@ -544,14 +582,13 @@ std::vector<Discussion> DiscussionStore::load() const {
           .refs = {},
           .working_assumptions = {},
           .deferred_user_decisions = {},
-          .resolved_user_decision_ids = {},
           .points = {},
           .point_stances = {},
           .new_points = {},
           .trail = {},
           .stderr_diagnostics = tr.stderr_diagnostics(),
           .tool_denial_detected = tr.tool_denial_detected(),
-          .brief_mutated = tr.brief_mutated(),
+          .brief_revision = tr.brief_revision(),
           .created_at = DiscussionTimestamp(tr.created_at_ms()),
       };
       for (std::string const& ref : tr.refs()) {
@@ -563,9 +600,6 @@ std::vector<Discussion> DiscussionStore::load() const {
       for (discussion_persistence::DiscussionUserDecisionRecord const& dec :
            tr.deferred_user_decisions()) {
         turn.deferred_user_decisions.push_back(read_user_decision_proto(dec));
-      }
-      for (std::string const& resolved_id : tr.resolved_user_decision_ids()) {
-        turn.resolved_user_decision_ids.push_back(resolved_id);
       }
       for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.points()) {
         turn.points.push_back(read_point_proto(pt));
@@ -618,8 +652,13 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
       entry->set_status_detail(detail.value());
     }
     entry->set_paused(discussion.paused);
+    entry->set_burst_in_progress(discussion.burst_in_progress);
     entry->set_burst_number(discussion.burst_number);
     entry->set_burst_turns_completed(discussion.burst_turns_completed);
+    entry->set_brief_revision(discussion.brief_revision);
+    entry->set_brief_nudge_sequence(discussion.brief_nudge_sequence);
+    entry->set_summary_revision(discussion.summary_revision);
+    entry->set_last_seen_summary_revision(discussion.last_seen_summary_revision);
     if (std::optional<AgentProvider> const provider = discussion.active_turn_provider;
         provider.has_value()) {
       entry->set_active_turn_provider(to_proto(provider.value()));
@@ -662,6 +701,9 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
       out_nudge->set_message(nd.message);
       out_nudge->set_created_at_ms(nd.created_at.milliseconds_since_epoch());
       out_nudge->set_addressed(nd.addressed);
+      for (std::string const& answered_id : nd.answered_decision_ids) {
+        out_nudge->add_answered_decision_ids(answered_id);
+      }
     }
     for (DiscussionTurn const& tr : discussion.turns) {
       discussion_persistence::DiscussionTurnRecord* const out_turn = entry->add_turns();
@@ -671,6 +713,7 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
       out_turn->set_role(to_proto(tr.role));
       out_turn->set_verdict(to_proto(tr.verdict));
       out_turn->set_hard_blocked(tr.hard_blocked);
+      out_turn->set_hard_block_kind(to_proto(tr.hard_block_kind));
       if (tr.hard_block_reason.has_value()) {
         out_turn->set_hard_block_reason(*tr.hard_block_reason);
       }
@@ -696,9 +739,6 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
       for (DiscussionUserDecision const& dec : tr.deferred_user_decisions) {
         write_user_decision_proto(dec, out_turn->add_deferred_user_decisions());
       }
-      for (std::string const& resolved_id : tr.resolved_user_decision_ids) {
-        out_turn->add_resolved_user_decision_ids(resolved_id);
-      }
       for (DiscussionDecisionPoint const& pt : tr.points) {
         write_point_proto(pt, out_turn->add_points());
       }
@@ -713,7 +753,7 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
       }
       out_turn->set_stderr_diagnostics(tr.stderr_diagnostics);
       out_turn->set_tool_denial_detected(tr.tool_denial_detected);
-      out_turn->set_brief_mutated(tr.brief_mutated);
+      out_turn->set_brief_revision(tr.brief_revision);
       out_turn->set_created_at_ms(tr.created_at.milliseconds_since_epoch());
     }
     entry->set_state_entered_at_ms(discussion.state_entered_at.milliseconds_since_epoch());

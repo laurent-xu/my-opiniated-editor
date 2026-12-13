@@ -32,6 +32,12 @@ enum DiscussionTurnRoleProto {
   DISCUSSION_TURN_ROLE_REVIEWER = 2;
 }
 
+enum DiscussionHardBlockKindProto {
+  DISCUSSION_HARD_BLOCK_KIND_UNSPECIFIED = 0;
+  DISCUSSION_HARD_BLOCK_KIND_USER_DECISION = 1;
+  DISCUSSION_HARD_BLOCK_KIND_OPERATIONAL = 2;
+}
+
 enum DiscussionPointStanceKindProto {
   DISCUSSION_POINT_STANCE_KIND_UNSPECIFIED = 0;
   DISCUSSION_POINT_STANCE_KIND_SUPPORT = 1;
@@ -75,6 +81,7 @@ message DiscussionPointStanceRecord {
   string rationale = 5;
   string alternative = 6;
   uint32 turn_number = 7;
+  uint32 brief_revision = 8;
 }
 
 message DiscussionTrailItemRecord {
@@ -89,6 +96,7 @@ message DiscussionUserDecisionRecord {
   string question = 2;
   repeated string options = 3;
   string recommendation = 4;
+  uint32 raised_at_nudge_sequence = 5;
 }
 
 message DiscussionUserNudgeRecord {
@@ -96,6 +104,7 @@ message DiscussionUserNudgeRecord {
   string message = 2;
   int64 created_at_ms = 3;
   bool addressed = 4;
+  repeated string answered_decision_ids = 5;
 }
 
 message DiscussionTurnRecord {
@@ -121,8 +130,9 @@ message DiscussionTurnRecord {
   bytes stderr_diagnostics = 20;
   bool tool_denial_detected = 21;
   int64 created_at_ms = 22;
-  repeated string resolved_user_decision_ids = 23;
-  bool brief_mutated = 24;
+  reserved 23, 24;
+  DiscussionHardBlockKindProto hard_block_kind = 25;
+  uint32 brief_revision = 26;
 }
 
 message DiscussionRecord {
@@ -156,6 +166,11 @@ message DiscussionRecord {
   repeated DiscussionUserNudgeRecord nudges = 28;
   int64 state_entered_at_ms = 29;
   int64 last_activity_at_ms = 30;
+  bool burst_in_progress = 31;
+  uint32 brief_revision = 32;
+  uint32 brief_nudge_sequence = 33;
+  uint64 summary_revision = 34;
+  uint64 last_seen_summary_revision = 35;
 }
 
 message DiscussionStoreRecord {

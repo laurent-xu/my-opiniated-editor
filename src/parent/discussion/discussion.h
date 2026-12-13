@@ -27,6 +27,11 @@ enum class DiscussionTurnRole : std::uint8_t {
   REVIEWER,
 };
 
+enum class DiscussionHardBlockKind : std::uint8_t {
+  USER_DECISION,
+  OPERATIONAL,
+};
+
 enum class DiscussionPointStanceKind : std::uint8_t {
   SUPPORT,
   DISSENT,
@@ -81,6 +86,7 @@ struct DiscussionDecisionPoint {
 struct DiscussionPointStance {
   DecisionPointId point_id;
   std::uint32_t revision = 1U;
+  std::uint32_t brief_revision = 0U;
   AgentProvider provider = AgentProvider::ANTIGRAVITY;
   DiscussionPointStanceKind stance = DiscussionPointStanceKind::SUPPORT;
   std::string rationale;
@@ -116,6 +122,7 @@ struct DiscussionUserDecision {
   std::string question;
   std::vector<std::string> options;
   std::string recommendation;
+  std::uint32_t raised_at_nudge_sequence = 0U;
 
   [[nodiscard]] friend bool operator==(DiscussionUserDecision const& lhs,
                                        DiscussionUserDecision const& rhs) = default;
@@ -124,6 +131,7 @@ struct DiscussionUserDecision {
 struct DiscussionUserNudge {
   std::uint32_t sequence = 0U;
   std::string message;
+  std::vector<std::string> answered_decision_ids;
   DiscussionTimestamp created_at = DiscussionTimestamp(0);
   bool addressed = false;
 
@@ -138,6 +146,7 @@ struct DiscussionTurn {
   DiscussionTurnRole role = DiscussionTurnRole::PROPOSER;
   DiscussionTurnVerdict verdict = DiscussionTurnVerdict::PROPOSAL;
   bool hard_blocked = false;
+  DiscussionHardBlockKind hard_block_kind = DiscussionHardBlockKind::USER_DECISION;
   std::optional<std::string> hard_block_reason = std::nullopt;
   std::string prose;
   std::optional<std::string> brief = std::nullopt;
@@ -147,14 +156,13 @@ struct DiscussionTurn {
   std::vector<std::string> refs;
   std::vector<std::string> working_assumptions;
   std::vector<DiscussionUserDecision> deferred_user_decisions;
-  std::vector<std::string> resolved_user_decision_ids;
   std::vector<DiscussionDecisionPoint> points;
   std::vector<DiscussionPointStance> point_stances;
   std::vector<DiscussionDecisionPoint> new_points;
   std::vector<DiscussionTrailItem> trail;
   std::string stderr_diagnostics;
   bool tool_denial_detected = false;
-  bool brief_mutated = false;
+  std::uint32_t brief_revision = 0U;
   DiscussionTimestamp created_at = DiscussionTimestamp(0);
 
   [[nodiscard]] friend bool operator==(DiscussionTurn const& lhs,
@@ -171,8 +179,13 @@ struct Discussion {
   std::optional<DiscussionNeedsActionReason> needs_action_reason = std::nullopt;
   std::optional<std::string> status_detail = std::nullopt;
   bool paused = false;
+  bool burst_in_progress = true;
   std::uint32_t burst_number = 1U;
   std::uint32_t burst_turns_completed = 0U;
+  std::uint32_t brief_revision = 0U;
+  std::uint32_t brief_nudge_sequence = 0U;
+  std::uint64_t summary_revision = 1U;
+  std::uint64_t last_seen_summary_revision = 0U;
   std::optional<AgentProvider> active_turn_provider = std::nullopt;
   std::optional<DiscussionTurnRole> active_turn_role = std::nullopt;
   std::optional<DiscussionTimestamp> active_turn_started_at = std::nullopt;

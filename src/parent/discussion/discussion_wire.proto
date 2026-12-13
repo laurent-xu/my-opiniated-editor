@@ -46,7 +46,8 @@ message DiscussionTurnTrailerWire {
   repeated DiscussionPointStanceWire point_stances = 12;
   repeated DiscussionDecisionPointWire new_points = 13;
   repeated DiscussionTrailItemWire trail = 14;
-  repeated string resolved_user_decision_ids = 15;
+  reserved 15;
+  string hard_block_kind = 16;
 }
 
 message CodexJsonlItemWire {

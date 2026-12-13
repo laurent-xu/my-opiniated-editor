@@ -680,12 +680,12 @@ SubprocessRunOutcome DiscussionSubprocess::wait_for_completion(
   };
 }
 
-DiscussionTurnExecutionResult execute_discussion_turn(AgentProvider const provider,
-                                                      DiscussionLocation const& location,
-                                                      std::string_view const prompt,
-                                                      std::uint32_t const turn_number,
-                                                      DiscussionProviderCommandConfig const& config,
-                                                      std::atomic<bool> const* const cancel_flag) {
+DiscussionTurnExecutionResult execute_discussion_turn(
+    AgentProvider const provider, DiscussionLocation const& location, std::string_view const prompt,
+    std::uint32_t const turn_number, DiscussionProviderCommandConfig const& config,
+    std::atomic<bool> const* const cancel_flag,
+    std::function<std::optional<std::string>(ParsedDiscussionTurnPayload const&)> const&
+        semantic_validator) {
   SingleAttemptResult first =
       run_single_provider_attempt(provider, location, prompt, config, cancel_flag);
   if (first.canceled) {
@@ -704,8 +704,20 @@ DiscussionTurnExecutionResult execute_discussion_turn(AgentProvider const provid
     };
   }
 
-  ParsedDiscussionTurnResult parsed =
-      parse_discussion_turn_trailer(provider, *first.response_text, turn_number);
+  auto parse_and_validate =
+      [&](std::string_view const response_text) -> ParsedDiscussionTurnResult {
+    ParsedDiscussionTurnResult result =
+        parse_discussion_turn_trailer(provider, response_text, turn_number);
+    if (result.payload.has_value() && semantic_validator) {
+      if (std::optional<std::string> semantic_error = semantic_validator(*result.payload);
+          semantic_error.has_value()) {
+        return {.payload = std::nullopt, .error = std::move(semantic_error)};
+      }
+    }
+    return result;
+  };
+
+  ParsedDiscussionTurnResult parsed = parse_and_validate(*first.response_text);
   if (parsed.payload.has_value()) {
     return DiscussionTurnExecutionResult{
         .payload = std::move(parsed.payload),
@@ -714,7 +726,7 @@ DiscussionTurnExecutionResult execute_discussion_turn(AgentProvider const provid
     };
   }
 
-  // Single automatic format-repair retry on structured trailer parse/validation failure.
+  // Single automatic format/contract-repair retry on structured trailer validation failure.
   std::string const repair_prompt = build_discussion_repair_prompt(DiscussionRepairPromptInput{
       .previous_response = *first.response_text,
       .parse_error = parsed.error.value_or("invalid structured trailer"),
@@ -749,8 +761,7 @@ DiscussionTurnExecutionResult execute_discussion_turn(AgentProvider const provid
     };
   }
 
-  ParsedDiscussionTurnResult reparsed =
-      parse_discussion_turn_trailer(provider, *repair.response_text, turn_number);
+  ParsedDiscussionTurnResult reparsed = parse_and_validate(*repair.response_text);
   if (reparsed.payload.has_value()) {
     return DiscussionTurnExecutionResult{
         .payload = std::move(reparsed.payload),
@@ -777,7 +788,6 @@ DiscussionTurnExecutionResult execute_discussion_turn(AgentProvider const provid
 void run_discussion_until_idle(Discussion& discussion,
                                DiscussionProviderCommandConfig const& config,
                                std::function<DiscussionTimestamp()> const& clock,
-                               bool const thread_visible,
                                std::atomic<bool> const* const cancel_flag) {
   while (true) {
     std::optional<DiscussionDispatchPlan> const plan = next_discussion_dispatch(discussion);
@@ -790,8 +800,11 @@ void run_discussion_until_idle(Discussion& discussion,
     try {
       std::string const prompt =
           build_discussion_turn_prompt(discussion, plan->provider, plan->role, plan->turn_number);
+      auto const validator = [&](ParsedDiscussionTurnPayload const& payload) {
+        return validate_turn_payload_for_dispatch(discussion, plan->role, payload);
+      };
       result = execute_discussion_turn(plan->provider, discussion.location, prompt,
-                                       plan->turn_number, config, cancel_flag);
+                                       plan->turn_number, config, cancel_flag, validator);
     } catch (std::exception const& err) {
       apply_discussion_turn_failure(discussion,
                                     DiscussionTurnFailureInput{
@@ -827,7 +840,6 @@ void run_discussion_until_idle(Discussion& discussion,
                               .stderr_diagnostics = std::move(result.stderr_diagnostics),
                               .tool_denial_detected = result.tool_denial_detected,
                               .dispatched_nudge_sequence = plan->max_nudge_sequence,
-                              .thread_visible = thread_visible,
                           },
                           finish_time);
   }

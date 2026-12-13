@@ -53,7 +53,10 @@ cc_library(
     srcs = ["discussion_prompt_builder.cc"],
     hdrs = ["discussion_prompt_builder.h"],
     visibility = ["//src/parent:__pkg__"],
-    deps = [":discussion_model"],
+    deps = [
+        ":discussion_model",
+        ":discussion_reducer",
+    ],
 )
 
 cc_library(
