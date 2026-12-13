@@ -35,6 +35,8 @@ import time
 from typing import Callable
 from urllib.parse import parse_qs, quote, urlsplit
 
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import web_push

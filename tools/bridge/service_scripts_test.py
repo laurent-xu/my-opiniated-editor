@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -214,6 +215,40 @@ class ServiceScriptsTest(unittest.TestCase):
                             "arg=8765",
                         ],
                     )
+
+    def test_https_runner_does_not_write_pycache_into_worktree(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            repo_root = root / "main"
+            selected_worktree = root / "feature worktree"
+            runner = self.prepare_https_runner(repo_root)
+            bridge_dir = selected_worktree / "tools" / "bridge"
+            bridge_dir.mkdir(parents=True)
+            (bridge_dir / "sibling_module.py").write_text(
+                "VALUE = 1\n", encoding="utf-8"
+            )
+            proxy = bridge_dir / "https_proxy.py"
+            proxy.write_text(
+                "#!/usr/bin/env bash\n"
+                'exec "$MOE_TEST_PYTHON" -c '
+                "'import sys; sys.path.insert(0, \"tools/bridge\"); import sibling_module'\n",
+                encoding="utf-8",
+            )
+            proxy.chmod(0o755)
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if key != "PYTHONDONTWRITEBYTECODE"
+            }
+            env["MOE_TEST_PYTHON"] = sys.executable
+
+            subprocess.run(
+                [self.bash, runner, "18765", "8765", selected_worktree],
+                env=env,
+                check=True,
+            )
+
+            self.assertFalse((bridge_dir / "__pycache__").exists())
 
     def test_services_use_main_launchers(self):
         service = Path(

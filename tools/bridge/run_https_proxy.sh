@@ -32,6 +32,7 @@ worktree="$(cd -- "${worktree_argument}" && pwd -P)"
 
 cd "${worktree}"
 
+export PYTHONDONTWRITEBYTECODE=1
 exec tools/bridge/https_proxy.py serve \
   --http-port "${http_port}" \
   --https-port "${https_port}"

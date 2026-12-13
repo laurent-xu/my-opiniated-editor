@@ -3,9 +3,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import sqlite3
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -16,6 +18,7 @@ from urllib.parse import urlencode
 
 sys.path.append(os.path.dirname(__file__))
 
+import https_proxy
 from https_proxy import (
     AUTHENTICATION_ATTEMPT_RETENTION_SECONDS,
     PERSISTENT_SESSION_DURATION_SECONDS,
@@ -1149,6 +1152,30 @@ class HttpsProxyTest(unittest.TestCase):
             proxy.server_close()
             upstream.shutdown()
             upstream.server_close()
+
+    def test_direct_cli_invocation_does_not_write_pycache(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            work_dir = Path(temp_dir)
+            proxy_copy = work_dir / "https_proxy.py"
+            shutil.copyfile(https_proxy.__file__, proxy_copy)
+            shutil.copyfile(web_push.__file__, work_dir / "web_push.py")
+            env = {
+                key: value
+                for key, value in os.environ.items()
+                if key != "PYTHONDONTWRITEBYTECODE"
+            }
+
+            result = subprocess.run(
+                [sys.executable, str(proxy_copy), "--help"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((work_dir / "__pycache__").exists())
 
 
 if __name__ == "__main__":
