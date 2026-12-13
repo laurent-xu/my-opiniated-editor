@@ -52,48 +52,75 @@ first-class MOE workflow for developing MOE **and any other project**:
 
 A **Discussion** is a parent-owned workspace object tied to a tray:
 
-- **Tray**: any worktree tray or anonymous directory tray (MOE or any external
-  project).
+- **Tray and frozen workspace**: a discussion can be created from any worktree
+  tray or anonymous directory tray (MOE or any external project). Because
+  anonymous trays start in `$HOME` and do not track interactive shell `cd`,
+  discussion creation resolves and visibly displays the actual target project
+  directory, freezes its absolute `workspace_path` on the `Discussion`, and
+  derives Git capability from that frozen directory (never silently falling back
+  to `$HOME` on handoff, retry, review, or restart).
 - **Discussion**: identified by a strong `DiscussionId`, storing the topic,
-  ordered participants (v1: proposer + reviewer from `{Codex, Agy, Claude}`),
-  canonical turn log, current brief, curated trail, batched user decisions,
+  frozen absolute workspace path, exactly two distinct participants in v1
+  (proposer + reviewer from `{Codex, Agy, Claude}`), canonical turn log,
+  monotonic `brief_revision` and `summary_revision`, current brief, curated
+  trail, batched user decisions, optional exact user-approved handoff prompt,
   optional bound live implementer `AgentSessionId`, and latest coding review
   checkpoint.
 - **Queue Destination**: `AgentSessionLocation` currently requires a `PaneId`
-  (`src/parent/agent/agent_session.h`). Extend the queue navigation boundary
-  with a tagged destination (`PaneTarget | DiscussionTarget`) rather than
-  inventing fake `PaneId` values.
+  (`src/parent/agent/agent_session.h`). Keep `AgentSessionId` and `DiscussionId`
+  storage independent and project them into a common ordered queue row carrying
+  a tagged destination (`PaneTarget | DiscussionTarget`) rather than inventing
+  fake `PaneId` values.
 
 Discussions appear as rows in the existing Agent Queue (`Hold Esc + Q`),
-footer attention counts (`Agents | Working | Action | Unread`), mobile queue
-list, and `Hold Esc + J` quick-jump cycle, using the same A/B/C/D state model:
+footer attention counts (`Agents | Working | Action | Unread`, where a
+discussion and its bound implementer session are counted as separate rows),
+Recent/Archive `fzf` switcher (`Hold Esc + F`), priority list (`P1`, `P2`, ...),
+mobile queue list, and `Hold Esc + J` quick-jump cycle, using the same A/B/C/D
+state model:
 
 | State | Meaning for a Discussion |
 | --- | --- |
 | A (`Action`) | Batched product/scope decisions remain after unblocked work is exhausted, or an operational failure/interruption prevents further useful work |
-| B (`Unread`) | Burst or coding review finished (`Verified` or `Recommendation with dissent`) and the latest summary has not been rendered in a visible thread |
+| B (`Unread`) | Burst or coding review finished (`Verified` or `Recommendation with dissent`) and the latest `summary_revision` has not been rendered in a visible thread |
 | C (`Working`) | One headless turn or coding review pass is currently in flight |
-| D (`Idle`) | Latest summary has been seen and no turn is running |
-| Archived | Explicitly archived, tray removed, or idle-expired per queue policy |
+| D (`Idle`) | Latest `summary_revision` has been seen (or discussion is paused between turns) and no turn is running |
+| Archived | Explicitly archived, tray removed, or idle-expired per queue policy; reopening an archived discussion restores the parent-persisted thread directly without requiring native provider history |
 
 Seen semantics match `plan/product/agent-session-queue.md`: a `B` discussion
-transitions to `D` only when its latest reply/summary is rendered in a visible
-discussion view (not when listed in the queue side pane or while the browser
-tab is hidden). Opening an `A` discussion leaves it in `A` until the user
-responds, retries, or dismisses the blocker.
+transitions to `D` only when the browser acknowledges rendering the exact
+current `(discussion_id, summary_revision)` in a visible discussion view (stale
+acknowledgements are ignored; toggling raw transcript expand/collapse does not
+invalidate a matching acknowledgement; listing in the queue side pane or
+rendering while the browser tab is hidden does not mark it seen). Opening an
+`A` discussion leaves it in `A` until the user responds, retries, or dismisses
+the blocker.
 
 ## Execution Model (One-Shot Headless Turns + Replay)
 
 The C++ parent owns the discussion thread and executes at most **one**
-subprocess at a time per discussion inside the tray's workspace directory.
+subprocess at a time per discussion inside the discussion's frozen absolute
+workspace directory.
+
+In the parent event loop (Slice 2+), execution follows MOE's existing
+single-operation nonblocking worker pattern (`AsyncFileSearchRunner` in
+`src/parent/search/file_search_runner.cc`): the event loop reduces an action,
+assigns a monotonic parent-issued `attempt_id`, persists the dispatch boundary,
+and hands ONE immutable turn request to a background worker. The parent event
+loop remains responsive to PTY draining, browser input, nudges, pause, cancel,
+and archive. When the worker finishes, it posts the result with its `attempt_id`
+back to the parent loop, which accepts the result ONLY if `attempt_id` matches
+the active attempt (ignoring stale completions after cancel, archive, or
+restart), persists the turn boundary, and dispatches the next turn if needed.
 
 Each turn is a one-shot, read-only headless invocation that receives:
 
-1. The original topic and workspace context (repo root / directory).
-2. Explicit user decisions and nudges so far.
-3. The current brief (if any), previous turn summary, and cited `path:line`
-   evidence references so the next one-shot turn jumps directly to relevant
-   files instead of repeating broad repo sweeps.
+1. The original topic and frozen workspace context (repo root / directory).
+2. Explicit user decisions (open and answered) and nudges so far.
+3. The current brief (if any), current decision points with per-provider
+   stances/rationales/alternatives, current curated trail, previous turn
+   summary, and cited `path:line` evidence references so the next one-shot turn
+   jumps directly to relevant files instead of repeating broad repo sweeps.
 4. Role instructions (proposer vs. reviewer) and the required structured
    response block.
 
@@ -116,23 +143,38 @@ results into one provider-neutral `DiscussionTurnResult`.
     approval requests immediately if user config defaults to human approval.
   - Note for future profiling: if native resume is ever tested later,
     `--sandbox read-only` must precede the `resume` subcommand.
-- **Antigravity (`agy`)** (verified against `agy 1.5.21`):
+- **Antigravity (`agy`)** (verified live against `agy 1.5.21`):
   - Command:
-    `agy --mode plan --output-format stream-json --print-timeout <duration> -p <prompt>`
-    (with session-scoped `--settings` read-only permission rules verified before
-    shipping).
-  - Do **not** pass `--disable-slash-commands`: `--mode plan` depends on system
-    slash-command expansion and prints a warning + becomes a no-op if disabled.
+    `agy --disable-slash-commands --output-format stream-json --print-timeout <duration> --settings '<session_readonly_json>' -p <prompt>`
+    where `<session_readonly_json>` is an inline session-scoped `--settings`
+    policy:
+    `{"toolPermission":"request-review","permissions":{"deny":["write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}`.
+  - Do **not** rely on bare `--mode plan` for read-only enforcement: live probes
+    on `agy 1.5.21` confirmed `--mode plan` only performs prompt-level `/plan`
+    expansion (and writes `implementation_plan.md` artifacts) while leaving
+    `write_file` and `run_command` callable. Session-scoped `--settings` with
+    wildcard `action(*)` `deny` rules (`Deny > Ask > Allow`, enforced in every
+    preset) was live-verified on `agy 1.5.21` to hard-block `write_file`,
+    `edit_file`, and `run_command` while allowing workspace `read_file` calls
+    and safely pairing with `--disable-slash-commands` (preventing leading `/`
+    user text from invoking slash commands).
+  - Note: read-only enforcement is distinct from strict outside-workspace read
+    confinement; do not claim full filesystem read isolation until separately
+    verified.
   - `-p` takes a non-empty prompt value as its flag argument (it rejects empty
     prompts). When a replayed prompt exceeds `MAX_EXECVE_AGENT_PROMPT_BYTES`,
-    use MOE's private `0600` prompt-file pattern (`agent_resume_command.cc`) or
-    verified `stream-json` stdin framing.
-  - Do **not** rely on `--json-schema` with `--mode plan` in v1 (live probe
-    observed >60s hang when combined).
-  - `agy` headless mode can soft-deny an unapproved tool, emit a notice to
-    `stderr`, and still exit `0`. Capture `stderr` on every turn: surface
-    incidental denials in turn details, and escalate to `A (Needs action)` when
-    a denial blocks completing the turn.
+    write the prompt to a private `0600` file outside the workspace and add an
+    exact JSON-escaped `"allow":["read_file(<prompt_file>)"]` entry to that
+    session-only `--settings` object while keeping all write/command/URL/MCP
+    `deny` rules intact.
+  - Do **not** rely on `--json-schema` in v1 (live probe observed >60s hang
+    when combined with `--mode plan`); use the provider-neutral fenced JSON
+    trailer.
+  - Capture both `stderr` and structured `stream-json` `step_update` tool error
+    events (without scraping arbitrary assistant prose). Surface incidental
+    denials in turn diagnostics when a valid result completes, and escalate to
+    retryable `A (Needs action)` when a denial blocks completing the turn or
+    produces no usable result.
 - **Claude Code (`claude`)** (drop-in adapter when subscription is added):
   - Command:
     `claude -p --output-format json --permission-mode plan`
@@ -142,36 +184,50 @@ results into one provider-neutral `DiscussionTurnResult`.
 ### Structured Turn Output (Provider-Neutral)
 
 Rather than relying on provider-specific `--output-schema` / `--json-schema`
-flags, every turn ends with one compact fenced JSON block parsed by the C++
-parent (with one automatic format-repair retry on parse failure before marking
-an operational error):
+flags, every turn ends with one compact terminal fenced JSON block parsed from
+the end of the response by the C++ parent (never falling back to an earlier
+illustrative code block if the final trailer is malformed). Parse or contract
+violations trigger one automatic format-repair retry sharing the same logical
+turn timeout budget (providing the required schema/context and preserving the
+original attempt's prose) before marking an operational error:
 
 - `verdict`: `"PROPOSAL"` (initial turn), `"AGREED"`, or `"PUSHBACK"`.
 - `hard_blocked`: boolean (`true` only when no further useful work can proceed
-  without user input or operational recovery).
-- `brief`: concise current design brief / recommendation (present on proposal
-  and revision turns).
-- `points`: list of key decision points in the current brief, each with a
-  stable `point_id`, monotonic `revision` (incremented on any material change
-  to that recommendation), `title`, and `recommendation`. Listing a point in
-  the brief does not by itself count as provider support.
-- `point_stances`: explicit per-provider stances keyed by `(point_id,
-  revision)` with `stance` (`"support"` or `"dissent"`), a one-line
+  without user input or operational recovery), with optional `hard_block_kind`
+  (`"user_decision"` vs `"operational"`) so operational/permission blocks stay
+  retryable rather than appearing as zero-question user decisions.
+- `brief`: concise current design brief / recommendation. **Exclusively owned
+  by the Proposer**: reviewer turns never overwrite canonical `brief`, `points`,
+  or `working_assumptions`; conflicting reviewer rewrites are rejected through
+  the repair path (identical echoes are harmless).
+- `points`: complete current list of in-brief decision points (proposer-owned),
+  each with a unique `point_id`, monotonic `revision` (incremented on any
+  material change to that recommendation), `title`, and `recommendation`.
+  Duplicate IDs within `points`, within `new_points`, or across both are
+  rejected. Listing a point in the brief does not by itself count as provider
+  support.
+- `point_stances`: explicit per-provider stances keyed by unique `(point_id,
+  revision)` per turn with `stance` (`"support"` or `"dissent"`), a one-line
   `rationale` (for `"dissent"`, stating what the provider prefers and why),
   and optional `alternative` when proposing a different option for an existing
-  point. A provider may also raise a new point (`new_points`) on a critique
-  turn. No separate `supports_other` boolean is used (redundant with two
-  providers and ambiguous with three).
+  point. A provider may also raise a new point (`new_points`, stored outside the
+  signed-off brief until the proposer adopts it). The parent stamps each
+  committed stance with the parent-owned `brief_revision` (zero extra wire
+  fields for providers). No separate `supports_other` boolean is used.
 - `disputed_decision`, `evidence`, `resolution_condition`: required on
   `PUSHBACK` turns so critique stays concrete and anti-sycophantic.
 - `refs`: list of `path:line` workspace files inspected.
-- `working_assumptions`: explicit assumptions carried forward so unblocked work
-  keeps moving.
+- `working_assumptions`: proposer-owned explicit assumptions carried forward so
+  unblocked work keeps moving (explicit empty array clears prior assumptions).
 - `deferred_user_decisions`: batched product/UX/scope questions with `options`
-  and `recommendation` (kept empty for pure technical choices).
-- `trail`: up to 5 curated bullets (each with `title`, `attribution`, `summary`,
-  and source turn numbers) drafted by the brief author and fact-checked/pruned
-  by the reviewer before returning `AGREED`.
+  and `recommendation` (kept empty for pure technical choices). Closing a
+  deferred user decision is **strictly user-owned**: a decision closes only via
+  explicit parent-recorded `answered_decision_ids` on a subsequent user
+  response (no silent provider-side resolution or withdrawal in v1).
+- `trail`: up to 5 curated bullets (each with non-empty `title`, `attribution`,
+  `summary`, and valid `source_turns` within `1..current_turn_number`), drafted
+  by the brief author and fact-checked/pruned by the reviewer before returning
+  `AGREED` (explicit empty array clears stale trail items).
 
 ## Convergence Loop And Anti-Sycophancy Rules
 
@@ -189,16 +245,30 @@ convergence loop**:
      re-checks.
 2. **Sign-off invariant**:
    - `AGREED` means the reviewer explicitly signs off on the **exact current
-     brief** and verifies the curated trail for accuracy and fair attribution.
-   - Marking a brief **`Verified`** requires both reviewer `AGREED` **and**
-     explicit `support` from every participating provider on every current
-     decision point `(point_id, revision)` inside the brief (no red
-     `Controversial` or neutral `Pending` brief points). Any newly raised
-     questions remain `Pending` outside the signed-off brief for a follow-up
-     burst.
-   - Any material change to the brief or a decision recommendation increments
-     its `revision`, invalidating prior stances and requiring fresh sign-off
-     before earning **`Verified`**.
+     brief** and verifies the replayed curated trail for accuracy and fair
+     attribution.
+   - Marking a brief **`Verified`** requires ALL of:
+     - Non-empty canonical `brief` and at least one **in-brief** decision point
+       (points marked `outside_signed_off_brief` do not satisfy this).
+     - All user steering incorporated (`brief_nudge_sequence ==
+       latest_nudge_sequence`; submitting a nudge immediately invalidates
+       current verification eligibility until a fresh proposer/reviewer cycle
+       completes).
+     - Reviewer returned `AGREED` against the exact current `brief_revision`
+       without mutating the canonical proposal.
+     - Explicit `support` from every participating provider stamped with the
+       current `brief_revision` on every in-brief `(point_id, revision)` (no
+       red `Controversial` or neutral `Pending` in-brief points).
+     - Zero unresolved blocking user decisions.
+   - Any newly raised questions (`new_points`) remain `Pending` outside the
+     signed-off brief for a follow-up burst.
+   - Material changes are defined deterministically: changing trimmed `brief`
+     text, normalized `working_assumptions`, or incorporating new user steering
+     increments `brief_revision` and invalidates prior stances across all
+     points; revising only a single point's `title` or `recommendation`
+     increments that point's `revision` and preserves valid stances on
+     unaffected points; trail-only attribution edits do not invalidate point
+     stances.
 3. **Bounds (no runaway loops)**:
    - Hard ceiling: **6 turns per burst**.
    - Diminishing-returns early stop: stop before the ceiling when a full
@@ -216,8 +286,13 @@ convergence loop**:
      starts one bounded follow-up burst for those queued nudges unless the
      discussion is paused.
    - **Pause** lets the currently running subprocess finish cleanly and holds
-     dispatch of the next turn. **Cancel** terminates the in-flight subprocess
-     safely and leaves the prior committed turns intact.
+     dispatch of the next turn (if paused between turns with no active
+     subprocess, state moves immediately to `D (Idle)` while preserving
+     `burst_in_progress`). **Resume** continues only a paused unfinished burst
+     or starts a new burst if unaddressed user nudges are queued; resuming an
+     already-completed burst waiting on user decisions does not reopen it.
+     **Cancel** terminates the in-flight subprocess group safely, invalidates
+     its `attempt_id`, and leaves prior committed turns intact.
 
 ## Keeping The User Out Of The Bottleneck
 
@@ -271,8 +346,9 @@ The user sees the highest-signal view first, with raw turns collapsed behind a
 toggle (`Show full transcript (N turns)`):
 
 1. **Header**: status badge (`Working`, `Verified`, `Recommendation with dissent`,
-   `Needs action`), participants, tray/project label, and actions (`Reply`,
-   `Pause`/`Cancel`, `Hand off`, `Review diff`, `Archive`).
+   `Needs action`), participants, tray/project label (showing the frozen
+   project path), and actions (`Reply`, `Pause`/`Resume`/`Cancel`, `Retry`,
+   `Hand off`, `Review diff`, `Archive`).
 2. **Current Brief And Per-Point Stance Breakdown**: the settled
    recommendation, explicit working assumptions, `path:line` references, and a
    scannable per-point stance list computed deterministically by the C++ parent
@@ -317,12 +393,17 @@ any other git repository.
 ### Handoff To Coding
 
 1. From a settled discussion, the user clicks/selects **Hand off** and chooses
-   the implementer (`Agy`, `Codex`, or later `Claude`).
+   the implementer from the discussion's two participants (keeping "the other
+   participant reviews" unambiguous in v1).
 2. MOE opens an **editable brief preview** containing the exact handoff prompt;
    pressing `Enter` launches a normal interactive agent pane in the discussion's
-   tray seeded via `attach_agent_initial_prompt` (`src/parent/agent/agent_resume_command.cc`).
-3. The Discussion records the bound live implementer `AgentSessionId` and
-   designates the other participant as the **Reviewer**.
+   frozen workspace directory seeded via `attach_agent_initial_prompt`
+   (`src/parent/agent/agent_resume_command.cc`), with `AgentLaunchResult`
+   returning the exact launched `AgentSessionId` directly (no focused-pane
+   rediscovery).
+3. The Discussion preserves three distinct records: the agreed design brief,
+   the exact user-approved handoff prompt, and the bound live implementer
+   `AgentSessionId` (with the other participant designated as **Reviewer**).
 
 ### Snapshot-Bound Diff Review
 
@@ -330,35 +411,45 @@ any other git repository.
    checkpoint (opt-in auto-review on `Stop` is deferred until live CLI reply
    permissions are verified).
 2. **Repo-agnostic snapshot**: MOE computes a `DiscussionSnapshot` in the
-   tray's git workspace (no Bazel hardcoding):
-   - Selected base commit (reusing workspace diff base / `HEAD` / merge-base).
-   - Fingerprint and captured diff contents covering staged changes, unstaged
-     changes, and relevant untracked (non-ignored) files.
+   discussion's frozen git workspace (no Bazel hardcoding):
+   - Resolved base commit reconciled with `plan/architecture/git-workspace-model.md`
+     (implementer session start commit when known, else merge-base with main,
+     else previous commit, plus reviewed `HEAD` identity) so already-committed
+     implementation work is never omitted.
+   - Captured staged and unstaged changes (including deletions, renames, and
+     file-mode changes) plus explicit, safe inclusion rules for non-ignored
+     untracked files (bounded and excluding binary/oversized/unreadable/symlink
+     hazards or requiring explicit selection so private credentials or datasets
+     in external repos are never silently uploaded).
+   - Fingerprint computed over the exact captured review material; if important
+     changes cannot be captured (oversized/binary/unreadable), mark the review
+     explicitly incomplete rather than awarding `Verified`.
    - Available recent test/build output if provided or captured, without
      assuming any specific build tool.
 3. **Reviewer pass and staleness guard**: MOE runs the Reviewer provider
-   read-only against the captured snapshot diff, settled brief, and prior
-   review context.
-   - Both `Verified` verdicts **and** actionable findings apply **only** to
-     that exact snapshot fingerprint. Before applying a `Verified` verdict or
-     auto-pasting findings into the live implementer pane, MOE re-checks the
-     working-tree fingerprint; if files changed while the review ran, MOE
-     suppresses automatic paste, marks the review result stale, and requires a
-     recheck.
+   read-only against the captured snapshot material, settled brief, user-approved
+   handoff prompt, and prior review context, grounding the verdict in the
+   captured material.
+   - Both `Verified` verdicts **and** findings delivery apply **only** to that
+     exact snapshot fingerprint. Before applying a `Verified` verdict or
+     delivering findings into the live implementer pane, MOE re-checks the
+     working-tree fingerprint; if files changed while the review ran, MOE marks
+     the review result stale and requires a recheck.
 4. **Actionable findings and user nudges -> Live Implementer pane**:
    - Never spawn a fresh stateless clone to "speak for" the live implementer.
-   - Delivery into the live implementer's interactive pane via
-     `enqueue_pane_paste` (`src/parent/workspace_parent_agent.cc`, which may
-     submit `Enter`) MUST be gated on pane readiness in addition to snapshot
-     freshness: auto-deliver only when the bound session is idle (`B` or `D`,
-     not `Working` and not `Needs action` / approval prompt) and at a known
-     clean input state. If the implementer is busy, waiting on approval, or
-     prompt readiness is unknown (for example, holding an unsent user draft),
-     keep the findings or nudge pending in the Discussion thread for explicit
-     delivery rather than risking an accidental `Enter`.
-   - Delivered payloads are stamped with the `checkpoint_id` and instructions
-     on how to reply if pushing back. User nudges are also appended to the
-     Discussion thread so the next reviewer pass sees the same steering.
+   - **Deliberate delivery by default in v1**: `Pane::is_prompt_ready()` only
+     detects an idle shell prompt (not a running interactive agent TUI), and
+     delayed `Enter` submission in `workspace_parent_agent.cc` can race with
+     approval prompts, user drafts, or workspace edits. In v1, actionable
+     findings are queued in the Discussion thread and sent via an explicit
+     **Send to implementer** action that revalidates bound `AgentSessionId`,
+     checkpoint ID, pass number, and snapshot freshness at the delivery
+     boundary (and before any delayed `Enter`). Automatic paste/submission
+     stays disabled until reliable provider-specific TUI input readiness exists.
+   - Delivered payloads are stamped with `(checkpoint_id, pass_number)` and
+     instructions on how to reply if pushing back. User nudges are also
+     appended to the Discussion thread so the next reviewer pass sees the same
+     steering.
 5. **Structured Implementer Reply (`WorkspaceIpcChannel`) and loop bounds**:
    - Add one `review_reply` op on `WorkspaceIpcChannel`
      (`src/parent/ipc/workspace_ipc_wire.proto`) invoked through the inherited
@@ -366,17 +457,25 @@ any other git repository.
      (`src/parent/workspace_parent.cc`), plus inherited `MOE_TRAY_KEY` and
      `MOE_PANE_ID`, so it works in external projects without assuming
      `workspace_parent` is on `PATH`.
-   - Each reply is bound to `(session_id, checkpoint_id)` and carries:
-     `kind` (`fixed | rebuttal | need_user`), concise `summary`, per-finding
-     `finding_stances` keyed by `(finding_id, resolution_revision)` (each with
-     `stance: support | dissent` and a one-line `rationale`), and optional
-     `refs` / `tests_run`.
+   - Each reply is bound to `(session_id, checkpoint_id, pass_number)` and
+     carries: `kind` (`fixed | rebuttal | need_user`), concise `summary`,
+     per-finding `finding_stances` keyed by `(finding_id, resolution_revision)`
+     (each with `stance: support | dissent` and a one-line `rationale`), and
+     optional `refs` / `tests_run`.
+   - **Stale and duplicate IPC rules**: accept a reply only for the active
+     `(session_id, checkpoint_id, pass_number)`; ignore duplicate replies for
+     the same pass and reject delayed replies from older passes; reconcile
+     `Stop` and explicit IPC replies arriving in either order without double
+     triggering.
    - `rebuttal`: Reviewer evaluates the live implementer's reasoning and
      `finding_stances` against the current snapshot and either accepts the
      resolution or counters.
    - `fixed`: MOE records that the implementer reported a change, verifies the
      snapshot fingerprint changed, and runs a fresh review pass on the new
-     snapshot.
+     snapshot if burst budget remains; if Turn 6 is an implementer `fixed`
+     reply, stop at the budget and leave status **Pending verification** for a
+     subsequent manual review checkpoint (never exceed 6 turns or award
+     `Verified` solely because the implementer reported a fix).
    - `need_user`: enters the same defer-and-batch policy -- if independent
      unblocked coding or review work remains, record the question/assumption
      and keep moving; transition the Discussion to `A (Needs action)` once
@@ -417,15 +516,20 @@ any other git repository.
 ## Persistence, Reconnect, And Restart Contract
 
 - Persist discussion metadata, turns, briefs, curated trails, and checkpoints
-  in MOE's parent state directory (alongside `agent_session_registry_store`),
-  never inside the project's git repository.
+  in MOE's parent state directory (alongside `agent_session_registry_store`,
+  requiring absolute state and workspace paths and validating structural
+  invariants on load), never inside the project's git repository. Persist at
+  every turn boundary and on user steering.
 - **Browser disconnect / reload**: in-flight turns continue uninterrupted;
-  reconnecting clients receive the latest parent-owned discussion summary and
-  queue state.
+  `parent.status` carries compact queue summaries while reconnecting clients
+  request an explicit thread-detail refresh (because bridge `ui_event` frames
+  are broadcast without replay), and full raw transcripts load on demand so
+  oversized UI events are never dropped by `workspace_parent_surface.cc`.
 - **Parent restart**: live headless turns are not promised to survive restart.
   Any discussion that was `C (Working)` on restart reconciles to
-  `A (Needs action: Interrupted -- retry turn)`, preserving all committed prior
-  turns and retrying only the interrupted turn on user recovery.
+  `A (Needs action: Interrupted -- retry turn)`, invalidating its prior
+  `attempt_id`, preserving all committed prior turns, and retrying only the
+  interrupted turn on user recovery.
 
 ## Implementation Slices
 
@@ -450,44 +554,62 @@ alter MOE's repo-wide roadmap phases in `plan/testing/stage-test-plan.md`.
   recovery.
 
 ### Slice 2: Queue Integration, WebSocket Protocol, UI, And Handoff
-- Extend queue navigation (`PaneTarget | DiscussionTarget`) so `Hold Esc + Q`,
-  `Hold Esc + J`, footer attention counts, and mobile queue include
-  discussions.
+- Single-turn nonblocking worker boundary in the parent event loop
+  (`AsyncFileSearchRunner` pattern) with monotonic `attempt_id` matching and
+  turn-boundary persistence.
+- Resolve and freeze the actual absolute workspace directory when creating a
+  discussion (including from anonymous trays rather than silently defaulting to
+  `$HOME`) and derive Git capability from that directory.
+- Extend queue projection/navigation (`PaneTarget | DiscussionTarget`) while
+  keeping `AgentSessionRegistry` and `DiscussionStore` independent, integrating
+  `Hold Esc + Q`, `Hold Esc + F` (Recent/Archive), priority, `Hold Esc + J`,
+  footer attention counts, and mobile queue.
 - Add parent-to-browser discussion state/thread messages and browser-to-parent
-  discussion actions (new, open, reply/nudge, pause, cancel, retry, handoff,
-  archive) over the existing WebSocket sideband.
+  discussion actions (new, open, refresh detail, load transcript on demand,
+  versioned `summary_revision` seen ack, reply/nudge with explicit
+  `answered_decision_ids`, pause, resume, cancel, retry, handoff, archive) over
+  the existing `/ws` sideband.
 - Build executive-first desktop panel + mobile thread view (Brief, color +
   label per-point stance list ordered `Controversial` [red] -> `Pending` ->
-  `Agreed` [green], Batched Decisions, Curated Trail with turn links,
-  collapsed full transcript) and editable brief preview handoff via
-  `attach_agent_initial_prompt`.
+  `Agreed` [green], Batched Decisions with explicit answer selection, Curated
+  Trail with turn links, collapsed on-demand full transcript) and editable brief
+  preview handoff via `attach_agent_initial_prompt` returning the bound
+  `AgentSessionId` directly from `AgentLaunchResult`.
 - **Exit gate**: WebSocket integration tests + browser/mobile state sync tests
-  pass; a fake `Agy + Codex` discussion can be started, nudged, summarized,
-  survived across reconnect, and handed off to an interactive pane.
+  pass; a fake `Agy + Codex` discussion can be started in an explicit external
+  directory (including from an anonymous tray), nudged without blocking the
+  parent loop, summarized, refreshed across reconnect, and handed off with exact
+  `AgentSessionId` binding.
 
 ### Slice 3: Coding-Phase Diff Review And Live Implementer IPC
-- Repo-agnostic git snapshot fingerprinter + diff capture (base rev + staged +
-  unstaged + relevant untracked files + optional test output) and stale
-  verdict/paste suppression guard.
+- Repo-agnostic git snapshot fingerprinter + diff capture (reconciled diff base
+  + staged + unstaged + deletions/renames/modes + bounded safe untracked-file
+  rules + incomplete-capture guard + optional test output) and stale verdict /
+  delivery suppression guard.
 - `review_reply` op on `WorkspaceIpcChannel` + `"$MOE_WORKSPACE_HELPER"
   --review-reply` CLI over `MOE_WORKSPACE_SOCKET`, bound to
-  `(session_id, checkpoint_id)`.
-- Manual **Review diff** checkpoint flow delivering findings and user nudges
-  via `enqueue_pane_paste`, handling `rebuttal` / `fixed` / `need_user` /
-  `Stop`-fallback transitions cleanly.
+  `(session_id, checkpoint_id, pass_number)` with stale/duplicate suppression
+  and Turn-6 `Pending verification` handling.
+- Manual **Review diff** checkpoint flow queuing findings in the Discussion for
+  deliberate **Send to implementer** delivery (revalidating session, checkpoint,
+  pass, and snapshot freshness at delivery and before any delayed `Enter`; auto-
+  paste disabled until reliable TUI readiness exists), handling `rebuttal` /
+  `fixed` / `need_user` / `Stop`-fallback transitions cleanly.
 - **Exit gate**: integration tests with fake reviewer + fake live implementer
   in a disposable temp git repo (not MOE-specific) verify pass, stale-snapshot
-  verdict/paste suppression, rebuttal acceptance, fix-and-reverify,
+  suppression, deliberate delivery revalidation, stale/duplicate IPC rejection,
+  rebuttal acceptance, fix-and-reverify, Turn-6 `Pending verification`,
   changed-diff manual-recheck readiness, and unchanged-diff notice.
 
 ### Slice 4: Real-CLI Verification And Follow-On Ergonomics
 - Manual verification harness (opt-in, not in default `bazel test //...`)
   checking:
-  - `agy -p --mode plan` session-scoped `--settings` read-only enforcement.
   - Live `codex` and `agy` pane permissions calling
     `"$MOE_WORKSPACE_HELPER" --review-reply` over `MOE_WORKSPACE_SOCKET`.
   - Latency comparison of one-shot replay with `path:line` refs vs. native
     session resume on real complex repos.
+  - Outside-workspace read confinement and reliable provider-specific TUI input
+    readiness (prerequisite for any opt-in automatic findings paste).
 - Follow-on additions once v1 feels solid: quoting editor/file-search
   selections into discussions, Claude Code live verification, and opt-in
   auto-review on `Stop`.
@@ -497,37 +619,55 @@ alter MOE's repo-wide roadmap phases in `plan/testing/stage-test-plan.md`.
 Default `bazel test //...` coverage must use deterministic fake CLIs and fake
 git workspaces with zero live provider credentials:
 
-- Pure state transitions: `PROPOSAL -> PUSHBACK -> AGREED` (`Verified`),
-  material-edit re-review requirement, cap=6 / diminishing-returns technical
-  split (`Recommendation with dissent` -> `B`), batched product decision
-  escalation (`A`), operational failure recovery, and post-nudge alternate
-  speaker ordering.
-- Per-point stance computation keyed by `(point_id, revision)`: explicit
-  `support` required from all participants for green `Agreed`, material
-  recommendation revision invalidating earlier stances to `Pending`, recorded
-  `dissent` staying red `Controversial` even with another provider `Pending`,
-  Turn-6 new alternative (`Controversial` + `Pending` proposer stance) and
-  Turn-6 new point (`Pending`), summary ordering (`Controversial` -> `Pending`
-  -> `Agreed`), and visible labels alongside colors.
-- Mid-burst nudge queuing, automatic follow-up for late nudges unless paused,
-  pause, and subprocess cancellation without corrupting prior turns.
+- Pure state transitions: proposer-only canonical ownership of `brief`,
+  `points`, and `working_assumptions`; `PROPOSAL -> PUSHBACK -> AGREED`
+  (`Verified`) requiring non-empty brief, >= 1 in-brief point, and
+  `brief_nudge_sequence == latest_nudge_sequence`; immediate invalidation upon
+  nudge; duplicate point/stance rejection; cap=6 / diminishing-returns
+  (symmetric across proposer and reviewer) technical split (`Recommendation
+  with dissent` -> `B`); user-owned `answered_decision_ids` closing batched
+  decisions; hard-block late-nudge priority and retryable operational/denial
+  classification; active `attempt_id` matching ignoring late/stale completions
+  after cancel or archive; pause/resume preserving completed vs unfinished
+  bursts; and post-nudge alternate speaker ordering.
+- Per-point stance computation keyed by `(brief_revision, point_id, revision)`:
+  explicit `support` required from all participants for green `Agreed`,
+  material brief/assumption edits invalidating all points while isolated point
+  revisions preserve unaffected points, recorded `dissent` staying red
+  `Controversial` even with another provider `Pending`, Turn-6 new alternative
+  (`Controversial` + `Pending` proposer stance) and Turn-6 new point
+  (`Pending`), summary ordering (`Controversial` -> `Pending` -> `Agreed`),
+  and visible labels alongside colors.
+- Prompt replay completeness (current brief, points, stances/alternatives,
+  curated trail, open/answered user decisions, nudges) and terminal-only fenced
+  JSON trailer parsing (ignoring earlier code blocks and never falling back on
+  a malformed final trailer).
 - Provider command builders, including Codex `--skip-git-repo-check` for
-  non-Git workspaces and Agy `--mode plan` without `--disable-slash-commands`.
-- Structured response parser + single repair retry + stderr soft-denial
-  diagnostics (both incidental warning and blocking denial).
-- Persistence round-trip outside the workspace + parent restart reconciliation
-  from `C` to `A (Interrupted)` with single-turn retry.
+  non-Git workspaces and Agy `--disable-slash-commands` + inline read-only
+  `--settings` deny rules (plus escaped prompt-file read allowlist when
+  oversized), single logical turn timeout across attempt + repair, repair
+  context/prose preservation, bounded stream capture preserving complete
+  terminal JSONL events, Codex `turn.failed` precedence, pre-fork argv prep,
+  and process-group cleanup including pipe-closing descendants.
+- Persistence round-trip outside the workspace (including bounded failure
+  diagnostics, structural load validation, and absolute path enforcement) +
+  parent restart reconciliation from `C` to `A (Interrupted)` invalidating
+  `attempt_id` with single-turn retry.
 - Tagged queue destination (`PaneTarget | DiscussionTarget`), attention counts,
-  `Hold Esc + J` cycling, seen semantics, and browser reconnect.
-- Handoff editable brief -> `attach_agent_initial_prompt` launch in an
-  interactive pane.
-- Coding review snapshot fingerprinting and diff capture (staged, unstaged,
-  untracked), stale verdict and automatic-paste suppression on concurrent edit,
-  pane-readiness gating before `enqueue_pane_paste` delivery (holding pending
-  when busy, awaiting approval, or readiness unknown), bounded coding review
-  loop (6-turn cap + diminishing-returns stop without marking `Verified`),
-  `WorkspaceIpcChannel` `review_reply` (`fixed | rebuttal | need_user`)
-  session/checkpoint binding via `MOE_WORKSPACE_SOCKET`, and `Stop` fallback
+  `Hold Esc + F` Recent/Archive, priority, `Hold Esc + J` cycling, versioned
+  `summary_revision` seen semantics, reconnect thread-detail refresh, and
+  explicit anonymous-tray workspace freezing.
+- Handoff editable brief -> `attach_agent_initial_prompt` launch in the frozen
+  workspace returning exact `AgentSessionId` while preserving agreed brief and
+  approved handoff prompt separately.
+- Coding review snapshot fingerprinting and diff capture (reconciled base,
+  staged, unstaged, deletions/renames/modes, safe untracked-file bounds,
+  incomplete-capture guard), stale verdict/delivery suppression on concurrent
+  edit, deliberate delivery revalidation at send and delayed-Enter boundaries,
+  bounded coding review loop (6-turn cap + diminishing-returns stop + Turn-6
+  `fixed` -> `Pending verification`), `WorkspaceIpcChannel` `review_reply`
+  (`fixed | rebuttal | need_user`) `(session_id, checkpoint_id, pass_number)`
+  stale/duplicate suppression via `MOE_WORKSPACE_SOCKET`, and `Stop` fallback
   behavior (changed diff -> ready for manual recheck; unchanged diff -> notice).
 - Non-MOE / generic project verification: temp git repo without Bazel (and
   non-git directory for design-only discussion).

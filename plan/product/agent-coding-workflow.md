@@ -176,8 +176,13 @@ C++ parent and tied to a tray/worktree:
   transcript collapsed behind a toggle.
 - After a user nudge, providers loop until they agree again before returning.
 - Once handed off to one live interactive implementer pane via an editable
-  brief preview, the other provider reviews repo-agnostic git diff snapshots
-  and exchanges structured checkpoint-bound replies with the live implementer.
+  brief preview (preserving the agreed brief, approved handoff prompt, and
+  bound `AgentSessionId` separately), the other provider reviews repo-agnostic
+  git diff snapshots (reconciled with the workspace diff base rules above).
+  Actionable findings are queued in the Discussion for deliberate delivery into
+  the live implementer pane (auto-paste disabled in v1 until reliable TUI input
+  readiness exists) and the implementer exchanges structured pass-bound replies
+  over `WorkspaceIpcChannel`.
 
 See [Multi-Provider Discussions](multi-provider-discussions.md) for the full
 product contract, CLI adapter rules, IPC reply boundary, and phased roadmap.

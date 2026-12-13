@@ -66,10 +66,13 @@ Current owned bridge endpoints:
   interpret pane topology.
 - Parent-owned side-panel workflows (agent queue actions, clipboard, file
   search, and planned multi-provider discussions) travel over the same typed
-  WebSocket sideband (`parent.status` summaries, `ui_event` detail payloads,
-  and typed browser action commands). Discussions render in a desktop panel and
-  mobile thread view without adding non-PTY leaves to `PaneLayout` or moving
-  discussion state ownership into the bridge.
+  `/ws` WebSocket sideband (`parent.status` compact queue summaries, `ui_event`
+  detail payloads, and typed browser action commands). Because the bridge
+  caches `parent.status` but broadcasts `ui_event` without replay, reconnecting
+  clients request an explicit thread-detail refresh; full raw transcripts load
+  on demand so oversized UI events are never dropped. Discussions render in a
+  desktop panel and mobile thread view without adding non-PTY leaves to
+  `PaneLayout` or moving discussion state ownership into the bridge.
 - Parent status includes the active normalized N-ary `paneView`, focused pane,
   maximize state, selection, and move highlighting. The browser treats this as
   a view description and retains one xterm.js instance for each pane ID.
@@ -134,16 +137,15 @@ Current service transport:
   parameters, random salt, and digest. TLS certificate and key files are also
   kept outside the repository.
 
-Initial endpoints:
+Endpoints:
 
 - `GET /`: browser app assets.
 - `GET /health`: bridge health.
-- `WS /ws/control`: structured control and workspace events.
-- `WS /ws/pty/main`: raw terminal bytes for the parent workspace PTY.
-
-The current owned bridge uses `/ws` as a temporary single-socket endpoint. Split
-to `/ws/pty/main` plus `/ws/control` when browser-specific messages grow beyond
-resize and status reporting.
+- `WS /ws`: single authenticated WebSocket endpoint multiplexing raw parent PTY
+  frames, tagged child pane view frames, `parent.status`, `ui_event`, and typed
+  browser-to-parent control commands. Keeping one socket avoids split-socket
+  ordering and reconnect drift; do not split `/ws` unless profiling shows a
+  concrete bottleneck.
 
 Do not expose bridge-owned shell or agent pane topology in the first design.
 The bridge serves application sessions; today that is one parent C++ workspace

@@ -144,18 +144,20 @@ bouncing between the same two sessions.
 
 ### Priority
 
-Priority is an ordered active-session list, not a manually edited number:
+Priority is an ordered active-queue list covering both agent sessions and
+discussions (projected into common queue rows with `PaneTarget |
+DiscussionTarget`), not a manually edited number:
 
-- Prioritize or unprioritize any active session (from the side pane or Recent
-  picker).
-- A newly prioritized session is appended to the prioritized list.
-- Move a prioritized session up or down within that list.
+- Prioritize or unprioritize any active session or discussion (from the side
+  pane or Recent picker).
+- A newly prioritized item is appended to the prioritized list.
+- Move a prioritized item up or down within that list.
 - The UI derives compact labels `P1`, `P2`, and so on after every change.
-- The rank persists while a session changes between A, B, C, and D.
+- The rank persists while an item changes between A, B, C, and D.
 - Category remains the primary sort key; priority reorders only within a
   category.
-- Priority is cleared when a session is archived so an old rank cannot
-  unexpectedly reclaim the top position after a much later resume.
+- Priority is cleared when an item is archived so an old rank cannot
+  unexpectedly reclaim the top position after a much later resume/reopen.
 
 ## Keyboard Interaction (Hold Esc Grammar)
 
@@ -225,23 +227,25 @@ The side pane renders the live active queue in exact parent-computed order:
 ### Session Switcher (`fzf` Overlay)
 
 `Hold Esc + F` toggles one `fzf`-backed overlay for fuzzy search and archive
-management. It has two views:
+management across both agent sessions and discussions. It has two views:
 
-- **Recent**: active sessions in queue order.
-- **Archive**: explicitly archived sessions, sessions whose tray was removed,
-  and eligible idle sessions older than 14 days.
+- **Recent**: active sessions and discussions in queue order.
+- **Archive**: explicitly archived sessions and discussions, items whose tray
+  was removed, and eligible idle items older than 14 days.
 
 `Tab` moves between Recent and Archive. Typing filters the
 current view. `Esc` closes the overlay from either view.
 
 Controls:
 
-- `Enter` in Recent focuses the exact live pane (or relaunches if resumable).
-- `Enter` in Archive resumes the provider session, recreating or selecting a
-  tray/pane as needed.
+- `Enter` in Recent focuses the exact live pane (or opens the discussion panel,
+  or relaunches if resumable).
+- `Enter` in Archive resumes the provider session (recreating or selecting a
+  tray/pane as needed), or reopens an archived discussion directly from parent
+  persistence without requiring native provider history.
 - `Hold Esc + S` toggles priority in Recent.
 - `Hold Esc + Up` and `Hold Esc + Down` adjust relative priority.
-- `Hold Esc + X` explicitly archives the selected session (immediate for idle;
+- `Hold Esc + X` explicitly archives the selected item (immediate for idle;
   confirmation required for Working).
 
 ## Status Line
@@ -253,7 +257,9 @@ and tray info:
 Agents 7 | Working 3 | Action 1 | Unread 2
 ```
 
-- `Agents`: all active, non-archived agent sessions, including D.
+- `Agents`: all active, non-archived agent sessions and discussions, including
+  D. A discussion and its bound live implementer session are counted as separate
+  rows because they can hold independent attention states.
 - `Working`: C.
 - `Action`: A.
 - `Unread`: B.

@@ -112,19 +112,24 @@ Scenario:
 
 Assertions:
 
-- Discussion state persists outside the repository working tree (`git status`
+- Discussion creation freezes the resolved absolute workspace directory
+  (including when started from an anonymous tray rather than silently using
+  `$HOME`) and persists outside the repository working tree (`git status`
   remains clean).
 - Pure technical splits that hit the 6-turn cap or diminishing returns land in
   `B (Unread)` as `Recommendation with dissent`, not `A (Needs action)`, and
   display per-point provider stances ordered `Controversial` (red) ->
   `Pending` -> `Agreed` (green) with visible labels keyed by
-  `(point_id, revision)` (including Turn-6 new alternatives/points staying
-  unverified/pending without exceeding the 6-turn cap).
+  `(brief_revision, point_id, revision)` (including Turn-6 new
+  alternatives/points staying unverified/pending without exceeding the 6-turn
+  cap, and immediate verification invalidation when a user nudge arrives).
 - Batched product decisions trigger `A (Needs action)` only after unblocked
-  work completes.
-- Discussion appears in the unified Agent Queue (`Hold Esc + Q`, `Hold Esc + J`)
-  via tagged destination without mutating `PaneLayout`, and survives browser
-  reconnect and parent restart reconciliation (`C -> A Interrupted`).
+  work completes and close only via user-owned `answered_decision_ids`.
+- Discussion appears in the unified Agent Queue (`Hold Esc + Q`, `Hold Esc + F`,
+  priority, `Hold Esc + J`) via tagged destination without mutating
+  `PaneLayout`, tracks seen state via versioned `summary_revision`, refreshes
+  thread details on browser reconnect, and survives parent restart
+  reconciliation (`C -> A Interrupted` with invalidated `attempt_id`).
 
 ## Coding-Phase Cross-Provider Review
 
@@ -132,41 +137,47 @@ Scenario:
 
 1. In a temporary git repository, bind a live fake implementer pane to a
    discussion and modify tracked and untracked files.
-2. Trigger `Review diff`; the fake reviewer inspects the snapshot and returns
-   actionable findings.
-3. Findings are delivered into the live implementer pane via
-   `enqueue_pane_paste`.
+2. Trigger `Review diff`; the fake reviewer inspects the captured snapshot
+   material (using the reconciled diff base) and returns actionable findings.
+3. Findings are queued in the Discussion and delivered into the live
+   implementer pane via the deliberate **Send to implementer** action (which
+   revalidates session identity, checkpoint, pass number, and snapshot
+   freshness at delivery and before any delayed `Enter`).
 4. Test all three reply/fallback paths:
-   - Live implementer posts a checkpoint-bound `rebuttal` with per-finding
-     `finding_stances` keyed by `(finding_id, resolution_revision)` through
-     `WorkspaceIpcChannel` (`review_reply` via `MOE_WORKSPACE_SOCKET`) and the
-     reviewer re-evaluates (either accepting the resolution as `Agreed` or
-     leaving the finding `Controversial` [red]).
+   - Live implementer posts a `(session_id, checkpoint_id, pass_number)`-bound
+     `rebuttal` with per-finding `finding_stances` keyed by `(finding_id,
+     resolution_revision)` through `WorkspaceIpcChannel` (`review_reply` via
+     `MOE_WORKSPACE_SOCKET`) and the reviewer re-evaluates (either accepting the
+     resolution as `Agreed` or leaving the finding `Controversial` [red]).
    - Live implementer edits code and sends `fixed` with `finding_stances`,
      leaving snapshot verification `Pending` until the reviewer completes a
-     fresh review pass on the new snapshot and marks it `Verified`.
+     fresh review pass on the new snapshot and marks it `Verified` (and if
+     `fixed` arrives on Turn 6, stopping at the cap in `Pending verification`).
    - Live implementer edits code and finishes via `Stop` without an explicit
      IPC reply; MOE marks the checkpoint ready for manual recheck rather than
      auto-launching a review in v1.
 5. Mutate a workspace file while a review pass is in flight (both on a clean
-   pass and on a findings pass).
+   pass and on a findings pass), and replay a duplicate/stale-pass IPC reply.
 
 Assertions:
 
-- Both `Verified` verdicts and automatic findings paste apply only to the exact
+- Both `Verified` verdicts and findings delivery apply only to the exact
   reviewed snapshot fingerprint; concurrent working-tree edits mark the review
-  stale and suppress automatic paste.
+  stale and block delivery until rechecked.
 - Per-finding resolution agreement (`Agreed` vs `Controversial` vs `Pending`,
   from explicit stances on `(finding_id, resolution_revision)`) is tracked
   distinctly from snapshot verification (`Verified`, earned only when the
   reviewer signs off on the updated snapshot).
-- Automatic pane delivery via `enqueue_pane_paste` is suppressed while the
-  implementer pane is busy, showing an approval prompt, or has unknown prompt
-  readiness; findings remain pending for explicit delivery.
+- Automatic findings paste is disabled by default in v1; deliberate delivery
+  revalidates bound session, checkpoint, pass, and snapshot freshness at send
+  and before delayed `Enter`.
+- Duplicate replies for the same pass and delayed replies from older passes are
+  ignored; `Stop` and IPC replies arriving in either order reconcile cleanly.
 - Coding review bursts respect the 6-turn ceiling and diminishing-returns
-  early stop, surfacing findings with recorded dissent in red (`Controversial`)
-  and findings with missing stances in neutral (`Pending`), without marking
-  the snapshot `Verified`.
+  early stop (with Turn-6 `fixed` landing in `Pending verification`), surfacing
+  findings with recorded dissent in red (`Controversial`) and findings with
+  missing stances in neutral (`Pending`), without marking the snapshot
+  `Verified`.
 - An unchanged diff with no structured reply on `Stop` surfaces a clear notice
   instead of scraping terminal output.
 - No fresh headless clone is spawned to speak for the live implementer.
