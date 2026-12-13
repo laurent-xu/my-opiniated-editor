@@ -123,25 +123,25 @@ prefix_rule(
 )
 
 prefix_rule(
-    pattern = ["git", "fetch", "origin", "main"],
+    pattern = ["git", "fetch", "origin", "master"],
     decision = "allow",
-    justification = "Let the manual-test skill update only the origin/main remote-tracking branch before rebasing.",
+    justification = "Let the manual-test skill update only the origin/master remote-tracking branch before rebasing.",
     match = [
-        "git fetch origin main",
+        "git fetch origin master",
     ],
     not_match = [
-        "git fetch another-remote main",
-        "git push origin main",
+        "git fetch another-remote master",
+        "git push origin master",
     ],
 )
 
 prefix_rule(
-    pattern = ["git", "rebase", ["main", "origin/main", "--continue"]],
+    pattern = ["git", "rebase", ["master", "origin/master", "--continue"]],
     decision = "allow",
-    justification = "Let the manual-test skill rebase onto main or origin/main and continue after resolving conflicts.",
+    justification = "Let the manual-test skill rebase onto master or origin/master and continue after resolving conflicts.",
     match = [
-        "git rebase main",
-        "git rebase origin/main",
+        "git rebase master",
+        "git rebase origin/master",
         "git rebase --continue",
     ],
     not_match = [
@@ -192,11 +192,11 @@ prefix_rule(
 )
 
 prefix_rule(
-    pattern = ["git", "merge-base", "--is-ancestor", "origin/main", "HEAD"],
+    pattern = ["git", "merge-base", "--is-ancestor", "origin/master", "HEAD"],
     decision = "allow",
-    justification = "Let the manual-test skill verify that the rebased branch contains origin/main.",
+    justification = "Let the manual-test skill verify that the rebased branch contains origin/master.",
     match = [
-        "git merge-base --is-ancestor origin/main HEAD",
+        "git merge-base --is-ancestor origin/master HEAD",
     ],
     not_match = [
         "git merge-base --is-ancestor another-branch HEAD",

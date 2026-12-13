@@ -1,6 +1,6 @@
 ---
 name: manual-test
-description: Prepare this repository for manual browser testing by rebasing the current worktree onto the latest origin/main, resolving all rebase conflicts, and rebuilding and restarting the bridge service pair on HTTPS port 7683. Use when Codex needs to update a feature worktree from main and deploy that exact worktree to the port-7683 manual-test instance.
+description: Prepare this repository for manual browser testing by rebasing the current worktree onto the latest origin/master, resolving all rebase conflicts, and rebuilding and restarting the bridge service pair on HTTPS port 7683. Use when Codex needs to update a feature worktree from master and deploy that exact worktree to the port-7683 manual-test instance.
 ---
 
 # Manual Test
@@ -8,7 +8,7 @@ description: Prepare this repository for manual browser testing by rebasing the 
 Work from the repository root. Complete the rebase before restarting the
 services so port 7683 always runs the rebased worktree.
 
-## Rebase Onto `origin/main`
+## Rebase Onto `origin/master`
 
 1. Inspect the current branch and worktree:
 
@@ -25,8 +25,8 @@ services so port 7683 always runs the rebased worktree.
 2. Update the remote-tracking branch and start the rebase:
 
    ```bash
-   git fetch origin main
-   git rebase origin/main
+   git fetch origin master
+   git rebase origin/master
    ```
 
 3. If the rebase stops, resolve every conflict rather than aborting merely
@@ -38,7 +38,7 @@ services so port 7683 always runs the rebased worktree.
      useful, inspect stages with `git show :1:path`, `git show :2:path`, and
      `git show :3:path`.
    - Remember that during a rebase, `ours`/stage 2 is the updated
-     `origin/main` side and `theirs`/stage 3 is the feature commit being
+     `origin/master` side and `theirs`/stage 3 is the feature commit being
      replayed. Do not select a side wholesale based only on those labels.
    - Preserve the upstream behavior and the feature commit's intent wherever
      they are compatible. Resolve add/add, rename, and modify/delete cases by
@@ -55,7 +55,7 @@ services so port 7683 always runs the rebased worktree.
 
    ```bash
    git status --short --branch
-   git merge-base --is-ancestor origin/main HEAD
+   git merge-base --is-ancestor origin/master HEAD
    ```
 
    Require the ancestry check to succeed and no rebase or unresolved conflict

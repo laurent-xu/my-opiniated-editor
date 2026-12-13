@@ -5,10 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/my-opiniated-editor/main
+WorkingDirectory=%h/my-opiniated-editor/master
 EnvironmentFile=-%h/.config/my-opiniated-editor/bridge.env
 EnvironmentFile=%h/.config/my-opiniated-editor/bridge-%i.env
-ExecStart=%h/my-opiniated-editor/main/tools/bridge/run_bridge.sh ${MOE_BRIDGE_HTTP_PORT} %i
+ExecStart=%h/my-opiniated-editor/master/tools/bridge/run_bridge.sh ${MOE_BRIDGE_HTTP_PORT} %i
 Restart=on-failure
 RestartSec=2
 

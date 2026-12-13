@@ -250,18 +250,18 @@ class ServiceScriptsTest(unittest.TestCase):
 
             self.assertFalse((bridge_dir / "__pycache__").exists())
 
-    def test_services_use_main_launchers(self):
+    def test_services_use_master_launchers(self):
         service = Path(
             runfile_path("tools/bridge/my-opiniated-editor-bridge@.service")
         ).read_text(encoding="utf-8")
 
-        self.assertIn("WorkingDirectory=%h/my-opiniated-editor/main\n", service)
+        self.assertIn("WorkingDirectory=%h/my-opiniated-editor/master\n", service)
         self.assertIn(
             "EnvironmentFile=%h/.config/my-opiniated-editor/bridge-%i.env\n",
             service,
         )
         self.assertIn(
-            "ExecStart=%h/my-opiniated-editor/main/tools/bridge/run_bridge.sh ${MOE_BRIDGE_HTTP_PORT} %i\n",
+            "ExecStart=%h/my-opiniated-editor/master/tools/bridge/run_bridge.sh ${MOE_BRIDGE_HTTP_PORT} %i\n",
             service,
         )
 
@@ -274,7 +274,7 @@ class ServiceScriptsTest(unittest.TestCase):
             https_service,
         )
         self.assertIn(
-            "ExecStart=%h/my-opiniated-editor/main/tools/bridge/run_https_proxy.sh ${MOE_BRIDGE_HTTP_PORT} %i\n",
+            "ExecStart=%h/my-opiniated-editor/master/tools/bridge/run_https_proxy.sh ${MOE_BRIDGE_HTTP_PORT} %i\n",
             https_service,
         )
 

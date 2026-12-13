@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Run the HTTPS/auth proxy from the same selected worktree as the C++ bridge.
-# The systemd template invokes this stable launcher from the main checkout;
+# The systemd template invokes this stable launcher from the master checkout;
 # MOE_BRIDGE_WORKTREE redirects the implementation for feature deployments.
 
 if [[ "$#" -lt 2 || "$#" -gt 3 || ! "$1" =~ ^[0-9]{1,5}$ ||
