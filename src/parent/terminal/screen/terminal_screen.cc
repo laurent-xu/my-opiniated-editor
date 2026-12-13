@@ -96,6 +96,8 @@ TerminalScreen::TerminalScreen(TerminalScreen&& other) noexcept
       state(std::exchange(other.state, nullptr)),
       pending_utf8_bytes(std::move(other.pending_utf8_bytes)),
       pending_snapshot_control_bytes(std::move(other.pending_snapshot_control_bytes)),
+      pending_terminal_responses(std::move(other.pending_terminal_responses)),
+      capture_terminal_responses(other.capture_terminal_responses),
       alternate_screen_active(other.alternate_screen_active),
       reverse_screen_active(other.reverse_screen_active),
       cursor_visible(other.cursor_visible),
@@ -115,6 +117,8 @@ TerminalScreen& TerminalScreen::operator=(TerminalScreen&& other) noexcept {
     state = std::exchange(other.state, nullptr);
     pending_utf8_bytes = std::move(other.pending_utf8_bytes);
     pending_snapshot_control_bytes = std::move(other.pending_snapshot_control_bytes);
+    pending_terminal_responses = std::move(other.pending_terminal_responses);
+    capture_terminal_responses = other.capture_terminal_responses;
     alternate_screen_active = other.alternate_screen_active;
     reverse_screen_active = other.reverse_screen_active;
     cursor_visible = other.cursor_visible;
@@ -135,10 +139,22 @@ void TerminalScreen::VTermDeleter::operator()(VTerm* const terminal) const noexc
 }
 
 void TerminalScreen::configure_screen_callbacks() {
+  vterm_output_set_callback(terminal.get(), output_callback, this);
   vterm_screen_set_callbacks(screen, &screen_callbacks(), this);
   vterm_screen_enable_altscreen(screen, 1);
   vterm_screen_enable_reflow(screen, true);
   vterm_screen_set_damage_merge(screen, VTERM_DAMAGE_SCREEN);
+}
+
+void TerminalScreen::set_capture_terminal_responses(bool const enabled) noexcept {
+  capture_terminal_responses = enabled;
+  if (!enabled) {
+    pending_terminal_responses.clear();
+  }
+}
+
+std::string TerminalScreen::take_terminal_responses() {
+  return std::exchange(pending_terminal_responses, {});
 }
 
 void TerminalScreen::ingest(std::string_view const bytes) {
@@ -473,6 +489,14 @@ int TerminalScreen::push_scrollback_line_callback(int const cols,
 int TerminalScreen::clear_scrollback_callback(void* const user) {
   static_cast<TerminalScreen*>(user)->clear_scrollback();
   return 1;
+}
+
+void TerminalScreen::output_callback(char const* const bytes, std::size_t const length,
+                                     void* const user) {
+  TerminalScreen& terminal_screen = *static_cast<TerminalScreen*>(user);
+  if (terminal_screen.capture_terminal_responses && bytes != nullptr && length > 0U) {
+    terminal_screen.pending_terminal_responses.append(bytes, length);
+  }
 }
 
 }  // namespace moe::parent

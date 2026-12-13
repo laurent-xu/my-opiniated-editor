@@ -49,4 +49,24 @@ TEST(TerminalScreenTest, TracksBracketedPasteModeAcrossChunks) {
   EXPECT_FALSE(screen.bracketed_paste_enabled());
 }
 
+TEST(TerminalScreenTest, CapturesTerminalQueryResponsesOnlyWhenEnabled) {
+  moe::parent::TerminalScreen screen(moe::base::TerminalSize{.rows = 5, .cols = 20});
+
+  screen.ingest("\x1b[6n");
+  EXPECT_TRUE(screen.take_terminal_responses().empty());
+
+  screen.set_capture_terminal_responses(true);
+  screen.ingest("\x1b[6n\x1b[2;5H\x1b[6n");
+  EXPECT_EQ(screen.take_terminal_responses(), "\x1b[1;1R\x1b[2;5R");
+  EXPECT_TRUE(screen.take_terminal_responses().empty());
+
+  moe::parent::TerminalScreen moved(std::move(screen));
+  moved.ingest("\x1b[6n");
+  EXPECT_EQ(moved.take_terminal_responses(), "\x1b[2;5R");
+
+  moved.set_capture_terminal_responses(false);
+  moved.ingest("\x1b[6n");
+  EXPECT_TRUE(moved.take_terminal_responses().empty());
+}
+
 }  // namespace

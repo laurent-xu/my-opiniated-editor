@@ -109,6 +109,63 @@ printf '1\000'
   EXPECT_EQ(picker->selected_path(), std::optional<std::filesystem::path>(candidates[1]));
 }
 
+TEST(PathPickerOverlayTest, RepliesToTerminalQueriesFromPickerProcess) {
+  std::filesystem::path const script_path =
+      required_environment_path("TEST_TMPDIR") / "querying_picker.sh";
+  {
+    std::ofstream script(script_path);
+    ASSERT_TRUE(script.is_open());
+    script << R"(#!/bin/sh
+cat > /dev/null
+stty -echo raw < /dev/tty 2>/dev/null || true
+printf '\033[6n\033[?2004$p\033[6n' > /dev/tty
+reply=""
+count=0
+while [ "$count" -lt 2 ]; do
+  ch=$(dd bs=1 count=1 < /dev/tty 2>/dev/null)
+  [ -z "$ch" ] && break
+  reply="${reply}${ch}"
+  if [ "$ch" = "R" ]; then
+    count=$((count + 1))
+  fi
+done
+case "$reply" in
+  *"[1;1R"*"[1;1R"*)
+    printf '0\000'
+    ;;
+  *)
+    printf '1\000'
+    ;;
+esac
+)";
+  }
+  std::filesystem::permissions(script_path,
+                               std::filesystem::perms::owner_read |
+                                   std::filesystem::perms::owner_write |
+                                   std::filesystem::perms::owner_exec,
+                               std::filesystem::perm_options::replace);
+
+  std::vector<std::filesystem::path> const candidates{"replied", "missing-reply"};
+  std::unique_ptr<moe::parent::PathPickerOverlay> picker = moe::parent::PathPickerOverlay::start(
+      script_path.string(), candidates, "Pick> ", {.rows = 24, .cols = 80});
+
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!picker->finished() && std::chrono::steady_clock::now() < deadline) {
+    static_cast<void>(picker->refresh_process_state());
+    std::optional<moe::base::FileDescriptor> const descriptor = picker->process_file_descriptor();
+    if (descriptor.has_value()) {
+      pollfd readable{.fd = descriptor->value(), .events = POLLIN, .revents = 0};
+      if (::poll(&readable, 1, 20) == 1 && (readable.revents & POLLIN) != 0) {
+        static_cast<void>(picker->read_process_output());
+      }
+    }
+  }
+
+  ASSERT_TRUE(picker->finished());
+  EXPECT_EQ(picker->selected_index(), std::optional<std::size_t>(0U));
+  EXPECT_EQ(picker->selected_path(), std::optional<std::filesystem::path>("replied"));
+}
+
 TEST(PathPickerOverlayTest, StartsHighlightedAndSelectsRequestedInitialIndex) {
   std::vector<std::filesystem::path> const candidates{"first", "second", "third"};
   std::unique_ptr<moe::parent::PathPickerOverlay> picker =

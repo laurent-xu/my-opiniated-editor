@@ -27,6 +27,8 @@ class TerminalScreen {
 
   void ingest(std::string_view bytes);
   void resize(base::TerminalSize size);
+  void set_capture_terminal_responses(bool enabled) noexcept;
+  [[nodiscard]] std::string take_terminal_responses();
   [[nodiscard]] bool bracketed_paste_enabled() const noexcept { return bracketed_paste_active; }
   [[nodiscard]] std::string render_snapshot() const;
   [[nodiscard]] std::string render_region_snapshot(TerminalPosition origin) const;
@@ -59,6 +61,7 @@ class TerminalScreen {
   static int settermprop_callback(VTermProp prop, VTermValue* value, void* user);
   static int push_scrollback_line_callback(int cols, VTermScreenCell const* cells, void* user);
   static int clear_scrollback_callback(void* user);
+  static void output_callback(char const* bytes, std::size_t length, void* user);
 
   base::TerminalSize screen_size;
   std::unique_ptr<VTerm, VTermDeleter> terminal;
@@ -66,6 +69,8 @@ class TerminalScreen {
   VTermState* state = nullptr;
   std::string pending_utf8_bytes;
   std::string pending_snapshot_control_bytes;
+  std::string pending_terminal_responses;
+  bool capture_terminal_responses = false;
   bool alternate_screen_active = false;
   bool reverse_screen_active = false;
   bool cursor_visible = true;

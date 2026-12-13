@@ -26,6 +26,7 @@ class PathPickerProcess {
   ~PathPickerProcess();
 
   void write(std::string_view bytes) const;
+  [[nodiscard]] bool try_write(std::string_view bytes) const noexcept;
   void write_candidate_input(std::string_view bytes) const;
   [[nodiscard]] std::size_t write_candidate_input_nonblocking(std::string_view bytes) const;
   void close_candidate_input();

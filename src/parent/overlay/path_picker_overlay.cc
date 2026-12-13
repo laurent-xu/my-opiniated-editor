@@ -74,6 +74,7 @@ PathPickerOverlay::PathPickerOverlay(std::unique_ptr<PathPickerProcess> process_
       parent_terminal_size(parent_size),
       picker_terminal_size(picker_size_for(parent_size)),
       terminal_screen(std::make_unique<TerminalScreen>(picker_terminal_size)) {
+  terminal_screen->set_capture_terminal_responses(true);
   if (!candidate_paths.empty()) {
     highlighted_candidate_index = initial_index;
   }
@@ -90,6 +91,10 @@ bool PathPickerOverlay::read_process_output() {
   }
   ingest_focus_notifications(*output);
   terminal_screen->ingest(*output);
+  if (std::string const responses = terminal_screen->take_terminal_responses();
+      !responses.empty()) {
+    static_cast<void>(process->try_write(responses));
+  }
   return true;
 }
 

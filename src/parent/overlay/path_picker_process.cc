@@ -206,6 +206,24 @@ void PathPickerProcess::write(std::string_view const bytes) const {
   write_all(terminal_master.get(), bytes, "write path picker input");
 }
 
+bool PathPickerProcess::try_write(std::string_view bytes) const noexcept {
+  if (process_finished || !terminal_master.get().is_valid()) {
+    return false;
+  }
+  while (!bytes.empty()) {
+    ssize_t const count = ::write(terminal_master.get().value(), bytes.data(), bytes.size());
+    if (count > 0) {
+      bytes.remove_prefix(static_cast<std::size_t>(count));
+      continue;
+    }
+    if (count < 0 && errno == EINTR) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 void PathPickerProcess::write_candidate_input(std::string_view bytes) const {
   while (!bytes.empty()) {
     std::size_t const written = write_candidate_input_nonblocking(bytes);
