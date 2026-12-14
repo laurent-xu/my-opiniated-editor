@@ -1548,10 +1548,25 @@ std::string browser_client_js() {
     if (status.type !== "parent.status") {
       return;
     }
-    worktreeControls = status.worktreeControls || null;
-    agentQueue = status.agentQueue || null;
-    clipboardStatus = status.clipboard || null;
-    ledgerStatus = status.ledger || null;
+    const statusIncomplete = Boolean(status.statusTruncated || !status.agentQueue);
+    if (!statusIncomplete || status.worktreeControls) {
+      worktreeControls = status.worktreeControls || null;
+    }
+    if (!statusIncomplete) {
+      agentQueue = status.agentQueue || null;
+      clipboardStatus = status.clipboard || null;
+      ledgerStatus = status.ledger || null;
+    } else {
+      if (status.agentQueue) {
+        agentQueue = status.agentQueue;
+      }
+      if (status.clipboard) {
+        clipboardStatus = status.clipboard;
+      }
+      if (status.ledger) {
+        ledgerStatus = status.ledger;
+      }
+    }
     if (Array.isArray(status.repositories)) {
       latestRepositories = status.repositories;
     }
@@ -1565,11 +1580,17 @@ std::string browser_client_js() {
     if (status.hostResources) {
       applyHostResources(status.hostResources);
     }
-    worktreeLaunchProvider = typeof status.worktreeLaunchProvider === "string"
-      ? status.worktreeLaunchProvider
-      : null;
-    sidePanels.applyFileSearchStatus(status.fileSearch || null);
-    ledgerPanel.applyLedgerStatus(ledgerStatus);
+    if (typeof status.worktreeLaunchProvider === "string") {
+      worktreeLaunchProvider = status.worktreeLaunchProvider;
+    } else if (!statusIncomplete) {
+      worktreeLaunchProvider = null;
+    }
+    if (!statusIncomplete || status.fileSearch) {
+      sidePanels.applyFileSearchStatus(status.fileSearch || null);
+    }
+    if (!statusIncomplete || status.ledger) {
+      ledgerPanel.applyLedgerStatus(ledgerStatus);
+    }
     if (typeof status.trayKey === "string" && status.trayKey.length > 0) {
       activeTrayKey = status.trayKey;
     }
@@ -1582,7 +1603,7 @@ std::string browser_client_js() {
     }
     worktreeOverlayStartRow = Number.isInteger(status.worktreeOverlayStartRow)
       ? status.worktreeOverlayStartRow
-      : null;
+      : (statusIncomplete ? worktreeOverlayStartRow : null);
     if (typeof status.paneMode === "string") {
       paneMode = status.paneMode;
     }
@@ -1596,15 +1617,21 @@ std::string browser_client_js() {
          activeOverlay !== "searchHistory") || paneMode !== "none") {
       paneTextSelection.exit(false);
     }
-    renderPaneView(status.paneView || null);
-    if (previousOverlay === "none" && activeOverlay !== "none" && shouldAutoFocusTerminal()) {
-      focusActiveTerminal();
+    if (!statusIncomplete || status.paneView) {
+      renderPaneView(status.paneView || null);
+    }
+    if (!statusIncomplete) {
+      if (previousOverlay === "none" && activeOverlay !== "none" && shouldAutoFocusTerminal()) {
+        focusActiveTerminal();
+      }
     }
     if (paneTextSelection.isActive()) {
       requestAnimationFrame(() => paneTextSelection.render());
     }
     renderWorktreeOverlayBackground();
-    discussionPanel.applyAgentQueueStatus(agentQueue);
+    if (!statusIncomplete) {
+      discussionPanel.applyAgentQueueStatus(agentQueue);
+    }
     renderAgentSidePane();
     renderStatus();
     reportRenderedPaneVisibility();

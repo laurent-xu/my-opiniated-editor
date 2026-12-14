@@ -171,6 +171,209 @@ std::size_t estimate_turn_json_bytes(DiscussionTurn const& turn) noexcept {
   return total;
 }
 
+std::string sanitize_utf8_for_aux(std::string_view const input) {
+  std::string out;
+  out.reserve(input.size());
+  std::size_t i = 0U;
+  while (i < input.size()) {
+    auto const b0 = static_cast<unsigned char>(input[i]);
+    if (b0 < 0x80U) {
+      out.push_back(static_cast<char>(b0));
+      ++i;
+      continue;
+    }
+    if ((b0 & 0xE0U) == 0xC0U && i + 1U < input.size()) {
+      auto const b1 = static_cast<unsigned char>(input[i + 1U]);
+      if (b0 >= 0xC2U && (b1 & 0xC0U) == 0x80U) {
+        out.append(input.data() + i, 2U);
+        i += 2U;
+        continue;
+      }
+    } else if ((b0 & 0xF0U) == 0xE0U && i + 2U < input.size()) {
+      auto const b1 = static_cast<unsigned char>(input[i + 1U]);
+      auto const b2 = static_cast<unsigned char>(input[i + 2U]);
+      bool const valid = ((b1 & 0xC0U) == 0x80U) && ((b2 & 0xC0U) == 0x80U) &&
+                         (b0 != 0xE0U || b1 >= 0xA0U) && (b0 != 0xEDU || b1 < 0xA0U);
+      if (valid) {
+        out.append(input.data() + i, 3U);
+        i += 3U;
+        continue;
+      }
+    } else if ((b0 & 0xF8U) == 0xF0U && i + 3U < input.size()) {
+      auto const b1 = static_cast<unsigned char>(input[i + 1U]);
+      auto const b2 = static_cast<unsigned char>(input[i + 2U]);
+      auto const b3 = static_cast<unsigned char>(input[i + 3U]);
+      bool const valid = ((b1 & 0xC0U) == 0x80U) && ((b2 & 0xC0U) == 0x80U) &&
+                         ((b3 & 0xC0U) == 0x80U) && (b0 != 0xF0U || b1 >= 0x90U) &&
+                         (b0 != 0xF4U || b1 <= 0x8FU) && b0 <= 0xF4U;
+      if (valid) {
+        out.append(input.data() + i, 4U);
+        i += 4U;
+        continue;
+      }
+    }
+    out.append("\xEF\xBF\xBD");
+    ++i;
+  }
+  return out;
+}
+
+std::string format_turn_auxiliary_blob(DiscussionTurn const& turn) {
+  std::string out;
+  auto append_section = [&](std::string_view const heading, std::string_view const body) {
+    if (body.empty()) {
+      return;
+    }
+    if (!out.empty()) {
+      out.append("\n\n");
+    }
+    out.push_back('[');
+    out.append(heading);
+    out.append("]\n");
+    out.append(sanitize_utf8_for_aux(body));
+  };
+  if (turn.brief.has_value()) {
+    append_section("Brief", *turn.brief);
+  }
+  if (turn.disputed_decision.has_value()) {
+    append_section("Disputed Decision", *turn.disputed_decision);
+  }
+  if (turn.evidence.has_value()) {
+    append_section("Evidence", *turn.evidence);
+  }
+  if (turn.resolution_condition.has_value()) {
+    append_section("Resolution Condition", *turn.resolution_condition);
+  }
+  if (turn.hard_block_reason.has_value()) {
+    append_section("Hard Block Reason", *turn.hard_block_reason);
+  }
+  if (!turn.refs.empty()) {
+    std::string refs_block;
+    for (std::string const& ref : turn.refs) {
+      if (!refs_block.empty()) {
+        refs_block.push_back('\n');
+      }
+      refs_block.append("- ");
+      refs_block.append(ref);
+    }
+    append_section("References", refs_block);
+  }
+  if (!turn.working_assumptions.empty()) {
+    std::string assumptions_block;
+    for (std::string const& assumption : turn.working_assumptions) {
+      if (!assumptions_block.empty()) {
+        assumptions_block.push_back('\n');
+      }
+      assumptions_block.append("- ");
+      assumptions_block.append(assumption);
+    }
+    append_section("Working Assumptions", assumptions_block);
+  }
+  if (!turn.stderr_diagnostics.empty()) {
+    append_section("Diagnostics", turn.stderr_diagnostics);
+  }
+  return out;
+}
+
+void compact_turn_inline_aux(DiscussionTurn& copy, std::size_t const max_aux_total,
+                             bool& stderr_truncated, bool& diagnostics_truncated) {
+  std::size_t aux_remaining = max_aux_total;
+  auto cap_string_field = [&aux_remaining](std::string& value, std::size_t const field_cap,
+                                           bool& truncated_flag) {
+    std::size_t const allowed = std::min(field_cap, aux_remaining);
+    if (allowed == 0U) {
+      if (!value.empty()) {
+        truncated_flag = true;
+        value.clear();
+      }
+      return;
+    }
+    std::size_t const before = value.size();
+    value = truncate_utf8_prefix(value, allowed, truncated_flag);
+    std::size_t const est = estimate_json_string_bytes(value);
+    if (est > allowed) {
+      std::size_t end_off = 0U;
+      value = slice_utf8_for_json_budget(value, 0U, allowed, end_off);
+      if (value.size() < before) {
+        truncated_flag = true;
+      }
+    }
+    std::size_t const consumed = estimate_json_string_bytes(value);
+    aux_remaining = (consumed < aux_remaining) ? (aux_remaining - consumed) : 0U;
+  };
+  auto cap_optional_field = [&cap_string_field, &diagnostics_truncated](
+                                std::optional<std::string>& opt, std::size_t const field_cap) {
+    if (!opt.has_value()) {
+      return;
+    }
+    cap_string_field(*opt, field_cap, diagnostics_truncated);
+  };
+  auto cap_string_list = [&aux_remaining, &diagnostics_truncated](std::vector<std::string>& items,
+                                                                  std::size_t const per_item_cap) {
+    std::vector<std::string> bounded;
+    bounded.reserve(items.size());
+    for (std::string const& entry : items) {
+      if (aux_remaining <= 16U) {
+        diagnostics_truncated = true;
+        break;
+      }
+      std::size_t const allowed = std::min(per_item_cap, aux_remaining - 8U);
+      std::size_t end_off = 0U;
+      std::string clipped = slice_utf8_for_json_budget(entry, 0U, allowed, end_off);
+      if (clipped.size() < entry.size()) {
+        diagnostics_truncated = true;
+      }
+      std::size_t const consumed = estimate_json_string_bytes(clipped) + 4U;
+      if (consumed > aux_remaining) {
+        diagnostics_truncated = true;
+        break;
+      }
+      aux_remaining -= consumed;
+      bounded.push_back(std::move(clipped));
+    }
+    if (bounded.size() < items.size()) {
+      diagnostics_truncated = true;
+    }
+    items = std::move(bounded);
+  };
+
+  std::size_t const field_cap = std::min<std::size_t>(
+      MAX_SINGLE_TRANSCRIPT_TURN_BYTES / 8U, std::max<std::size_t>(256U, max_aux_total / 4U));
+  cap_string_field(copy.stderr_diagnostics, field_cap, stderr_truncated);
+  cap_optional_field(copy.brief, field_cap);
+  cap_optional_field(copy.disputed_decision, field_cap);
+  cap_optional_field(copy.evidence, field_cap);
+  cap_optional_field(copy.resolution_condition, field_cap);
+  cap_optional_field(copy.hard_block_reason, field_cap);
+  cap_string_list(copy.refs, std::min<std::size_t>(field_cap, 512U));
+  cap_string_list(copy.working_assumptions, std::min<std::size_t>(field_cap, 512U));
+}
+
+bool turn_aux_was_compacted_on_first_page(DiscussionTurn const& original,
+                                          std::size_t const clamped_bytes,
+                                          std::size_t const envelope_overhead_bytes) {
+  DiscussionTurn probe = original;
+  probe.prose.clear();
+  bool stderr_trunc = false;
+  bool diag_trunc = false;
+  std::size_t const available_page_bytes =
+      clamped_bytes > envelope_overhead_bytes ? (clamped_bytes - envelope_overhead_bytes) : 512U;
+  std::size_t const max_aux_total = std::min<std::size_t>(
+      available_page_bytes / 3U, std::max<std::size_t>(256U, available_page_bytes / 3U));
+  compact_turn_inline_aux(probe, max_aux_total, stderr_trunc, diag_trunc);
+  if (stderr_trunc || diag_trunc) {
+    return true;
+  }
+  std::size_t const non_prose_bytes = estimate_turn_json_bytes(probe);
+  if (envelope_overhead_bytes + non_prose_bytes + 256U > clamped_bytes) {
+    return !original.stderr_diagnostics.empty() || original.brief.has_value() ||
+           original.disputed_decision.has_value() || original.evidence.has_value() ||
+           original.resolution_condition.has_value() || original.hard_block_reason.has_value() ||
+           !original.refs.empty() || !original.working_assumptions.empty();
+  }
+  return false;
+}
+
 bool is_valid_git_head_file(std::filesystem::path const& head_path) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(head_path, ec) || ec) {
@@ -686,8 +889,10 @@ DiscussionTranscriptPage slice_discussion_transcript(
       MAX_DISCUSSION_TRANSCRIPT_PAGE_BYTES);
 
   std::size_t const start_index = std::min(request.from_index, discussion.turns.size());
+  bool const start_aux_continuation =
+      request.from_aux_continuation && start_index < discussion.turns.size();
   std::size_t const start_prose_offset =
-      start_index < discussion.turns.size()
+      (!start_aux_continuation && start_index < discussion.turns.size())
           ? std::min(request.from_prose_byte_offset, discussion.turns[start_index].prose.size())
           : 0U;
 
@@ -696,8 +901,12 @@ DiscussionTranscriptPage slice_discussion_transcript(
       .total_turns = discussion.turns.size(),
       .from_index = start_index,
       .from_prose_byte_offset = start_prose_offset,
+      .from_aux_continuation = start_aux_continuation,
+      .from_aux_byte_offset = start_aux_continuation ? request.from_aux_byte_offset : 0U,
       .next_index = start_index,
       .next_prose_byte_offset = start_prose_offset,
+      .next_aux_continuation = false,
+      .next_aux_byte_offset = 0U,
       .has_more = false,
       .turns = {},
   };
@@ -705,6 +914,64 @@ DiscussionTranscriptPage slice_discussion_transcript(
   std::size_t const envelope_overhead_bytes =
       512U + estimate_json_string_bytes(discussion.id.value()) + request.extra_envelope_bytes;
   std::size_t used_bytes = envelope_overhead_bytes;
+
+  // R6-M4: Lossless auxiliary metadata & diagnostics continuation stream for turns whose inline
+  // fields were compacted on page 1.
+  if (start_aux_continuation) {
+    DiscussionTurn const& original = discussion.turns[start_index];
+    std::string const full_aux = format_turn_auxiliary_blob(original);
+    std::size_t const aux_offset = std::min(request.from_aux_byte_offset, full_aux.size());
+    page.from_aux_byte_offset = aux_offset;
+
+    DiscussionTurn copy = original;
+    copy.prose.clear();
+    copy.stderr_diagnostics.clear();
+    copy.brief.reset();
+    copy.disputed_decision.reset();
+    copy.evidence.reset();
+    copy.resolution_condition.reset();
+    copy.hard_block_reason.reset();
+    copy.refs.clear();
+    copy.working_assumptions.clear();
+
+    std::size_t const non_aux_bytes = estimate_turn_json_bytes(copy) + 96U;
+    std::size_t const budget_left = (used_bytes + non_aux_bytes < clamped_bytes)
+                                        ? (clamped_bytes - used_bytes - non_aux_bytes)
+                                        : 16U;
+    std::size_t const remaining_for_aux =
+        std::min<std::size_t>(MAX_SINGLE_TRANSCRIPT_TURN_BYTES, budget_left);
+    std::size_t end_aux_offset = aux_offset;
+    std::string aux_chunk =
+        slice_utf8_for_json_budget(full_aux, aux_offset, remaining_for_aux, end_aux_offset);
+    bool const more_aux_in_turn = end_aux_offset < full_aux.size();
+
+    page.turns.push_back(DiscussionTranscriptPageTurn{
+        .turn = std::move(copy),
+        .prose_byte_offset = original.prose.size(),
+        .prose_total_bytes = original.prose.size(),
+        .prose_truncated = false,
+        .stderr_truncated = more_aux_in_turn && !original.stderr_diagnostics.empty(),
+        .diagnostics_truncated = more_aux_in_turn,
+        .aux_continuation = std::move(aux_chunk),
+        .aux_byte_offset = aux_offset,
+        .aux_total_bytes = full_aux.size(),
+    });
+    if (more_aux_in_turn) {
+      page.next_index = start_index;
+      page.next_prose_byte_offset = 0U;
+      page.next_aux_continuation = true;
+      page.next_aux_byte_offset = end_aux_offset;
+      page.has_more = true;
+      return page;
+    }
+    page.next_index = start_index + 1U;
+    page.next_prose_byte_offset = 0U;
+    page.next_aux_continuation = false;
+    page.next_aux_byte_offset = 0U;
+    page.has_more = page.next_index < discussion.turns.size();
+    return page;
+  }
+
   for (std::size_t index = start_index;
        index < discussion.turns.size() && page.turns.size() < clamped_turns; ++index) {
     DiscussionTurn const& original = discussion.turns[index];
@@ -729,76 +996,7 @@ DiscussionTranscriptPage slice_discussion_transcript(
       copy.refs.clear();
       copy.working_assumptions.clear();
     } else {
-      std::size_t aux_remaining = max_aux_total;
-      auto cap_string_field = [&aux_remaining](std::string& value, std::size_t const field_cap,
-                                               bool& truncated_flag) {
-        std::size_t const allowed = std::min(field_cap, aux_remaining);
-        if (allowed == 0U) {
-          if (!value.empty()) {
-            truncated_flag = true;
-            value.clear();
-          }
-          return;
-        }
-        std::size_t const before = value.size();
-        value = truncate_utf8_prefix(value, allowed, truncated_flag);
-        std::size_t const est = estimate_json_string_bytes(value);
-        if (est > allowed) {
-          std::size_t end_off = 0U;
-          value = slice_utf8_for_json_budget(value, 0U, allowed, end_off);
-          if (value.size() < before) {
-            truncated_flag = true;
-          }
-        }
-        std::size_t const consumed = estimate_json_string_bytes(value);
-        aux_remaining = (consumed < aux_remaining) ? (aux_remaining - consumed) : 0U;
-      };
-      auto cap_optional_field = [&cap_string_field, &diagnostics_truncated](
-                                    std::optional<std::string>& opt, std::size_t const field_cap) {
-        if (!opt.has_value()) {
-          return;
-        }
-        cap_string_field(*opt, field_cap, diagnostics_truncated);
-      };
-      auto cap_string_list = [&aux_remaining, &diagnostics_truncated](
-                                 std::vector<std::string>& items, std::size_t const per_item_cap) {
-        std::vector<std::string> bounded;
-        bounded.reserve(items.size());
-        for (std::string const& entry : items) {
-          if (aux_remaining <= 16U) {
-            diagnostics_truncated = true;
-            break;
-          }
-          std::size_t const allowed = std::min(per_item_cap, aux_remaining - 8U);
-          std::size_t end_off = 0U;
-          std::string clipped = slice_utf8_for_json_budget(entry, 0U, allowed, end_off);
-          if (clipped.size() < entry.size()) {
-            diagnostics_truncated = true;
-          }
-          std::size_t const consumed = estimate_json_string_bytes(clipped) + 4U;
-          if (consumed > aux_remaining) {
-            diagnostics_truncated = true;
-            break;
-          }
-          aux_remaining -= consumed;
-          bounded.push_back(std::move(clipped));
-        }
-        if (bounded.size() < items.size()) {
-          diagnostics_truncated = true;
-        }
-        items = std::move(bounded);
-      };
-
-      std::size_t const field_cap = std::min<std::size_t>(
-          MAX_SINGLE_TRANSCRIPT_TURN_BYTES / 8U, std::max<std::size_t>(256U, max_aux_total / 4U));
-      cap_string_field(copy.stderr_diagnostics, field_cap, stderr_truncated);
-      cap_optional_field(copy.brief, field_cap);
-      cap_optional_field(copy.disputed_decision, field_cap);
-      cap_optional_field(copy.evidence, field_cap);
-      cap_optional_field(copy.resolution_condition, field_cap);
-      cap_optional_field(copy.hard_block_reason, field_cap);
-      cap_string_list(copy.refs, std::min<std::size_t>(field_cap, 512U));
-      cap_string_list(copy.working_assumptions, std::min<std::size_t>(field_cap, 512U));
+      compact_turn_inline_aux(copy, max_aux_total, stderr_truncated, diagnostics_truncated);
     }
 
     std::size_t non_prose_bytes = estimate_turn_json_bytes(copy);
@@ -849,16 +1047,37 @@ DiscussionTranscriptPage slice_discussion_transcript(
         .prose_truncated = more_prose_in_turn,
         .stderr_truncated = stderr_truncated,
         .diagnostics_truncated = diagnostics_truncated,
+        .aux_continuation = {},
+        .aux_byte_offset = 0U,
+        .aux_total_bytes = 0U,
     });
 
     if (more_prose_in_turn) {
       page.next_index = index;
       page.next_prose_byte_offset = end_offset;
+      page.next_aux_continuation = false;
+      page.next_aux_byte_offset = 0U;
       page.has_more = true;
       return page;
     }
+
+    bool const needs_aux_continuation =
+        is_continuation
+            ? turn_aux_was_compacted_on_first_page(original, clamped_bytes, envelope_overhead_bytes)
+            : (stderr_truncated || diagnostics_truncated);
+    if (needs_aux_continuation && !format_turn_auxiliary_blob(original).empty()) {
+      page.next_index = index;
+      page.next_prose_byte_offset = 0U;
+      page.next_aux_continuation = true;
+      page.next_aux_byte_offset = 0U;
+      page.has_more = true;
+      return page;
+    }
+
     page.next_index = index + 1U;
     page.next_prose_byte_offset = 0U;
+    page.next_aux_continuation = false;
+    page.next_aux_byte_offset = 0U;
   }
 
   page.has_more = page.next_index < discussion.turns.size();

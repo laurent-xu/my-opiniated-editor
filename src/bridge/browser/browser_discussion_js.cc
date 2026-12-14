@@ -78,6 +78,8 @@ std::string browser_discussion_js() {
       totalTurns: 0,
       nextIndex: 0,
       nextProseByteOffset: 0,
+      nextAuxContinuation: false,
+      nextAuxByteOffset: 0,
       hasMore: false,
       turns: [],
     };
@@ -89,9 +91,13 @@ std::string browser_discussion_js() {
     let decisionsPagination = {
       discussionId: null,
       summaryRevision: 0,
+      fullById: new Map(),
+      orderByIndex: new Map(),
+      coveredIndices: new Set(),
       nextIndex: 0,
+      nextOptionIndex: 0,
       hasMore: false,
-      loadedCount: 0,
+      totalDecisions: 0,
     };
     const selectedDecisionsByDiscussionId = new Map();
     const composerNoticeByDiscussionId = new Map();
@@ -102,9 +108,97 @@ std::string browser_discussion_js() {
       decisionsPagination = {
         discussionId: discussionId || null,
         summaryRevision: Number(summaryRevision || 0),
+        fullById: new Map(),
+        orderByIndex: new Map(),
+        coveredIndices: new Set(),
         nextIndex: 0,
+        nextOptionIndex: 0,
         hasMore: false,
-        loadedCount: 0,
+        totalDecisions: 0,
+      };
+    }
+
+    function mergeDecisionOptions(existingDec, incomingDec) {
+      const optStart = Number(incomingDec.optionStartIndex || 0);
+      const incomingOpts = Array.isArray(incomingDec.options) ? incomingDec.options : [];
+      const incomingTokens = Array.isArray(incomingDec.optionTokens) ? incomingDec.optionTokens : [];
+      const totalOpts = Number(incomingDec.totalOptions || (optStart + incomingOpts.length));
+      if (optStart > 0 && existingDec) {
+        const mergedOpts = Array.isArray(existingDec.options) ? existingDec.options.slice() : [];
+        const mergedTokens = Array.isArray(existingDec.optionTokens)
+          ? existingDec.optionTokens.slice()
+          : [];
+        for (let k = 0; k < incomingOpts.length; ++k) {
+          mergedOpts[optStart + k] = incomingOpts[k];
+          mergedTokens[optStart + k] = typeof incomingTokens[k] === "string"
+            ? incomingTokens[k]
+            : "";
+        }
+        const effectiveTotal = Math.max(totalOpts, mergedOpts.length);
+        return {
+          ...existingDec,
+          question: existingDec.question || incomingDec.question || "",
+          recommendation: existingDec.recommendation || incomingDec.recommendation || "",
+          options: mergedOpts,
+          optionTokens: mergedTokens,
+          optionStartIndex: 0,
+          totalOptions: effectiveTotal,
+          optionsTruncated: Boolean(incomingDec.optionsTruncated) ||
+            mergedOpts.length < effectiveTotal,
+        };
+      }
+      const effectiveTotal = Math.max(totalOpts, incomingOpts.length);
+      return {
+        ...incomingDec,
+        options: incomingOpts.slice(),
+        optionTokens: incomingTokens.slice(),
+        optionStartIndex: 0,
+        totalOptions: effectiveTotal,
+        optionsTruncated: Boolean(incomingDec.optionsTruncated) ||
+          incomingOpts.length < effectiveTotal,
+      };
+    }
+
+    function rebuildPaginatedDecisions(previewDecisions) {
+      const out = [];
+      const seen = new Set();
+      const orderedEntries = Array.from(decisionsPagination.orderByIndex.entries()).sort(
+        (a, b) => a[0] - b[0],
+      );
+      for (const [, decId] of orderedEntries) {
+        const full = decisionsPagination.fullById.get(decId);
+        if (full && !seen.has(decId)) {
+          seen.add(decId);
+          out.push(full);
+        }
+      }
+      for (const dec of (Array.isArray(previewDecisions) ? previewDecisions : [])) {
+        if (!dec || !dec.id || seen.has(dec.id)) {
+          continue;
+        }
+        seen.add(dec.id);
+        out.push(decisionsPagination.fullById.get(dec.id) || dec);
+      }
+      return out;
+    }
+
+    function computeDecisionsCursor(totalDecisions) {
+      const total = Math.max(0, Number(totalDecisions || 0));
+      if (decisionsPagination.nextOptionIndex > 0) {
+        return {
+          fromIndex: decisionsPagination.nextIndex,
+          fromOptionIndex: decisionsPagination.nextOptionIndex,
+          hasMore: true,
+        };
+      }
+      let firstUncovered = 0;
+      while (firstUncovered < total && decisionsPagination.coveredIndices.has(firstUncovered)) {
+        ++firstUncovered;
+      }
+      return {
+        fromIndex: firstUncovered,
+        fromOptionIndex: 0,
+        hasMore: firstUncovered < total,
       };
     }
 
@@ -259,6 +353,8 @@ std::string browser_discussion_js() {
         totalTurns: 0,
         nextIndex: 0,
         nextProseByteOffset: 0,
+        nextAuxContinuation: false,
+        nextAuxByteOffset: 0,
         hasMore: false,
         turns: [],
       };
@@ -347,7 +443,7 @@ std::string browser_discussion_js() {
       }
     }
 
-    function requestDecisionsPage(fromIndex) {
+    function requestDecisionsPage(fromIndex, fromOptionIndex = 0) {
       if (!openId || decisionsLoading) {
         return;
       }
@@ -355,17 +451,23 @@ std::string browser_discussion_js() {
       pendingDecisionsRequest = {
         requestId,
         discussionId: openId,
+        summaryRevision: Number(activeDetail?.summaryRevision || 0),
         fromIndex,
+        fromOptionIndex,
       };
       decisionsLoading = true;
       renderBody();
-      const sent = sendDiscussionAction({
+      const actionPayload = {
         action: "loadDecisions",
         discussionId: openId,
         fromIndex,
         maxTurns: 10,
         requestId,
-      });
+      };
+      if (fromOptionIndex > 0) {
+        actionPayload.fromOptionIndex = fromOptionIndex;
+      }
+      const sent = sendDiscussionAction(actionPayload);
       if (sent !== true) {
         decisionsLoading = false;
         pendingDecisionsRequest = null;
@@ -373,7 +475,12 @@ std::string browser_discussion_js() {
       }
     }
 
-    function requestTranscriptPage(fromIndex, fromProseByteOffset = 0) {
+    function requestTranscriptPage(
+      fromIndex,
+      fromProseByteOffset = 0,
+      fromAuxContinuation = false,
+      fromAuxByteOffset = 0,
+    ) {
       if (!openId || transcriptLoading) {
         return;
       }
@@ -383,18 +490,25 @@ std::string browser_discussion_js() {
         discussionId: openId,
         fromIndex,
         fromProseByteOffset,
+        fromAuxContinuation: Boolean(fromAuxContinuation),
+        fromAuxByteOffset: Number(fromAuxByteOffset || 0),
       };
       transcriptLoading = true;
       transcriptRetryOnOpen = false;
       renderBody();
-      const sent = sendDiscussionAction({
+      const actionPayload = {
         action: "loadTranscript",
         discussionId: openId,
         fromIndex,
         fromProseByteOffset,
         maxTurns: 10,
         requestId,
-      });
+      };
+      if (fromAuxContinuation) {
+        actionPayload.fromAuxContinuation = true;
+        actionPayload.fromAuxByteOffset = Number(fromAuxByteOffset || 0);
+      }
+      const sent = sendDiscussionAction(actionPayload);
       if (sent !== true) {
         transcriptLoading = false;
         transcriptRetryOnOpen = true;
@@ -417,11 +531,13 @@ std::string browser_discussion_js() {
         scrollToTurnElement(turnNumber);
         return;
       }
-      const fromIndex = transcriptState.discussionId === openId ? transcriptState.nextIndex : 0;
-      const fromOffset = transcriptState.discussionId === openId
-        ? transcriptState.nextProseByteOffset
-        : 0;
-      requestTranscriptPage(fromIndex, fromOffset);
+      const sameDisc = transcriptState.discussionId === openId;
+      requestTranscriptPage(
+        sameDisc ? transcriptState.nextIndex : 0,
+        sameDisc ? transcriptState.nextProseByteOffset : 0,
+        sameDisc ? transcriptState.nextAuxContinuation : false,
+        sameDisc ? transcriptState.nextAuxByteOffset : 0,
+      );
     }
 
     function scrollToTurnElement(turnNumber) {
@@ -866,13 +982,14 @@ std::string browser_discussion_js() {
         : [];
       const totalDecisions = Number(activeDetail.totalBatchedUserDecisions || decisions.length);
       const hasTruncatedOptions = decisions.some((d) => Boolean(d.optionsTruncated));
-      const decPageActive = decisionsPagination.discussionId === activeDetail.id &&
-        decisionsPagination.loadedCount > 0;
-      const needsFullDecisions = decPageActive
-        ? Boolean(decisionsPagination.hasMore)
-        : (Boolean(activeDetail.decisionsTruncated) ||
-           hasTruncatedOptions ||
-           totalDecisions > decisions.length);
+      const decCursor = decisionsPagination.discussionId === activeDetail.id
+        ? computeDecisionsCursor(totalDecisions)
+        : { fromIndex: hasTruncatedOptions ? 0 : decisions.length, fromOptionIndex: 0, hasMore: false };
+      const needsFullDecisions = Boolean(decisionsPagination.hasMore) ||
+        decCursor.hasMore ||
+        Boolean(activeDetail.decisionsTruncated) ||
+        hasTruncatedOptions ||
+        totalDecisions > decisions.length;
       if (decisions.length > 0 || totalDecisions > 0) {
         const selectedDecisions = decisionsMapFor(openId);
         const decSection = document.createElement("section");
@@ -970,18 +1087,17 @@ std::string browser_discussion_js() {
           loadDecBtn.type = "button";
           loadDecBtn.className = "disc-action-btn";
           loadDecBtn.disabled = decisionsLoading;
-          const nextCursor = decPageActive
-            ? decisionsPagination.nextIndex
-            : (hasTruncatedOptions ? 0 : decisions.length);
+          const nextIdx = decCursor.fromIndex;
+          const nextOptIdx = decCursor.fromOptionIndex;
           loadDecBtn.textContent = decisionsLoading
             ? "Loading decisions..."
-            : (decPageActive
-                ? `Load more decisions (${decisionsPagination.nextIndex}/${totalDecisions})`
-                : (hasTruncatedOptions
+            : (nextOptIdx > 0
+                ? `Load more options (from #${nextOptIdx + 1})`
+                : (hasTruncatedOptions && decisionsPagination.coveredIndices.size === 0
                     ? "Load full decisions"
-                    : `Load more decisions (${decisions.length}/${totalDecisions})`));
+                    : `Load more decisions (${decisionsPagination.coveredIndices.size}/${totalDecisions})`));
           loadDecBtn.addEventListener("click", () => {
-            requestDecisionsPage(nextCursor);
+            requestDecisionsPage(nextIdx, nextOptIdx);
           });
           decSection.append(loadDecBtn);
         }
@@ -1089,11 +1205,14 @@ std::string browser_discussion_js() {
         const needsFetch = !sameDisc ||
           transcriptState.turns.length === 0 ||
           totalTurns > transcriptLoadedTurnCount ||
-          transcriptState.nextProseByteOffset > 0;
+          transcriptState.nextProseByteOffset > 0 ||
+          transcriptState.nextAuxContinuation;
         if (transcriptExpanded && totalTurns > 0 && needsFetch) {
           requestTranscriptPage(
             sameDisc ? transcriptState.nextIndex : 0,
             sameDisc ? transcriptState.nextProseByteOffset : 0,
+            sameDisc ? transcriptState.nextAuxContinuation : false,
+            sameDisc ? transcriptState.nextAuxByteOffset : 0,
           );
           return;
         }
@@ -1168,6 +1287,18 @@ std::string browser_discussion_js() {
               diag.append(sum, pre);
               card.append(diag);
             }
+            if (turn.auxContinuation) {
+              const auxDetails = document.createElement("details");
+              auxDetails.className = "disc-diag-details";
+              const sum = document.createElement("summary");
+              sum.textContent = turn.diagnosticsTruncated
+                ? "Full turn metadata & diagnostics (more pages available)"
+                : "Full turn metadata & diagnostics";
+              const pre = document.createElement("pre");
+              pre.textContent = turn.auxContinuation;
+              auxDetails.append(sum, pre);
+              card.append(auxDetails);
+            }
             list.append(card);
           }
           transSection.append(list);
@@ -1178,11 +1309,18 @@ std::string browser_discussion_js() {
             moreBtn.disabled = transcriptLoading;
             moreBtn.textContent = transcriptLoading
               ? "Loading..."
-              : (transcriptState.nextProseByteOffset > 0
-                  ? `Load remaining prose (Turn ${transcriptState.nextIndex + 1}/${transcriptState.totalTurns})`
-                  : `Load more turns (${turns.length}/${transcriptState.totalTurns})`);
+              : (transcriptState.nextAuxContinuation
+                  ? `Load remaining metadata & diagnostics (Turn ${transcriptState.nextIndex + 1}/${transcriptState.totalTurns})`
+                  : (transcriptState.nextProseByteOffset > 0
+                      ? `Load remaining prose (Turn ${transcriptState.nextIndex + 1}/${transcriptState.totalTurns})`
+                      : `Load more turns (${turns.length}/${transcriptState.totalTurns})`));
             moreBtn.addEventListener("click", () => {
-              requestTranscriptPage(transcriptState.nextIndex, transcriptState.nextProseByteOffset);
+              requestTranscriptPage(
+                transcriptState.nextIndex,
+                transcriptState.nextProseByteOffset,
+                transcriptState.nextAuxContinuation,
+                transcriptState.nextAuxByteOffset,
+              );
             });
             transSection.append(moreBtn);
           }
@@ -1705,13 +1843,73 @@ std::string browser_discussion_js() {
           return;
         }
         const prevTurns = activeDetail ? Number(activeDetail.turnCount || 0) : 0;
-        activeDetail = next;
-        resetDecisionsPagination(next.id, next.summaryRevision);
-        const selectedDecisions = decisionsMapFor(next.id);
+        const nextRev = Number(next.summaryRevision || 0);
+        const sameDecisionRev = decisionsPagination.discussionId === next.id &&
+          decisionsPagination.summaryRevision === nextRev;
         const incomingDecisions = Array.isArray(next.batchedUserDecisions)
           ? next.batchedUserDecisions
           : [];
-        const byId = new Map(incomingDecisions.map((d) => [d.id, d]));
+        const totalDecisions = Number(next.totalBatchedUserDecisions ?? incomingDecisions.length);
+        if (!sameDecisionRev) {
+          resetDecisionsPagination(next.id, nextRev);
+          if (pendingDecisionsRequest &&
+              (pendingDecisionsRequest.discussionId !== next.id ||
+               pendingDecisionsRequest.summaryRevision !== nextRev)) {
+            pendingDecisionsRequest = null;
+            decisionsLoading = false;
+          }
+          decisionsPagination.totalDecisions = totalDecisions;
+          for (let i = 0; i < incomingDecisions.length; ++i) {
+            const dec = incomingDecisions[i];
+            if (dec && dec.id && !dec.optionsTruncated) {
+              const norm = mergeDecisionOptions(null, dec);
+              decisionsPagination.fullById.set(dec.id, norm);
+              decisionsPagination.orderByIndex.set(i, dec.id);
+              if (!norm.optionsTruncated) {
+                decisionsPagination.coveredIndices.add(i);
+              }
+            }
+          }
+          const cursor = computeDecisionsCursor(totalDecisions);
+          decisionsPagination.nextIndex = cursor.fromIndex;
+          decisionsPagination.nextOptionIndex = cursor.fromOptionIndex;
+          decisionsPagination.hasMore = Boolean(next.decisionsTruncated) || cursor.hasMore;
+          activeDetail = next;
+        } else {
+          // R6-H3: Preserve already-loaded decision coverage and in-flight page requests across
+          // concurrent same-revision detail refreshes!
+          decisionsPagination.totalDecisions = Math.max(
+            decisionsPagination.totalDecisions,
+            totalDecisions,
+          );
+          for (let i = 0; i < incomingDecisions.length; ++i) {
+            const dec = incomingDecisions[i];
+            if (dec && dec.id && !dec.optionsTruncated && !decisionsPagination.fullById.has(dec.id)) {
+              const norm = mergeDecisionOptions(null, dec);
+              decisionsPagination.fullById.set(dec.id, norm);
+              decisionsPagination.orderByIndex.set(i, dec.id);
+              if (!norm.optionsTruncated) {
+                decisionsPagination.coveredIndices.add(i);
+              }
+            }
+          }
+          const mergedDecisions = rebuildPaginatedDecisions(incomingDecisions);
+          const cursor = computeDecisionsCursor(decisionsPagination.totalDecisions);
+          decisionsPagination.nextIndex = cursor.fromIndex;
+          decisionsPagination.nextOptionIndex = cursor.fromOptionIndex;
+          decisionsPagination.hasMore = cursor.hasMore;
+          activeDetail = {
+            ...next,
+            batchedUserDecisions: mergedDecisions,
+            totalBatchedUserDecisions: decisionsPagination.totalDecisions,
+            decisionsTruncated: decisionsPagination.hasMore,
+          };
+        }
+        const selectedDecisions = decisionsMapFor(next.id);
+        const effectiveDecisions = Array.isArray(activeDetail.batchedUserDecisions)
+          ? activeDetail.batchedUserDecisions
+          : [];
+        const byId = new Map(effectiveDecisions.map((d) => [d.id, d]));
         const changedIds = [];
         for (const [id, entry] of Array.from(selectedDecisions.entries())) {
           const matched = byId.get(id);
@@ -1719,7 +1917,7 @@ std::string browser_discussion_js() {
             if (reconcileSelectedDecisionOption(selectedDecisions, id, entry, matched)) {
               changedIds.push(id);
             }
-          } else if (!next.decisionsTruncated) {
+          } else if (!activeDetail.decisionsTruncated) {
             // Only prune missing decision IDs when the detail contains the full decision list.
             selectedDecisions.delete(id);
           }
@@ -1732,51 +1930,74 @@ std::string browser_discussion_js() {
         }
         if (transcriptExpanded && Number(next.turnCount || 0) > prevTurns &&
             transcriptState.discussionId === next.id && !transcriptLoading) {
-          requestTranscriptPage(transcriptState.nextIndex, transcriptState.nextProseByteOffset);
+          requestTranscriptPage(
+            transcriptState.nextIndex,
+            transcriptState.nextProseByteOffset,
+            transcriptState.nextAuxContinuation,
+            transcriptState.nextAuxByteOffset,
+          );
         }
         renderAll();
         return;
       }
       if (detail.event === "discussionDecisionsPage" && detail.discussionId) {
         const fromIdx = Number(detail.fromIndex ?? 0);
+        const fromOptIdx = Number(detail.fromOptionIndex ?? 0);
         if (!pendingDecisionsRequest || detail.discussionId !== openId ||
             detail.requestId !== pendingDecisionsRequest.requestId ||
-            fromIdx !== pendingDecisionsRequest.fromIndex) {
+            fromIdx !== pendingDecisionsRequest.fromIndex ||
+            fromOptIdx !== pendingDecisionsRequest.fromOptionIndex ||
+            (activeDetail && Number(activeDetail.summaryRevision || 0) !== pendingDecisionsRequest.summaryRevision)) {
           return;
         }
         pendingDecisionsRequest = null;
         decisionsLoading = false;
         if (activeDetail && activeDetail.id === detail.discussionId) {
-          const existing = Array.isArray(activeDetail.batchedUserDecisions)
-            ? activeDetail.batchedUserDecisions.slice()
-            : [];
           const incoming = Array.isArray(detail.decisions) ? detail.decisions : [];
-          for (const dec of incoming) {
-            const idx = existing.findIndex((cur) => cur.id === dec.id);
-            if (idx >= 0) {
-              existing[idx] = { ...dec, optionsTruncated: Boolean(dec.optionsTruncated) };
-            } else {
-              existing.push({ ...dec, optionsTruncated: Boolean(dec.optionsTruncated) });
+          const serverNextIdx = Number(detail.nextIndex ?? (fromIdx + incoming.length));
+          const serverNextOptIdx = Number(detail.nextOptionIndex ?? 0);
+          const totalDecisions = Number(detail.totalDecisions ?? activeDetail.totalBatchedUserDecisions ?? incoming.length);
+          const mergedIncoming = [];
+          for (let offset = 0; offset < incoming.length; ++offset) {
+            const dec = incoming[offset];
+            if (!dec || !dec.id) {
+              continue;
             }
+            const serverIdx = fromIdx + offset;
+            const prevDec = decisionsPagination.fullById.get(dec.id) || null;
+            const merged = mergeDecisionOptions(prevDec, dec);
+            decisionsPagination.fullById.set(dec.id, merged);
+            decisionsPagination.orderByIndex.set(serverIdx, dec.id);
+            const decisionComplete = serverIdx < serverNextIdx ||
+              (serverIdx === serverNextIdx && serverNextOptIdx === 0 && !merged.optionsTruncated);
+            if (decisionComplete) {
+              decisionsPagination.coveredIndices.add(serverIdx);
+            }
+            mergedIncoming.push(merged);
           }
+          decisionsPagination.discussionId = activeDetail.id;
+          decisionsPagination.summaryRevision = Number(activeDetail.summaryRevision || 0);
+          decisionsPagination.totalDecisions = totalDecisions;
+          if (serverNextOptIdx > 0) {
+            decisionsPagination.nextIndex = serverNextIdx;
+            decisionsPagination.nextOptionIndex = serverNextOptIdx;
+            decisionsPagination.hasMore = true;
+          } else {
+            decisionsPagination.nextOptionIndex = 0;
+            const cursor = computeDecisionsCursor(totalDecisions);
+            decisionsPagination.nextIndex = cursor.fromIndex;
+            decisionsPagination.hasMore = Boolean(detail.hasMore) || cursor.hasMore;
+          }
+          const combined = rebuildPaginatedDecisions(activeDetail.batchedUserDecisions);
           activeDetail = {
             ...activeDetail,
-            batchedUserDecisions: existing,
-            totalBatchedUserDecisions: Number(detail.totalDecisions ?? existing.length),
-            decisionsTruncated: Boolean(detail.hasMore),
-          };
-          decisionsPagination = {
-            discussionId: activeDetail.id,
-            summaryRevision: Number(activeDetail.summaryRevision || 0),
-            nextIndex: Number(detail.nextIndex ?? (fromIdx + incoming.length)),
-            hasMore: Boolean(detail.hasMore),
-            loadedCount: (decisionsPagination.discussionId === activeDetail.id
-              ? decisionsPagination.loadedCount
-              : 0) + incoming.length,
+            batchedUserDecisions: combined,
+            totalBatchedUserDecisions: totalDecisions,
+            decisionsTruncated: decisionsPagination.hasMore,
           };
           const selectedDecisions = decisionsMapFor(activeDetail.id);
           const changedIds = [];
-          for (const dec of incoming) {
+          for (const dec of mergedIncoming) {
             const sel = selectedDecisions.get(dec.id);
             if (sel && reconcileSelectedDecisionOption(selectedDecisions, dec.id, sel, dec)) {
               changedIds.push(dec.id);
@@ -1796,10 +2017,14 @@ std::string browser_discussion_js() {
       if (detail.event === "discussionTranscriptPage" && detail.discussionId) {
         const fromIdx = Number(detail.fromIndex ?? 0);
         const fromOff = Number(detail.fromProseByteOffset ?? 0);
+        const fromAux = Boolean(detail.fromAuxContinuation);
+        const fromAuxOff = Number(detail.fromAuxByteOffset ?? 0);
         if (!pendingTranscriptRequest || detail.discussionId !== openId ||
             detail.requestId !== pendingTranscriptRequest.requestId ||
             fromIdx !== pendingTranscriptRequest.fromIndex ||
-            fromOff !== pendingTranscriptRequest.fromProseByteOffset) {
+            fromOff !== pendingTranscriptRequest.fromProseByteOffset ||
+            fromAux !== Boolean(pendingTranscriptRequest.fromAuxContinuation) ||
+            fromAuxOff !== Number(pendingTranscriptRequest.fromAuxByteOffset || 0)) {
           return;
         }
         pendingTranscriptRequest = null;
@@ -1807,12 +2032,14 @@ std::string browser_discussion_js() {
         transcriptRetryOnOpen = false;
         const incoming = Array.isArray(detail.turns) ? detail.turns : [];
         if (transcriptState.discussionId !== detail.discussionId ||
-            (fromIdx === 0 && fromOff === 0)) {
+            (fromIdx === 0 && fromOff === 0 && !fromAux && fromAuxOff === 0)) {
           transcriptState = {
             discussionId: detail.discussionId,
             totalTurns: Number(detail.totalTurns ?? 0),
             nextIndex: Number(detail.nextIndex ?? incoming.length),
             nextProseByteOffset: Number(detail.nextProseByteOffset ?? 0),
+            nextAuxContinuation: Boolean(detail.nextAuxContinuation),
+            nextAuxByteOffset: Number(detail.nextAuxByteOffset ?? 0),
             hasMore: Boolean(detail.hasMore),
             turns: incoming.map((t) => ({ ...t })),
           };
@@ -1821,7 +2048,11 @@ std::string browser_discussion_js() {
             const turnNum = Number(t.turnNumber);
             const existing = transcriptState.turns.find((cur) => Number(cur.turnNumber) === turnNum);
             if (existing) {
-              if (Number(t.proseByteOffset || 0) > 0) {
+              if (fromAux || (typeof t.auxContinuation === "string" && t.auxContinuation.length > 0)) {
+                existing.auxContinuation = `${existing.auxContinuation || ""}${t.auxContinuation || ""}`;
+                existing.diagnosticsTruncated = Boolean(t.diagnosticsTruncated);
+                existing.stderrTruncated = Boolean(t.stderrTruncated);
+              } else if (Number(t.proseByteOffset || 0) > 0) {
                 existing.prose = `${existing.prose || ""}${t.prose || ""}`;
                 existing.proseTruncated = Boolean(t.proseTruncated);
               }
@@ -1832,6 +2063,8 @@ std::string browser_discussion_js() {
           transcriptState.totalTurns = Number(detail.totalTurns ?? transcriptState.turns.length);
           transcriptState.nextIndex = Number(detail.nextIndex ?? transcriptState.turns.length);
           transcriptState.nextProseByteOffset = Number(detail.nextProseByteOffset ?? 0);
+          transcriptState.nextAuxContinuation = Boolean(detail.nextAuxContinuation);
+          transcriptState.nextAuxByteOffset = Number(detail.nextAuxByteOffset ?? 0);
           transcriptState.hasMore = Boolean(detail.hasMore);
         }
         transcriptLoadedTurnCount = Math.max(
@@ -1848,7 +2081,12 @@ std::string browser_discussion_js() {
             pendingScrollTurnNumber = null;
             scrollToTurnElement(targetTurn);
           } else if (transcriptState.hasMore) {
-            requestTranscriptPage(transcriptState.nextIndex, transcriptState.nextProseByteOffset);
+            requestTranscriptPage(
+              transcriptState.nextIndex,
+              transcriptState.nextProseByteOffset,
+              transcriptState.nextAuxContinuation,
+              transcriptState.nextAuxByteOffset,
+            );
           } else {
             pendingScrollTurnNumber = null;
           }
@@ -1864,6 +2102,9 @@ std::string browser_discussion_js() {
     window.addEventListener("focus", maybeMarkSeen);
 
     function applyAgentQueueStatus(queue) {
+      if (!queue || typeof queue !== "object") {
+        return;
+      }
       const serverOpenId = typeof queue?.openDiscussionId === "string" &&
           queue.openDiscussionId.length > 0
         ? queue.openDiscussionId
@@ -1926,10 +2167,15 @@ std::string browser_discussion_js() {
         const needsTranscriptRetry = transcriptExpanded &&
           transcriptState.discussionId === openId && !transcriptLoading &&
           (transcriptRetryOnOpen || transcriptState.turns.length === 0 ||
-           transcriptState.nextProseByteOffset > 0);
+           transcriptState.nextProseByteOffset > 0 || transcriptState.nextAuxContinuation);
         if (needsTranscriptRetry) {
           transcriptRetryOnOpen = false;
-          requestTranscriptPage(transcriptState.nextIndex, transcriptState.nextProseByteOffset);
+          requestTranscriptPage(
+            transcriptState.nextIndex,
+            transcriptState.nextProseByteOffset,
+            transcriptState.nextAuxContinuation,
+            transcriptState.nextAuxByteOffset,
+          );
         }
       }
     }

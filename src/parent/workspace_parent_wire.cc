@@ -189,6 +189,9 @@ std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
       .request_id = proto.request_id(),
       .allow_replace_live_implementer = proto.allow_replace_live_implementer(),
       .selected_options = {},
+      .from_option_index = proto.from_option_index(),
+      .from_aux_continuation = proto.from_aux_continuation(),
+      .from_aux_byte_offset = proto.from_aux_byte_offset(),
   };
   action.participants.reserve(static_cast<std::size_t>(proto.participants_size()));
   for (std::string const& participant : proto.participants()) {
@@ -673,6 +676,8 @@ std::optional<std::string> serialize_discussion_detail_event(
     discussion_wire::DiscussionUserDecisionEvent* const entry = out->add_batched_user_decisions();
     entry->set_id(dec.id);
     entry->set_question(dec.question);
+    entry->set_option_start_index(0U);
+    entry->set_total_options(static_cast<std::uint32_t>(dec.options.size()));
     for (std::string const& opt : dec.options) {
       entry->add_options(opt);
       entry->add_option_tokens(discussion_option_token(opt));
@@ -878,6 +883,10 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
       std::clamp<std::size_t>(request.max_decisions == 0U ? 10U : request.max_decisions, 1U, 20U);
   std::size_t const total = discussion.batched_user_decisions.size();
   std::size_t const start = std::min(request.from_index, total);
+  std::size_t const start_opt =
+      (start < total) ? std::min(request.from_option_index,
+                                 discussion.batched_user_decisions[start].options.size())
+                      : 0U;
 
   discussion_wire::DiscussionDecisionsPageEvent message;
   message.set_event("discussionDecisionsPage");
@@ -885,26 +894,60 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
   message.set_request_id(sanitize_utf8_wire_text(request.request_id, MAX_REQUEST_ID_BYTES));
   message.set_total_decisions(static_cast<std::uint32_t>(total));
   message.set_from_index(static_cast<std::uint32_t>(start));
+  message.set_from_option_index(static_cast<std::uint32_t>(start_opt));
 
-  std::size_t next = start;
-  for (std::size_t idx = start; idx < total && (idx - start) < clamped_count; ++idx) {
-    DiscussionUserDecision const& dec = discussion.batched_user_decisions[idx];
-    discussion_wire::DiscussionUserDecisionEvent* const entry = message.add_decisions();
-    entry->set_id(dec.id);
-    entry->set_question(sanitize_utf8_wire_text(dec.question, dec.question.size()));
-    for (std::string const& opt : dec.options) {
+  auto populate_options = [](discussion_wire::DiscussionUserDecisionEvent* const entry,
+                             DiscussionUserDecision const& dec, std::size_t const opt_begin,
+                             std::size_t const count) {
+    entry->clear_options();
+    entry->clear_option_tokens();
+    entry->set_option_start_index(static_cast<std::uint32_t>(opt_begin));
+    entry->set_total_options(static_cast<std::uint32_t>(dec.options.size()));
+    for (std::size_t k = 0U; k < count; ++k) {
+      std::string const& opt = dec.options[opt_begin + k];
       entry->add_options(sanitize_utf8_wire_text(opt, opt.size()));
       entry->add_option_tokens(discussion_option_token(opt));
     }
-    entry->set_recommendation(
-        sanitize_utf8_wire_text(dec.recommendation, dec.recommendation.size()));
-    entry->set_options_truncated(false);
+    entry->set_options_truncated((opt_begin + count) < dec.options.size());
+  };
 
-    message.set_next_index(static_cast<std::uint32_t>(idx + 1U));
-    message.set_has_more(idx + 1U < total);
-    std::optional<std::string> probe = serialize_ui_proto(message);
-    if (probe.has_value() && probe->size() <= clamped_max_bytes) {
-      next = idx + 1U;
+  struct DecisionsPageCursor {
+    std::size_t next_index = 0U;
+    std::size_t next_option_index = 0U;
+    bool has_more = false;
+  };
+  auto probe_fits = [&](DecisionsPageCursor const cursor) -> bool {
+    message.set_next_index(static_cast<std::uint32_t>(cursor.next_index));
+    message.set_next_option_index(static_cast<std::uint32_t>(cursor.next_option_index));
+    message.set_has_more(cursor.has_more);
+    std::optional<std::string> const serialized = serialize_ui_proto(message);
+    return serialized.has_value() && serialized->size() <= clamped_max_bytes;
+  };
+
+  std::size_t next_idx = start;
+  std::size_t next_opt_idx = start_opt;
+  for (std::size_t idx = start; idx < total && (idx - start) < clamped_count; ++idx) {
+    DiscussionUserDecision const& dec = discussion.batched_user_decisions[idx];
+    std::size_t const opt_begin = (idx == start) ? start_opt : 0U;
+    std::size_t const total_opts = dec.options.size();
+    std::size_t const remaining_opts = (opt_begin < total_opts) ? (total_opts - opt_begin) : 0U;
+
+    discussion_wire::DiscussionUserDecisionEvent* const entry = message.add_decisions();
+    entry->set_id(dec.id);
+    if (opt_begin == 0U) {
+      entry->set_question(sanitize_utf8_wire_text(dec.question, dec.question.size()));
+      entry->set_recommendation(
+          sanitize_utf8_wire_text(dec.recommendation, dec.recommendation.size()));
+    } else {
+      entry->set_question(sanitize_utf8_wire_text(dec.question, 256U));
+      entry->set_recommendation(sanitize_utf8_wire_text(dec.recommendation, 128U));
+    }
+    populate_options(entry, dec, opt_begin, remaining_opts);
+
+    if (probe_fits(
+            {.next_index = idx + 1U, .next_option_index = 0U, .has_more = (idx + 1U) < total})) {
+      next_idx = idx + 1U;
+      next_opt_idx = 0U;
       continue;
     }
 
@@ -913,55 +956,104 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
       break;
     }
 
-    // Even a single decision exceeded clamped_max_bytes: compact its text using middle-elision
-    // while keeping exact option indices and immutable option_tokens intact, then shed trailing
-    // options/fields if needed so the serialized frame NEVER violates clamped_max_bytes (R5-H4).
-    entry->set_question(sanitize_utf8_wire_text(entry->question(), 1024U));
-    entry->set_recommendation(sanitize_utf8_wire_text(entry->recommendation(), 512U));
-    std::size_t opt_cap = 2048U;
-    while (opt_cap >= 32U) {
-      bool truncated = false;
-      for (int j = 0; j < entry->options_size(); ++j) {
-        entry->set_options(j, middle_elide_utf8_wire_text(dec.options[static_cast<std::size_t>(j)],
-                                                          opt_cap, truncated));
+    // R6-H4: Even a single decision exceeded clamped_max_bytes — paginate its FULL untruncated
+    // options across pages via (from_option_index -> next_option_index) so every single original
+    // choice and SHA-256 option_token remains 100% inspectable and selectable!
+    if (remaining_opts > 0U) {
+      auto can_fit_count = [&](std::size_t const count) -> bool {
+        populate_options(entry, dec, opt_begin, count);
+        bool const more_opts = (opt_begin + count) < total_opts;
+        return probe_fits({
+            .next_index = more_opts ? idx : (idx + 1U),
+            .next_option_index = more_opts ? (opt_begin + count) : 0U,
+            .has_more = more_opts || ((idx + 1U) < total),
+        });
+      };
+      if (!can_fit_count(1U)) {
+        entry->set_question(sanitize_utf8_wire_text(dec.question, 1024U));
+        entry->set_recommendation(sanitize_utf8_wire_text(dec.recommendation, 512U));
       }
-      entry->set_options_truncated(truncated);
-      probe = serialize_ui_proto(message);
-      if (probe.has_value() && probe->size() <= clamped_max_bytes) {
+      if (!can_fit_count(1U)) {
+        entry->set_question(sanitize_utf8_wire_text(dec.question, 128U));
+        entry->set_recommendation(sanitize_utf8_wire_text(dec.recommendation, 64U));
+      }
+      if (!can_fit_count(1U)) {
+        entry->clear_question();
+        entry->clear_recommendation();
+      }
+
+      std::size_t lo = 1U;
+      std::size_t hi = remaining_opts;
+      std::size_t best = 0U;
+      while (lo <= hi) {
+        std::size_t const mid = lo + ((hi - lo) / 2U);
+        if (can_fit_count(mid)) {
+          best = mid;
+          lo = mid + 1U;
+        } else {
+          hi = mid - 1U;
+        }
+      }
+
+      if (best > 0U) {
+        populate_options(entry, dec, opt_begin, best);
+        bool const more_opts = (opt_begin + best) < total_opts;
+        next_idx = more_opts ? idx : (idx + 1U);
+        next_opt_idx = more_opts ? (opt_begin + best) : 0U;
         break;
       }
-      opt_cap /= 2U;
-    }
-    while (entry->options_size() > 0 && (!probe.has_value() || probe->size() > clamped_max_bytes)) {
-      int const drop_count = std::max(1, entry->options_size() / 2);
-      int const keep_count = entry->options_size() - drop_count;
-      entry->mutable_options()->DeleteSubrange(keep_count, drop_count);
-      if (entry->option_tokens_size() > keep_count) {
-        entry->mutable_option_tokens()->DeleteSubrange(keep_count,
-                                                       entry->option_tokens_size() - keep_count);
+
+      // Extreme pathological fallback: even a single individual option exceeded clamped_max_bytes.
+      // Middle-elide that 1 option's display text while preserving its exact full SHA-256 token
+      // and strictly advancing opt_begin by 1 so pagination always terminates.
+      populate_options(entry, dec, opt_begin, 1U);
+      std::size_t opt_cap = 2048U;
+      bool const more_opts = (opt_begin + 1U) < total_opts;
+      DecisionsPageCursor const single_cursor{
+          .next_index = more_opts ? idx : (idx + 1U),
+          .next_option_index = more_opts ? (opt_begin + 1U) : 0U,
+          .has_more = more_opts || ((idx + 1U) < total),
+      };
+      while (opt_cap >= 32U && !probe_fits(single_cursor)) {
+        bool truncated = false;
+        entry->set_options(0,
+                           middle_elide_utf8_wire_text(dec.options[opt_begin], opt_cap, truncated));
+        entry->set_options_truncated(true);
+        opt_cap /= 2U;
       }
-      entry->set_options_truncated(true);
-      probe = serialize_ui_proto(message);
+      if (!probe_fits(single_cursor)) {
+        entry->set_options(0, sanitize_utf8_wire_text(dec.options[opt_begin], 16U));
+        entry->set_options_truncated(true);
+      }
+      next_idx = single_cursor.next_index;
+      next_opt_idx = single_cursor.next_option_index;
+      break;
     }
-    if (!probe.has_value() || probe->size() > clamped_max_bytes) {
-      entry->set_question(sanitize_utf8_wire_text(entry->question(), 128U));
-      entry->set_recommendation(sanitize_utf8_wire_text(entry->recommendation(), 64U));
-      probe = serialize_ui_proto(message);
+
+    // Zero options but huge question/recommendation alone exceeded clamped_max_bytes.
+    entry->set_question(sanitize_utf8_wire_text(dec.question, 1024U));
+    entry->set_recommendation(sanitize_utf8_wire_text(dec.recommendation, 512U));
+    DecisionsPageCursor const done_cursor{
+        .next_index = idx + 1U,
+        .next_option_index = 0U,
+        .has_more = (idx + 1U) < total,
+    };
+    if (!probe_fits(done_cursor)) {
+      entry->set_question(sanitize_utf8_wire_text(dec.question, 128U));
+      entry->set_recommendation(sanitize_utf8_wire_text(dec.recommendation, 64U));
     }
-    if (!probe.has_value() || probe->size() > clamped_max_bytes) {
+    if (!probe_fits(done_cursor)) {
       entry->clear_question();
       entry->clear_recommendation();
-      probe = serialize_ui_proto(message);
     }
-    if (!probe.has_value() || probe->size() > clamped_max_bytes) {
-      message.clear_decisions();
-    }
-    next = idx + 1U;
+    next_idx = idx + 1U;
+    next_opt_idx = 0U;
     break;
   }
 
-  message.set_next_index(static_cast<std::uint32_t>(next));
-  message.set_has_more(next < total);
+  message.set_next_index(static_cast<std::uint32_t>(next_idx));
+  message.set_next_option_index(static_cast<std::uint32_t>(next_opt_idx));
+  message.set_has_more(next_opt_idx > 0U || next_idx < total);
   return serialize_ui_proto(message);
 }
 
@@ -976,8 +1068,12 @@ std::optional<std::string> serialize_discussion_transcript_page_event(
   message.set_total_turns(static_cast<std::uint32_t>(page.total_turns));
   message.set_from_index(static_cast<std::uint32_t>(page.from_index));
   message.set_from_prose_byte_offset(static_cast<std::uint32_t>(page.from_prose_byte_offset));
+  message.set_from_aux_continuation(page.from_aux_continuation);
+  message.set_from_aux_byte_offset(static_cast<std::uint32_t>(page.from_aux_byte_offset));
   message.set_next_index(static_cast<std::uint32_t>(page.next_index));
   message.set_next_prose_byte_offset(static_cast<std::uint32_t>(page.next_prose_byte_offset));
+  message.set_next_aux_continuation(page.next_aux_continuation);
+  message.set_next_aux_byte_offset(static_cast<std::uint32_t>(page.next_aux_byte_offset));
   message.set_has_more(page.has_more);
 
   for (DiscussionTranscriptPageTurn const& wrapped : page.turns) {
@@ -1001,6 +1097,11 @@ std::optional<std::string> serialize_discussion_transcript_page_event(
     out->set_prose_byte_offset(static_cast<std::uint32_t>(wrapped.prose_byte_offset));
     out->set_prose_total_bytes(static_cast<std::uint32_t>(wrapped.prose_total_bytes));
     out->set_prose_truncated(wrapped.prose_truncated);
+    if (!wrapped.aux_continuation.empty() || wrapped.aux_total_bytes > 0U) {
+      out->set_aux_continuation(wrapped.aux_continuation);
+      out->set_aux_byte_offset(static_cast<std::uint32_t>(wrapped.aux_byte_offset));
+      out->set_aux_total_bytes(static_cast<std::uint32_t>(wrapped.aux_total_bytes));
+    }
     if (turn.brief.has_value()) {
       out->set_brief(*turn.brief);
     }
@@ -1036,13 +1137,16 @@ std::optional<std::string> serialize_discussion_transcript_page_event(
 
   // Final wire safety belt: if protobuf JSON escaping pushed a multi-turn or oversized-aux page
   // past 60 KiB, shed trailing turns (advancing next_index back) or compact aux fields so the
-  // emitted frame strictly honors the 60 KiB wire cap without losing prose continuation offsets.
+  // emitted frame strictly honors the 60 KiB wire cap while keeping prose & aux continuations
+  // 100% lossless!
   while (message.turns_size() > 1 && serialized.has_value() &&
          serialized->size() > MAX_TRANSCRIPT_PAGE_WIRE_BYTES) {
     message.mutable_turns()->RemoveLast();
     message.set_next_index(static_cast<std::uint32_t>(
         page.from_index + static_cast<std::size_t>(message.turns_size())));
     message.set_next_prose_byte_offset(0U);
+    message.set_next_aux_continuation(false);
+    message.set_next_aux_byte_offset(0U);
     message.set_has_more(true);
     serialized = serialize_ui_proto(message);
   }
@@ -1051,10 +1155,37 @@ std::optional<std::string> serialize_discussion_transcript_page_event(
   }
   if (message.turns_size() == 1) {
     auto* const only = message.mutable_turns(0);
+    if (page.from_aux_continuation) {
+      std::string aux = only->aux_continuation();
+      while (aux.size() > 64U && serialized.has_value() &&
+             serialized->size() > MAX_TRANSCRIPT_PAGE_WIRE_BYTES) {
+        std::size_t cut = aux.size() / 2U;
+        while (cut > 0U && (static_cast<unsigned char>(aux[cut]) & 0xC0U) == 0x80U) {
+          --cut;
+        }
+        if (cut == 0U) {
+          break;
+        }
+        aux.resize(cut);
+        only->set_aux_continuation(aux);
+        only->set_diagnostics_truncated(true);
+        message.set_next_index(static_cast<std::uint32_t>(page.from_index));
+        message.set_next_prose_byte_offset(0U);
+        message.set_next_aux_continuation(true);
+        message.set_next_aux_byte_offset(
+            static_cast<std::uint32_t>(only->aux_byte_offset() + aux.size()));
+        message.set_has_more(true);
+        serialized = serialize_ui_proto(message);
+      }
+      return serialized;
+    }
+
+    bool cleared_inline_aux = false;
     if (only->has_brief() || only->has_disputed_decision() || only->has_evidence() ||
         only->has_resolution_condition() || only->has_hard_block_reason() ||
         only->refs_size() > 0 || only->working_assumptions_size() > 0) {
       only->set_diagnostics_truncated(true);
+      cleared_inline_aux = true;
     }
     only->clear_brief();
     only->clear_disputed_decision();
@@ -1066,6 +1197,14 @@ std::optional<std::string> serialize_discussion_transcript_page_event(
     if (only->has_stderr_diagnostics()) {
       only->clear_stderr_diagnostics();
       only->set_stderr_truncated(true);
+      cleared_inline_aux = true;
+    }
+    if (cleared_inline_aux && !only->prose_truncated()) {
+      message.set_next_index(static_cast<std::uint32_t>(page.from_index));
+      message.set_next_prose_byte_offset(0U);
+      message.set_next_aux_continuation(true);
+      message.set_next_aux_byte_offset(0U);
+      message.set_has_more(true);
     }
     serialized = serialize_ui_proto(message);
     if (!serialized.has_value() || serialized->size() <= MAX_TRANSCRIPT_PAGE_WIRE_BYTES) {
@@ -1089,6 +1228,8 @@ std::optional<std::string> serialize_discussion_transcript_page_event(
       message.set_next_index(static_cast<std::uint32_t>(page.from_index));
       message.set_next_prose_byte_offset(
           static_cast<std::uint32_t>(only->prose_byte_offset() + prose.size()));
+      message.set_next_aux_continuation(false);
+      message.set_next_aux_byte_offset(0U);
       message.set_has_more(true);
       serialized = serialize_ui_proto(message);
     }

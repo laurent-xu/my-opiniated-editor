@@ -142,6 +142,9 @@ message BrowserDiscussionAction {
   string request_id = 19;
   bool allow_replace_live_implementer = 20;
   repeated BrowserDiscussionSelectedOption selected_options = 21;
+  uint32 from_option_index = 22;
+  bool from_aux_continuation = 23;
+  uint32 from_aux_byte_offset = 24;
 }
 
 message OpenDiscussionEvent {
@@ -192,6 +195,8 @@ message DiscussionUserDecisionEvent {
   string recommendation = 4;
   bool options_truncated = 5;
   repeated string option_tokens = 6;
+  uint32 option_start_index = 7;
+  uint32 total_options = 8;
 }
 
 message DiscussionUserNudgeEvent {
@@ -264,6 +269,8 @@ message DiscussionDecisionsPageEvent {
   uint32 next_index = 6;
   bool has_more = 7;
   repeated DiscussionUserDecisionEvent decisions = 8;
+  uint32 from_option_index = 9;
+  uint32 next_option_index = 10;
 }
 
 message DiscussionTranscriptTurnEvent {
@@ -291,6 +298,9 @@ message DiscussionTranscriptTurnEvent {
   uint32 prose_byte_offset = 22;
   uint32 prose_total_bytes = 23;
   bool diagnostics_truncated = 24;
+  string aux_continuation = 25;
+  uint32 aux_byte_offset = 26;
+  uint32 aux_total_bytes = 27;
 }
 
 message DiscussionTranscriptPageEvent {
@@ -304,6 +314,10 @@ message DiscussionTranscriptPageEvent {
   string request_id = 8;
   uint32 from_prose_byte_offset = 9;
   uint32 next_prose_byte_offset = 10;
+  bool from_aux_continuation = 11;
+  uint32 from_aux_byte_offset = 12;
+  bool next_aux_continuation = 13;
+  uint32 next_aux_byte_offset = 14;
 }
 
 message DiscussionHandoffResultEvent {

@@ -3131,7 +3131,7 @@ async function testDesktopAndMobileRound3Hardening() {
       composeInput.value = "Secret prompt for agent-1";
       composeInput.dispatchEvent(new FakeEvent("input"));
 
-      // (a) agent-1 and pane 1 disappear -> mobile auto-switches to agent-2 -> draft MUST clear!
+      // (a) agent-1 and pane 1 disappear -> R6-H1: mobile MUST invalidate destination (never auto-switch to writable agent-2) and clear draft!
       ws.simulateFrame(
         BRIDGE_PARENT_STATUS,
         JSON.stringify({
@@ -3150,10 +3150,18 @@ async function testDesktopAndMobileRound3Hardening() {
           },
         }),
       );
-      assert.ok(env.document.getElementById("mobile-active-title").textContent.includes("Agy"));
-      assert.equal(composeInput.value, "", "agent-1 draft must NEVER leak to auto-selected agent-2");
+      assert.ok(env.document.getElementById("mobile-active-title").textContent.includes("Session ended"));
+      assert.equal(composeInput.value, "", "agent-1 draft must NEVER leak when agent-1 disappears");
 
-      // (b) agent-2 disappears while its underlying shell pane 2 stays alive -> falls back to shell pane 2 -> draft MUST clear!
+      // Explicitly select agent-2 via Agents sheet for (b).
+      env.document.getElementById("mobile-queue-btn").click();
+      const qList3 = env.document.getElementById("mobile-queue-list");
+      const agyCard3 = qList3.children.find((el) => el.textContent.includes("Agy"));
+      assert.ok(agyCard3, "expected Agy card in queue sheet");
+      agyCard3.click();
+      assert.ok(env.document.getElementById("mobile-active-title").textContent.includes("Agy"));
+
+      // (b) agent-2 disappears while its underlying shell pane 2 stays alive -> invalidates destination & clears draft!
       composeInput.value = "Prompt for agent-2";
       composeInput.dispatchEvent(new FakeEvent("input"));
       ws.simulateFrame(
@@ -3174,6 +3182,15 @@ async function testDesktopAndMobileRound3Hardening() {
       );
       assert.ok(env.document.getElementById("mobile-active-title").textContent.includes("Zsh"));
       assert.equal(composeInput.value, "", "agent-2 draft must NEVER leak into underlying shell pane");
+
+      // Explicitly select shell pane 2 via Panes tab for (c).
+      env.document.getElementById("mobile-queue-btn").click();
+      const panesTabBtn3 = env.document.getElementById("mobile-queue-tabs").querySelectorAll("button").find((b) => b.dataset.tab === "panes");
+      assert.ok(panesTabBtn3, "expected Panes tab");
+      panesTabBtn3.click();
+      const pane2Card3 = qList3.children.find((el) => el.textContent.includes("pane 2"));
+      assert.ok(pane2Card3, "expected pane 2 card in Panes tab");
+      pane2Card3.click();
 
       // (c) Shell draft on pane 2 must NOT leak when agent-3 attaches to pane 2!
       composeInput.value = "echo shell-only";
@@ -3463,6 +3480,7 @@ async function testDesktopAndMobileRound3Hardening() {
 
       // R3-H8 on mobile: clear-and-rearm guard + agent sessionId & confirmationGeneration binding!
       env.document.getElementById("mobile-queue-btn").click();
+      env.document.getElementById("mobile-queue-tabs").querySelectorAll("button").find((b) => b.dataset.tab === "agents").click();
       ws.simulateFrame(
         BRIDGE_PARENT_STATUS,
         JSON.stringify({
@@ -4308,16 +4326,16 @@ async function testDesktopAndMobileRound5Hardening() {
         }),
       );
       assert.equal(composeInput.value, "", "R5-H1: agent-1 draft must clear when agent-1 closes and pane returns to shell");
-      assert.ok(activeTitle.textContent.includes("Zsh"), `R5-H1: header must switch to shell (got: ${activeTitle.textContent})`);
+      assert.ok(activeTitle.textContent.includes("Zsh"), `R5-H1: header must show new shell owner (got: ${activeTitle.textContent})`);
       ws.sent.length = 0;
       composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
       assert.equal(
-        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt").length,
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_PANE_INPUT || (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt")).length,
         0,
-        "R5-H1: closed agent-1 must NEVER receive injectPrompt after returning to shell",
+        "R5-H1 + R6-H1: involuntary agent exit returning to shell must emit zero injectPrompt and zero PANE_INPUT",
       );
 
-      // R5-H1 Case 2: Select agent-1 again as live, type draft, then agent-1 closes and Agy agent-2 takes pane 2!
+      // R5-H1 Case 2: Explicitly select agent-1 as live via Agents sheet, type draft, then agent-1 closes and Agy agent-2 takes pane 2!
       ws.simulateFrame(
         BRIDGE_PARENT_STATUS,
         JSON.stringify({
@@ -4336,6 +4354,11 @@ async function testDesktopAndMobileRound5Hardening() {
           },
         }),
       );
+      env.document.getElementById("mobile-queue-btn").click();
+      const queueList = env.document.getElementById("mobile-queue-list");
+      const codexCard = queueList.children.find((el) => el.textContent.includes("Codex"));
+      assert.ok(codexCard, "expected Codex card in mobile queue sheet");
+      codexCard.click();
       assert.ok(activeTitle.textContent.includes("Codex"));
       composeInput.value = "only for agent-1";
       composeInput.dispatchEvent(new FakeEvent("input"));
@@ -4360,7 +4383,20 @@ async function testDesktopAndMobileRound5Hardening() {
         }),
       );
       assert.equal(composeInput.value, "", "R5-H1: agent-1 draft must clear when replacement Agy agent-2 takes pane 2");
-      assert.ok(activeTitle.textContent.includes("Agy"), `R5-H1: header must switch to Agy (got: ${activeTitle.textContent})`);
+      assert.ok(activeTitle.textContent.includes("Agy"), `R5-H1: header must show new Agy owner (got: ${activeTitle.textContent})`);
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_PANE_INPUT || (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt")).length,
+        0,
+        "R6-H1: involuntary replacement must block submission until explicit selection",
+      );
+
+      // Explicitly select replacement Agy agent-2, then mark it interrupted!
+      env.document.getElementById("mobile-queue-btn").click();
+      const agyCard = queueList.children.find((el) => el.textContent.includes("Agy"));
+      assert.ok(agyCard, "expected Agy card in mobile queue sheet");
+      agyCard.click();
 
       // R5-H1 Case 3: Interrupted agent session MUST block both injectPrompt AND raw pane input!
       ws.simulateFrame(

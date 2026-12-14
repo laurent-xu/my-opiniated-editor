@@ -651,6 +651,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
         send_discussion_decisions_page_event(channels.view, *detail,
                                              DiscussionDecisionsPageRequest{
                                                  .from_index = action.from_index,
+                                                 .from_option_index = action.from_option_index,
                                                  .max_decisions = action.max_turns,
                                                  .request_id = action.request_id,
                                              });
@@ -668,6 +669,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
             DiscussionTranscriptPageRequest{
                 .from_index = action.from_index,
                 .from_prose_byte_offset = action.from_prose_byte_offset,
+                .from_aux_continuation = action.from_aux_continuation,
+                .from_aux_byte_offset = action.from_aux_byte_offset,
                 .max_turns = action.max_turns == 0U ? DEFAULT_DISCUSSION_TRANSCRIPT_PAGE_TURNS
                                                     : action.max_turns,
                 .max_bytes = WIRE_TRANSCRIPT_PAGE_BYTES,

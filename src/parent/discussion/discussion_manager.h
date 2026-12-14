@@ -97,6 +97,8 @@ class AsyncGitWorktreeProbe {
 struct DiscussionTranscriptPageRequest {
   std::size_t from_index = 0U;
   std::size_t from_prose_byte_offset = 0U;
+  bool from_aux_continuation = false;
+  std::size_t from_aux_byte_offset = 0U;
   std::size_t max_turns = DEFAULT_DISCUSSION_TRANSCRIPT_PAGE_TURNS;
   std::size_t max_bytes = MAX_DISCUSSION_TRANSCRIPT_PAGE_BYTES;
   std::size_t extra_envelope_bytes = 0U;
@@ -109,6 +111,9 @@ struct DiscussionTranscriptPageTurn {
   bool prose_truncated = false;
   bool stderr_truncated = false;
   bool diagnostics_truncated = false;
+  std::string aux_continuation;
+  std::size_t aux_byte_offset = 0U;
+  std::size_t aux_total_bytes = 0U;
 };
 
 struct DiscussionTranscriptPage {
@@ -116,8 +121,12 @@ struct DiscussionTranscriptPage {
   std::size_t total_turns = 0U;
   std::size_t from_index = 0U;
   std::size_t from_prose_byte_offset = 0U;
+  bool from_aux_continuation = false;
+  std::size_t from_aux_byte_offset = 0U;
   std::size_t next_index = 0U;
   std::size_t next_prose_byte_offset = 0U;
+  bool next_aux_continuation = false;
+  std::size_t next_aux_byte_offset = 0U;
   bool has_more = false;
   std::vector<DiscussionTranscriptPageTurn> turns;
 };

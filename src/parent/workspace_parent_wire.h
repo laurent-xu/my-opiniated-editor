@@ -127,6 +127,9 @@ struct BrowserDiscussionActionPayload {
   std::string request_id;
   bool allow_replace_live_implementer = false;
   std::vector<BrowserDiscussionSelectedOptionPayload> selected_options;
+  std::uint32_t from_option_index = 0U;
+  bool from_aux_continuation = false;
+  std::uint32_t from_aux_byte_offset = 0U;
 };
 
 std::optional<BrowserClipboardActionPayload> parse_browser_clipboard_action(
@@ -185,6 +188,7 @@ std::optional<std::string> serialize_discussion_detail_event(
 
 struct DiscussionDecisionsPageRequest {
   std::size_t from_index = 0U;
+  std::size_t from_option_index = 0U;
   std::size_t max_decisions = 10U;
   std::string_view request_id;
   std::size_t max_bytes = static_cast<std::size_t>(60U) * 1024U;
