@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import time
 import unittest
@@ -11,6 +12,7 @@ from bridge_test_support import (
     WebSocketClient,
     bridge_state_directory,
     free_loopback_port,
+    runfile_path,
     start_bridge,
     stop_bridge,
     wait_for_health,
@@ -640,7 +642,7 @@ sleep 30
 printf '%s\\n' "$(pwd)" > "{provider_pwd_file}"
 sleep 60 &
 child_pid=$!
-printf '%s %s\\n' "$$" "$child_pid" > "{provider_pids_file}"
+printf '%s %s\\n' "$$" "$child_pid" >> "{provider_pids_file}"
 while [ ! -f "{barrier_release}" ]; do
   sleep 0.05
 done
@@ -727,9 +729,35 @@ wait "$child_pid"
                 timeout_seconds=6.0,
             )
 
-            # 4. H10 + R2-H2: Multi-client archive confirmation exposes topic, requires exact
-            # discussionId + generation, and refuses to overwrite active pending confirmation
-            # for another live working discussion!
+            # 4. H10 + R2-H2 + R3-H8: Multi-client archive confirmation exposes topic, requires
+            # exact discussionId + generation, and refuses to overwrite active pending confirmation
+            # when another client requests archiving a second live working discussion (disc-2)!
+            client2.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Second live working discussion",
+                    "workspacePath": str(quoted_project),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            deadline = time.monotonic() + 8.0
+            pid_lines: list[str] = []
+            while time.monotonic() < deadline:
+                if provider_pids_file.exists():
+                    pid_lines = [
+                        line.strip()
+                        for line in provider_pids_file.read_text(
+                            encoding="utf-8"
+                        ).splitlines()
+                        if line.strip()
+                    ]
+                    if len(pid_lines) >= 2:
+                        break
+                time.sleep(0.03)
+            self.assertEqual(len(pid_lines), 2, pid_lines)
+            provider_pids = [int(tok) for line in pid_lines for tok in line.split()]
+            self.assertEqual(len(provider_pids), 4)
+
             client1.send_discussion_action(
                 {"action": "archive", "discussionId": "disc-1"}
             )
@@ -747,6 +775,26 @@ wait "$child_pid"
             )
             gen = int(
                 pending_status["agentQueue"]["pendingArchiveDiscussionGeneration"]
+            )
+
+            # Attempting to archive second working discussion disc-2 while disc-1 is pending MUST
+            # NOT overwrite pendingArchiveDiscussionId or advance generation!
+            client2.send_discussion_action(
+                {"action": "archive", "discussionId": "disc-2"}
+            )
+            contended = client2.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("pendingArchiveDiscussionId")
+                == "disc-1"
+                and int(
+                    s.get("agentQueue", {}).get("pendingArchiveDiscussionGeneration", 0)
+                )
+                == gen
+                and "disc-1" in (s.get("agentQueue", {}).get("notice") or ""),
+                "second working archive refused while disc-1 confirmation is pending",
+                timeout_seconds=6.0,
+            )
+            self.assertEqual(
+                contended["agentQueue"]["pendingArchiveDiscussionGeneration"], gen
             )
 
             # Wrong discussionId from client2 MUST be ignored!
@@ -805,7 +853,7 @@ wait "$child_pid"
             # 5. H2: Stopping bridge MUST cleanly reap running headless provider AND descendants!
             stop_bridge(process)
 
-        self.assertEqual(len(provider_pids), 2)
+        self.assertEqual(len(provider_pids), 4)
         for pid in provider_pids:
             wait_for_process_exit(pid, timeout_seconds=3.0)
 
@@ -1216,22 +1264,35 @@ printf '{{"session_id":"codex-ord-77","hook_event_name":"Stop","prompt":"Done"}}
                     "requestId": "req-vanished-dir",
                 }
             )
+            interleaved_statuses: list[dict] = []
             failed_result = client.read_ui_event_where(
                 lambda e: e.get("event") == "discussionHandoffResult"
                 and e.get("requestId") == "req-vanished-dir",
                 "correlated discussionHandoffResult returned for vanished directory",
                 timeout_seconds=8.0,
+                captured_statuses=interleaved_statuses,
             )
             self.assertIs(failed_result.get("ok"), False)
             self.assertTrue(bool(failed_result.get("error")))
-            after_fail = client.read_parent_status_where(
-                lambda s: any(
+            matching_statuses = [
+                s
+                for s in interleaved_statuses
+                if any(
                     r.get("kind") == "discussion" and r.get("id") == "disc-1"
                     for r in s.get("agentQueue", {}).get("sessions", [])
-                ),
-                "status after failed handoff",
-                timeout_seconds=6.0,
-            )
+                )
+            ]
+            if matching_statuses:
+                after_fail = matching_statuses[-1]
+            else:
+                after_fail = client.read_parent_status_where(
+                    lambda s: any(
+                        r.get("kind") == "discussion" and r.get("id") == "disc-1"
+                        for r in s.get("agentQueue", {}).get("sessions", [])
+                    ),
+                    "status after failed handoff",
+                    timeout_seconds=6.0,
+                )
             disc1_after_fail = next(
                 r
                 for r in after_fail["agentQueue"]["sessions"]
@@ -1394,6 +1455,310 @@ wait "$child_pid"
         self.assertEqual(len(slow_shell_pids), 2)
         for pid in provider_pids + slow_shell_pids:
             wait_for_process_exit(pid, timeout_seconds=3.0)
+
+    def test_verified_launch_exec_failure_ticket_revocation_and_correlated_nudge_results(
+        self,
+    ):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r3-launch-{port}"
+        home_dir = tmp_dir / "home"
+        project_dir = tmp_dir / "project"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        home_dir = home_dir.resolve()
+        project_dir = project_dir.resolve()
+        parent_bin = runfile_path("src/parent/workspace_parent")
+
+        # 1. R3-H4 direct --verified-launch verification:
+        # (a) Unlinking ticket before execution aborts with 125 and NEVER runs command!
+        revoked_ticket = tmp_dir / "revoked.ticket"
+        revoked_claimed = tmp_dir / "revoked.claimed"
+        revoked_status = tmp_dir / "revoked.status"
+        revoked_marker = tmp_dir / "revoked.ran"
+        revoked_res = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(revoked_ticket),
+                str(revoked_claimed),
+                str(revoked_status),
+                str(project_dir),
+                "--",
+                "/bin/sh",
+                "-c",
+                f"touch '{revoked_marker}'",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(revoked_res.returncode, 125)
+        self.assertFalse(revoked_marker.exists())
+        self.assertFalse(revoked_status.exists())
+
+        # (b) Nonexistent working directory writes cd_fail:... and exits non-zero.
+        cd_ticket = tmp_dir / "cd.ticket"
+        cd_claimed = tmp_dir / "cd.claimed"
+        cd_status = tmp_dir / "cd.status"
+        cd_ticket.write_text("launch\n", encoding="utf-8")
+        cd_res = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(cd_ticket),
+                str(cd_claimed),
+                str(cd_status),
+                str(tmp_dir / "does-not-exist"),
+                "--",
+                "/bin/true",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(cd_res.returncode, 0)
+        self.assertTrue(cd_status.read_text(encoding="utf-8").startswith("cd_fail:"))
+
+        # (c) Wrapped env + sh -c prompt loader targeting broken provider writes exec_fail:...
+        exec_ticket = tmp_dir / "exec.ticket"
+        exec_claimed = tmp_dir / "exec.claimed"
+        exec_status = tmp_dir / "exec.status"
+        prompt_file = tmp_dir / "prompt.txt"
+        exec_ticket.write_text("launch\n", encoding="utf-8")
+        prompt_file.write_text("Hello prompt", encoding="utf-8")
+        exec_res = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(exec_ticket),
+                str(exec_claimed),
+                str(exec_status),
+                str(project_dir),
+                "--",
+                "sh",
+                "-c",
+                "ignored",
+                "_",
+                str(prompt_file),
+                "env",
+                "MOE_TEST_VAR=1",
+                str(tmp_dir / "missing-provider-binary"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(exec_res.returncode, 0)
+        self.assertTrue(
+            wait_for_file(exec_status, timeout_seconds=3.0).startswith("exec_fail:")
+        )
+
+        # (d) Valid wrapped command unwraps prompt + env, executes in project_dir, and writes "ok".
+        ok_ticket = tmp_dir / "ok.ticket"
+        ok_claimed = tmp_dir / "ok.claimed"
+        ok_status = tmp_dir / "ok.status"
+        ok_prompt = tmp_dir / "ok-prompt.txt"
+        ok_out = tmp_dir / "ok.out"
+        ok_ticket.write_text("launch\n", encoding="utf-8")
+        ok_prompt.write_text("Verbatim prompt payload", encoding="utf-8")
+        ok_bin = write_executable_script(
+            tmp_dir / "fake-ok-bin.sh",
+            f"""#!/bin/sh
+printf 'PWD=%s|ENV=%s|ARG=%s\\n' "$(pwd)" "$MOE_TEST_VAR" "$1" > "{ok_out}"
+""",
+        )
+        ok_res = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(ok_ticket),
+                str(ok_claimed),
+                str(ok_status),
+                str(project_dir),
+                "--",
+                "sh",
+                "-c",
+                "ignored",
+                "_",
+                str(ok_prompt),
+                "env",
+                "MOE_TEST_VAR=present",
+                ok_bin,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok_res.returncode, 0)
+        self.assertEqual(wait_for_file(ok_status, timeout_seconds=3.0).strip(), "ok")
+        self.assertEqual(
+            wait_for_file(ok_out, timeout_seconds=3.0).strip(),
+            f"PWD={project_dir}|ENV=present|ARG=Verbatim prompt payload",
+        )
+
+        # 2. Live bridge E2E: post-preflight broken provider executable during handoff rolls back
+        # cleanly and emits correlated discussionHandoffResult(ok=False), AND nudges emit
+        # correlated discussionNudgeResult(ok=False / ok=True)!
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r3.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r3-1","status":"SUCCESS","response":"Proposal.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Use verified exec launch.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Launch\\",\\"recommendation\\":\\"Verify exec\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Exact\\"}]}\\n```"}}'
+""",
+        )
+        working_codex_script = """#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed.
+```json
+{"verdict":"AGREED","point_stances":[{"point_id":"p1","revision":1,"stance":"support","rationale":"Verified"}]}
+```
+EOF
+  printf '%s\\n' '{"type":"turn.completed"}'
+  exit 0
+fi
+exit 0
+"""
+        codex_path = tmp_dir / "fake-codex-r3.sh"
+        fake_codex = write_executable_script(codex_path, working_codex_script)
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Post-preflight exec failure test",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled before broken-exec handoff",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # Replace fake_codex with a broken shebang so preflight & chdir pass but kernel execvp fails!
+            write_executable_script(
+                codex_path, "#!/nonexistent/moe-broken-interpreter\n"
+            )
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Should fail in execvp",
+                    "requestId": "req-broken-exec",
+                }
+            )
+            captured_after_exec_fail: list[dict] = []
+            exec_fail_event = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-broken-exec",
+                "correlated discussionHandoffResult(ok=False) emitted on execvp failure",
+                timeout_seconds=10.0,
+                captured_statuses=captured_after_exec_fail,
+            )
+            self.assertIs(exec_fail_event.get("ok"), False)
+            self.assertTrue(bool(exec_fail_event.get("error")))
+
+            # Verify zero bound implementer and zero phantom agent sessions!
+            client.send_discussion_action(
+                {"action": "refreshDetail", "discussionId": "disc-1"}
+            )
+            detail_evt = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1",
+                "discussionDetail after exec failure",
+                timeout_seconds=6.0,
+            )
+            self.assertFalse(
+                bool(detail_evt["discussion"].get("boundImplementerSessionId"))
+            )
+            if captured_after_exec_fail:
+                latest_sessions = (
+                    captured_after_exec_fail[-1]
+                    .get("agentQueue", {})
+                    .get("sessions", [])
+                )
+                self.assertEqual(
+                    [r for r in latest_sessions if r.get("kind") != "discussion"],
+                    [],
+                    "failed execvp launch must leave zero phantom agent sessions",
+                )
+
+            # R3-H7: Correlated discussionNudgeResult for rejected AND accepted nudges!
+            client.send_discussion_action(
+                {
+                    "action": "nudge",
+                    "discussionId": "disc-999",
+                    "message": "Unknown discussion nudge",
+                    "requestId": "req-nudge-bad",
+                }
+            )
+            bad_nudge = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionNudgeResult"
+                and e.get("requestId") == "req-nudge-bad",
+                "rejected nudge emits correlated discussionNudgeResult(ok=False)",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(bad_nudge.get("ok"), False)
+            self.assertTrue(bool(bad_nudge.get("error")))
+
+            write_executable_script(codex_path, working_codex_script)
+            client.send_discussion_action(
+                {
+                    "action": "nudge",
+                    "discussionId": "disc-1",
+                    "message": "Follow-up direction",
+                    "requestId": "req-nudge-ok",
+                }
+            )
+            ok_nudge = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionNudgeResult"
+                and e.get("requestId") == "req-nudge-ok",
+                "accepted nudge emits correlated discussionNudgeResult(ok=True)",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(ok_nudge.get("ok"), True)
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
 
 
 if __name__ == "__main__":

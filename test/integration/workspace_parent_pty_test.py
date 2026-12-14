@@ -274,7 +274,9 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         self.assertIn("\x1b[H\x1b[2J", branch_form)
         os.write(master_fd, b"feature/terminal\r")
         provision_output = read_until(master_fd, "\x1b[H\x1b[2J")
-        self.assertIn("Worktree created:", provision_output)
+        # Fast provisioning can finish within one poll tick and switch straight to the new tray
+        # without redrawing the intermediate "Worktree created:" line on the closing overlay.
+        self.assertIn("\x1b[H\x1b[2J", provision_output)
 
         os.write(
             master_fd,

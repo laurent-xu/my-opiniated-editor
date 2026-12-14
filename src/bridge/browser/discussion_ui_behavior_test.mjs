@@ -2747,6 +2747,743 @@ async function testMobileRound2HandoffArchiveAndReconnect() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 6. Round 3 Hardening (R3-H1, R3-H2, R3-H3, R3-H7, R3-H8, R3-M2, R3-M5, S8)
+// ---------------------------------------------------------------------------
+async function testDesktopAndMobileRound3Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+
+  // --- Part A: Desktop R3-H2, R3-H7, R3-H8, R3-M2, R3-M5 ---
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+
+      // Open disc-1 with summaryTruncated=true and stale historical approvedHandoffPrompt (rev 4 vs rev 6).
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            sessions: [
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 6, turnCount: 4 },
+            ],
+          },
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 6,
+            handoffSummaryRevision: 4,
+            approvedHandoffPrompt: "STALE REV 4 PROMPT",
+            handoffPromptPreview: "FRESH REV 6 PREVIEW\n",
+            summaryTruncated: true,
+          }),
+        }),
+      );
+
+      // R3-M2: summaryTruncated banner visible on desktop.
+      assert.ok(
+        env.document.getElementById("discussion-status-banner").textContent.includes(
+          "Summary compacted for transport; open transcript for full detail",
+        ),
+        "desktop banner must show transport compaction warning when summaryTruncated is true",
+      );
+
+      // R3-M5: historical approvedHandoffPrompt from rev 4 must NOT override fresh rev 6 preview!
+      const headerActions = env.document.getElementById("discussion-header-actions");
+      findButtonByText(headerActions, "Hand off").click();
+      const handoffDialog = env.document.getElementById("discussion-handoff-dialog");
+      const handoffPrompt = env.document.getElementById("discussion-handoff-prompt");
+      const handoffSubmit = env.document.getElementById("discussion-handoff-submit");
+      const handoffError = env.document.getElementById("discussion-handoff-error");
+      assert.equal(handoffDialog.open, true);
+      assert.equal(handoffPrompt.value, "FRESH REV 6 PREVIEW\n");
+
+      // R3-H2: Competing binding in discussionDetail AND parent.status MUST NOT close desktop handoff dialog
+      // or hide a correlated discussionHandoffResult(ok=false)!
+      handoffPrompt.value = "My desktop edited prompt\n";
+      ws.sent.length = 0;
+      handoffSubmit.click();
+      const hFrame = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff",
+      );
+      assert.ok(hFrame && hFrame.json.requestId);
+      assert.equal(handoffSubmit.disabled, true);
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 6,
+            boundImplementerSessionId: "agent-competing-1",
+          }),
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            sessions: [
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "idle", stateLabel: "Idle", summaryRevision: 6, boundImplementerSessionId: "agent-competing-1" },
+            ],
+          },
+        }),
+      );
+      assert.equal(handoffDialog.open, true, "competing binding must not close desktop handoff dialog");
+      assert.equal(handoffSubmit.disabled, true);
+      assert.equal(handoffPrompt.value, "My desktop edited prompt\n");
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          requestId: hFrame.json.requestId,
+          discussionId: "disc-1",
+          ok: false,
+          error: "Implementer already replaced by another client",
+        }),
+      );
+      assert.equal(handoffDialog.open, true);
+      assert.equal(handoffSubmit.disabled, false);
+      assert.equal(handoffPrompt.value, "My desktop edited prompt\n");
+      assert.equal(handoffError.textContent, "Implementer already replaced by another client");
+      env.document.getElementById("discussion-handoff-cancel").click();
+      assert.equal(handoffDialog.open, false);
+
+      // R3-M5: Matching handoffSummaryRevision === summaryRevision DOES prefill approvedHandoffPrompt!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 6,
+            handoffSummaryRevision: 6,
+            approvedHandoffPrompt: "APPROVED REV 6 PROMPT",
+            handoffPromptPreview: "FRESH REV 6 PREVIEW\n",
+          }),
+        }),
+      );
+      findButtonByText(headerActions, "Hand off").click();
+      assert.equal(handoffPrompt.value, "APPROVED REV 6 PROMPT");
+      env.document.getElementById("discussion-handoff-cancel").click();
+
+      // R3-H7: Rejected nudge AND disconnect during pending nudge preserve desktop draft & decision chips!
+      const bodyEl = env.document.getElementById("discussion-body");
+      const nudgeInput = env.document.getElementById("discussion-nudge-input");
+      const nudgeSendBtn = env.document.getElementById("discussion-nudge-send");
+      const noticeEl = env.document.getElementById("discussion-composer-notice");
+      const chipsEl = env.document.getElementById("discussion-composer-chips");
+
+      findButtonByText(bodyEl, "JSONL").click();
+      nudgeInput.value = "Critical desktop nudge";
+      nudgeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      nudgeSendBtn.click();
+      const nFrame1 = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
+      );
+      assert.ok(nFrame1 && nFrame1.json.requestId);
+      assert.equal(nudgeSendBtn.disabled, true);
+      assert.equal(nudgeInput.value, "Critical desktop nudge");
+      assert.equal(chipsEl.hidden, false);
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionNudgeResult",
+          requestId: nFrame1.json.requestId,
+          discussionId: "disc-1",
+          ok: false,
+          error: "Disk full; failed to persist nudge",
+        }),
+      );
+      assert.equal(nudgeSendBtn.disabled, false);
+      assert.equal(nudgeInput.value, "Critical desktop nudge", "rejected nudge must preserve draft");
+      assert.equal(chipsEl.hidden, false, "rejected nudge must preserve decision chips");
+      assert.ok(noticeEl.textContent.includes("Disk full"));
+
+      // Re-submit and close socket before confirmation -> draft & chips stay preserved!
+      ws.sent.length = 0;
+      nudgeSendBtn.click();
+      assert.equal(nudgeSendBtn.disabled, true);
+      ws.simulateClose();
+      assert.equal(nudgeSendBtn.disabled, false);
+      assert.equal(nudgeInput.value, "Critical desktop nudge", "disconnect must preserve pending nudge draft");
+      assert.equal(chipsEl.hidden, false, "disconnect must preserve pending decision chips");
+      assert.ok(noticeEl.textContent.includes("Disconnected"));
+      ws.readyState = env.ctx.WebSocket.OPEN;
+
+      // R3-H8: Desktop archive clear-and-rearm guard (Pending A -> none -> Pending B) AND agent generation binding!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            pendingArchiveDiscussionId: "disc-1",
+            pendingArchiveDiscussionGeneration: 10,
+            pendingArchiveDiscussionTopic: "First topic",
+            sessions: [],
+          },
+        }),
+      );
+      // Another client cancels/clears pending archive -> status has NO pending archive.
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            sessions: [],
+          },
+        }),
+      );
+      // Another client immediately arms a DIFFERENT discussion B!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            pendingArchiveDiscussionId: "disc-2",
+            pendingArchiveDiscussionGeneration: 11,
+            pendingArchiveDiscussionTopic: "Second topic",
+            sessions: [],
+          },
+        }),
+      );
+      assert.ok(
+        env.document.getElementById("agent-archive-confirm-text").textContent.includes("changed"),
+        "clear-and-rearm must mark replacement target as changed on desktop",
+      );
+      env.document.getElementById("discussion-panel").focus();
+      ws.sent.length = 0;
+      env.document.getElementById("discussion-panel").dispatchEvent(
+        new FakeEvent("keydown", { key: "y", code: "KeyY" }),
+      );
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive").length,
+        0,
+        "first Y after clear-and-rearm must disarm instead of confirming disc-2",
+      );
+      env.document.getElementById("discussion-panel").dispatchEvent(
+        new FakeEvent("keydown", { key: "y", code: "KeyY" }),
+      );
+      const disc2Confirm = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive",
+      );
+      assert.equal(disc2Confirm.length, 1);
+      assertJsonEqual(disc2Confirm[0].json, {
+        action: "confirmArchive",
+        discussionId: "disc-2",
+        confirmationGeneration: 11,
+        confirmed: true,
+      });
+
+      // Agent archive clear-and-rearm + sessionId + confirmationGeneration binding on desktop!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            pendingArchiveSessionId: "agent-7",
+            pendingArchiveSessionGeneration: 3,
+            sessions: [],
+          },
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            sessions: [],
+          },
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            pendingArchiveSessionId: "agent-8",
+            pendingArchiveSessionGeneration: 4,
+            sessions: [],
+          },
+        }),
+      );
+      ws.sent.length = 0;
+      env.document.getElementById("discussion-panel").dispatchEvent(
+        new FakeEvent("keydown", { key: "y", code: "KeyY" }),
+      );
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "confirmArchive").length,
+        0,
+        "first Y after agent clear-and-rearm must disarm",
+      );
+      env.document.getElementById("discussion-panel").dispatchEvent(
+        new FakeEvent("keydown", { key: "y", code: "KeyY" }),
+      );
+      const agentConfirm = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "confirmArchive",
+      );
+      assert.equal(agentConfirm.length, 1);
+      assertJsonEqual(agentConfirm[0].json, {
+        action: "confirmArchive",
+        sessionId: "agent-8",
+        confirmationGeneration: 4,
+        confirmed: true,
+      });
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // --- Part B: Mobile R3-H1, R3-H2, R3-H3, R3-H7, R3-H8, R3-M2, R3-M5, S8 ---
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      let ws = env.sockets[0];
+      ws.simulateOpen();
+
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+
+      // R3-H1: Automatic destination changes on mobile MUST preserve draft ownership!
+      // Start with agent-1 (pane 1) and agent-2 (pane 2); auto-selects agent-1.
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "1" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true, agentSessionId: "agent-1" },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: false, activeTray: true, agentSessionId: "agent-2" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", state: "idle", stateLabel: "Idle" },
+              { kind: "agent", id: "agent-2", provider: "antigravity", providerLabel: "Agy", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      composeInput.value = "Secret prompt for agent-1";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // (a) agent-1 and pane 1 disappear -> mobile auto-switches to agent-2 -> draft MUST clear!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true, agentSessionId: "agent-2" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-2", provider: "antigravity", providerLabel: "Agy", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      assert.ok(env.document.getElementById("mobile-active-title").textContent.includes("Agy"));
+      assert.equal(composeInput.value, "", "agent-1 draft must NEVER leak to auto-selected agent-2");
+
+      // (b) agent-2 disappears while its underlying shell pane 2 stays alive -> falls back to shell pane 2 -> draft MUST clear!
+      composeInput.value = "Prompt for agent-2";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [],
+          },
+        }),
+      );
+      assert.ok(env.document.getElementById("mobile-active-title").textContent.includes("Zsh"));
+      assert.equal(composeInput.value, "", "agent-2 draft must NEVER leak into underlying shell pane");
+
+      // (c) Shell draft on pane 2 must NOT leak when agent-3 attaches to pane 2!
+      composeInput.value = "echo shell-only";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true, agentSessionId: "agent-3" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-3", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 6, turnCount: 4 },
+            ],
+          },
+        }),
+      );
+      assert.equal(composeInput.value, "", "shell draft must NEVER leak into newly attached agent-3");
+
+      // (d) Discussion draft must NOT leak when disc-1 is archived and mobile auto-switches to agent-3!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      composeInput.value = "Nudge draft for disc-1";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true, agentSessionId: "agent-3" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-3", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      assert.equal(env.document.getElementById("mobile-discussion-view").hidden, true);
+      assert.equal(composeInput.value, "", "archived discussion draft must NEVER leak to auto-selected agent-3");
+
+      // Re-open disc-1 -> preserved draft restores, and sessionsTruncated=true does NOT evict disc-1!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true, agentSessionId: "agent-3" },
+          ],
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            sessions: [
+              { kind: "agent", id: "agent-3", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 6, turnCount: 4 },
+            ],
+          },
+        }),
+      );
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      assert.equal(composeInput.value, "Nudge draft for disc-1");
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [],
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            sessionsTruncated: true,
+            sessions: [],
+          },
+        }),
+      );
+      assert.equal(
+        env.document.getElementById("mobile-discussion-view").hidden,
+        false,
+        "sessionsTruncated=true must not evict selected discussion on mobile",
+      );
+
+      // R3-M2 & R3-M5 on mobile: summaryTruncated banner + historical approvedHandoffPrompt ignored on newer rev!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 6,
+            handoffSummaryRevision: 4,
+            approvedHandoffPrompt: "STALE MOBILE REV 4 PROMPT",
+            handoffPromptPreview: "FRESH MOBILE REV 6 PREVIEW\n",
+            summaryTruncated: true,
+          }),
+        }),
+      );
+      assert.ok(
+        env.document.getElementById("mobile-discussion-banner").textContent.includes(
+          "Summary compacted for transport; open transcript for full detail",
+        ),
+        "mobile banner must display summary compaction warning",
+      );
+
+      // R3-H7 on mobile: rejected nudge preserves draft & decision chips!
+      const discBody = env.document.getElementById("mobile-discussion-body");
+      const chipsEl = env.document.getElementById("mobile-discussion-chips");
+      findButtonByText(discBody, "JSONL").click();
+      composeInput.value = "Critical mobile nudge";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const mnFrame = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
+      );
+      assert.ok(mnFrame && mnFrame.json.requestId);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionNudgeResult",
+          requestId: mnFrame.json.requestId,
+          discussionId: "disc-1",
+          ok: false,
+          error: "Mobile nudge disk failure",
+        }),
+      );
+      assert.equal(composeInput.value, "Critical mobile nudge");
+      assert.equal(chipsEl.hidden, false);
+      assert.ok(env.document.getElementById("mobile-notice-bar").textContent.includes("Mobile nudge disk failure"));
+
+      // R3-H2 + R3-M5 on mobile: competing binding before discussionHandoffResult(ok=false) keeps sheet open!
+      const discBar = env.document.getElementById("mobile-discussion-bar");
+      findButtonByText(discBar, "Hand off").click();
+      const handoffSheet = env.document.getElementById("mobile-handoff-sheet");
+      const handoffPrompt = env.document.getElementById("mobile-handoff-prompt");
+      const handoffSubmit = env.document.getElementById("mobile-handoff-submit-btn");
+      assert.equal(handoffSheet.hidden, false);
+      assert.equal(handoffPrompt.value, "FRESH MOBILE REV 6 PREVIEW\n");
+
+      handoffPrompt.value = "My mobile edited prompt\n";
+      ws.sent.length = 0;
+      handoffSubmit.click();
+      const mhFail = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff",
+      );
+      assert.ok(mhFail && mhFail.json.requestId);
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({ id: "disc-1", summaryRevision: 6, boundImplementerSessionId: "agent-rival" }),
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "9", busy: false, focused: true, activeTray: true, agentSessionId: "agent-rival" },
+          ],
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            sessions: [
+              { kind: "agent", id: "agent-rival", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "9", state: "working", stateLabel: "Working" },
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "idle", stateLabel: "Idle", summaryRevision: 6, boundImplementerSessionId: "agent-rival" },
+            ],
+          },
+        }),
+      );
+      assert.equal(handoffSheet.hidden, false, "competing binding must not hide mobile handoff sheet");
+      assert.equal(handoffPrompt.value, "My mobile edited prompt\n");
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          requestId: mhFail.json.requestId,
+          discussionId: "disc-1",
+          ok: false,
+          error: "Rival handoff won",
+        }),
+      );
+      assert.equal(handoffSheet.hidden, false);
+      assert.equal(handoffSubmit.disabled, false);
+      assert.equal(handoffPrompt.value, "My mobile edited prompt\n");
+      assert.ok(env.document.getElementById("mobile-notice-bar").textContent.includes("Rival handoff won"));
+
+      // R3-H3: Confirmed mobile handoff session survives reconnect BEFORE parent.status carries it!
+      ws.sent.length = 0;
+      handoffSubmit.click();
+      const mhRecon = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff",
+      );
+      assert.ok(mhRecon && mhRecon.json.requestId);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          requestId: mhRecon.json.requestId,
+          discussionId: "disc-1",
+          ok: true,
+          sessionId: "agent-recon",
+        }),
+      );
+      assert.equal(handoffSheet.hidden, true);
+      assert.equal(env.document.getElementById("mobile-discussion-view").hidden, false);
+
+      // Disconnect and reconnect BEFORE parent.status includes agent-recon!
+      const prevCount = env.sockets.length;
+      ws.simulateClose();
+      for (let i = 0; i < 20 && env.sockets.length === prevCount; ++i) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      assert.ok(env.sockets.length > prevCount);
+      ws = env.sockets[env.sockets.length - 1];
+      ws.simulateOpen();
+
+      // Now parent.status arrives on the reconnected socket with agent-recon -> mobile MUST transition!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "10", busy: false, focused: true, activeTray: true, agentSessionId: "agent-recon" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-recon", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "10", state: "working", stateLabel: "Working" },
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "idle", stateLabel: "Idle", summaryRevision: 6, boundImplementerSessionId: "agent-recon" },
+            ],
+          },
+        }),
+      );
+      assert.equal(env.document.getElementById("mobile-discussion-view").hidden, true, "confirmed handoff must survive reconnect and select agent-recon");
+      assert.ok(env.document.getElementById("mobile-active-title").textContent.includes("Codex"));
+
+      // R3-H8 on mobile: clear-and-rearm guard + agent sessionId & confirmationGeneration binding!
+      env.document.getElementById("mobile-queue-btn").click();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [],
+          agentQueue: {
+            pendingArchiveDiscussionId: "disc-1",
+            pendingArchiveDiscussionGeneration: 10,
+            pendingArchiveDiscussionTopic: "First",
+            sessions: [],
+          },
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [],
+          agentQueue: { sessions: [] },
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [],
+          agentQueue: {
+            pendingArchiveSessionId: "agent-8",
+            pendingArchiveSessionGeneration: 4,
+            sessions: [],
+          },
+        }),
+      );
+      assert.ok(env.document.getElementById("mobile-archive-confirm-text").textContent.includes("changed"));
+      ws.sent.length = 0;
+      env.document.getElementById("mobile-archive-yes").click();
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "confirmArchive").length,
+        0,
+        "first mobile tap after clear-and-rearm must disarm",
+      );
+      env.document.getElementById("mobile-archive-yes").click();
+      const mAgentConfirm = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "confirmArchive",
+      );
+      assert.equal(mAgentConfirm.length, 1);
+      assertJsonEqual(mAgentConfirm[0].json, {
+        action: "confirmArchive",
+        sessionId: "agent-8",
+        confirmationGeneration: 4,
+        confirmed: true,
+      });
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -2755,6 +3492,7 @@ async function main() {
   testDesktopRound2Hardening();
   testMobileRound2Hardening();
   await testMobileRound2HandoffArchiveAndReconnect();
+  await testDesktopAndMobileRound3Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

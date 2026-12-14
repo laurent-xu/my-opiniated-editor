@@ -558,6 +558,7 @@ sleep 30
                 "ledger picker opened in active view",
             )
             self.assertIsNotNone(picker_open.get("worktreeOverlayStartRow"))
+            client.read_terminal_output_until("Ledger (Active)> ")
 
             # 2. Tab switches Active -> All view.
             client.send_worktree_overlay_navigation("tab")
@@ -567,6 +568,7 @@ sleep 30
                 "ledger picker switched to all view",
             )
             self.assertEqual(picker_all["ledger"]["pickerView"], "all")
+            client.read_terminal_output_until("Ledger (All)> ")
 
             # 3. pickerToggleDone marks highlighted item Done, then toggles it back to Open.
             client.send_ledger_action({"action": "pickerToggleDone"})
@@ -576,6 +578,7 @@ sleep 30
                 "highlighted picker item marked done",
             )
             self.assertEqual(toggled_done["ledger"]["counts"]["open"], 1)
+            client.read_terminal_output_until("Ledger (All)> ")
 
             client.send_ledger_action({"action": "pickerToggleDone"})
             toggled_open = None
@@ -613,6 +616,7 @@ sleep 30
                 f"reloaded ledger picker prompt rendered; output was {picker_terminal_output!r}",
             )
             self.assertEqual(toggled_open["ledger"]["counts"]["done"], 0)
+            client.read_terminal_output_until("Ledger (All)> ")
 
             # 4. Enter closes picker and emits openLedgerDispatch UI event for the selected item.
             client.read_terminal_output_until("Ledger (All)> ")
@@ -658,6 +662,7 @@ sleep 30
                 lambda s: s.get("overlay") == "ledgerPicker",
                 "ledger picker reopened for quick dispatch",
             )
+            client.read_terminal_output_until("Ledger (Active)> ")
             client.send_ledger_action(
                 {"action": "pickerQuickDispatch", "provider": "codex"}
             )
@@ -681,6 +686,7 @@ sleep 30
                 lambda s: s.get("overlay") == "ledgerPicker",
                 "ledger picker opened on tray 2",
             )
+            client.read_terminal_output_until("Ledger (Active)> ")
             client.send_ledger_action({"action": "pickerJump"})
             jumped = client.read_parent_status_where(
                 lambda s: s.get("overlay") == "none"
@@ -695,6 +701,7 @@ sleep 30
                 lambda s: s.get("overlay") == "ledgerPicker",
                 "ledger picker opened for archive",
             )
+            client.read_terminal_output_until("Ledger (Active)> ")
             client.send_ledger_action({"action": "pickerArchive"})
             archived = client.read_parent_status_where(
                 lambda s: s.get("overlay") == "ledgerPicker"
@@ -1009,6 +1016,173 @@ sleep 30
             self.assertEqual(
                 after_clear["items"][2]["priorityScores"],
                 [{"scorer": "human", "score": 0}],
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_ledger_failed_replacement_discussion_worktree_clears_stale_discussion_jump(
+        self,
+    ):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"ledger-r3-stale-jump-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        repository = tmp_dir / "repo"
+        main_worktree = repository / "main"
+        (repository / ".bare").mkdir(parents=True)
+        (repository / ".git").write_text("gitdir: ./.bare\n", encoding="utf-8")
+        main_worktree.mkdir()
+        (main_worktree / ".git").touch()
+        repository = repository.resolve()
+        main_worktree = main_worktree.resolve()
+
+        initial_porcelain = (
+            f"worktree {repository / '.bare'}\n"
+            "HEAD 111\n"
+            "bare\n\n"
+            f"worktree {main_worktree}\n"
+            "HEAD 222\n"
+            "branch refs/heads/main\n\n"
+        )
+        register_worktree_repository(port, repository, initial_porcelain)
+
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-ledger-r3.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-lr3-1","status":"SUCCESS","response":"Proposal.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Design discussion.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Plan\\",\\"recommendation\\":\\"Simple\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Clear\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-ledger-r3.sh",
+            """#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed.
+```json
+{"verdict":"AGREED","point_stances":[{"point_id":"p1","revision":1,"stance":"support","rationale":"Clean"}]}
+```
+EOF
+  printf '%s\\n' '{"type":"turn.completed"}'
+  exit 0
+fi
+exit 0
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=main_worktree,
+            extra_environment={
+                "MOE_GIT_EXECUTABLE": runfile_path("test/fixtures/fake_git"),
+                "MOE_FAKE_GIT_WORKTREE_LIST": initial_porcelain,
+                "MOE_FAKE_GIT_FAIL_OPERATION": "worktree-add",
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            # 1. Add ledger item and dispatch initial discussion into existing tray -> disc-1.
+            client.send_ledger_action(
+                {
+                    "action": "add",
+                    "title": "Re-dispatch stale link check",
+                    "repositoryRoot": str(repository),
+                    "suggestedBranch": "feat/failing-wt",
+                }
+            )
+            snap1 = client.read_ui_event_where(
+                lambda e: e.get("event") == "ledgerSnapshot"
+                and any(item.get("id") == "ldg-1" for item in e.get("items", [])),
+                "ldg-1 added to ledger",
+            )
+            self.assertTrue(any(i.get("id") == "ldg-1" for i in snap1["items"]))
+
+            client.send_ledger_action(
+                {
+                    "action": "dispatch",
+                    "itemId": "ldg-1",
+                    "dispatchMode": "discussion",
+                    "trayMode": "existing",
+                    "targetTrayKey": "anonymous:1",
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 created and converged from ldg-1",
+                timeout_seconds=12.0,
+            )
+
+            # Close disc-1 panel before dispatching a replacement discussion into a failing worktree.
+            client.send_discussion_action({"action": "close", "discussionId": "disc-1"})
+            client.read_parent_status_where(
+                lambda s: not s.get("agentQueue", {}).get("openDiscussionId"),
+                "disc-1 closed",
+            )
+
+            # 2. Dispatch replacement discussion into a NEW worktree whose git worktree add fails!
+            client.send_ledger_action(
+                {
+                    "action": "dispatch",
+                    "itemId": "ldg-1",
+                    "dispatchMode": "discussion",
+                    "trayMode": "new",
+                    "repositoryRoot": str(repository),
+                    "branch": "feat/failing-wt",
+                }
+            )
+            # Wait for the worktree provision failure notice.
+            client.read_parent_status_where(
+                lambda s: "failed"
+                in (s.get("agentQueue", {}).get("notice") or "").lower(),
+                "replacement worktree provision failed cleanly",
+                timeout_seconds=10.0,
+            )
+
+            # Verify ledger snapshot cleared stale linkedDiscussionId!
+            client.send_ledger_action({"action": "refresh"})
+            snap_after = client.read_ui_event_where(
+                lambda e: e.get("event") == "ledgerSnapshot"
+                and any(item.get("id") == "ldg-1" for item in e.get("items", [])),
+                "ledger snapshot after failed replacement provision",
+            )
+            ldg1 = next(i for i in snap_after["items"] if i.get("id") == "ldg-1")
+            self.assertFalse(
+                bool(ldg1.get("linkedDiscussionId")),
+                f"stale linkedDiscussionId must be cleared on replacement dispatch: {ldg1}",
+            )
+
+            # 3. Executing ledger jump MUST NOT jump back to old disc-1!
+            client.send_ledger_action({"action": "jump", "itemId": "ldg-1"})
+            after_jump = client.read_parent_status_where(
+                lambda s: "no longer available"
+                in (s.get("ledger", {}).get("notice") or "").lower(),
+                "ledger jump reports unavailable tray instead of jumping to stale disc-1",
+                timeout_seconds=6.0,
+            )
+            self.assertNotEqual(
+                after_jump.get("agentQueue", {}).get("openDiscussionId"),
+                "disc-1",
             )
         finally:
             if client is not None:

@@ -333,7 +333,11 @@ class WebSocketClient:
         )
 
     def read_ui_event_where(
-        self, predicate, description: str, timeout_seconds: float = 8.0
+        self,
+        predicate,
+        description: str,
+        timeout_seconds: float = 8.0,
+        captured_statuses: list[dict] | None = None,
     ) -> dict:
         deadline = time.monotonic() + timeout_seconds
         events = []
@@ -346,7 +350,13 @@ class WebSocketClient:
                 break
             if opcode == 0x8:
                 break
-            if opcode not in (0x1, 0x2) or not payload or payload[:1] != b"4":
+            if opcode not in (0x1, 0x2) or not payload:
+                continue
+            if payload[:1] == b"1":
+                if captured_statuses is not None:
+                    captured_statuses.append(json.loads(payload[1:].decode()))
+                continue
+            if payload[:1] != b"4":
                 continue
 
             event = json.loads(payload[1:].decode())
