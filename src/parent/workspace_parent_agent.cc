@@ -1784,8 +1784,9 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
                    pane_target != nullptr) {
           services.discussion.manager.set_open_discussion(std::nullopt);
           ++services.user_navigation_epoch;
-          FocusOrResumeResult const focused = focus_or_resume_session(
-              pane_target->session_id, trays, agent, services, channels.view, open_disc.has_value());
+          FocusOrResumeResult const focused =
+              focus_or_resume_session(pane_target->session_id, trays, agent, services,
+                                      channels.view, open_disc.has_value());
           sources_invalidated = focused.sources_invalidated || sources_invalidated;
           redraw = true;
         }
@@ -1959,8 +1960,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         agent.overlay.reset();
         sources_invalidated = true;
       }
-      FocusOrResumeResult const focused = focus_or_resume_session(
-          *id, trays, agent, services, channels.view, had_open_disc);
+      FocusOrResumeResult const focused =
+          focus_or_resume_session(*id, trays, agent, services, channels.view, had_open_disc);
       sources_invalidated = focused.sources_invalidated || sources_invalidated;
       publish = true;
       redraw = true;
@@ -2299,7 +2300,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         services.known_worktrees_mtime.reset();
         refresh_known_worktrees_if_changed(services);
         static_cast<void>(sync_agent_session_tray_labels(agent, services));
-        reload_agent_overlay_if_open(agent);
+        reload_agent_overlay_if_open(agent, services);
         reload_ledger_overlay_if_open(services);
         if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
             overlay != nullptr) {

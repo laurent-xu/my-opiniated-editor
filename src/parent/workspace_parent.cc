@@ -543,7 +543,7 @@ void poll_worktree_overlays(TrayManager& trays, ParentCommandDispatcher const& c
     }
     if (refresh_known_worktrees_if_changed(services)) {
       if (sync_agent_session_tray_labels(agent, services)) {
-        reload_agent_overlay_if_open(agent);
+        reload_agent_overlay_if_open(agent, services);
       }
       reload_ledger_overlay_if_open(services);
     }

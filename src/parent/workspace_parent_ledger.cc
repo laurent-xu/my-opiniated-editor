@@ -1085,9 +1085,9 @@ bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& d
         }
         bool const had_open_disc = services.discussion.manager.open_discussion_id().has_value();
         services.discussion.manager.set_open_discussion(std::nullopt);
-        FocusOrResumeResult const focused = focus_or_resume_session(
-            AgentSessionId(*item->linked_session_id), trays, agent, services, channels.view,
-            had_open_disc);
+        FocusOrResumeResult const focused =
+            focus_or_resume_session(AgentSessionId(*item->linked_session_id), trays, agent,
+                                    services, channels.view, had_open_disc);
         sources_invalidated = focused.sources_invalidated || sources_invalidated;
         redraw = true;
         publish = true;
@@ -1440,7 +1440,7 @@ IpcJsonResult handle_set_repository_nickname_ipc(TrayManager& trays, AgentContex
     services.known_worktrees_mtime.reset();
     refresh_known_worktrees_if_changed(services);
     static_cast<void>(sync_agent_session_tray_labels(agent, services));
-    reload_agent_overlay_if_open(agent);
+    reload_agent_overlay_if_open(agent, services);
     reload_ledger_overlay_if_open(services);
     if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
         overlay != nullptr) {

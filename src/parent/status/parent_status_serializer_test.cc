@@ -356,6 +356,7 @@ TEST(ParentStatusTest, SerializesCompactDiscussionQueueRows) {
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
 
   std::string const serialized = moe::parent::serialize_parent_status(status);
@@ -732,6 +733,7 @@ TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtecte
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
   constexpr std::size_t TIGHT_BUDGET = static_cast<std::size_t>(4U) * 1024U;
   std::string const tight_bounded =
@@ -772,6 +774,7 @@ TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtecte
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
   std::string const routing_bounded = moe::parent::serialize_parent_status_bounded(
       std::move(routing_status), pane_view, TIGHT_BUDGET);
@@ -796,6 +799,7 @@ TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtecte
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
   constexpr std::size_t VERY_TIGHT = 1024U;
   std::string const top_bounded = moe::parent::serialize_parent_status_bounded(
@@ -847,6 +851,7 @@ TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtecte
               },
           },
       .repositories = {},
+      .repository_nicknames = {},
   };
   constexpr std::size_t ATTACHED_BUDGET = static_cast<std::size_t>(6U) * 1024U;
   std::string const attached_bounded = moe::parent::serialize_parent_status_bounded(
