@@ -75,6 +75,7 @@ class AsyncGitWorktreeProbe {
   [[nodiscard]] std::optional<bool> poll_step(std::chrono::steady_clock::time_point now,
                                               bool shutdown_requested);
   void cancel() noexcept;
+  void force_kill_and_reap_on_shutdown() noexcept;
 
  private:
   void begin_termination(std::chrono::steady_clock::time_point now) noexcept;

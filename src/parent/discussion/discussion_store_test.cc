@@ -574,5 +574,158 @@ TEST(DiscussionStoreTest, MigratesOversizedLegacyIdentifiersWithoutQuarantiningS
   EXPECT_EQ(reloaded, loaded);
 }
 
+TEST(DiscussionStoreTest, LegacyIdentifierMigrationAvoidsCollisionsWithExistingValidIds) {
+  std::filesystem::path const root = unique_temp_dir("r7-legacy-id-collision");
+  std::filesystem::path const store_file = root / "discussions.pb";
+
+  // R7-H4: Astra's exact collision counterexamples:
+  // 1. User decisions: "u1\nlegacy" whose default migration output is "u1legacy_36d6b06583fd4db7",
+  //    coexisting in the same discussion with literal valid ID "u1legacy_36d6b06583fd4db7".
+  // 2. Decision points: 129 copies of 'a' whose default migration output is
+  //    111*'a' + "_c12cb024a2e5551c", coexisting with that literal valid point ID.
+  std::string const legacy_ctrl_dec_id = "u1\nlegacy";
+  std::string const colliding_valid_dec_id = "u1legacy_36d6b06583fd4db7";
+  std::string const legacy_long_pt_id(129U, 'a');
+  std::string const colliding_valid_pt_id = std::string(111U, 'a') + "_c12cb024a2e5551c";
+
+  discussion_persistence::DiscussionStoreRecord rec;
+  rec.set_format_version(DiscussionStore::FORMAT_VERSION);
+
+  auto* const disc_points = rec.add_discussions();
+  disc_points->set_id("disc-collision-points");
+  disc_points->set_topic("Point ID collision migration");
+  disc_points->set_workspace_path("/tmp/collision-points");
+  disc_points->add_participants(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  disc_points->add_participants(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  disc_points->set_state(discussion_persistence::DISCUSSION_STATE_UNREAD_FINISHED);
+  disc_points->set_resolution_status(discussion_persistence::DISCUSSION_RESOLUTION_STATUS_VERIFIED);
+  disc_points->set_burst_number(1U);
+  disc_points->set_brief_revision(1U);
+  disc_points->set_next_attempt_id(3U);
+  disc_points->set_current_brief("Both colliding point IDs preserved distinctly.");
+
+  for (std::string const& pt_id : {legacy_long_pt_id, colliding_valid_pt_id}) {
+    auto* const pt = disc_points->add_current_points();
+    pt->set_id(pt_id);
+    pt->set_revision(1U);
+    pt->set_title("Title for " + pt_id.substr(0U, 8U));
+    pt->set_recommendation("Rec");
+    for (auto const prov : {discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY,
+                            discussion_persistence::DISCUSSION_PROVIDER_CODEX}) {
+      auto* const st = disc_points->add_current_stances();
+      st->set_point_id(pt_id);
+      st->set_revision(1U);
+      st->set_brief_revision(1U);
+      st->set_provider(prov);
+      st->set_stance(discussion_persistence::DISCUSSION_POINT_STANCE_KIND_SUPPORT);
+      st->set_rationale("Agreed");
+      st->set_turn_number(prov == discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY ? 1U
+                                                                                          : 2U);
+    }
+  }
+  auto* const t1 = disc_points->add_turns();
+  t1->set_turn_number(1U);
+  t1->set_burst_number(1U);
+  t1->set_provider(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  t1->set_role(discussion_persistence::DISCUSSION_TURN_ROLE_PROPOSER);
+  t1->set_verdict(discussion_persistence::DISCUSSION_TURN_VERDICT_PROPOSAL);
+  t1->set_brief_revision(1U);
+  t1->add_points()->set_id(legacy_long_pt_id);
+  t1->mutable_points(0)->set_revision(1U);
+  t1->add_points()->set_id(colliding_valid_pt_id);
+  t1->mutable_points(1)->set_revision(1U);
+  auto* const t2 = disc_points->add_turns();
+  t2->set_turn_number(2U);
+  t2->set_burst_number(1U);
+  t2->set_provider(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  t2->set_role(discussion_persistence::DISCUSSION_TURN_ROLE_REVIEWER);
+  t2->set_verdict(discussion_persistence::DISCUSSION_TURN_VERDICT_AGREED);
+  t2->set_brief_revision(1U);
+
+  auto* const disc_decs = rec.add_discussions();
+  disc_decs->set_id("disc-collision-decs");
+  disc_decs->set_topic("Decision ID collision migration");
+  disc_decs->set_workspace_path("/tmp/collision-decs");
+  disc_decs->add_participants(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  disc_decs->add_participants(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  disc_decs->set_state(discussion_persistence::DISCUSSION_STATE_NEEDS_ACTION);
+  disc_decs->set_needs_action_reason(
+      discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_BATCHED_USER_DECISION);
+  disc_decs->set_resolution_status(
+      discussion_persistence::DISCUSSION_RESOLUTION_STATUS_NEEDS_USER_DECISION);
+  disc_decs->set_burst_number(1U);
+  disc_decs->set_next_attempt_id(2U);
+  auto* const d_legacy = disc_decs->add_batched_user_decisions();
+  d_legacy->set_id(legacy_ctrl_dec_id);
+  d_legacy->set_question("Legacy control-char question");
+  d_legacy->add_options("A");
+  auto* const d_valid = disc_decs->add_batched_user_decisions();
+  d_valid->set_id(colliding_valid_dec_id);
+  d_valid->set_question("Already-valid colliding question");
+  d_valid->add_options("B");
+  auto* const n_ref = disc_decs->add_nudges();
+  n_ref->set_sequence(1U);
+  n_ref->set_message("Historical answer referencing legacy ID");
+  n_ref->add_answered_decision_ids(legacy_ctrl_dec_id);
+  n_ref->set_addressed(true);
+
+  auto* const companion = rec.add_discussions();
+  companion->set_id("disc-companion");
+  companion->set_topic("Companion discussion");
+  companion->set_workspace_path("/tmp/companion");
+  companion->add_participants(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  companion->add_participants(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  companion->set_state(discussion_persistence::DISCUSSION_STATE_SEEN_IDLE);
+  companion->set_resolution_status(
+      discussion_persistence::DISCUSSION_RESOLUTION_STATUS_UNVERIFIED_PENDING);
+  companion->set_burst_number(1U);
+  companion->set_next_attempt_id(1U);
+
+  std::string bytes;
+  ASSERT_TRUE(rec.SerializeToString(&bytes));
+  {
+    std::ofstream file(store_file, std::ios::binary | std::ios::trunc);
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  }
+
+  DiscussionStore const store(store_file);
+  std::vector<Discussion> const loaded = store.load();
+  ASSERT_EQ(loaded.size(), 3U);
+  EXPECT_EQ(loaded[2].id, DiscussionId("disc-companion"));
+
+  // Points: unchanged valid ID preserved verbatim; migrated legacy ID is distinct and consistent
+  // across current_points, current_stances, and turn history!
+  ASSERT_EQ(loaded[0].current_points.size(), 2U);
+  std::string const migrated_pt_id = loaded[0].current_points[0].id.value();
+  EXPECT_EQ(loaded[0].current_points[1].id.value(), colliding_valid_pt_id);
+  EXPECT_NE(migrated_pt_id, colliding_valid_pt_id);
+  EXPECT_TRUE(is_valid_discussion_identifier(migrated_pt_id));
+  ASSERT_EQ(loaded[0].current_stances.size(), 4U);
+  EXPECT_EQ(loaded[0].current_stances[0].point_id.value(), migrated_pt_id);
+  EXPECT_EQ(loaded[0].current_stances[1].point_id.value(), migrated_pt_id);
+  EXPECT_EQ(loaded[0].current_stances[2].point_id.value(), colliding_valid_pt_id);
+  EXPECT_EQ(loaded[0].current_stances[3].point_id.value(), colliding_valid_pt_id);
+  ASSERT_EQ(loaded[0].turns.size(), 2U);
+  ASSERT_EQ(loaded[0].turns[0].points.size(), 2U);
+  EXPECT_EQ(loaded[0].turns[0].points[0].id.value(), migrated_pt_id);
+  EXPECT_EQ(loaded[0].turns[0].points[1].id.value(), colliding_valid_pt_id);
+
+  // User decisions: unchanged valid ID preserved verbatim; migrated legacy ID is distinct and
+  // consistent across batched_user_decisions and nudges[].answered_decision_ids!
+  ASSERT_EQ(loaded[1].batched_user_decisions.size(), 2U);
+  std::string const migrated_dec_id = loaded[1].batched_user_decisions[0].id;
+  EXPECT_EQ(loaded[1].batched_user_decisions[1].id, colliding_valid_dec_id);
+  EXPECT_NE(migrated_dec_id, colliding_valid_dec_id);
+  EXPECT_TRUE(is_valid_discussion_identifier(migrated_dec_id));
+  ASSERT_EQ(loaded[1].nudges.size(), 1U);
+  ASSERT_EQ(loaded[1].nudges[0].answered_decision_ids.size(), 1U);
+  EXPECT_EQ(loaded[1].nudges[0].answered_decision_ids[0], migrated_dec_id);
+
+  // Save & reload stays 100% identical with zero aliasing and zero quarantine!
+  store.save(loaded);
+  std::vector<Discussion> const reloaded = store.load();
+  EXPECT_EQ(reloaded, loaded);
+}
+
 }  // namespace
 }  // namespace moe::parent

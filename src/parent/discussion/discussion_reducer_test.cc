@@ -1141,6 +1141,12 @@ TEST(DiscussionReducerTest,
   EXPECT_EQ(summaries[0].consensus, DiscussionPointConsensus::CONTROVERSIAL);
   ASSERT_EQ(summaries[0].stances.size(), 2U);
   EXPECT_EQ(summaries[0].stances[1].alternative, "Recommend B");
+  std::vector<AgentProvider> const alt_pending =
+      compute_alternative_pending_providers(discussion, summaries[0], summaries[0].stances[1]);
+  EXPECT_EQ(alt_pending, std::vector<AgentProvider>{AgentProvider::ANTIGRAVITY});
+  EXPECT_TRUE(
+      compute_alternative_pending_providers(discussion, summaries[0], summaries[0].stances[0])
+          .empty());
 
   // M5 commit-time sequence check: nudge #1 arrives while Turn 1 is in flight generating unseen
   // question u1 -> u1 records commit-time raised_at_nudge_sequence == 1, so nudge #1 CANNOT have

@@ -338,7 +338,7 @@ bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher
 void cancel_pending_discussion_creates(WorkspaceServices& services) {
   for (PendingDiscussionCreate& pending : services.discussion.pending_creates) {
     pending.cancelled = true;
-    pending.probe.cancel();
+    pending.probe.force_kill_and_reap_on_shutdown();
   }
   services.discussion.pending_creates.clear();
 }

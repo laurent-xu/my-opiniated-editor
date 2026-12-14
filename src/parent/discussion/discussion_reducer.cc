@@ -480,6 +480,31 @@ std::vector<DiscussionPointSummary> compute_point_summaries(Discussion const& di
   return summaries;
 }
 
+std::vector<AgentProvider> compute_alternative_pending_providers(
+    Discussion const& discussion, DiscussionPointSummary const& summary,
+    DiscussionPointStance const& stance) {
+  if (!stance.alternative.has_value() || base::trim_ascii_whitespace(*stance.alternative).empty()) {
+    return {};
+  }
+  std::vector<AgentProvider> pending;
+  for (AgentProvider const participant : discussion.participants) {
+    if (participant == stance.provider) {
+      continue;
+    }
+    bool responded_after = false;
+    for (DiscussionPointStance const& other : summary.stances) {
+      if (other.provider == participant && other.turn_number > stance.turn_number) {
+        responded_after = true;
+        break;
+      }
+    }
+    if (!responded_after) {
+      pending.push_back(participant);
+    }
+  }
+  return pending;
+}
+
 bool is_brief_fully_verified(Discussion const& discussion) {
   if (discussion.current_brief.empty() || discussion.brief_revision == 0U ||
       discussion.turns.empty() || !has_any_in_brief_point(discussion.current_points)) {

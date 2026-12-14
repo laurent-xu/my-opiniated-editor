@@ -53,6 +53,10 @@ struct DiscussionTurnFailureInput {
 [[nodiscard]] std::vector<DiscussionPointSummary> compute_point_summaries(
     Discussion const& discussion);
 
+[[nodiscard]] std::vector<AgentProvider> compute_alternative_pending_providers(
+    Discussion const& discussion, DiscussionPointSummary const& summary,
+    DiscussionPointStance const& stance);
+
 [[nodiscard]] bool is_brief_fully_verified(Discussion const& discussion);
 
 [[nodiscard]] std::optional<std::string> validate_turn_payload_for_dispatch(

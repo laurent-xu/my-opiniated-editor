@@ -514,7 +514,7 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
         .session_id = {},
         .discussion_id = {},
         .ledger_item_id = linked_ledger_id.has_value() ? linked_ledger_id->value() : std::string{},
-        .error = {},
+        .error = ledger_warning.value_or(std::string{}),
         .sources_invalidated = true,
     };
   }

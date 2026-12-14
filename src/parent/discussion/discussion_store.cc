@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,8 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -329,67 +332,107 @@ void write_point_proto(DiscussionDecisionPoint const& point,
   out->set_outside_signed_off_brief(point.outside_signed_off_brief);
 }
 
-// R5-H7 + R6-H6: Deterministically migrate previously valid >128-byte OR control-char-containing
-// historical identifiers on store load instead of quarantining an entire store, while still
-// rejecting empty identifiers.
-std::string normalize_persisted_identifier(std::string_view const raw, char const* const label) {
-  if (raw.empty()) {
-    throw std::invalid_argument(std::string(label) + " must be non-empty");
-  }
-  bool has_control = false;
-  for (char const ch : raw) {
-    auto const byte = static_cast<unsigned char>(ch);
-    if (byte < 0x20U || byte == 0x7fU) {
-      has_control = true;
-      break;
+// R5-H7 + R6-H6 + R7-H4: Collision-safe deterministic migration for previously valid >128-byte OR
+// control-char-containing historical identifiers on store load. Pass 1 reserves all unchanged valid
+// identifiers so a migrated identifier NEVER aliases an existing valid identifier or triggers
+// duplicate-point quarantine; Pass 2 resolves any collision deterministically and maps every
+// reference to the same historical identifier consistently.
+class LegacyIdentifierMapper {
+ public:
+  void reserve_if_valid(std::string_view const raw) {
+    if (is_valid_id(raw)) {
+      reserved.emplace(raw);
     }
   }
-  constexpr std::size_t MAX_ID_LEN = 128U;
-  if (!has_control && raw.size() <= MAX_ID_LEN) {
-    return std::string(raw);
-  }
-  constexpr std::size_t HASH_SUFFIX_LEN = 16U;
-  constexpr std::size_t MAX_PREFIX_LEN = MAX_ID_LEN - HASH_SUFFIX_LEN - 1U;
-  std::string sanitized_prefix;
-  sanitized_prefix.reserve(std::min(raw.size(), MAX_PREFIX_LEN));
-  for (char const ch : raw) {
-    auto const byte = static_cast<unsigned char>(ch);
-    if (byte < 0x20U || byte == 0x7fU) {
-      continue;
+
+  std::string normalize(std::string_view const raw, char const* const label) {
+    if (raw.empty()) {
+      throw std::invalid_argument(std::string(label) + " must be non-empty");
     }
-    if (sanitized_prefix.size() >= MAX_PREFIX_LEN) {
-      break;
+    if (is_valid_id(raw)) {
+      reserved.emplace(raw);
+      return std::string(raw);
     }
-    sanitized_prefix.push_back(ch);
+    std::string const key(raw);
+    if (auto const found = migrated.find(key); found != migrated.end()) {
+      return found->second;
+    }
+
+    constexpr std::size_t MAX_ID_LEN = 128U;
+    constexpr std::size_t HASH_SUFFIX_LEN = 16U;
+    constexpr std::size_t MAX_PREFIX_LEN = MAX_ID_LEN - HASH_SUFFIX_LEN - 1U;
+    std::string sanitized_prefix;
+    sanitized_prefix.reserve(std::min(raw.size(), MAX_PREFIX_LEN));
+    for (char const ch : raw) {
+      auto const byte = static_cast<unsigned char>(ch);
+      if (byte < 0x20U || byte == 0x7fU) {
+        continue;
+      }
+      if (sanitized_prefix.size() >= MAX_PREFIX_LEN) {
+        break;
+      }
+      sanitized_prefix.push_back(ch);
+    }
+    std::size_t prefix_len = sanitized_prefix.size();
+    while (prefix_len > 0U &&
+           (static_cast<unsigned char>(sanitized_prefix[prefix_len - 1U]) & 0xC0U) == 0x80U) {
+      --prefix_len;
+    }
+    if (prefix_len > 0U &&
+        (static_cast<unsigned char>(sanitized_prefix[prefix_len - 1U]) & 0x80U) != 0U) {
+      --prefix_len;
+    }
+    sanitized_prefix.resize(prefix_len);
+
+    std::string candidate;
+    for (std::uint64_t attempt = 0U;; ++attempt) {
+      std::string digest_input(raw);
+      if (attempt > 0U) {
+        digest_input.push_back('\0');
+        digest_input.append("collision");
+        digest_input.push_back('\0');
+        digest_input.append(std::to_string(attempt));
+      }
+      std::string const digest = base::sha256_hex(digest_input);
+      candidate.clear();
+      candidate.reserve(sanitized_prefix.size() + 3U + HASH_SUFFIX_LEN);
+      if (!sanitized_prefix.empty()) {
+        candidate.append(sanitized_prefix);
+        candidate.push_back('_');
+      } else {
+        candidate.append("id_");
+      }
+      candidate.append(digest.data(), HASH_SUFFIX_LEN);
+      if (!reserved.contains(candidate)) {
+        break;
+      }
+    }
+    reserved.insert(candidate);
+    migrated.emplace(key, candidate);
+    return candidate;
   }
-  std::size_t prefix_len = sanitized_prefix.size();
-  while (prefix_len > 0U &&
-         (static_cast<unsigned char>(sanitized_prefix[prefix_len - 1U]) & 0xC0U) == 0x80U) {
-    --prefix_len;
+
+ private:
+  static bool is_valid_id(std::string_view const raw) noexcept {
+    constexpr std::size_t MAX_ID_LEN = 128U;
+    if (raw.empty() || raw.size() > MAX_ID_LEN) {
+      return false;
+    }
+    return std::ranges::all_of(raw, [](char const ch) noexcept {
+      auto const byte = static_cast<unsigned char>(ch);
+      return byte >= 0x20U && byte != 0x7fU;
+    });
   }
-  if (prefix_len > 0U &&
-      (static_cast<unsigned char>(sanitized_prefix[prefix_len - 1U]) & 0x80U) != 0U) {
-    // Drop a potentially incomplete UTF-8 lead byte at the cut boundary.
-    --prefix_len;
-  }
-  sanitized_prefix.resize(prefix_len);
-  std::string const digest = base::sha256_hex(raw);
-  std::string migrated;
-  migrated.reserve(sanitized_prefix.size() + 1U + HASH_SUFFIX_LEN);
-  migrated.append(sanitized_prefix);
-  if (!migrated.empty()) {
-    migrated.push_back('_');
-  } else {
-    migrated.append("id_");
-  }
-  migrated.append(digest.data(), HASH_SUFFIX_LEN);
-  return migrated;
-}
+
+  std::unordered_set<std::string> reserved;
+  std::unordered_map<std::string, std::string> migrated;
+};
 
 DiscussionDecisionPoint read_point_proto(
-    discussion_persistence::DiscussionDecisionPointRecord const& record) {
+    discussion_persistence::DiscussionDecisionPointRecord const& record,
+    LegacyIdentifierMapper& point_id_mapper) {
   return DiscussionDecisionPoint{
-      .id = DecisionPointId(normalize_persisted_identifier(record.id(), "decision point id")),
+      .id = DecisionPointId(point_id_mapper.normalize(record.id(), "decision point id")),
       .revision = record.revision(),
       .title = record.title(),
       .recommendation = record.recommendation(),
@@ -413,10 +456,11 @@ void write_stance_proto(DiscussionPointStance const& stance,
 }
 
 DiscussionPointStance read_stance_proto(
-    discussion_persistence::DiscussionPointStanceRecord const& record) {
+    discussion_persistence::DiscussionPointStanceRecord const& record,
+    LegacyIdentifierMapper& point_id_mapper) {
   return DiscussionPointStance{
       .point_id =
-          DecisionPointId(normalize_persisted_identifier(record.point_id(), "decision point id")),
+          DecisionPointId(point_id_mapper.normalize(record.point_id(), "decision point id")),
       .revision = record.revision(),
       .brief_revision = record.brief_revision(),
       .provider = from_proto(record.provider()),
@@ -466,10 +510,11 @@ void write_user_decision_proto(DiscussionUserDecision const& decision,
 }
 
 DiscussionUserDecision read_user_decision_proto(
-    discussion_persistence::DiscussionUserDecisionRecord const& record) {
+    discussion_persistence::DiscussionUserDecisionRecord const& record,
+    LegacyIdentifierMapper& decision_id_mapper) {
   DiscussionUserDecision decision{
       .id = record.id().empty() ? std::string{}
-                                : normalize_persisted_identifier(record.id(), "user decision id"),
+                                : decision_id_mapper.normalize(record.id(), "user decision id"),
       .question = record.question(),
       .options = {},
       .recommendation = record.recommendation(),
@@ -612,10 +657,52 @@ std::vector<Discussion> DiscussionStore::load() const {
   std::vector<Discussion> discussions;
   discussions.reserve(static_cast<std::size_t>(record.discussions_size()));
   std::set<std::string> seen_discussion_ids;
+  LegacyIdentifierMapper discussion_id_mapper;
+  for (discussion_persistence::DiscussionRecord const& entry : record.discussions()) {
+    discussion_id_mapper.reserve_if_valid(entry.id());
+  }
   try {
     for (discussion_persistence::DiscussionRecord const& entry : record.discussions()) {
+      // Pass 1 (R7-H4): Reserve all already-valid point IDs and user decision IDs within this
+      // discussion before normalizing any historical invalid IDs so migrated outputs can never
+      // collide with or alias existing valid identifiers.
+      LegacyIdentifierMapper point_id_mapper;
+      LegacyIdentifierMapper decision_id_mapper;
+      for (discussion_persistence::DiscussionDecisionPointRecord const& pt :
+           entry.current_points()) {
+        point_id_mapper.reserve_if_valid(pt.id());
+      }
+      for (discussion_persistence::DiscussionPointStanceRecord const& st :
+           entry.current_stances()) {
+        point_id_mapper.reserve_if_valid(st.point_id());
+      }
+      for (discussion_persistence::DiscussionUserDecisionRecord const& dec :
+           entry.batched_user_decisions()) {
+        decision_id_mapper.reserve_if_valid(dec.id());
+      }
+      for (discussion_persistence::DiscussionUserNudgeRecord const& nd : entry.nudges()) {
+        for (std::string const& answered_id : nd.answered_decision_ids()) {
+          decision_id_mapper.reserve_if_valid(answered_id);
+        }
+      }
+      for (discussion_persistence::DiscussionTurnRecord const& tr : entry.turns()) {
+        for (discussion_persistence::DiscussionUserDecisionRecord const& dec :
+             tr.deferred_user_decisions()) {
+          decision_id_mapper.reserve_if_valid(dec.id());
+        }
+        for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.points()) {
+          point_id_mapper.reserve_if_valid(pt.id());
+        }
+        for (discussion_persistence::DiscussionPointStanceRecord const& st : tr.point_stances()) {
+          point_id_mapper.reserve_if_valid(st.point_id());
+        }
+        for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.new_points()) {
+          point_id_mapper.reserve_if_valid(pt.id());
+        }
+      }
+
       Discussion discussion{
-          .id = DiscussionId(normalize_persisted_identifier(entry.id(), "discussion id")),
+          .id = DiscussionId(discussion_id_mapper.normalize(entry.id(), "discussion id")),
           .topic = entry.topic(),
           .location =
               DiscussionLocation{
@@ -674,11 +761,11 @@ std::vector<Discussion> DiscussionStore::load() const {
       }
       for (discussion_persistence::DiscussionDecisionPointRecord const& pt :
            entry.current_points()) {
-        discussion.current_points.push_back(read_point_proto(pt));
+        discussion.current_points.push_back(read_point_proto(pt, point_id_mapper));
       }
       for (discussion_persistence::DiscussionPointStanceRecord const& st :
            entry.current_stances()) {
-        discussion.current_stances.push_back(read_stance_proto(st));
+        discussion.current_stances.push_back(read_stance_proto(st, point_id_mapper));
       }
       for (std::string const& ref : entry.current_refs()) {
         discussion.current_refs.push_back(ref);
@@ -688,7 +775,8 @@ std::vector<Discussion> DiscussionStore::load() const {
       }
       for (discussion_persistence::DiscussionUserDecisionRecord const& dec :
            entry.batched_user_decisions()) {
-        discussion.batched_user_decisions.push_back(read_user_decision_proto(dec));
+        discussion.batched_user_decisions.push_back(
+            read_user_decision_proto(dec, decision_id_mapper));
       }
       for (discussion_persistence::DiscussionTrailItemRecord const& tr : entry.curated_trail()) {
         discussion.curated_trail.push_back(read_trail_proto(tr));
@@ -705,7 +793,7 @@ std::vector<Discussion> DiscussionStore::load() const {
           nudge.answered_decision_ids.push_back(
               answered_id.empty()
                   ? std::string{}
-                  : normalize_persisted_identifier(answered_id, "answered decision id"));
+                  : decision_id_mapper.normalize(answered_id, "answered decision id"));
         }
         discussion.nudges.push_back(std::move(nudge));
       }
@@ -744,16 +832,16 @@ std::vector<Discussion> DiscussionStore::load() const {
         }
         for (discussion_persistence::DiscussionUserDecisionRecord const& dec :
              tr.deferred_user_decisions()) {
-          turn.deferred_user_decisions.push_back(read_user_decision_proto(dec));
+          turn.deferred_user_decisions.push_back(read_user_decision_proto(dec, decision_id_mapper));
         }
         for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.points()) {
-          turn.points.push_back(read_point_proto(pt));
+          turn.points.push_back(read_point_proto(pt, point_id_mapper));
         }
         for (discussion_persistence::DiscussionPointStanceRecord const& st : tr.point_stances()) {
-          turn.point_stances.push_back(read_stance_proto(st));
+          turn.point_stances.push_back(read_stance_proto(st, point_id_mapper));
         }
         for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.new_points()) {
-          turn.new_points.push_back(read_point_proto(pt));
+          turn.new_points.push_back(read_point_proto(pt, point_id_mapper));
         }
         for (discussion_persistence::DiscussionTrailItemRecord const& ti : tr.trail()) {
           turn.trail.push_back(read_trail_proto(ti));

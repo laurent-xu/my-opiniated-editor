@@ -564,7 +564,18 @@ AsyncGitWorktreeProbe::AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noex
 
 AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& other) noexcept {
   if (this != &other) {
-    cancel();
+    stdout_fd.reset();
+    pipe_eof = true;
+    if (child_pid.value() > 0) {
+      pid_t const pid = child_pid.value();
+      static_cast<void>(::kill(-pid, SIGKILL));
+      int ignored_status = 0;
+      pid_t w = -1;
+      do {
+        w = ::waitpid(pid, &ignored_status, WNOHANG);
+      } while (w < 0 && errno == EINTR);
+      child_pid = base::ProcessId(-1);
+    }
     child_pid = other.child_pid;
     stdout_fd = std::move(other.stdout_fd);
     deadline = other.deadline;
@@ -589,10 +600,40 @@ AsyncGitWorktreeProbe::~AsyncGitWorktreeProbe() {
     pid_t const pid = child_pid.value();
     static_cast<void>(::kill(-pid, SIGKILL));
     int ignored_status = 0;
-    pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
+    pid_t w = -1;
+    do {
+      w = ::waitpid(pid, &ignored_status, WNOHANG);
+    } while (w < 0 && errno == EINTR);
     if (w == pid || (w < 0 && errno == ECHILD)) {
       child_pid = base::ProcessId(-1);
     }
+  }
+}
+
+void AsyncGitWorktreeProbe::force_kill_and_reap_on_shutdown() noexcept {
+  stdout_fd.reset();
+  pipe_eof = true;
+  terminating = true;
+  if (child_pid.value() <= 0) {
+    return;
+  }
+  pid_t const pid = child_pid.value();
+  static_cast<void>(::kill(-pid, SIGKILL));
+  int ignored_status = 0;
+  auto const wait_limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  while (true) {
+    pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
+    if (w == pid || (w < 0 && errno == ECHILD)) {
+      child_pid = base::ProcessId(-1);
+      return;
+    }
+    if (w < 0 && errno == EINTR) {
+      continue;
+    }
+    if (std::chrono::steady_clock::now() >= wait_limit) {
+      return;
+    }
+    ::poll(nullptr, 0, 2);
   }
 }
 

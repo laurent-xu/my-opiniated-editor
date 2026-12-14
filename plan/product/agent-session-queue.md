@@ -98,9 +98,10 @@ launch interactive agent                       -> D Seen idle
 send input / turn starts                       -> C Working
 C + provider requests required input           -> A Needs action
 A + required input is resolved                 -> C Working
-C + successful completion while not visible    -> B Unread finished
-C + successful completion while visible        -> D Seen idle
-B + exact pane becomes visible                 -> D Seen idle
+C + successful completion (desktop or unseen)  -> B Unread finished
+C + successful completion while active mobile  -> D Seen idle
+B + explicit desktop acknowledge or focus shift -> D Seen idle
+B + active mobile pane visible                 -> D Seen idle
 C + actionable failure or interrupted restart  -> A Needs action
 explicit archive, tray removal, or idle expiry -> Archived
 resume archived session                        -> D Seen idle
@@ -111,9 +112,19 @@ condition ended. Merely viewing A does not resolve it.
 
 ### Seen Semantics
 
-A B session is seen when its exact pane is rendered in the active tray while
-the browser document is visible and not obscured by a full-surface overlay. It
-is then moved to D immediately. These do not count as seen:
+Desktop and mobile intentionally differ slightly on completion visibility so a
+desktop user who is reading another split pane or window does not silently miss
+a finished turn:
+
+- **Desktop:** a turn completion enters `B Unread finished` even if its pane is
+  already rendered on screen, so the badge and queue stay visible until the
+  user explicitly acknowledges it by switching focus onto the pane, typing into
+  it, or pressing `Hold Esc + J` in place (which acknowledges an already-focused
+  `B` pane to `D Seen idle` before cycling to the next item).
+- **Mobile:** a `B` session becomes `D Seen idle` immediately when its exact
+  pane is actively mounted and visible on a focused, unobscured mobile screen.
+
+These never count as seen:
 
 - Appearing in the Agent Queue side pane.
 - Highlighting the row in the session switcher.
@@ -121,9 +132,8 @@ is then moved to D immediately. These do not count as seen:
 - Having the browser tab or page hidden.
 - Disconnecting or reconnecting a browser.
 
-If several panes are simultaneously rendered in a split layout, every visible
-B pane may become D. The parent owns this decision; the browser reports
-visibility and renders parent-owned state.
+The parent owns all seen transitions; the browser reports visibility and
+renders parent-owned state.
 
 ## Ordering
 
@@ -196,7 +206,9 @@ socket.
 - Eligible: A, B, D, then C (Working sessions are visited last).
 - Skipped: Archived.
 - Ordering follows queue priority within each group (A, B, D, then C) and wraps.
-- Switching to B marks it seen once the pane is actually visible.
+- Switching to B marks it seen once the pane is focused; pressing `Hold Esc + J`
+  while already focused on a desktop B pane acknowledges that pane to D in
+  place.
 - Switching to A does not resolve it.
 - If no other eligible session exists, the command is a no-op with a short
   status indication.

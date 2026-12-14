@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -154,6 +155,7 @@ TEST(WorktreeManagementOverlayTest, WorktreePickerIgnoresTerminalFocusReports) {
   overlay->write_input("\x1b[Btyped\r");
 
   bool input_logged = false;
+  std::string received_hex;
   for (int attempt = 0; attempt < 100 && !input_logged; ++attempt) {
     std::optional<moe::base::FileDescriptor> const descriptor = overlay->process_file_descriptor();
     if (descriptor.has_value()) {
@@ -163,13 +165,18 @@ TEST(WorktreeManagementOverlayTest, WorktreePickerIgnoresTerminalFocusReports) {
       }
     }
     static_cast<void>(overlay->refresh_process_state());
-    input_logged = std::filesystem::exists(input_log);
+    if (std::filesystem::exists(input_log)) {
+      std::ifstream input(input_log);
+      std::string content((std::istreambuf_iterator<char>(input)),
+                          std::istreambuf_iterator<char>());
+      if (std::size_t const newline = content.find('\n'); newline != std::string::npos) {
+        received_hex = content.substr(0U, newline);
+        input_logged = true;
+      }
+    }
   }
 
   ASSERT_TRUE(input_logged);
-  std::ifstream input(input_log);
-  std::string received_hex;
-  ASSERT_TRUE(std::getline(input, received_hex));
   EXPECT_EQ(received_hex, R"("1b4f421b5b4274797065640d")");
   EXPECT_EQ(::unsetenv("MOE_FAKE_FZF_INPUT_LOG"), 0);
 }
