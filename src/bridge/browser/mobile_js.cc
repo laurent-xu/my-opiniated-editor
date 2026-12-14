@@ -2351,8 +2351,15 @@ std::string mobile_js() {
     }
   });
 
+  const KEYBAR_DRAG_THRESHOLD_PX = 8;
+  const KEYBAR_SCROLL_TOLERANCE_PX = 2;
+  const KEY_REPEAT_DELAY_MS = 320;
+  const KEY_REPEAT_INTERVAL_MS = 75;
+
   let repeatDelayTimer = null;
   let repeatIntervalTimer = null;
+  let activeKeybarPress = null;
+
   function stopKeyRepeat() {
     if (repeatDelayTimer !== null) {
       clearTimeout(repeatDelayTimer);
@@ -2364,27 +2371,157 @@ std::string mobile_js() {
     }
   }
 
+  function clearKeybarPress() {
+    stopKeyRepeat();
+    if (activeKeybarPress !== null) {
+      activeKeybarPress.button.classList.remove("is-pressed");
+      activeKeybarPress = null;
+    }
+  }
+
+  function keybarScrollLeft() {
+    return keybarEl ? keybarEl.scrollLeft : 0;
+  }
+
+  function keybarPressDragged(press, clientX, clientY) {
+    if (!press) {
+      return true;
+    }
+    if (Math.hypot(clientX - press.startX, clientY - press.startY) > KEYBAR_DRAG_THRESHOLD_PX) {
+      return true;
+    }
+    if (Math.abs(keybarScrollLeft() - press.startScrollLeft) > KEYBAR_SCROLL_TOLERANCE_PX) {
+      return true;
+    }
+    return false;
+  }
+
+  function isPointWithinElement(element, clientX, clientY) {
+    const rect = element.getBoundingClientRect();
+    return clientX >= rect.left && clientX <= rect.right &&
+      clientY >= rect.top && clientY <= rect.bottom;
+  }
+
+  function bindKeybarButton(btn, onActivate, options = {}) {
+    if (!btn) {
+      return;
+    }
+    const { repeatable = false } = options;
+
+    btn.addEventListener("pointerdown", (event) => {
+      if (btn.disabled || event.isPrimary === false ||
+          (event.pointerType === "mouse" && event.button !== 0)) {
+        return;
+      }
+      // Keep composeInput or the active terminal focused so the soft keyboard stays open.
+      event.preventDefault();
+      clearKeybarPress();
+      const press = {
+        button: btn,
+        pointerId: event.pointerId,
+        pointerType: event.pointerType || "",
+        startX: event.clientX,
+        startY: event.clientY,
+        startScrollLeft: keybarScrollLeft(),
+        onActivate,
+        didRepeat: false,
+      };
+      activeKeybarPress = press;
+      btn.classList.add("is-pressed");
+      if (repeatable) {
+        repeatDelayTimer = setTimeout(() => {
+          repeatDelayTimer = null;
+          if (activeKeybarPress !== press ||
+              Math.abs(keybarScrollLeft() - press.startScrollLeft) > KEYBAR_SCROLL_TOLERANCE_PX) {
+            clearKeybarPress();
+            return;
+          }
+          press.didRepeat = true;
+          onActivate();
+          repeatIntervalTimer = setInterval(() => {
+            if (activeKeybarPress !== press ||
+                Math.abs(keybarScrollLeft() - press.startScrollLeft) > KEYBAR_SCROLL_TOLERANCE_PX) {
+              clearKeybarPress();
+              return;
+            }
+            onActivate();
+          }, KEY_REPEAT_INTERVAL_MS);
+        }, KEY_REPEAT_DELAY_MS);
+      }
+    });
+
+    btn.addEventListener("pointerleave", (event) => {
+      if (activeKeybarPress !== null && activeKeybarPress.button === btn &&
+          activeKeybarPress.pointerId === event.pointerId &&
+          activeKeybarPress.pointerType === "mouse") {
+        clearKeybarPress();
+      }
+    });
+
+    btn.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+    });
+
+    btn.addEventListener("click", (event) => {
+      // Allow keyboard / assistive-tech / programmatic clicks without double-firing pointer taps.
+      if (btn.disabled || event.detail !== 0 || event.pointerType) {
+        return;
+      }
+      onActivate();
+    });
+  }
+
+  if (keybarEl) {
+    keybarEl.addEventListener("scroll", () => {
+      if (activeKeybarPress !== null &&
+          Math.abs(keybarScrollLeft() - activeKeybarPress.startScrollLeft) > KEYBAR_SCROLL_TOLERANCE_PX) {
+        clearKeybarPress();
+      }
+    }, { passive: true });
+  }
+
+  window.addEventListener("pointerdown", (event) => {
+    if (activeKeybarPress !== null && event.pointerId !== activeKeybarPress.pointerId) {
+      clearKeybarPress();
+    }
+  }, { capture: true, passive: true });
+
+  window.addEventListener("pointermove", (event) => {
+    if (activeKeybarPress === null || event.pointerId !== activeKeybarPress.pointerId) {
+      return;
+    }
+    if (keybarPressDragged(activeKeybarPress, event.clientX, event.clientY)) {
+      clearKeybarPress();
+    }
+  }, { passive: true });
+
+  window.addEventListener("pointerup", (event) => {
+    if (activeKeybarPress === null || event.pointerId !== activeKeybarPress.pointerId) {
+      return;
+    }
+    const press = activeKeybarPress;
+    const dragged = keybarPressDragged(press, event.clientX, event.clientY);
+    const leftMouseButton = press.pointerType === "mouse" &&
+      !isPointWithinElement(press.button, event.clientX, event.clientY);
+    clearKeybarPress();
+    if (!dragged && !leftMouseButton && !press.didRepeat && !press.button.disabled) {
+      press.onActivate();
+    }
+  });
+
+  window.addEventListener("pointercancel", (event) => {
+    if (activeKeybarPress !== null && event.pointerId === activeKeybarPress.pointerId) {
+      clearKeybarPress();
+    }
+  });
+
   for (const btn of keybarEl.querySelectorAll("button[data-key]")) {
     const keyName = btn.dataset.key;
     const isRepeatable = keyName === "up" || keyName === "down" || keyName === "left" || keyName === "right";
-    const startPress = (event) => {
-      event.preventDefault();
-      stopKeyRepeat();
-      sendKeyName(keyName);
-      if (isRepeatable) {
-        repeatDelayTimer = setTimeout(() => {
-          repeatIntervalTimer = setInterval(() => sendKeyName(keyName), 75);
-        }, 320);
-      }
-    };
-    btn.addEventListener("pointerdown", startPress);
-    btn.addEventListener("pointerup", stopKeyRepeat);
-    btn.addEventListener("pointercancel", stopKeyRepeat);
-    btn.addEventListener("pointerleave", stopKeyRepeat);
+    bindKeybarButton(btn, () => sendKeyName(keyName), { repeatable: isRepeatable });
   }
 
-  kbdModeBtn.addEventListener("pointerdown", (event) => {
-    event.preventDefault();
+  bindKeybarButton(kbdModeBtn, () => {
     const target = activePaneTarget();
     const nextRawMode = !rawKeyboardMode;
     if (target) {
@@ -2785,16 +2922,13 @@ std::string mobile_js() {
     fallbackCopy();
   }
 
-  if (selectModeBtn) {
-    selectModeBtn.addEventListener("pointerdown", (event) => {
-      event.preventDefault();
-      if (selectMode) {
-        clearMobileSelection(true);
-      } else {
-        setSelectMode(true);
-      }
-    });
-  }
+  bindKeybarButton(selectModeBtn, () => {
+    if (selectMode) {
+      clearMobileSelection(true);
+    } else {
+      setSelectMode(true);
+    }
+  });
 
   if (selCopyBtn) {
     selCopyBtn.addEventListener("click", (event) => {
@@ -3812,6 +3946,8 @@ std::string mobile_js() {
       connectSocket();
       claimActivePaneSize();
       scheduleFit(120);
+    } else {
+      clearKeybarPress();
     }
     reportVisibility(true);
   });
@@ -3824,6 +3960,7 @@ std::string mobile_js() {
   });
   window.addEventListener("blur", () => {
     windowFocused = false;
+    clearKeybarPress();
     reportVisibility(true);
   });
   window.addEventListener("pageshow", () => {
@@ -3836,6 +3973,7 @@ std::string mobile_js() {
   });
   window.addEventListener("pagehide", () => {
     windowFocused = false;
+    clearKeybarPress();
     reportVisibility(true);
   });
 

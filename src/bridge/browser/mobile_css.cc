@@ -500,7 +500,10 @@ button:disabled {
   display: flex;
   gap: 5px;
   overflow-x: auto;
+  overflow-y: hidden;
   -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
+  overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
 
@@ -518,11 +521,14 @@ button:disabled {
   font-size: 14px;
   font-weight: 600;
   padding: 0 8px;
+  touch-action: pan-x;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
-.key-btn:active {
+.key-btn:active,
+.key-btn.is-pressed {
   background: #28403a;
 }
 

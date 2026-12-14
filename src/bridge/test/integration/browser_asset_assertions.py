@@ -572,6 +572,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('url("/m/font-bold.ttf")', mobile_css)
     test_case.assertIn("--vv-height", mobile_css)
     test_case.assertIn("#mobile-keybar", mobile_css)
+    test_case.assertIn("touch-action: pan-x;", mobile_css)
+    test_case.assertIn("overscroll-behavior-x: contain;", mobile_css)
+    test_case.assertIn(".key-btn.is-pressed", mobile_css)
     test_case.assertIn("#mobile-host-bar", mobile_css)
     test_case.assertIn(".mobile-host-bar-fill", mobile_css)
     test_case.assertIn(".mobile-queue-host-bar", mobile_css)
@@ -637,6 +640,23 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('ctrlc: "\\x03",', mobile_js)
     test_case.assertIn('ctrlo: "\\x0f",', mobile_js)
     test_case.assertIn('ctrlr: "\\x12",', mobile_js)
+    test_case.assertIn("const KEYBAR_DRAG_THRESHOLD_PX = 8;", mobile_js)
+    test_case.assertIn("const KEYBAR_SCROLL_TOLERANCE_PX = 2;", mobile_js)
+    test_case.assertIn("function clearKeybarPress()", mobile_js)
+    test_case.assertIn(
+        "function keybarPressDragged(press, clientX, clientY)", mobile_js
+    )
+    test_case.assertIn(
+        "function bindKeybarButton(btn, onActivate, options = {})", mobile_js
+    )
+    test_case.assertIn(
+        "bindKeybarButton(btn, () => sendKeyName(keyName), { repeatable: isRepeatable });",
+        mobile_js,
+    )
+    test_case.assertIn("bindKeybarButton(kbdModeBtn, () => {", mobile_js)
+    test_case.assertIn("bindKeybarButton(selectModeBtn, () => {", mobile_js)
+    test_case.assertNotIn('kbdModeBtn.addEventListener("pointerdown"', mobile_js)
+    test_case.assertNotIn('selectModeBtn.addEventListener("pointerdown"', mobile_js)
     test_case.assertIn("function defaultRawModeForTarget(target)", mobile_js)
     test_case.assertIn(
         "return Boolean(target && !target.session && target.pane);", mobile_js
