@@ -8548,6 +8548,939 @@ async function testDesktopAndMobileRound10Hardening() {
   }
 }
 
+async function testDesktopAndMobileRound11Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+  const makeDetail = (overrides = {}) => ({
+    id: "d1",
+    topic: "Topic D1",
+    workspacePath: "/tmp/ws",
+    trayKey: "anonymous:1",
+    trayLabel: "tray 1",
+    isGitRepository: false,
+    participants: [
+      { wire: "antigravity", label: "Agy" },
+      { wire: "codex", label: "Codex" },
+    ],
+    state: "needs_action",
+    stateLabel: "Action",
+    resolutionStatus: "needs_user_decision",
+    resolutionLabel: "Needs decision",
+    summaryRevision: 5,
+    briefRevision: 1,
+    burstNumber: 1,
+    burstTurnsCompleted: 2,
+    totalTurns: 2,
+    currentBrief: "Brief",
+    currentPoints: [],
+    currentStances: [],
+    currentRefs: [],
+    workingAssumptions: [],
+    batchedUserDecisions: [],
+    totalBatchedUserDecisions: 0,
+    decisionsTruncated: false,
+    curatedTrail: [],
+    handoffEligible: true,
+    handoffPromptPreview: "Preview prompt",
+    ...overrides,
+  });
+
+  const installNativeTextareaNormalization = (textarea) => {
+    let raw = String(textarea.value || "");
+    Object.defineProperty(textarea, "value", {
+      configurable: true,
+      get() {
+        return raw;
+      },
+      set(next) {
+        // HTML <textarea> API value contract: CRLF and standalone CR normalize to LF.
+        raw = String(next ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      },
+    });
+  };
+
+  // ---------------------------------------------------------------------------
+  // 1. Mobile R11-H1: Unbound pre-authority composer text & pending keybar
+  //    gestures across ALL automatic initial selection orderings (direct agent,
+  //    direct shell, minimal -> agent/shell, empty list -> agent/shell) plus
+  //    keybar press before authority or across destination change, while
+  //    preserving master cfa7741 keybar drag-to-scroll behavior!
+  // ---------------------------------------------------------------------------
+  const runMobileInitialBarrierCase = async ({ mode, prelude }) => {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      assert.ok(ws, `R11-H1 (${mode}/${prelude}): expected WebSocket`);
+      ws.simulateOpen();
+
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const composeSendBtn = env.document.getElementById("mobile-compose-send");
+      const enterBtn = env.document.getElementById("mobile-keybar").querySelector('button[data-key="enter"]');
+      assert.ok(enterBtn);
+
+      // Before authoritative destination exists, composer, send, and keybar start disabled.
+      assert.equal(composeInput.disabled, true, `R11-H1 (${mode}/${prelude}): composeInput must start disabled`);
+      assert.equal(composeSendBtn.disabled, true, `R11-H1 (${mode}/${prelude}): send button must start disabled`);
+      assert.equal(enterBtn.disabled, true, `R11-H1 (${mode}/${prelude}): keybar must start disabled`);
+
+      if (prelude === "minimal") {
+        ws.simulateFrame(
+          BRIDGE_PARENT_STATUS,
+          JSON.stringify({
+            type: "parent.status",
+            statusTruncated: true,
+            trayKey: "anonymous:1",
+            trayLabel: "tray 1",
+          }),
+        );
+      } else if (prelude === "empty") {
+        ws.simulateFrame(
+          BRIDGE_PARENT_STATUS,
+          JSON.stringify({
+            type: "parent.status",
+            trayKey: "anonymous:1",
+            trayLabel: "tray 1",
+            overlay: "none",
+            paneView: { focusedPane: "1" },
+            agentQueue: { sidePaneOpen: true, openDiscussionId: "", sessions: [] },
+            panes: [],
+          }),
+        );
+      }
+
+      // Adversarially set unbound composer text + focus AND press Enter keybar button before
+      // authoritative destination auto-selection (even forcing button enabled to test JS guards!).
+      composeInput.focus();
+      composeInput.value = "private draft before authority";
+      enterBtn.disabled = false;
+      enterBtn.dispatchEvent(new FakeEvent("pointerdown", {
+        pointerId: 11,
+        pointerType: "touch",
+        isPrimary: true,
+        clientX: 10,
+        clientY: 10,
+        bubbles: true,
+        cancelable: true,
+      }));
+
+      ws.sent.length = 0;
+      const agentRow = {
+        kind: "agent",
+        id: "a1",
+        provider: "codex",
+        providerLabel: "Codex",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        paneId: "1",
+        state: "idle",
+        stateLabel: "Idle",
+      };
+      const shellPane = {
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        paneId: "1",
+        busy: mode === "agent",
+        focused: true,
+        activeTray: true,
+        ...(mode === "agent" ? { agentSessionId: "a1" } : {}),
+      };
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            sidePaneOpen: true,
+            openDiscussionId: "",
+            sessions: mode === "agent" ? [agentRow] : [],
+          },
+          panes: [shellPane],
+        }),
+      );
+
+      // Composer text must be cleared and blurred after automatic selection.
+      assert.equal(composeInput.value, "", `R11-H1 (${mode}/${prelude}): unbound draft must clear on auto-select`);
+      assert.notEqual(
+        env.document.activeElement,
+        composeInput,
+        `R11-H1 (${mode}/${prelude}): composer must blur on auto-select`,
+      );
+
+      // Releasing the pre-authority keybar gesture AND submitting the form must emit ZERO input!
+      env.window.dispatchEvent(new FakeEvent("pointerup", {
+        pointerId: 11,
+        pointerType: "touch",
+        clientX: 10,
+        clientY: 10,
+        bubbles: true,
+        cancelable: true,
+      }));
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const emittedInputs = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_PANE_INPUT ||
+          (f.kind === BROWSER_AGENT_ACTION &&
+           (f.json?.action === "injectPrompt" || f.json?.action === "sendInput")),
+      );
+      assert.equal(
+        emittedInputs.length,
+        0,
+        `R11-H1 (${mode}/${prelude}): must emit ZERO writes for pre-authority text or keybar press`,
+      );
+
+      // Once destination IS established, normal keybar tap works AND drag-to-scroll still cancels!
+      ws.sent.length = 0;
+      enterBtn.dispatchEvent(new FakeEvent("pointerdown", {
+        pointerId: 21,
+        pointerType: "touch",
+        isPrimary: true,
+        clientX: 20,
+        clientY: 20,
+        bubbles: true,
+        cancelable: true,
+      }));
+      env.window.dispatchEvent(new FakeEvent("pointermove", {
+        pointerId: 21,
+        pointerType: "touch",
+        clientX: 50,
+        clientY: 20,
+      }));
+      env.window.dispatchEvent(new FakeEvent("pointerup", {
+        pointerId: 21,
+        pointerType: "touch",
+        clientX: 50,
+        clientY: 20,
+      }));
+      assert.equal(
+        env.decodedFrames(ws).filter(
+          (f) => f.kind === BROWSER_PANE_INPUT ||
+            (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "sendInput"),
+        ).length,
+        0,
+        `R11-H1 (${mode}/${prelude}): keybar drag-to-scroll must remain cancelled (cfa7741)`,
+      );
+
+      enterBtn.dispatchEvent(new FakeEvent("pointerdown", {
+        pointerId: 22,
+        pointerType: "touch",
+        isPrimary: true,
+        clientX: 20,
+        clientY: 20,
+        bubbles: true,
+        cancelable: true,
+      }));
+      env.window.dispatchEvent(new FakeEvent("pointerup", {
+        pointerId: 22,
+        pointerType: "touch",
+        clientX: 20,
+        clientY: 20,
+      }));
+      assert.equal(
+        env.decodedFrames(ws).filter(
+          (f) => f.kind === BROWSER_PANE_INPUT ||
+            (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "sendInput"),
+        ).length,
+        1,
+        `R11-H1 (${mode}/${prelude}): clean tap on bound destination must emit Enter`,
+      );
+
+      // Keybar press started on current destination must be cancelled if destination identity
+      // changes before pointerup!
+      ws.sent.length = 0;
+      enterBtn.dispatchEvent(new FakeEvent("pointerdown", {
+        pointerId: 23,
+        pointerType: "touch",
+        isPrimary: true,
+        clientX: 20,
+        clientY: 20,
+        bubbles: true,
+        cancelable: true,
+      }));
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            sidePaneOpen: true,
+            openDiscussionId: "",
+            sessions: [
+              {
+                kind: "agent",
+                id: "a2",
+                provider: "codex",
+                providerLabel: "Codex",
+                trayKey: "anonymous:1",
+                trayLabel: "tray 1",
+                paneId: "1",
+                state: "idle",
+                stateLabel: "Idle",
+              },
+            ],
+          },
+          panes: [
+            {
+              trayKey: "anonymous:1",
+              trayLabel: "tray 1",
+              paneId: "1",
+              busy: true,
+              focused: true,
+              activeTray: true,
+              agentSessionId: "a2",
+            },
+          ],
+        }),
+      );
+      env.window.dispatchEvent(new FakeEvent("pointerup", {
+        pointerId: 23,
+        pointerType: "touch",
+        clientX: 20,
+        clientY: 20,
+      }));
+      assert.equal(
+        env.decodedFrames(ws).filter(
+          (f) => f.kind === BROWSER_PANE_INPUT ||
+            (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "sendInput"),
+        ).length,
+        0,
+        `R11-H1 (${mode}/${prelude}): keybar press across destination change must emit ZERO writes`,
+      );
+    } finally {
+      env.cleanup();
+    }
+  };
+
+  for (const mode of ["agent", "shell"]) {
+    for (const prelude of ["none", "minimal", "empty"]) {
+      await runMobileInitialBarrierCase({ mode, prelude });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Desktop R11-M1 (accepted nudge after external return to origin),
+  //    R11-M2 (malformed partial-option & empty question/rec continuation),
+  //    and R11-M4 (native HTML <textarea> CRLF/CR normalization preservation).
+  // ---------------------------------------------------------------------------
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      assert.ok(ws);
+      ws.simulateOpen();
+
+      const queueListEl = env.document.getElementById("agent-queue-list");
+      const bodyEl = env.document.getElementById("discussion-body");
+      const nudgeInput = env.document.getElementById("discussion-nudge-input");
+      const nudgeSendBtn = env.document.getElementById("discussion-nudge-send");
+      const handoffPromptInput = env.document.getElementById("discussion-handoff-prompt");
+      const handoffSubmitBtn = env.document.getElementById("discussion-handoff-submit");
+
+      const d1Detail = makeDetail({ id: "d1", topic: "Topic D1", summaryRevision: 6 });
+      const d2Detail = makeDetail({ id: "d2", topic: "Topic D2", summaryRevision: 2 });
+
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            sidePaneOpen: true,
+            openDiscussionId: "",
+            sessions: [
+              { kind: "discussion", id: "d1", topic: "Topic D1", state: "needs_action", stateLabel: "Action", summaryRevision: 6 },
+              { kind: "discussion", id: "d2", topic: "Topic D2", state: "needs_action", stateLabel: "Action", summaryRevision: 2 },
+            ],
+          },
+        }),
+      );
+      const clickDesktopRow = (id) => {
+        const row = queueListEl.querySelectorAll(".agent-queue-discussion").find((el) => el.dataset?.discussionId === id);
+        assert.ok(row, `expected row ${id}`);
+        row.click();
+      };
+
+      // R11-M1 (Desktop): submit "sent once" on d1 -> switch locally to d2 -> external return to
+      // d1 -> receive ok ack -> explicit reselection of d1 MUST stay empty (no duplicate nudge)!
+      clickDesktopRow("d1");
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: d1Detail }));
+      nudgeInput.value = "sent once";
+      nudgeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      nudgeSendBtn.click();
+      const nudgeReq = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge");
+      assert.ok(nudgeReq);
+      clickDesktopRow("d2");
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: d2Detail }));
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "d1" }));
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: d1Detail }));
+      assert.equal(nudgeInput.value, "");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "discussionNudgeResult", requestId: nudgeReq.json.requestId, discussionId: "d1", ok: true }),
+      );
+      clickDesktopRow("d1");
+      assert.equal(nudgeInput.value, "", "R11-M1 desktop: already-accepted nudge must NOT be restored on reselection");
+
+      // Control: genuinely newer edit on d1 before ack survives!
+      nudgeInput.value = "first text";
+      nudgeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      nudgeSendBtn.click();
+      const nudgeReq2 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge");
+      assert.ok(nudgeReq2);
+      nudgeInput.value = "newer edit";
+      nudgeInput.dispatchEvent(new FakeEvent("input"));
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "discussionNudgeResult", requestId: nudgeReq2.json.requestId, discussionId: "d1", ok: true }),
+      );
+      assert.equal(nudgeInput.value, "newer edit", "R11-M1 desktop: newer edit must survive ack");
+      nudgeInput.value = "";
+      nudgeInput.dispatchEvent(new FakeEvent("input"));
+
+      // R11-M2 (Desktop): Partial option with omitted, zero, or equal optionTotalBytes AND empty
+      // question/recommendation continuation MUST be rejected with refreshDetail (option disabled)!
+      const truncDetail = makeDetail({
+        id: "d1",
+        summaryRevision: 9,
+        batchedUserDecisions: [
+          {
+            id: "u",
+            question: "Which?",
+            options: ["KEEP..."],
+            optionTokens: ["16e5579394b655af"],
+            optionsElided: true,
+            optionsTruncated: true,
+          },
+        ],
+        totalBatchedUserDecisions: 1,
+        decisionsTruncated: true,
+      });
+      for (const badTotal of [undefined, 0, 4]) {
+        ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: truncDetail }));
+        ws.sent.length = 0;
+        findButtonByText(bodyEl, "Load full decisions").click();
+        const req = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+        assert.ok(req);
+        ws.sent.length = 0;
+        const decPayload = {
+          id: "u",
+          question: "Which?",
+          options: ["KEEP"],
+          optionTokens: ["16e5579394b655af"],
+          optionsTruncated: true,
+          totalOptions: 1,
+        };
+        if (badTotal !== undefined) {
+          decPayload.optionTotalBytes = badTotal;
+        }
+        ws.simulateFrame(
+          BRIDGE_UI_EVENT,
+          JSON.stringify({
+            event: "discussionDecisionsPage",
+            discussionId: "d1",
+            requestId: req.json.requestId,
+            summaryRevision: 9,
+            fromIndex: 0,
+            fromOptionIndex: 0,
+            fromField: "",
+            fromByteOffset: 0,
+            totalDecisions: 1,
+            nextIndex: 0,
+            nextOptionIndex: 0,
+            nextField: "option",
+            nextByteOffset: 4,
+            hasMore: true,
+            decisions: [decPayload],
+          }),
+        );
+        assert.ok(
+          env.decodedFrames(ws).some((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "refreshDetail"),
+          `R11-M2 desktop (optionTotalBytes=${String(badTotal)}): malformed partial option must trigger refreshDetail`,
+        );
+        const keepBtn = findButtonByText(bodyEl, "KEEP");
+        assert.ok(!keepBtn || keepBtn.disabled, `R11-M2 desktop (optionTotalBytes=${String(badTotal)}): partial option must stay disabled`);
+      }
+
+      // Empty question continuation with 0 total + complete option MUST be rejected!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: truncDetail }));
+      ws.sent.length = 0;
+      findButtonByText(bodyEl, "Load full decisions").click();
+      const qReq1 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(qReq1);
+      ws.sent.length = 0;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "d1",
+          requestId: qReq1.json.requestId,
+          summaryRevision: 9,
+          fromIndex: 0,
+          fromOptionIndex: 0,
+          fromField: "",
+          fromByteOffset: 0,
+          totalDecisions: 1,
+          nextIndex: 0,
+          nextOptionIndex: 0,
+          nextField: "question",
+          nextByteOffset: 4,
+          hasMore: true,
+          decisions: [
+            {
+              id: "u",
+              question: "Part",
+              questionByteOffset: 0,
+              questionTotalBytes: 12,
+              textTruncated: true,
+              options: [],
+              optionsTruncated: true,
+              totalOptions: 1,
+            },
+          ],
+        }),
+      );
+      const loadMoreBtn = findButtonByText(bodyEl, "Load remaining decision text (question)");
+      assert.ok(loadMoreBtn, "R11-M2 desktop: expected button to continue loading truncated question");
+      ws.sent.length = 0;
+      loadMoreBtn.click();
+      const qReq2 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(qReq2 && qReq2.json.fromField === "question" && qReq2.json.fromByteOffset === 4);
+      ws.sent.length = 0;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "d1",
+          requestId: qReq2.json.requestId,
+          summaryRevision: 9,
+          fromIndex: 0,
+          fromOptionIndex: 0,
+          fromField: "question",
+          fromByteOffset: 4,
+          totalDecisions: 1,
+          nextIndex: 1,
+          nextOptionIndex: 0,
+          nextField: "",
+          nextByteOffset: 0,
+          hasMore: false,
+          decisions: [
+            {
+              id: "u",
+              question: "",
+              questionByteOffset: 4,
+              questionTotalBytes: 0,
+              textTruncated: false,
+              options: ["KEEP"],
+              optionTokens: ["16e5579394b655af"],
+              optionsTruncated: false,
+              totalOptions: 1,
+            },
+          ],
+        }),
+      );
+      assert.ok(
+        env.decodedFrames(ws).some((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "refreshDetail"),
+        "R11-M2 desktop: empty question continuation must trigger refreshDetail",
+      );
+
+      // R11-M4 (Desktop): Native HTML <textarea> CRLF/CR normalization must NOT corrupt an
+      // unmodified 90,000-byte approved prompt on resubmit, while deliberate edits submit cleanly!
+      installNativeTextareaNormalization(handoffPromptInput);
+      const exactApproved = `HEADER\r\nCR_ONLY\r${"A".repeat(90000 - 16)}`;
+      assert.equal(Buffer.byteLength(exactApproved, "utf8"), 90000);
+      const approvedDetail = makeDetail({
+        id: "d1",
+        summaryRevision: 10,
+        handoffSummaryRevision: 10,
+        handoffEligible: true,
+        approvedHandoffPrompt: "SHORT",
+        approvedHandoffPromptTruncated: true,
+      });
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: approvedDetail }));
+      ws.sent.length = 0;
+      findButtonByText(env.document.getElementById("discussion-header-actions"), "Hand off").click();
+      const hpReq = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadHandoffPrompt");
+      assert.ok(hpReq);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffPromptPage",
+          discussionId: "d1",
+          requestId: hpReq.json.requestId,
+          summaryRevision: 10,
+          field: "approved",
+          byteOffset: 0,
+          totalBytes: 90000,
+          chunk: exactApproved,
+          hasMore: false,
+          nextByteOffset: 90000,
+        }),
+      );
+      // Native textarea API value normalized \r\n -> \n (89,999 bytes), yet unmodified submit
+      // MUST emit the exact 90,000-byte approved prompt verbatim!
+      assert.equal(Buffer.byteLength(handoffPromptInput.value, "utf8"), 89999);
+      ws.sent.length = 0;
+      handoffSubmitBtn.click();
+      const hoExact = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff");
+      assert.ok(hoExact);
+      assert.equal(hoExact.json.prompt, exactApproved, "R11-M4 desktop: unmodified approved CRLF/CR prompt must submit verbatim");
+      assert.equal(Buffer.byteLength(hoExact.json.prompt, "utf8"), 90000);
+
+      // Deliberate edit submits edited textarea text!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "discussionHandoffResult", requestId: hoExact.json.requestId, discussionId: "d1", ok: false, error: "retry" }),
+      );
+      handoffPromptInput.value = "USER EDITED PROMPT";
+      handoffPromptInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      handoffSubmitBtn.click();
+      const hoEdited = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff");
+      assert.ok(hoEdited);
+      assert.equal(hoEdited.json.prompt, "USER EDITED PROMPT", "R11-M4 desktop: edited prompt must submit user edit");
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Mobile R11-M1 (accepted nudge after external return), R11-M2 (malformed
+  //    partial option + empty rec continuation), R11-M3 (status with a1 +
+  //    unchanged conflicting openDiscussionId="d2" BEFORE handoffResult), and
+  //    R11-M4 (native HTML <textarea> CRLF/CR normalization preservation).
+  // ---------------------------------------------------------------------------
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      assert.ok(ws);
+      ws.simulateOpen();
+
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const queueBtn = env.document.getElementById("mobile-queue-btn");
+      const queueList = env.document.getElementById("mobile-queue-list");
+      const discBody = env.document.getElementById("mobile-discussion-body");
+      const mHandoffPrompt = env.document.getElementById("mobile-handoff-prompt");
+      const mHandoffSubmit = env.document.getElementById("mobile-handoff-submit-btn");
+
+      const statusPayload = (openDiscId, extraSessions = [], extraPanes = []) => JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneView: { focusedPane: "1" },
+        agentQueue: {
+          sidePaneOpen: true,
+          openDiscussionId: openDiscId,
+          sessions: [
+            { kind: "discussion", id: "d1", topic: "Topic D1", state: "needs_action", stateLabel: "Action", summaryRevision: 6 },
+            { kind: "discussion", id: "d2", topic: "Topic D2", state: "needs_action", stateLabel: "Action", summaryRevision: 2 },
+            ...extraSessions,
+          ],
+        },
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true },
+          ...extraPanes,
+        ],
+      });
+      const openMobileRow = (topicText) => {
+        selectMobileQueueItem(env, topicText, "mobile-tab-agents");
+      };
+
+      const d1Detail = makeDetail({ id: "d1", topic: "Topic D1", summaryRevision: 6 });
+      const d2Detail = makeDetail({ id: "d2", topic: "Topic D2", summaryRevision: 2 });
+
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusPayload("d2"));
+
+      // R11-M1 (Mobile): submit "sent once" on d1 -> switch locally to d2 -> external return to
+      // d1 -> ok ack -> explicit reselection of d1 MUST stay empty!
+      openMobileRow("Topic D1");
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: d1Detail }));
+      composeInput.value = "sent once";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const mNudgeReq = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge");
+      assert.ok(mNudgeReq);
+      openMobileRow("Topic D2");
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: d2Detail }));
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "d1" }));
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: d1Detail }));
+      assert.equal(composeInput.value, "");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "discussionNudgeResult", requestId: mNudgeReq.json.requestId, discussionId: "d1", ok: true }),
+      );
+      openMobileRow("Topic D1");
+      assert.equal(composeInput.value, "", "R11-M1 mobile: already-accepted nudge must NOT be restored on reselection");
+
+      // R11-M3 (Mobile): Client displays d1 while authoritative openDiscussionId is ALREADY "d2".
+      // Status containing new implementer session a1 + unchanged "d2" arrives BEFORE
+      // discussionHandoffResult(ok=true, sessionId="a1") -> MUST NOT redirect to a1!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: d1Detail }));
+      findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off").click();
+      ws.sent.length = 0;
+      mHandoffSubmit.click();
+      const mHoReq = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff");
+      assert.ok(mHoReq);
+      // Status containing a1 + unchanged conflicting openDiscussionId="d2" arrives FIRST!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        statusPayload(
+          "d2",
+          [{ kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "working", stateLabel: "Working" }],
+          [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "a1" }],
+        ),
+      );
+      // Now immediate discussionHandoffResult arrives while a1 is already present!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          requestId: mHoReq.json.requestId,
+          discussionId: "d1",
+          ok: true,
+          sessionId: "a1",
+        }),
+      );
+      assert.equal(
+        env.document.getElementById("mobile-discussion-view").hidden,
+        false,
+        "R11-M3 mobile: immediate handoff result under conflicting authority 'd2' must NOT redirect to a1",
+      );
+      ws.sent.length = 0;
+      composeInput.value = "";
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws).filter(
+          (f) => f.kind === BROWSER_PANE_INPUT ||
+            (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "sendInput"),
+        ).length,
+        0,
+        "R11-M3 mobile: pressing Send must emit ZERO input to a1",
+      );
+
+      // R11-M2 (Mobile): Malformed partial option (omitted/0/equal total) + empty recommendation
+      // continuation MUST trigger refreshDetail and keep option disabled!
+      const mTruncDetail = makeDetail({
+        id: "d1",
+        summaryRevision: 9,
+        batchedUserDecisions: [
+          {
+            id: "u",
+            question: "Which?",
+            options: ["KEEP..."],
+            optionTokens: ["16e5579394b655af"],
+            optionsElided: true,
+            optionsTruncated: true,
+          },
+        ],
+        totalBatchedUserDecisions: 1,
+        decisionsTruncated: true,
+      });
+      for (const badTotal of [undefined, 0, 4]) {
+        ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: mTruncDetail }));
+        ws.sent.length = 0;
+        findButtonByText(discBody, "Load full decisions").click();
+        const req = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+        assert.ok(req);
+        ws.sent.length = 0;
+        const decPayload = {
+          id: "u",
+          question: "Which?",
+          options: ["KEEP"],
+          optionTokens: ["16e5579394b655af"],
+          optionsTruncated: true,
+          totalOptions: 1,
+        };
+        if (badTotal !== undefined) {
+          decPayload.optionTotalBytes = badTotal;
+        }
+        ws.simulateFrame(
+          BRIDGE_UI_EVENT,
+          JSON.stringify({
+            event: "discussionDecisionsPage",
+            discussionId: "d1",
+            requestId: req.json.requestId,
+            summaryRevision: 9,
+            fromIndex: 0,
+            fromOptionIndex: 0,
+            fromField: "",
+            fromByteOffset: 0,
+            totalDecisions: 1,
+            nextIndex: 0,
+            nextOptionIndex: 0,
+            nextField: "option",
+            nextByteOffset: 4,
+            hasMore: true,
+            decisions: [decPayload],
+          }),
+        );
+        assert.ok(
+          env.decodedFrames(ws).some((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "refreshDetail"),
+          `R11-M2 mobile (optionTotalBytes=${String(badTotal)}): malformed partial option must trigger refreshDetail`,
+        );
+        const keepBtn = findButtonByText(discBody, "KEEP");
+        assert.ok(!keepBtn || keepBtn.disabled, `R11-M2 mobile (optionTotalBytes=${String(badTotal)}): partial option must stay disabled`);
+      }
+
+      // Empty recommendation continuation with 0 total + complete option MUST be rejected on Mobile!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: mTruncDetail }));
+      ws.sent.length = 0;
+      findButtonByText(discBody, "Load full decisions").click();
+      const mRecReq1 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mRecReq1);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "d1",
+          requestId: mRecReq1.json.requestId,
+          summaryRevision: 9,
+          fromIndex: 0,
+          fromOptionIndex: 0,
+          fromField: "",
+          fromByteOffset: 0,
+          totalDecisions: 1,
+          nextIndex: 0,
+          nextOptionIndex: 0,
+          nextField: "recommendation",
+          nextByteOffset: 4,
+          hasMore: true,
+          decisions: [
+            {
+              id: "u",
+              question: "Which?",
+              recommendation: "Rec1",
+              recommendationByteOffset: 0,
+              recommendationTotalBytes: 12,
+              textTruncated: true,
+              options: [],
+              optionsTruncated: true,
+              totalOptions: 1,
+            },
+          ],
+        }),
+      );
+      const mLoadMoreBtn = findButtonByText(discBody, "Load remaining decision text (recommendation)");
+      assert.ok(mLoadMoreBtn, "R11-M2 mobile: expected button to continue loading truncated recommendation");
+      ws.sent.length = 0;
+      mLoadMoreBtn.click();
+      const mRecReq2 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mRecReq2 && mRecReq2.json.fromField === "recommendation" && mRecReq2.json.fromByteOffset === 4);
+      ws.sent.length = 0;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "d1",
+          requestId: mRecReq2.json.requestId,
+          summaryRevision: 9,
+          fromIndex: 0,
+          fromOptionIndex: 0,
+          fromField: "recommendation",
+          fromByteOffset: 4,
+          totalDecisions: 1,
+          nextIndex: 1,
+          nextOptionIndex: 0,
+          nextField: "",
+          nextByteOffset: 0,
+          hasMore: false,
+          decisions: [
+            {
+              id: "u",
+              question: "Which?",
+              recommendation: "",
+              recommendationByteOffset: 4,
+              recommendationTotalBytes: 0,
+              textTruncated: false,
+              options: ["KEEP"],
+              optionTokens: ["16e5579394b655af"],
+              optionsTruncated: false,
+              totalOptions: 1,
+            },
+          ],
+        }),
+      );
+      assert.ok(
+        env.decodedFrames(ws).some((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "refreshDetail"),
+        "R11-M2 mobile: empty recommendation continuation must trigger refreshDetail",
+      );
+
+      // R11-M4 (Mobile): Native HTML <textarea> CRLF/CR normalization preserves exact 90,000-byte
+      // approved prompt while unmodified, and sends deliberate edits!
+      installNativeTextareaNormalization(mHandoffPrompt);
+      const mExactApproved = `MOBILE\r\nCR_LINE\r${"B".repeat(90000 - 16)}`;
+      assert.equal(Buffer.byteLength(mExactApproved, "utf8"), 90000);
+      const mApprovedDetail = makeDetail({
+        id: "d1",
+        summaryRevision: 10,
+        handoffSummaryRevision: 10,
+        handoffEligible: true,
+        approvedHandoffPrompt: "SHORT",
+        approvedHandoffPromptTruncated: true,
+      });
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "discussionDetail", discussion: mApprovedDetail }));
+      ws.sent.length = 0;
+      findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off").click();
+      const mHpReq = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadHandoffPrompt");
+      assert.ok(mHpReq);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffPromptPage",
+          discussionId: "d1",
+          requestId: mHpReq.json.requestId,
+          summaryRevision: 10,
+          field: "approved",
+          byteOffset: 0,
+          totalBytes: 90000,
+          chunk: mExactApproved,
+          hasMore: false,
+          nextByteOffset: 90000,
+        }),
+      );
+      assert.equal(Buffer.byteLength(mHandoffPrompt.value, "utf8"), 89999);
+      ws.sent.length = 0;
+      mHandoffSubmit.click();
+      const mHoExact = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff");
+      assert.ok(mHoExact);
+      assert.equal(mHoExact.json.prompt, mExactApproved, "R11-M4 mobile: unmodified approved CRLF/CR prompt must submit verbatim");
+      assert.equal(Buffer.byteLength(mHoExact.json.prompt, "utf8"), 90000);
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "discussionHandoffResult", requestId: mHoExact.json.requestId, discussionId: "d1", ok: false, error: "retry" }),
+      );
+      mHandoffPrompt.value = "MOBILE EDITED";
+      mHandoffPrompt.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      mHandoffSubmit.click();
+      const mHoEdited = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff");
+      assert.ok(mHoEdited);
+      assert.equal(mHoEdited.json.prompt, "MOBILE EDITED", "R11-M4 mobile: edited prompt must submit user edit");
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -8564,6 +9497,7 @@ async function main() {
   await testDesktopAndMobileRound8Hardening();
   await testDesktopAndMobileRound9Hardening();
   await testDesktopAndMobileRound10Hardening();
+  await testDesktopAndMobileRound11Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

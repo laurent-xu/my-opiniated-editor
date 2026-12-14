@@ -155,17 +155,17 @@ std::string browser_discussion_js() {
         : {};
       let mergedQuestion = existingDec ? (existingDec.question || "") : "";
       let trackedQTotalBytes = prevQTotalBytes;
-      if (qOffset > 0 && incomingDec.question) {
-        const nextQEnd = qOffset + utf8ByteLength(incomingDec.question);
-        if (!existingDec || qOffset !== utf8ByteLength(mergedQuestion) ||
+      if (qOffset > 0) {
+        const qChunkBytes = utf8ByteLength(incomingDec.question || "");
+        const nextQEnd = qOffset + qChunkBytes;
+        if (!existingDec || qChunkBytes <= 0 || qTotalBytes <= 0 ||
+            qOffset !== utf8ByteLength(mergedQuestion) ||
             (prevQTotalBytes > 0 && qTotalBytes !== prevQTotalBytes) ||
-            (qTotalBytes > 0 && nextQEnd > qTotalBytes)) {
+            nextQEnd > qTotalBytes) {
           inconsistent = true;
         } else {
           mergedQuestion = `${mergedQuestion}${incomingDec.question}`;
-          if (qTotalBytes > 0) {
-            trackedQTotalBytes = qTotalBytes;
-          }
+          trackedQTotalBytes = qTotalBytes;
         }
       } else if (incomingDec.question) {
         if (optStart > 0 && existingDec && existingDec.question &&
@@ -183,17 +183,17 @@ std::string browser_discussion_js() {
 
       let mergedRec = existingDec ? (existingDec.recommendation || "") : "";
       let trackedRTotalBytes = prevRTotalBytes;
-      if (rOffset > 0 && incomingDec.recommendation) {
-        const nextREnd = rOffset + utf8ByteLength(incomingDec.recommendation);
-        if (!existingDec || rOffset !== utf8ByteLength(mergedRec) ||
+      if (rOffset > 0) {
+        const rChunkBytes = utf8ByteLength(incomingDec.recommendation || "");
+        const nextREnd = rOffset + rChunkBytes;
+        if (!existingDec || rChunkBytes <= 0 || rTotalBytes <= 0 ||
+            rOffset !== utf8ByteLength(mergedRec) ||
             (prevRTotalBytes > 0 && rTotalBytes !== prevRTotalBytes) ||
-            (rTotalBytes > 0 && nextREnd > rTotalBytes)) {
+            nextREnd > rTotalBytes) {
           inconsistent = true;
         } else {
           mergedRec = `${mergedRec}${incomingDec.recommendation}`;
-          if (rTotalBytes > 0) {
-            trackedRTotalBytes = rTotalBytes;
-          }
+          trackedRTotalBytes = rTotalBytes;
         }
       } else if (incomingDec.recommendation) {
         if (rTotalBytes > 0 && utf8ByteLength(incomingDec.recommendation) > rTotalBytes) {
@@ -216,34 +216,36 @@ std::string browser_discussion_js() {
         ? existingDec.optionTokens.slice()
         : [];
 
-      if (optByteOffset > 0 && incomingOpts.length > 0) {
+      if (optByteOffset > 0) {
         const existingOpt = mergedOpts[optStart] || "";
         const existingToken = typeof mergedTokens[optStart] === "string"
           ? mergedTokens[optStart]
           : "";
+        const incomingOptChunk = incomingOpts.length > 0 ? String(incomingOpts[0] || "") : "";
+        const incomingOptBytes = utf8ByteLength(incomingOptChunk);
         const incomingToken = typeof incomingTokens[0] === "string" ? incomingTokens[0] : "";
         const prevOptTotal = Number(optionTotalBytesByIndex[optStart] || 0);
-        const nextOptEnd = optByteOffset + utf8ByteLength(incomingOpts[0]);
+        const nextOptEnd = optByteOffset + incomingOptBytes;
         const contiguousOffset = existingDec !== null &&
           optByteOffset === utf8ByteLength(existingOpt);
-        // R10-M5: Both initial and continuation tokens must exist and match identically, and
-        // advertised optionTotalBytes must remain consistent without exceeding total bounds.
+        // R10-M5 + R11-M2: Continuation chunks must make strict byte progress with non-zero
+        // consistent optionTotalBytes and identical non-empty initial/continuation tokens.
         const tokenMatches = Boolean(existingToken) && Boolean(incomingToken) &&
           existingToken === incomingToken;
-        const totalBytesConsistent = (prevOptTotal === 0 || optTotalBytes === prevOptTotal) &&
-          (optTotalBytes === 0 || nextOptEnd <= optTotalBytes);
-        if (!contiguousOffset || !tokenMatches || !totalBytesConsistent) {
+        const totalBytesConsistent = optTotalBytes > 0 &&
+          (prevOptTotal === 0 || optTotalBytes === prevOptTotal) &&
+          nextOptEnd <= optTotalBytes;
+        if (incomingOpts.length === 0 || incomingOptBytes <= 0 || !contiguousOffset ||
+            !tokenMatches || !totalBytesConsistent) {
           inconsistent = true;
           mergedOpts[optStart] = "";
           mergedTokens[optStart] = "";
           partialOpts.add(optStart);
         } else {
-          mergedOpts[optStart] = `${existingOpt}${incomingOpts[0] || ""}`;
+          mergedOpts[optStart] = `${existingOpt}${incomingOptChunk}`;
           mergedTokens[optStart] = incomingToken;
-          if (optTotalBytes > 0) {
-            optionTotalBytesByIndex[optStart] = optTotalBytes;
-          }
-          if (optTotalBytes > 0 && nextOptEnd < optTotalBytes) {
+          optionTotalBytesByIndex[optStart] = optTotalBytes;
+          if (nextOptEnd < optTotalBytes) {
             partialOpts.add(optStart);
           } else {
             partialOpts.delete(optStart);
@@ -1934,6 +1936,9 @@ std::string browser_discussion_js() {
         stale: false,
         promptLoading: needsFullLoad,
         promptIncomplete: needsFullLoad,
+        exactLoadedPrompt: null,
+        initialTextareaValue: "",
+        promptEdited: false,
         latestDetail: detail,
       };
       const defaultProvider = detail.boundImplementerProvider &&
@@ -1944,10 +1949,15 @@ std::string browser_discussion_js() {
       if (handoffReplaceCheckbox) {
         handoffReplaceCheckbox.checked = false;
       }
+      const initialPromptText = needsFullLoad
+        ? ""
+        : (useApproved ? (detail.approvedHandoffPrompt || "") : (detail.handoffPromptPreview || ""));
+      handoffTarget.exactLoadedPrompt = needsFullLoad ? null : initialPromptText;
       if (handoffPromptInput) {
-        handoffPromptInput.value = needsFullLoad
-          ? ""
-          : (useApproved ? (detail.approvedHandoffPrompt || "") : (detail.handoffPromptPreview || ""));
+        handoffPromptInput.value = initialPromptText;
+        handoffTarget.initialTextareaValue = handoffPromptInput.value;
+      } else {
+        handoffTarget.initialTextareaValue = initialPromptText;
       }
       setHandoffError(
         needsFullLoad
@@ -2010,7 +2020,14 @@ std::string browser_discussion_js() {
         setHandoffError("Select one of the discussion participants as implementer.");
         return;
       }
-      const promptValue = handoffPromptInput ? handoffPromptInput.value : "";
+      const rawTextareaValue = handoffPromptInput ? handoffPromptInput.value : "";
+      // R11-M4: Native HTML <textarea> normalizes CRLF/CR line endings to LF on `.value`.
+      // Preserve the exact loaded prompt verbatim while unmodified, and use `.value` once edited.
+      const promptValue = (!handoffTarget.promptEdited &&
+          typeof handoffTarget.exactLoadedPrompt === "string" &&
+          rawTextareaValue === handoffTarget.initialTextareaValue)
+        ? handoffTarget.exactLoadedPrompt
+        : rawTextareaValue;
       if (promptValue.includes("\0")) {
         setHandoffError("Handoff prompt must not contain embedded NUL characters.");
         handoffPromptInput?.focus();
@@ -2113,6 +2130,13 @@ std::string browser_discussion_js() {
       });
     }
 
+    if (handoffPromptInput) {
+      handoffPromptInput.addEventListener("input", () => {
+        if (handoffTarget) {
+          handoffTarget.promptEdited = true;
+        }
+      });
+    }
     if (handoffRefreshBtn) {
       handoffRefreshBtn.addEventListener("click", refreshHandoffPreview);
     }
@@ -2199,12 +2223,14 @@ std::string browser_discussion_js() {
           if (targetDecisions.size === 0) {
             selectedDecisionsByDiscussionId.delete(pending.discussionId);
           }
-          if (openId === pending.discussionId) {
-            if (nudgeInput && nudgeInput.value === pending.submittedDraft) {
-              nudgeInput.value = "";
-              draftsByDiscussionId.delete(pending.discussionId);
-            }
-          } else if (draftsByDiscussionId.get(pending.discussionId) === pending.submittedDraft) {
+          // R11-M1: Reconcile accepted nudge against active textarea AND parked draft
+          // independently so an external return to the originating discussion never leaves a
+          // stale already-accepted draft behind to be restored on explicit reselection.
+          if (openId === pending.discussionId && nudgeInput &&
+              nudgeInput.value === pending.submittedDraft) {
+            nudgeInput.value = "";
+          }
+          if (draftsByDiscussionId.get(pending.discussionId) === pending.submittedDraft) {
             draftsByDiscussionId.delete(pending.discussionId);
           }
           if (pending.unansweredCustomIds.length > 0) {
@@ -2429,8 +2455,13 @@ std::string browser_discussion_js() {
             handoffTarget.summaryRevision === pendingLoad.summaryRevision) {
           handoffTarget.promptLoading = false;
           handoffTarget.promptIncomplete = false;
+          handoffTarget.exactLoadedPrompt = fullPrompt;
+          handoffTarget.promptEdited = false;
           if (handoffPromptInput) {
             handoffPromptInput.value = fullPrompt;
+            handoffTarget.initialTextareaValue = handoffPromptInput.value;
+          } else {
+            handoffTarget.initialTextareaValue = fullPrompt;
           }
           setHandoffError("");
           syncHandoffDialogState();
@@ -2497,18 +2528,38 @@ std::string browser_discussion_js() {
           const totalDecisions = Number(detail.totalDecisions ?? activeDetail.totalBatchedUserDecisions ?? incoming.length);
           const mergedIncoming = [];
           let anyInconsistent = false;
-          for (let offset = 0; offset < incoming.length; ++offset) {
+          if (expectedReq.fromByteOffset > 0 && incoming.length === 0) {
+            anyInconsistent = true;
+          }
+          if (serverNextField &&
+              serverNextField !== "option" &&
+              serverNextField !== "question" &&
+              serverNextField !== "recommendation") {
+            anyInconsistent = true;
+          }
+          if (!anyInconsistent && serverNextField && serverNextByteOffset <= 0) {
+            anyInconsistent = true;
+          }
+          for (let offset = 0; !anyInconsistent && offset < incoming.length; ++offset) {
             const dec = incoming[offset];
             if (!dec || !dec.id) {
               continue;
             }
             if (offset === 0 && expectedReq.fromByteOffset > 0) {
+              const incomingOpts0 = Array.isArray(dec.options) ? dec.options : [];
               if ((expectedReq.fromField === "option" &&
-                   Number(dec.optionByteOffset || 0) !== expectedReq.fromByteOffset) ||
+                   (Number(dec.optionByteOffset || 0) !== expectedReq.fromByteOffset ||
+                    incomingOpts0.length === 0 ||
+                    utf8ByteLength(incomingOpts0[0] || "") <= 0 ||
+                    Number(dec.optionTotalBytes || 0) <= expectedReq.fromByteOffset)) ||
                   (expectedReq.fromField === "question" &&
-                   Number(dec.questionByteOffset || 0) !== expectedReq.fromByteOffset) ||
+                   (Number(dec.questionByteOffset || 0) !== expectedReq.fromByteOffset ||
+                    utf8ByteLength(dec.question || "") <= 0 ||
+                    Number(dec.questionTotalBytes || 0) <= expectedReq.fromByteOffset)) ||
                   (expectedReq.fromField === "recommendation" &&
-                   Number(dec.recommendationByteOffset || 0) !== expectedReq.fromByteOffset)) {
+                   (Number(dec.recommendationByteOffset || 0) !== expectedReq.fromByteOffset ||
+                    utf8ByteLength(dec.recommendation || "") <= 0 ||
+                    Number(dec.recommendationTotalBytes || 0) <= expectedReq.fromByteOffset))) {
                 anyInconsistent = true;
                 break;
               }
@@ -2517,6 +2568,51 @@ std::string browser_discussion_js() {
             const prevDec = decisionsPagination.fullById.get(dec.id) || null;
             const merged = mergeDecisionOptions(prevDec, dec, true);
             if (merged._inconsistent) {
+              anyInconsistent = true;
+              break;
+            }
+            // R11-M2: Cross-check the page continuation cursor against actual merged field bounds
+            // and non-empty option tokens so contradictory partial metadata can never enable
+            // selection of an incomplete option or truncated question/recommendation.
+            if (serverIdx === serverNextIdx && (serverNextField || serverNextByteOffset > 0)) {
+              if (serverNextField === "option") {
+                const targetOpt = merged.options[serverNextOptIdx];
+                const targetTok = typeof merged.optionTokens[serverNextOptIdx] === "string"
+                  ? merged.optionTokens[serverNextOptIdx]
+                  : "";
+                const trackedOptTotal = Number(
+                  (merged._optionTotalBytesByIndex &&
+                   merged._optionTotalBytesByIndex[serverNextOptIdx]) || 0,
+                );
+                if (typeof targetOpt !== "string" || !targetTok ||
+                    utf8ByteLength(targetOpt) !== serverNextByteOffset ||
+                    trackedOptTotal <= serverNextByteOffset ||
+                    !merged.partialOptionIndices.includes(serverNextOptIdx)) {
+                  anyInconsistent = true;
+                  break;
+                }
+              } else if (serverNextField === "question") {
+                if (utf8ByteLength(merged.question || "") !== serverNextByteOffset ||
+                    Number(merged._qTotalBytes || 0) <= serverNextByteOffset ||
+                    !merged.textTruncated) {
+                  anyInconsistent = true;
+                  break;
+                }
+              } else if (serverNextField === "recommendation") {
+                if (utf8ByteLength(merged.recommendation || "") !== serverNextByteOffset ||
+                    Number(merged._rTotalBytes || 0) <= serverNextByteOffset ||
+                    !merged.textTruncated) {
+                  anyInconsistent = true;
+                  break;
+                }
+              } else {
+                anyInconsistent = true;
+                break;
+              }
+            }
+            if (merged.optionsTruncated && !merged.optionsElided &&
+                merged.options.length >= merged.totalOptions &&
+                merged.partialOptionIndices.length === 0) {
               anyInconsistent = true;
               break;
             }

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -5504,6 +5505,316 @@ exit 0
             )
             client.read_pane_output_until(
                 "R10_UNRELATED_PANE_ALIVE", timeout_seconds=5.0
+            )
+            self.assertIsNone(process.poll())
+        finally:
+            if state_dir.exists():
+                os.chmod(state_dir, 0o700)
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_round11_hook_confirmed_launch_wrappers_and_cli_ipc_durability(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r11-{port}"
+        home_dir = (tmp_dir / "fake-home").resolve()
+        project_dir = (tmp_dir / "r11-project").resolve()
+        state_dir = Path(bridge_state_directory(port)).resolve()
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        state_dir.mkdir(parents=True, exist_ok=True)
+        parent_bin = runfile_path("src/parent/workspace_parent")
+        true_bin = shutil.which("true") or "/bin/true"
+        nice_bin = shutil.which("nice") or "/usr/bin/nice"
+        timeout_bin = shutil.which("timeout") or "/usr/bin/timeout"
+
+        def run_verified_exit(
+            name: str, cmd: list[str], extra_env: dict[str, str] | None = None
+        ) -> tuple[int, str]:
+            ticket = tmp_dir / f"r11-{name}.ticket"
+            claimed = tmp_dir / f"r11-{name}.claimed"
+            committed = tmp_dir / f"r11-{name}.committed"
+            status_file = tmp_dir / f"r11-{name}.status"
+            ticket.write_text("launch\n", encoding="utf-8")
+            env = dict(os.environ)
+            if extra_env:
+                env.update(extra_env)
+            proc = subprocess.run(
+                [
+                    parent_bin,
+                    "--verified-launch",
+                    str(ticket),
+                    str(claimed),
+                    str(committed),
+                    str(status_file),
+                    str(project_dir),
+                    "--",
+                    *cmd,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            return proc.returncode, wait_for_file(
+                status_file, timeout_seconds=5.0
+            ).strip()
+
+        def run_verified_live(
+            name: str, cmd: list[str], extra_env: dict[str, str] | None = None
+        ) -> str:
+            ticket = tmp_dir / f"r11-live-{name}.ticket"
+            claimed = tmp_dir / f"r11-live-{name}.claimed"
+            committed = tmp_dir / f"r11-live-{name}.committed"
+            status_file = tmp_dir / f"r11-live-{name}.status"
+            ticket.write_text("launch\n", encoding="utf-8")
+            env = dict(os.environ)
+            env["MOE_AGENT_HOOK_FORWARDER"] = parent_bin
+            if extra_env:
+                env.update(extra_env)
+            proc = subprocess.Popen(
+                [
+                    parent_bin,
+                    "--verified-launch",
+                    str(ticket),
+                    str(claimed),
+                    str(committed),
+                    str(status_file),
+                    str(project_dir),
+                    "--",
+                    *cmd,
+                ],
+                env=env,
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                status_text = wait_for_file(status_file, timeout_seconds=5.0).strip()
+                # Process must still be running live right after hook confirmation!
+                self.assertIsNone(
+                    proc.poll(),
+                    f"R11-H4 ({name}): live provider should still be running after 'ok'",
+                )
+                return status_text
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5.0)
+
+        # ------------------------------------------------------------------
+        # 1. R11-H4 Negative intermediate launchers MUST fail closed with
+        #    exec_fail: (ZERO false "ok" regardless of binary name!).
+        # ------------------------------------------------------------------
+        bad_nice_sh = write_executable_script(
+            tmp_dir / "bad-nice.sh",
+            f'#!/bin/sh\nexec "{nice_bin}" -n 1 /nonexistent-r11-provider "$@"\n',
+        )
+        rc, st = run_verified_exit("bad-nice", [bad_nice_sh])
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(
+            st.startswith("exec_fail:"),
+            f"R11-H4: nice -> missing target must emit exec_fail, got {st!r}",
+        )
+
+        bad_timeout_sh = write_executable_script(
+            tmp_dir / "bad-timeout.sh",
+            f'#!/bin/sh\nexec "{timeout_bin}" 2 /nonexistent-r11-provider "$@"\n',
+        )
+        rc, st = run_verified_exit("bad-timeout", [bad_timeout_sh])
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(
+            st.startswith("exec_fail:"),
+            f"R11-H4: timeout -> missing target must emit exec_fail, got {st!r}",
+        )
+
+        bad_python_sh = write_executable_script(
+            tmp_dir / "bad-python.sh",
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} /nonexistent-r11-provider.py "$@"\n',
+        )
+        rc, st = run_verified_exit("bad-python", [bad_python_sh])
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(
+            st.startswith("exec_fail:"),
+            f"R11-H4: python3 -> missing script must emit exec_fail, got {st!r}",
+        )
+
+        # Silent hung non-provider wrapper (no hook, never exits) MUST NOT publish "ok"!
+        silent_hang_sh = write_executable_script(
+            tmp_dir / "silent-hang.sh",
+            "#!/bin/sh\nsleep 30\n",
+        )
+        hang_ticket = tmp_dir / "r11-hang.ticket"
+        hang_claimed = tmp_dir / "r11-hang.claimed"
+        hang_committed = tmp_dir / "r11-hang.committed"
+        hang_status = tmp_dir / "r11-hang.status"
+        hang_ticket.write_text("launch\n", encoding="utf-8")
+        hang_proc = subprocess.Popen(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(hang_ticket),
+                str(hang_claimed),
+                str(hang_committed),
+                str(hang_status),
+                str(project_dir),
+                "--",
+                silent_hang_sh,
+            ],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_for_file(hang_committed, timeout_seconds=5.0)
+            time.sleep(0.35)
+            self.assertFalse(
+                hang_status.exists(),
+                "R11-H4: unconfirmed non-provider wrapper must NOT publish 'ok' on elapsed time",
+            )
+        finally:
+            try:
+                os.killpg(hang_proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            hang_proc.wait(timeout=5.0)
+
+        # ------------------------------------------------------------------
+        # 2. R11-H4 Positive launchers across intermediate wrappers AND
+        #    non-exec shell dispatch (distinct child PID!) MUST confirm "ok"!
+        # ------------------------------------------------------------------
+        hooked_live_provider = write_executable_script(
+            tmp_dir / "hooked-live-provider.sh",
+            """#!/bin/sh
+printf '{"hook_event_name":"SessionStart"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+exec sleep 30
+""",
+        )
+        good_nice_sh = write_executable_script(
+            tmp_dir / "good-nice.sh",
+            f'#!/bin/sh\nexec "{nice_bin}" -n 1 "{hooked_live_provider}" "$@"\n',
+        )
+        self.assertEqual(run_verified_live("good-nice", [good_nice_sh]), "ok")
+
+        good_timeout_sh = write_executable_script(
+            tmp_dir / "good-timeout.sh",
+            f'#!/bin/sh\nexec "{timeout_bin}" 15 "{hooked_live_provider}" "$@"\n',
+        )
+        self.assertEqual(run_verified_live("good-timeout", [good_timeout_sh]), "ok")
+
+        non_exec_sh = write_executable_script(
+            tmp_dir / "non-exec-wrapper.sh",
+            f'#!/bin/sh\n"{hooked_live_provider}" "$@"\n',
+        )
+        self.assertEqual(run_verified_live("non-exec-sh", [non_exec_sh]), "ok")
+
+        hooked_py = tmp_dir / "hooked_provider.py"
+        hooked_py.write_text(
+            "import os, subprocess, time\n"
+            "subprocess.run([os.environ['MOE_AGENT_HOOK_FORWARDER'], '--forward-agent-hook-event'], "
+            'input=\'{"hook_event_name":"SessionStart"}\', text=True, check=True, stdout=subprocess.DEVNULL)\n'
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        good_python_sh = write_executable_script(
+            tmp_dir / "good-python.sh",
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "{hooked_py}" "$@"\n',
+        )
+        self.assertEqual(run_verified_live("good-python", [good_python_sh]), "ok")
+
+        non_exec_true_sh = write_executable_script(
+            tmp_dir / "non-exec-true.sh",
+            f'#!/bin/sh\n"{true_bin}"\n',
+        )
+        rc, st = run_verified_exit("non-exec-true", [non_exec_true_sh])
+        self.assertEqual(rc, 0)
+        self.assertEqual(st, "ok")
+
+        # ------------------------------------------------------------------
+        # 3. R11-H2 Live bridge unwritable-store (chmod 0500 state_dir):
+        #    Manually starting a CLI provider via workspace IPC
+        #    (`codex` -> `workspace_parent --exec-agent codex` ->
+        #    `register_cli_launch()`) MUST NOT terminate workspace_parent,
+        #    must register the session in memory with durability notice, and
+        #    must keep an unrelated pane completely responsive!
+        # ------------------------------------------------------------------
+        cli_log = tmp_dir / "r11-cli-agent.log"
+        fake_cli_codex = write_executable_script(
+            tmp_dir / "fake-cli-codex.sh",
+            f"""#!/bin/sh
+printf 'LAUNCH_ID=%s\\n' "${{MOE_AGENT_LAUNCH_ID:-}}" > "{cli_log}"
+printf '{{"session_id":"codex-r11-cli-1","hook_event_name":"Stop","prompt":"Manual CLI"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
+sleep 30
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_CODEX_COMMAND": fake_cli_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R11_READY")
+            )
+            client.read_pane_output_until("R11_READY", timeout_seconds=5.0)
+
+            # Make state_dir read-only so register_cli_launch() -> persist() fails on mkostemp!
+            os.chmod(state_dir, 0o500)
+
+            # Manually start `codex` through MOE's pane wrapper (invokes workspace IPC
+            # `register_cli_launch()` inside the parent event loop).
+            client.send_pane_input("anonymous:1", pane1_id, b"codex\r")
+            cli_log_text = wait_for_file(cli_log, timeout_seconds=8.0)
+            self.assertIn(
+                "LAUNCH_ID=agent-",
+                cli_log_text,
+                f"R11-H2: expected manual CLI launch to register via workspace IPC, got {cli_log_text!r}",
+            )
+
+            self.assertIsNone(
+                process.poll(),
+                "R11-H2: workspace_parent must NOT crash when register_cli_launch() cannot write to state_dir",
+            )
+            after_cli = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion" and r.get("provider") == "codex"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                )
+                and "failed to persist session state"
+                in str(s.get("agentQueue", {}).get("notice", "")).lower(),
+                "R11-H2 manual CLI agent registered coherently with durability notice",
+                timeout_seconds=8.0,
+            )
+            self.assertTrue(
+                any(
+                    r.get("kind") != "discussion" and r.get("provider") == "codex"
+                    for r in after_cli.get("agentQueue", {}).get("sessions", [])
+                )
+            )
+
+            # Unrelated tray/pane must remain completely responsive!
+            client.send_tray_switch(2)
+            tray2 = client.read_parent_status_until({"trayKey": "anonymous:2"})
+            tray2_pane = int(tray2["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:2",
+                tray2_pane,
+                shell_marker_command("R11_UNRELATED_PANE_ALIVE"),
+            )
+            client.read_pane_output_until(
+                "R11_UNRELATED_PANE_ALIVE", timeout_seconds=5.0
             )
             self.assertIsNone(process.poll())
         finally:
