@@ -17,6 +17,15 @@ sh_binary(
 )
 """
 
+_NODEJS_BUILD = """
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "node",
+    srcs = ["bin/node"],
+)
+"""
+
 _LIBVTERM_NEOVIM_BUILD = """
 package(default_visibility = ["//visibility:public"])
 
@@ -60,6 +69,13 @@ def _nix_deps_impl(_ctx):
         attribute_path = "ruff",
         repository = "@nixpkgs",
         build_file_content = _RUFF_BUILD,
+    )
+
+    nixpkgs_package(
+        name = "nixpkgs_nodejs",
+        attribute_path = "nodejs_20",
+        repository = "@nixpkgs",
+        build_file_content = _NODEJS_BUILD,
     )
 
     nixpkgs_package(

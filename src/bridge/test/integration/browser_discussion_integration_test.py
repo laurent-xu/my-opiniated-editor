@@ -9,6 +9,7 @@ sys.path.append(os.path.dirname(__file__))
 
 from bridge_test_support import (
     WebSocketClient,
+    bridge_state_directory,
     free_loopback_port,
     start_bridge,
     stop_bridge,
@@ -30,8 +31,21 @@ def wait_for_file(path: Path, timeout_seconds: float = 10.0) -> str:
             text = path.read_text(encoding="utf-8")
             if text.strip():
                 return text
-        time.sleep(0.05)
+        time.sleep(0.03)
     raise AssertionError(f"timed out waiting for non-empty file {path}")
+
+
+def wait_for_process_exit(pid: int, timeout_seconds: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"process {pid} is still alive after {timeout_seconds}s")
 
 
 class BrowserDiscussionIntegrationTest(unittest.TestCase):
@@ -55,6 +69,9 @@ class BrowserDiscussionIntegrationTest(unittest.TestCase):
         agy_pwd_log = tmp_dir / "agy-pwd.log"
         codex_pwd_log = tmp_dir / "codex-pwd.log"
         handoff_log = tmp_dir / "codex-handoff.log"
+        handoff_prompt_file = tmp_dir / "codex-handoff-prompt.bin"
+        agy_turn1_started = tmp_dir / "agy-turn1.started"
+        agy_turn1_release = tmp_dir / "agy-turn1.release"
 
         fake_agy = write_executable_script(
             tmp_dir / "fake-agy.sh",
@@ -67,7 +84,10 @@ count=$((count + 1))
 printf '%s' "$count" > "{agy_count_file}"
 printf '%s\\n' "$(pwd)" >> "{agy_pwd_log}"
 if [ "$count" -eq 1 ]; then
-  sleep 0.5
+  printf '%s\\n' "$$" > "{agy_turn1_started}"
+  while [ ! -f "{agy_turn1_release}" ]; do
+    sleep 0.02
+  done
   printf '%s\\n' '{{"event":"result","result":{{"conversation_id":"agy-conv-1","status":"SUCCESS","response":"Initial proposal from Agy.\\n```json\\n{{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Build a lightweight external service using SQLite storage.\\",\\"working_assumptions\\":[\\"Runs in a non-Git workspace\\"],\\"refs\\":[\\"README.txt\\"],\\"deferred_user_decisions\\":[{{\\"id\\":\\"u1\\",\\"question\\":\\"Choose storage engine?\\",\\"options\\":[\\"SQLite\\",\\"JSONL\\"],\\"recommendation\\":\\"SQLite\\"}}],\\"points\\":[{{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Service boundary\\",\\"recommendation\\":\\"Single process HTTP service\\"}},{{\\"point_id\\":\\"p2\\",\\"revision\\":1,\\"title\\":\\"Storage engine\\",\\"recommendation\\":\\"Use SQLite\\"}}],\\"point_stances\\":[{{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Simple operational model\\"}},{{\\"point_id\\":\\"p2\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Transactional queries\\"}}]}}\\n```"}}}}'
 elif [ "$count" -le 2 ]; then
   printf '%s\\n' '{{"event":"result","result":{{"conversation_id":"agy-conv-1","status":"SUCCESS","response":"Maintaining SQLite proposal.\\n```json\\n{{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Build a lightweight external service using SQLite storage.\\",\\"points\\":[{{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Service boundary\\",\\"recommendation\\":\\"Single process HTTP service\\"}},{{\\"point_id\\":\\"p2\\",\\"revision\\":1,\\"title\\":\\"Storage engine\\",\\"recommendation\\":\\"Use SQLite\\"}}],\\"point_stances\\":[{{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Agreed on single process\\"}},{{\\"point_id\\":\\"p2\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"SQLite fits queries\\"}}]}}\\n```"}}}}'
@@ -116,7 +136,12 @@ EOF
   exit 0
 fi
 
-# Interactive handoff mode
+# Interactive handoff mode: record exact last argument (approved prompt) verbatim.
+last_arg=""
+for a in "$@"; do
+  last_arg="$a"
+done
+printf '%s' "$last_arg" > "{handoff_prompt_file}"
 {{
   printf 'PWD=%s\\n' "$(pwd)"
   printf 'ARGS=%s\\n' "$*"
@@ -171,13 +196,40 @@ sleep 30
                 }
             )
 
-            # Verify parent PTY remains responsive while slow Turn 1 runs on the background worker.
+            # Barrier-gated nonblocking proof: wait until Turn 1 is actively executing, then
+            # verify BOTH PTY echo AND a live nudge are processed while Turn 1 is still blocked!
+            wait_for_file(agy_turn1_started, timeout_seconds=8.0)
             client.send_pane_input(
                 "anonymous:1",
                 1,
                 shell_marker_command("__PTY_NONBLOCKING_OK__"),
             )
             client.read_pane_output_until("__PTY_NONBLOCKING_OK__", timeout_seconds=4.0)
+
+            client.send_discussion_action(
+                {
+                    "action": "nudge",
+                    "discussionId": "disc-1",
+                    "message": "Keep runtime dependencies minimal",
+                    "answeredDecisionIds": [],
+                }
+            )
+            while_working_detail = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1"
+                and any(
+                    n.get("message") == "Keep runtime dependencies minimal"
+                    for n in e.get("discussion", {}).get("nudges", [])
+                ),
+                "live nudge accepted while Turn 1 is blocked behind barrier",
+                timeout_seconds=6.0,
+            )["discussion"]
+            self.assertEqual(while_working_detail["state"], "working")
+            self.assertFalse(while_working_detail["handoffEligible"])
+            self.assertFalse(while_working_detail["nudges"][0]["addressed"])
+
+            # Release Turn 1 barrier only after proving PTY + nudge responsiveness!
+            agy_turn1_release.write_text("go\n", encoding="utf-8")
 
             # 3. Wait for Burst 1 (4 turns with stagnation guard) to settle with Controversial p2, Agreed p1, and u1 decision.
             burst1_status = client.read_parent_status_where(
@@ -215,6 +267,7 @@ sleep 30
             self.assertEqual(detail1["workspacePath"], str(external_project))
             self.assertFalse(detail1["isGitRepository"])
             self.assertEqual(detail1["state"], "action")
+            self.assertFalse(detail1["handoffEligible"])
             self.assertEqual(len(detail1["points"]), 2)
             # Controversial (Red) MUST be ordered before Agreed (Green) with explicit labels.
             self.assertEqual(detail1["points"][0]["pointId"], "p2")
@@ -287,6 +340,7 @@ sleep 30
                 timeout_seconds=8.0,
             )["discussion"]
             self.assertEqual(after_stale["state"], "unread")
+            self.assertTrue(after_stale["handoffEligible"])
 
             client.send_discussion_action(
                 {
@@ -304,8 +358,20 @@ sleep 30
                 timeout_seconds=8.0,
             )
 
-            # 6. Reconnect sync + bounded on-demand transcript pagination.
+            # 6. True disconnect + reconnect sync + correlated bounded transcript pagination.
+            client.close()
+            client = None
+            time.sleep(0.1)
+
             client2 = WebSocketClient(port)
+            reconnect_status = client2.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("openDiscussionId") == "disc-1",
+                "reconnecting client observes openDiscussionId in parent status",
+                timeout_seconds=8.0,
+            )
+            self.assertEqual(
+                reconnect_status["agentQueue"]["openDiscussionId"], "disc-1"
+            )
             synced_detail = client2.read_ui_event_where(
                 lambda e: e.get("event") == "discussionDetail"
                 and e.get("discussion", {}).get("id") == "disc-1",
@@ -328,13 +394,14 @@ sleep 30
                     "discussionId": "disc-1",
                     "fromIndex": 0,
                     "maxTurns": 3,
+                    "requestId": "req-page-1",
                 }
             )
             page1 = client2.read_ui_event_where(
                 lambda e: e.get("event") == "discussionTranscriptPage"
                 and e.get("discussionId") == "disc-1"
-                and e.get("fromIndex", 0) == 0,
-                "first transcript page",
+                and e.get("requestId") == "req-page-1",
+                "first correlated transcript page",
                 timeout_seconds=8.0,
             )
             self.assertEqual(page1["totalTurns"], 6)
@@ -348,29 +415,49 @@ sleep 30
                     "discussionId": "disc-1",
                     "fromIndex": 3,
                     "maxTurns": 10,
+                    "requestId": "req-page-2",
                 }
             )
             page2 = client2.read_ui_event_where(
                 lambda e: e.get("event") == "discussionTranscriptPage"
                 and e.get("discussionId") == "disc-1"
-                and e.get("fromIndex") == 3,
-                "second transcript page",
+                and e.get("requestId") == "req-page-2",
+                "second correlated transcript page",
                 timeout_seconds=8.0,
             )
             self.assertEqual(len(page2["turns"]), 3)
             self.assertFalse(page2.get("hasMore", False))
 
             # 7. Move pane 1 back to HOME before handoff to prove handoff uses frozen workspace!
-            client.send_pane_input(
+            client2.send_pane_input(
                 "anonymous:1",
                 1,
                 f"cd '{home_dir}' && ".encode()
                 + shell_marker_command("__HOME_CD_OK__"),
             )
-            client.read_pane_output_until("__HOME_CD_OK__", timeout_seconds=8.0)
+            client2.read_pane_output_until("__HOME_CD_OK__", timeout_seconds=8.0)
 
-            custom_prompt = "CUSTOM HANDOFF PROMPT: implement SQLite store"
-            client.send_discussion_action(
+            # Stale summaryRevision handoff MUST be rejected cleanly!
+            client2.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": summary_rev - 1,
+                    "provider": "codex",
+                    "prompt": "STALE HANDOFF SHOULD NOT LAUNCH",
+                }
+            )
+            client2.read_parent_status_where(
+                lambda s: "refresh preview"
+                in (s.get("agentQueue", {}).get("notice") or "").lower(),
+                "stale summaryRevision handoff rejected with clear notice",
+                timeout_seconds=6.0,
+            )
+            self.assertFalse(handoff_log.exists())
+
+            # Valid handoff preserves exact multiline prompt with trailing newlines verbatim!
+            custom_prompt = "CUSTOM HANDOFF PROMPT:\nimplement SQLite store\n\n"
+            client2.send_discussion_action(
                 {
                     "action": "handoff",
                     "discussionId": "disc-1",
@@ -381,10 +468,12 @@ sleep 30
             )
             handoff_text = wait_for_file(handoff_log, timeout_seconds=12.0)
             self.assertIn(f"PWD={external_project}", handoff_text)
-            self.assertIn("CUSTOM HANDOFF PROMPT", handoff_text)
+            self.assertEqual(
+                handoff_prompt_file.read_text(encoding="utf-8"), custom_prompt
+            )
 
             # Discussion + bound implementer MUST be counted separately in agentQueue.counts!
-            post_handoff = client.read_parent_status_where(
+            post_handoff = client2.read_parent_status_where(
                 lambda s: s.get("agentQueue", {}).get("counts", {}).get("agents") == 2
                 and any(
                     r.get("kind") == "discussion"
@@ -413,11 +502,29 @@ sleep 30
             self.assertIsNotNone(impl_row)
             self.assertEqual(impl_row.get("spawnedBy"), "Discussion disc-1")
 
+            # Accidental replacement of live implementer MUST be blocked unless confirmed!
+            rev_after_handoff = int(disc_after["summaryRevision"])
+            client2.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev_after_handoff,
+                    "provider": "codex",
+                    "prompt": "SECOND HANDOFF WITHOUT CONFIRM",
+                }
+            )
+            client2.read_parent_status_where(
+                lambda s: "live implementer"
+                in (s.get("agentQueue", {}).get("notice") or "").lower(),
+                "duplicate live implementer handoff blocked without allowReplaceLiveImplementer",
+                timeout_seconds=6.0,
+            )
+
             # Verify approvedHandoffPrompt is stored separately from unchanged currentBrief.
-            client.send_discussion_action(
+            client2.send_discussion_action(
                 {"action": "refreshDetail", "discussionId": "disc-1"}
             )
-            detail_handoff = client.read_ui_event_where(
+            detail_handoff = client2.read_ui_event_where(
                 lambda e: e.get("event") == "discussionDetail"
                 and e.get("discussion", {}).get("id") == "disc-1"
                 and e.get("discussion", {}).get("boundImplementerSessionId") == impl_id,
@@ -425,20 +532,23 @@ sleep 30
                 timeout_seconds=8.0,
             )["discussion"]
             self.assertEqual(detail_handoff["approvedHandoffPrompt"], custom_prompt)
+            self.assertTrue(detail_handoff["hasLiveImplementer"])
             self.assertEqual(
                 detail_handoff["currentBrief"],
                 "Final agreed SQLite service brief for external project.",
             )
 
             # 8. Unified P1/P2 priority across live agent and discussion + quickJump.
-            client.send_agent_action({"action": "togglePriority", "sessionId": impl_id})
-            client.send_discussion_action(
+            client2.send_agent_action(
+                {"action": "togglePriority", "sessionId": impl_id}
+            )
+            client2.send_discussion_action(
                 {"action": "togglePriority", "discussionId": "disc-1"}
             )
-            client.send_discussion_action(
+            client2.send_discussion_action(
                 {"action": "movePriority", "discussionId": "disc-1", "direction": "up"}
             )
-            reordered = client.read_parent_status_where(
+            reordered = client2.read_parent_status_where(
                 lambda s: any(
                     r.get("id") == "disc-1" and r.get("priorityRank") == 1
                     for r in s.get("agentQueue", {}).get("sessions", [])
@@ -454,8 +564,8 @@ sleep 30
 
             # First quickJump acknowledges focused unread implementer pane (if unread);
             # next quickJump jumps seamlessly to the P1 discussion!
-            client.send_agent_action({"action": "quickJump"})
-            client.read_parent_status_where(
+            client2.send_agent_action({"action": "quickJump"})
+            client2.read_parent_status_where(
                 lambda s: any(
                     r.get("id") == impl_id and r.get("state") == "idle"
                     for r in s.get("agentQueue", {}).get("sessions", [])
@@ -463,8 +573,8 @@ sleep 30
                 "first quickJump acknowledges focused unread implementer",
                 timeout_seconds=8.0,
             )
-            client.send_agent_action({"action": "quickJump"})
-            jumped = client.read_ui_event_where(
+            client2.send_agent_action({"action": "quickJump"})
+            jumped = client2.read_ui_event_where(
                 lambda e: e.get("event") == "openDiscussion"
                 and e.get("discussionId") == "disc-1",
                 "second quickJump opens discussion target",
@@ -473,10 +583,10 @@ sleep 30
             self.assertEqual(jumped["discussionId"], "disc-1")
 
             # 9. Archive and reopen restores discussion cleanly without native provider history.
-            client.send_discussion_action(
+            client2.send_discussion_action(
                 {"action": "archive", "discussionId": "disc-1"}
             )
-            archived_status = client.read_parent_status_where(
+            archived_status = client2.read_parent_status_where(
                 lambda s: s.get("agentQueue", {}).get("archivedDiscussionsCount") == 1
                 and not any(
                     r.get("id") == "disc-1"
@@ -487,10 +597,10 @@ sleep 30
             )
             self.assertEqual(archived_status["agentQueue"]["counts"]["agents"], 1)
 
-            client.send_discussion_action(
+            client2.send_discussion_action(
                 {"action": "reopen", "discussionId": "disc-1"}
             )
-            client.read_parent_status_where(
+            client2.read_parent_status_where(
                 lambda s: any(
                     r.get("id") == "disc-1" and r.get("turnCount") == 6
                     for r in s.get("agentQueue", {}).get("sessions", [])
@@ -501,6 +611,424 @@ sleep 30
         finally:
             if client2 is not None:
                 client2.close()
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_store_overlap_quoted_workspace_multiclient_guards_and_shutdown_cleanup(
+        self,
+    ):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-hardening-{port}"
+        home_dir = tmp_dir / "home"
+        quoted_project = tmp_dir / "proj 'quoted' dir"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        quoted_project.mkdir(parents=True, exist_ok=True)
+        home_dir = home_dir.resolve()
+        quoted_project = quoted_project.resolve()
+
+        provider_pids_file = tmp_dir / "provider-pids.txt"
+        provider_pwd_file = tmp_dir / "provider-pwd.txt"
+        barrier_release = tmp_dir / "barrier.release"
+
+        # Fake Agy spawns a child sleep descendant and blocks on barrier so we can verify:
+        # 1) quoted workspace cwd, 2) ineligible working handoff, 3) multi-client confirmArchive
+        # generation safety, and 4) bridge shutdown kills BOTH provider AND descendant cleanly!
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-barrier.sh",
+            f"""#!/bin/sh
+printf '%s\\n' "$(pwd)" > "{provider_pwd_file}"
+sleep 60 &
+child_pid=$!
+printf '%s %s\\n' "$$" "$child_pid" > "{provider_pids_file}"
+while [ ! -f "{barrier_release}" ]; do
+  sleep 0.05
+done
+wait "$child_pid"
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": "/bin/false",
+            },
+        )
+        client1 = None
+        client2 = None
+        provider_pids: list[int] = []
+        try:
+            wait_for_health(port, process)
+            client1 = WebSocketClient(port)
+            client2 = WebSocketClient(port)
+            client1.read_parent_status_until({"trayKey": "anonymous:1"})
+            client2.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            # 1. C1: Store-overlapping workspace MUST fail with visible error while parent stays alive!
+            overlapping_dir = Path(bridge_state_directory(port)).parent.resolve()
+            client1.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Should fail safely without terminating parent",
+                    "workspacePath": str(overlapping_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            client1.read_parent_status_where(
+                lambda s: "state directory"
+                in (s.get("agentQueue", {}).get("notice") or "").lower(),
+                "store-overlapping workspace rejected cleanly with notice",
+                timeout_seconds=6.0,
+            )
+            # Parent + existing PTY must still be completely alive!
+            client1.send_pane_input(
+                "anonymous:1", 1, shell_marker_command("__PARENT_STILL_ALIVE__")
+            )
+            client1.read_pane_output_until(
+                "__PARENT_STILL_ALIVE__", timeout_seconds=5.0
+            )
+
+            # 2. Start working discussion in a directory with spaces and single quotes.
+            client1.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Quoted workspace safety test",
+                    "workspacePath": str(quoted_project),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            pid_line = wait_for_file(provider_pids_file, timeout_seconds=8.0).strip()
+            provider_pids = [int(tok) for tok in pid_line.split()]
+            self.assertEqual(len(provider_pids), 2)
+            self.assertEqual(
+                wait_for_file(provider_pwd_file, timeout_seconds=5.0).strip(),
+                str(quoted_project),
+            )
+            for pid in provider_pids:
+                os.kill(pid, 0)
+
+            # 3. H7: Handoff while working MUST be rejected cleanly.
+            client1.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": 1,
+                    "provider": "codex",
+                    "prompt": "Should be rejected while working",
+                }
+            )
+            client1.read_parent_status_where(
+                lambda s: "active burst"
+                in (s.get("agentQueue", {}).get("notice") or "").lower(),
+                "handoff while working rejected with clear notice",
+                timeout_seconds=6.0,
+            )
+
+            # 4. H10: Multi-client archive confirmation requires exact discussionId + generation!
+            client1.send_discussion_action(
+                {"action": "archive", "discussionId": "disc-1"}
+            )
+            pending_status = client1.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("pendingArchiveDiscussionId")
+                == "disc-1"
+                and int(
+                    s.get("agentQueue", {}).get("pendingArchiveDiscussionGeneration", 0)
+                )
+                >= 1,
+                "working archive sets pendingArchiveDiscussionId and generation",
+                timeout_seconds=6.0,
+            )
+            gen = int(
+                pending_status["agentQueue"]["pendingArchiveDiscussionGeneration"]
+            )
+
+            # Wrong discussionId from client2 MUST be ignored!
+            client2.send_discussion_action(
+                {
+                    "action": "confirmArchive",
+                    "discussionId": "disc-99",
+                    "confirmationGeneration": gen,
+                    "confirmed": True,
+                }
+            )
+            client2.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("pendingArchiveDiscussionId")
+                == "disc-1"
+                and "ignored" in (s.get("agentQueue", {}).get("notice") or "").lower(),
+                "wrong discussionId confirmArchive rejected",
+                timeout_seconds=6.0,
+            )
+
+            # Stale generation from client2 MUST be ignored!
+            client2.send_discussion_action(
+                {
+                    "action": "confirmArchive",
+                    "discussionId": "disc-1",
+                    "confirmationGeneration": gen + 42,
+                    "confirmed": True,
+                }
+            )
+            client2.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("pendingArchiveDiscussionId")
+                == "disc-1",
+                "stale confirmationGeneration confirmArchive rejected",
+                timeout_seconds=6.0,
+            )
+
+            # Exact target + generation cancels cleanly.
+            client1.send_discussion_action(
+                {
+                    "action": "confirmArchive",
+                    "discussionId": "disc-1",
+                    "confirmationGeneration": gen,
+                    "confirmed": False,
+                }
+            )
+            client1.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("pendingArchiveDiscussionId")
+                is None,
+                "matching confirmArchive(false) clears pending confirmation",
+                timeout_seconds=6.0,
+            )
+        finally:
+            if client2 is not None:
+                client2.close()
+            if client1 is not None:
+                client1.close()
+            # 5. H2: Stopping bridge MUST cleanly reap running headless provider AND descendants!
+            stop_bridge(process)
+
+        self.assertEqual(len(provider_pids), 2)
+        for pid in provider_pids:
+            wait_for_process_exit(pid, timeout_seconds=3.0)
+
+    def test_frozen_workspace_resume_fidelity_and_tray_clear_archives_discussions(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-resume-{port}"
+        home_dir = tmp_dir / "home"
+        external_project = tmp_dir / "external-resume-proj"
+        tray2_project = tmp_dir / "tray2-proj"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        external_project.mkdir(parents=True, exist_ok=True)
+        tray2_project.mkdir(parents=True, exist_ok=True)
+        home_dir = home_dir.resolve()
+        external_project = external_project.resolve()
+        tray2_project = tray2_project.resolve()
+
+        codex_interactive_log = tmp_dir / "codex-interactive.log"
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-quick.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-quick-1","status":"SUCCESS","response":"Quick proposal.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Keep service stateless.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"State\\",\\"recommendation\\":\\"Stateless\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Simple\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-resume.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Clean"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+
+printf 'PWD=%s|ARGS=%s\\n' "$(pwd)" "$*" >> "{codex_interactive_log}"
+printf '{{"session_id":"codex-resume-42","hook_event_name":"Stop","prompt":"Done"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            # Ensure pane 1 shell prompt is ready in home_dir.
+            client.send_pane_input(
+                "anonymous:1", 1, shell_marker_command("__PANE1_READY__")
+            )
+            client.read_pane_output_until("__PANE1_READY__", timeout_seconds=8.0)
+
+            # 1. Create and converge discussion in external_project while pane 1 stays in home_dir.
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Resume workspace fidelity check",
+                    "workspacePath": str(external_project),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 converged to verified",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # 2. Hand off to Codex -> runs in external_project and exits cleanly after Stop hook.
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Build stateless worker",
+                }
+            )
+            handoff_status = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and bool(r.get("boundImplementerSessionId"))
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 bound implementer",
+                timeout_seconds=12.0,
+            )
+            impl_id = next(
+                r
+                for r in handoff_status["agentQueue"]["sessions"]
+                if r.get("id") == "disc-1"
+            )["boundImplementerSessionId"]
+            first_log = wait_for_file(codex_interactive_log, timeout_seconds=10.0)
+            self.assertIn(f"PWD={external_project}|", first_log)
+
+            # Wait for the short-lived fake implementer to return to shell prompt (closed/resumable),
+            # then archive and resume it while pane 1 is still in home_dir!
+            client.read_parent_status_where(
+                lambda s: any(
+                    r.get("id") == impl_id and r.get("resumable") is True
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "implementer recorded provider session id",
+                timeout_seconds=8.0,
+            )
+            client.send_agent_action({"action": "archive", "sessionId": impl_id})
+            client.read_parent_status_where(
+                lambda s: not any(
+                    r.get("id") == impl_id
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "implementer archived",
+                timeout_seconds=8.0,
+            )
+
+            # Resume implementer -> H8: MUST launch in frozen external_project (NOT home_dir)!
+            client.send_agent_action({"action": "focus", "sessionId": impl_id})
+            deadline = time.monotonic() + 10.0
+            lines = []
+            while time.monotonic() < deadline:
+                if codex_interactive_log.exists():
+                    lines = (
+                        codex_interactive_log.read_text(encoding="utf-8")
+                        .strip()
+                        .splitlines()
+                    )
+                    if len(lines) >= 2:
+                        break
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(lines), 2, lines)
+            self.assertIn(f"PWD={external_project}|", lines[1])
+            self.assertIn("resume codex-resume-42", lines[1])
+
+            # 3. M6: clearTray on anonymous:2 MUST archive discussions belonging to anonymous:2!
+            client.send_tray_switch(2)
+            client.read_parent_status_until({"trayKey": "anonymous:2"})
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Tray 2 discussion to archive on clearTray",
+                    "trayKey": "anonymous:2",
+                    "workspacePath": str(tray2_project),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-2"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-2 created and settled on anonymous:2",
+                timeout_seconds=12.0,
+            )
+            client.send_discussion_action(
+                {"action": "togglePriority", "discussionId": "disc-2"}
+            )
+            client.read_parent_status_where(
+                lambda s: any(
+                    r.get("id") == "disc-2" and r.get("priorityRank") == 1
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-2 prioritized P1",
+                timeout_seconds=6.0,
+            )
+
+            client.send_agent_action({"action": "clearTray", "trayKey": "anonymous:2"})
+            after_clear = client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("archivedDiscussionsCount") == 1
+                and not any(
+                    r.get("id") == "disc-2"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "clearTray archives anonymous:2 discussion and removes it from active queue",
+                timeout_seconds=8.0,
+            )
+            self.assertEqual(after_clear["agentQueue"]["archivedDiscussionsCount"], 1)
+            # Reopening disc-2 MUST NOT resurrect stale priorityRank=1!
+            client.send_discussion_action(
+                {"action": "reopen", "discussionId": "disc-2"}
+            )
+            reopened = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("id") == "disc-2"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "reopened disc-2 appears without stale priority rank",
+                timeout_seconds=8.0,
+            )
+            disc2_row = next(
+                r for r in reopened["agentQueue"]["sessions"] if r.get("id") == "disc-2"
+            )
+            self.assertNotIn("priorityRank", disc2_row)
+        finally:
             if client is not None:
                 client.close()
             stop_bridge(process)

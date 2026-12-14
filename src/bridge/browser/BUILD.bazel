@@ -21,3 +21,27 @@ cc_library(
     visibility = ["//src/bridge:__pkg__"],
     deps = ["//src/bridge/protocol:application_message_discriminators"],
 )
+
+cc_binary(
+    name = "dump_browser_assets",
+    testonly = True,
+    srcs = ["dump_browser_assets.cc"],
+    deps = [":browser_assets"],
+)
+
+py_test(
+    name = "discussion_ui_behavior_test",
+    srcs = ["discussion_ui_behavior_test.py"],
+    args = [
+        "$(rootpath @nixpkgs_nodejs//:node)",
+        "$(rootpath :discussion_ui_behavior_test.mjs)",
+        "$(rootpath :dump_browser_assets)",
+    ],
+    data = [
+        ":discussion_ui_behavior_test.mjs",
+        ":dump_browser_assets",
+        "@nixpkgs_nodejs//:node",
+    ],
+    size = "small",
+    tags = ["unit"],
+)

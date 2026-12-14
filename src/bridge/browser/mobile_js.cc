@@ -3235,9 +3235,9 @@ std::string mobile_js() {
                   (fromIdx === 0 && fromOff === 0)) {
                 discussionTranscriptState = {
                   discussionId: uiEvent.discussionId,
-                  totalTurns: Number(uiEvent.totalTurns || 0),
-                  nextIndex: Number(uiEvent.nextIndex || incoming.length),
-                  nextProseByteOffset: Number(uiEvent.nextProseByteOffset || 0),
+                  totalTurns: Number(uiEvent.totalTurns ?? 0),
+                  nextIndex: Number(uiEvent.nextIndex ?? incoming.length),
+                  nextProseByteOffset: Number(uiEvent.nextProseByteOffset ?? 0),
                   hasMore: Boolean(uiEvent.hasMore),
                   turns: incoming.map((t) => ({ ...t })),
                 };
@@ -3257,11 +3257,11 @@ std::string mobile_js() {
                   }
                 }
                 discussionTranscriptState.totalTurns =
-                  Number(uiEvent.totalTurns || discussionTranscriptState.turns.length);
+                  Number(uiEvent.totalTurns ?? discussionTranscriptState.turns.length);
                 discussionTranscriptState.nextIndex =
-                  Number(uiEvent.nextIndex || discussionTranscriptState.turns.length);
+                  Number(uiEvent.nextIndex ?? discussionTranscriptState.turns.length);
                 discussionTranscriptState.nextProseByteOffset =
-                  Number(uiEvent.nextProseByteOffset || 0);
+                  Number(uiEvent.nextProseByteOffset ?? 0);
                 discussionTranscriptState.hasMore = Boolean(uiEvent.hasMore);
               }
               renderMobileDiscussionView();

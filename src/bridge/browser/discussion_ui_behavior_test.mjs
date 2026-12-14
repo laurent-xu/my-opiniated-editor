@@ -1,0 +1,1831 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import vm from "node:vm";
+
+const assetDumper = process.argv[2];
+assert.ok(assetDumper, "expected path to dump_browser_assets binary");
+
+function dumpAsset(name) {
+  return execFileSync(assetDumper, [name], {
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
+const BROWSER_HTML = dumpAsset("html");
+const BROWSER_CLIENT_JS = dumpAsset("client_js");
+const BROWSER_DISCUSSION_JS = dumpAsset("discussion_js");
+const MOBILE_HTML = dumpAsset("mobile_html");
+const MOBILE_JS = dumpAsset("mobile_js");
+
+// Minimal deterministic DOM + Event + WebSocket + xterm harness for testing the
+// compiled browser assets directly in Node without external npm dependencies.
+const VOID_TAGS = new Set([
+  "AREA",
+  "BASE",
+  "BR",
+  "COL",
+  "EMBED",
+  "HR",
+  "IMG",
+  "INPUT",
+  "LINK",
+  "META",
+  "PARAM",
+  "SOURCE",
+  "TRACK",
+  "WBR",
+]);
+
+function decodeEntities(text) {
+  return String(text || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&times;/g, "\u00d7")
+    .replace(/&middot;/g, "\u00b7")
+    .replace(/&ndash;/g, "\u2013")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)));
+}
+
+function camelToKebab(str) {
+  return String(str).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`);
+}
+
+function kebabToCamel(str) {
+  return String(str).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+}
+
+class FakeEvent {
+  constructor(type, init = {}) {
+    this.type = type;
+    this.bubbles = init.bubbles !== undefined ? Boolean(init.bubbles) : true;
+    this.cancelable = init.cancelable !== undefined ? Boolean(init.cancelable) : true;
+    this.defaultPrevented = false;
+    this.propagationStopped = false;
+    this.immediatePropagationStopped = false;
+    this.target = null;
+    this.currentTarget = null;
+    this.isTrusted = init.isTrusted !== undefined ? Boolean(init.isTrusted) : true;
+    for (const [k, v] of Object.entries(init)) {
+      if (!(k in this)) {
+        this[k] = v;
+      }
+    }
+  }
+  preventDefault() {
+    this.defaultPrevented = true;
+  }
+  stopPropagation() {
+    this.propagationStopped = true;
+  }
+  stopImmediatePropagation() {
+    this.immediatePropagationStopped = true;
+    this.propagationStopped = true;
+  }
+}
+
+class FakeCustomEvent extends FakeEvent {
+  constructor(type, init = {}) {
+    super(type, init);
+    this.detail = init.detail !== undefined ? init.detail : null;
+  }
+}
+
+class FakeEventTarget {
+  constructor() {
+    this._listeners = new Map();
+  }
+  addEventListener(type, fn, opts = false) {
+    if (typeof fn !== "function") {
+      return;
+    }
+    const capture = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+    let list = this._listeners.get(type);
+    if (!list) {
+      list = [];
+      this._listeners.set(type, list);
+    }
+    list.push({ fn, capture });
+  }
+  removeEventListener(type, fn, opts = false) {
+    const capture = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+    const list = this._listeners.get(type);
+    if (!list) {
+      return;
+    }
+    this._listeners.set(
+      type,
+      list.filter((entry) => entry.fn !== fn || entry.capture !== capture),
+    );
+  }
+  _invokeListeners(event, capturePhase) {
+    const list = this._listeners.get(event.type);
+    if (!list || list.length === 0) {
+      return;
+    }
+    for (const entry of list.slice()) {
+      if (entry.capture !== capturePhase) {
+        continue;
+      }
+      if (event.immediatePropagationStopped) {
+        break;
+      }
+      event.currentTarget = this;
+      entry.fn.call(this, event);
+    }
+  }
+  dispatchEvent(event) {
+    event.target = this;
+    this._invokeListeners(event, true);
+    if (!event.immediatePropagationStopped) {
+      this._invokeListeners(event, false);
+    }
+    return !event.defaultPrevented;
+  }
+}
+
+function matchesSimpleSelector(el, simple) {
+  let rest = simple.trim();
+  if (!rest) {
+    return false;
+  }
+  const tagMatch = rest.match(/^[a-zA-Z][a-zA-Z0-9-]*/);
+  if (tagMatch) {
+    if (el.tagName !== tagMatch[0].toUpperCase()) {
+      return false;
+    }
+    rest = rest.slice(tagMatch[0].length);
+  }
+  while (rest.length > 0) {
+    if (rest[0] === "#") {
+      const m = rest.match(/^#([a-zA-Z0-9_-]+)/);
+      if (!m || el.id !== m[1]) {
+        return false;
+      }
+      rest = rest.slice(m[0].length);
+    } else if (rest[0] === ".") {
+      const m = rest.match(/^\.([a-zA-Z0-9_-]+)/);
+      if (!m || !el.classList.contains(m[1])) {
+        return false;
+      }
+      rest = rest.slice(m[0].length);
+    } else if (rest[0] === "[") {
+      const m = rest.match(/^\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/);
+      if (!m) {
+        return false;
+      }
+      const attrName = m[1];
+      const expected = m[2] ?? m[3] ?? m[4];
+      if (!el.hasAttribute(attrName)) {
+        return false;
+      }
+      if (expected !== undefined && el.getAttribute(attrName) !== expected) {
+        return false;
+      }
+      rest = rest.slice(m[0].length);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesSelector(el, selector) {
+  for (const branch of selector.split(",")) {
+    const parts = branch.trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) {
+      continue;
+    }
+    if (!matchesSimpleSelector(el, parts[parts.length - 1])) {
+      continue;
+    }
+    let idx = parts.length - 2;
+    let cur = el.parentNode;
+    while (idx >= 0 && cur && cur.nodeType === 1) {
+      if (matchesSimpleSelector(cur, parts[idx])) {
+        idx -= 1;
+      }
+      cur = cur.parentNode;
+    }
+    if (idx < 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+class FakeElement extends FakeEventTarget {
+  constructor(tagName, ownerDocument) {
+    super();
+    this.tagName = String(tagName).toUpperCase();
+    this.nodeType = 1;
+    this.ownerDocument = ownerDocument;
+    this.parentNode = null;
+    this.children = [];
+    this._attrs = new Map();
+    this._classes = new Set();
+    this._text = "";
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.open = false;
+    this.title = "";
+    this.placeholder = "";
+    this.type = "";
+    this.readOnly = false;
+    this.contentEditable = "inherit";
+    this.clientWidth = 800;
+    this.clientHeight = 600;
+    this.scrollHeight = 100;
+    this.scrollTop = 0;
+    this._styleProps = new Map();
+    this.style = new Proxy(
+      {
+        setProperty: (k, v) => this._styleProps.set(k, String(v)),
+        removeProperty: (k) => this._styleProps.delete(k),
+        getPropertyValue: (k) => this._styleProps.get(k) || "",
+      },
+      {
+        get: (target, prop) => (prop in target ? target[prop] : (this._styleProps.get(prop) || "")),
+        set: (target, prop, value) => {
+          this._styleProps.set(prop, String(value));
+          return true;
+        },
+      },
+    );
+    this.classList = {
+      add: (...names) => {
+        for (const n of names) {
+          if (n) {
+            this._classes.add(n);
+          }
+        }
+      },
+      remove: (...names) => {
+        for (const n of names) {
+          this._classes.delete(n);
+        }
+      },
+      toggle: (name, force) => {
+        if (force === undefined) {
+          if (this._classes.has(name)) {
+            this._classes.delete(name);
+            return false;
+          }
+          this._classes.add(name);
+          return true;
+        }
+        if (force) {
+          this._classes.add(name);
+          return true;
+        }
+        this._classes.delete(name);
+        return false;
+      },
+      contains: (name) => this._classes.has(name),
+    };
+    this.dataset = new Proxy(
+      {},
+      {
+        get: (_, prop) => {
+          if (typeof prop !== "string") {
+            return undefined;
+          }
+          const attr = `data-${camelToKebab(prop)}`;
+          return this._attrs.has(attr) ? this._attrs.get(attr) : undefined;
+        },
+        set: (_, prop, value) => {
+          if (typeof prop === "string") {
+            this._attrs.set(`data-${camelToKebab(prop)}`, String(value));
+          }
+          return true;
+        },
+        deleteProperty: (_, prop) => {
+          if (typeof prop === "string") {
+            this._attrs.delete(`data-${camelToKebab(prop)}`);
+          }
+          return true;
+        },
+        ownKeys: () =>
+          Array.from(this._attrs.keys())
+            .filter((k) => k.startsWith("data-"))
+            .map((k) => kebabToCamel(k.slice(5))),
+      },
+    );
+  }
+  get id() {
+    return this._attrs.get("id") || "";
+  }
+  set id(val) {
+    this._attrs.set("id", String(val));
+  }
+  get className() {
+    return Array.from(this._classes).join(" ");
+  }
+  set className(val) {
+    this._classes = new Set(String(val || "").split(/\s+/).filter(Boolean));
+  }
+  get hidden() {
+    return this._attrs.has("hidden");
+  }
+  set hidden(val) {
+    if (val) {
+      this._attrs.set("hidden", "");
+    } else {
+      this._attrs.delete("hidden");
+    }
+  }
+  get isContentEditable() {
+    return this.contentEditable === "true";
+  }
+  get childNodes() {
+    return this.children;
+  }
+  get firstElementChild() {
+    return this.children[0] || null;
+  }
+  get childElementCount() {
+    return this.children.length;
+  }
+  get textContent() {
+    if (this.children.length === 0) {
+      return this._text;
+    }
+    return this._text + this.children.map((c) => c.textContent).join("");
+  }
+  set textContent(val) {
+    for (const c of this.children) {
+      c.parentNode = null;
+    }
+    this.children = [];
+    this._text = val === null || val === undefined ? "" : String(val);
+  }
+  getAttribute(name) {
+    const key = String(name).toLowerCase();
+    if (key === "class") {
+      return this.className;
+    }
+    return this._attrs.has(key) ? this._attrs.get(key) : null;
+  }
+  hasAttribute(name) {
+    const key = String(name).toLowerCase();
+    if (key === "class") {
+      return this._classes.size > 0;
+    }
+    return this._attrs.has(key);
+  }
+  setAttribute(name, value) {
+    const key = String(name).toLowerCase();
+    const str = String(value);
+    if (key === "class") {
+      this.className = str;
+      return;
+    }
+    this._attrs.set(key, str);
+    if (key === "value") {
+      this.value = str;
+    } else if (key === "type") {
+      this.type = str;
+    } else if (key === "disabled") {
+      this.disabled = true;
+    } else if (key === "placeholder") {
+      this.placeholder = str;
+    } else if (key === "title") {
+      this.title = str;
+    } else if (key === "open") {
+      this.open = true;
+    }
+  }
+  removeAttribute(name) {
+    const key = String(name).toLowerCase();
+    this._attrs.delete(key);
+    if (key === "disabled") {
+      this.disabled = false;
+    } else if (key === "open") {
+      this.open = false;
+    }
+  }
+  appendChild(node) {
+    if (typeof node === "string") {
+      this._text += node;
+      return node;
+    }
+    if (!node) {
+      return node;
+    }
+    if (node.parentNode && node.parentNode !== this) {
+      node.parentNode.removeChild(node);
+    } else if (node.parentNode === this) {
+      this.children = this.children.filter((c) => c !== node);
+    }
+    node.parentNode = this;
+    this.children.push(node);
+    return node;
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      this.appendChild(n);
+    }
+  }
+  removeChild(node) {
+    const idx = this.children.indexOf(node);
+    if (idx >= 0) {
+      this.children.splice(idx, 1);
+      node.parentNode = null;
+    }
+    return node;
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.children) {
+      c.parentNode = null;
+    }
+    this.children = [];
+    this._text = "";
+    this.append(...nodes);
+  }
+  remove() {
+    if (this.parentNode) {
+      this.parentNode.removeChild(this);
+    }
+  }
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  closest(selector) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (matchesSelector(cur, selector)) {
+        return cur;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  querySelectorAll(selector) {
+    const results = [];
+    const visit = (node) => {
+      for (const child of node.children) {
+        if (matchesSelector(child, selector)) {
+          results.push(child);
+        }
+        visit(child);
+      }
+    };
+    visit(this);
+    return results;
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+  getBoundingClientRect() {
+    return {
+      left: 0,
+      top: 0,
+      right: this.clientWidth,
+      bottom: this.clientHeight,
+      width: this.clientWidth,
+      height: this.clientHeight,
+    };
+  }
+  dispatchEvent(event) {
+    const ancestors = [];
+    let cur = this;
+    while (cur) {
+      ancestors.push(cur);
+      cur = cur.parentNode;
+    }
+    const chain = [this.ownerDocument._window, this.ownerDocument, ...ancestors.reverse()];
+    event.target = this;
+    for (const node of chain) {
+      if (!node || event.propagationStopped) {
+        break;
+      }
+      node._invokeListeners(event, true);
+    }
+    if (!event.propagationStopped) {
+      this._invokeListeners(event, false);
+    }
+    if (event.bubbles && !event.propagationStopped) {
+      for (let i = chain.length - 2; i >= 0; --i) {
+        if (event.propagationStopped) {
+          break;
+        }
+        chain[i]?._invokeListeners(event, false);
+      }
+    }
+    return !event.defaultPrevented;
+  }
+  focus() {
+    const prev = this.ownerDocument.activeElement;
+    if (prev === this) {
+      return;
+    }
+    this.ownerDocument.activeElement = this;
+    this.dispatchEvent(new FakeEvent("focus", { bubbles: false }));
+    this.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+  }
+  blur() {
+    if (this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+      this.dispatchEvent(new FakeEvent("blur", { bubbles: false }));
+    }
+  }
+  click() {
+    if (this.disabled) {
+      return;
+    }
+    if (this.tagName === "INPUT" && this.type === "checkbox") {
+      this.checked = !this.checked;
+    }
+    const ev = new FakeEvent("click", { bubbles: true, cancelable: true });
+    this.dispatchEvent(ev);
+    if (!ev.defaultPrevented && this.tagName === "BUTTON" && this.type === "submit") {
+      const form = this.closest("form");
+      if (form) {
+        form.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      }
+    }
+  }
+  showModal() {
+    this.open = true;
+    this._attrs.set("open", "");
+  }
+  close() {
+    if (!this.open) {
+      return;
+    }
+    this.open = false;
+    this._attrs.delete("open");
+    this.dispatchEvent(new FakeEvent("close", { bubbles: false }));
+  }
+  scrollIntoView() {
+    this.ownerDocument._lastScrolledIntoView = this;
+  }
+  setSelectionRange() {}
+}
+
+class FakeDocument extends FakeEventTarget {
+  constructor(win) {
+    super();
+    this._window = win;
+    this.documentElement = new FakeElement("html", this);
+    this.body = new FakeElement("body", this);
+    this.documentElement.appendChild(this.body);
+    this.activeElement = this.body;
+    this.visibilityState = "visible";
+    this._hasFocus = true;
+    this.fonts = null;
+    this._lastScrolledIntoView = null;
+  }
+  hasFocus() {
+    return this._hasFocus;
+  }
+  createElement(tag) {
+    return new FakeElement(tag, this);
+  }
+  getElementById(id) {
+    return this.documentElement.querySelector(`#${id}`);
+  }
+  querySelector(selector) {
+    return this.documentElement.querySelector(selector);
+  }
+  querySelectorAll(selector) {
+    return this.documentElement.querySelectorAll(selector);
+  }
+  execCommand() {
+    return false;
+  }
+}
+
+function populateDocumentFromHtml(doc, html) {
+  // Strip doctype, comments, script/style bodies so only markup tags remain.
+  const cleaned = html
+    .replace(/<!doctype[^>]*>/gi, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+
+  const bodyMatch = cleaned.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+  const bodyHtml = bodyMatch ? bodyMatch[1] : cleaned;
+  const stack = [doc.body];
+  const tokenRe = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)([^>]*)>|([^<]+)/g;
+  let match;
+  while ((match = tokenRe.exec(bodyHtml)) !== null) {
+    const [, isClose, rawTag, rawAttrs, text] = match;
+    if (text !== undefined) {
+      const trimmed = decodeEntities(text);
+      if (trimmed.trim().length > 0) {
+        stack[stack.length - 1]._text += trimmed;
+      }
+      continue;
+    }
+    const tag = rawTag.toUpperCase();
+    if (isClose) {
+      for (let i = stack.length - 1; i > 0; --i) {
+        if (stack[i].tagName === tag) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    const el = doc.createElement(tag);
+    const attrRe = /([a-zA-Z0-9_-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>/]+)))?/g;
+    let am;
+    while ((am = attrRe.exec(rawAttrs || "")) !== null) {
+      const attrName = am[1];
+      const attrVal = am[2] ?? am[3] ?? am[4] ?? "";
+      el.setAttribute(attrName, decodeEntities(attrVal));
+    }
+    stack[stack.length - 1].appendChild(el);
+    const selfClosing = rawAttrs.trim().endsWith("/") || VOID_TAGS.has(tag);
+    if (!selfClosing) {
+      stack.push(el);
+    }
+  }
+}
+
+function createBrowserEnv(html) {
+  const timers = new Set();
+  const intervals = new Set();
+  const sockets = [];
+  const terminals = [];
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  class FakeWebSocket extends FakeEventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url, protocol) {
+      super();
+      this.url = url;
+      this.protocol = protocol;
+      this.readyState = FakeWebSocket.CONNECTING;
+      this.binaryType = "arraybuffer";
+      this.sent = [];
+      sockets.push(this);
+    }
+    send(data) {
+      if (this.readyState !== FakeWebSocket.OPEN) {
+        throw new Error("socket not open");
+      }
+      const bytes = data instanceof Uint8Array
+        ? new Uint8Array(data)
+        : encoder.encode(String(data));
+      this.sent.push(bytes);
+    }
+    simulateOpen() {
+      this.readyState = FakeWebSocket.OPEN;
+      this.dispatchEvent(new FakeEvent("open", { bubbles: false }));
+    }
+    simulateFrame(discriminatorChar, payloadStr) {
+      this.dispatchEvent(
+        new FakeEvent("message", { bubbles: false, data: `${discriminatorChar}${payloadStr}` }),
+      );
+    }
+    simulateClose() {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.dispatchEvent(new FakeEvent("close", { bubbles: false }));
+    }
+  }
+
+  class FakeTerminal {
+    constructor(options = {}) {
+      this.options = options;
+      this.cols = options.cols || 80;
+      this.rows = options.rows || 24;
+      this.element = null;
+      this.helperTextarea = null;
+      this._onData = [];
+      this._onScroll = [];
+      this._customKeyHandler = null;
+      this.written = [];
+      this.focusCount = 0;
+      this.modes = { mouseTrackingMode: "none" };
+      this.buffer = {
+        active: {
+          type: "normal",
+          baseY: 0,
+          viewportY: 0,
+          length: 24,
+          getLine: () => null,
+        },
+      };
+      terminals.push(this);
+    }
+    loadAddon() {}
+    open(el) {
+      this.element = el;
+      const screen = el.ownerDocument.createElement("div");
+      screen.className = "xterm-screen";
+      const viewport = el.ownerDocument.createElement("div");
+      viewport.className = "xterm-viewport";
+      const helper = el.ownerDocument.createElement("textarea");
+      helper.className = "xterm-helper-textarea";
+      this.helperTextarea = helper;
+      el.append(screen, viewport, helper);
+    }
+    focus() {
+      this.focusCount += 1;
+      if (this.helperTextarea) {
+        this.helperTextarea.focus();
+      }
+    }
+    attachCustomKeyEventHandler(fn) {
+      this._customKeyHandler = fn;
+    }
+    onData(fn) {
+      this._onData.push(fn);
+    }
+    emitData(data) {
+      for (const fn of this._onData) {
+        fn(data);
+      }
+    }
+    onScroll(fn) {
+      this._onScroll.push(fn);
+    }
+    onSelectionChange() {}
+    onResize() {}
+    write(chunk) {
+      this.written.push(chunk);
+    }
+    scrollLines() {}
+    scrollToBottom() {}
+    refresh() {}
+    hasSelection() {
+      return false;
+    }
+    getSelection() {
+      return "";
+    }
+    clearSelection() {}
+    select() {}
+    selectAll() {}
+    dispose() {}
+  }
+
+  const win = new FakeEventTarget();
+  const doc = new FakeDocument(win);
+  populateDocumentFromHtml(doc, html);
+
+  win.document = doc;
+  win.window = win;
+  win.self = win;
+  win.location = {
+    protocol: "http:",
+    host: "127.0.0.1:8080",
+    origin: "http://127.0.0.1:8080",
+    pathname: "/",
+    search: "",
+    replace() {},
+    reload() {},
+  };
+  win.innerWidth = 1280;
+  win.innerHeight = 800;
+  win.visualViewport = null;
+  win.navigator = { clipboard: null, platform: "Linux", userAgent: "Test" };
+  win.matchMedia = () => ({ matches: false });
+  win.scrollTo = () => {};
+  win.postMessage = () => {};
+
+  const rafQueue = [];
+  const contextObj = {
+    window: win,
+    document: doc,
+    self: win,
+    location: win.location,
+    navigator: win.navigator,
+    Event: FakeEvent,
+    CustomEvent: FakeCustomEvent,
+    WebSocket: FakeWebSocket,
+    Terminal: FakeTerminal,
+    FitAddon: { FitAddon: class { fit() {} } },
+    WebglAddon: {
+      WebglAddon: class {
+        onContextLoss() {}
+        dispose() {}
+      },
+    },
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    TextEncoder,
+    TextDecoder,
+    URLSearchParams,
+    Uint8Array,
+    DataView,
+    BigInt,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Date,
+    RegExp,
+    Error,
+    encodeURIComponent,
+    decodeURIComponent,
+    atob,
+    btoa,
+    console,
+    performance,
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    requestAnimationFrame: (cb) => {
+      const id = rafQueue.length + 1;
+      rafQueue.push({ id, cb });
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      const idx = rafQueue.findIndex((entry) => entry.id === id);
+      if (idx >= 0) {
+        rafQueue.splice(idx, 1);
+      }
+    },
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, Math.min(Number(ms || 0), 50));
+      id.unref?.();
+      timers.add(id);
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setInterval: (fn, ms) => {
+      const id = setInterval(fn, Math.max(Number(ms || 1000), 1000));
+      id.unref?.();
+      intervals.add(id);
+      return id;
+    },
+    clearInterval: (id) => {
+      intervals.delete(id);
+      clearInterval(id);
+    },
+  };
+  win.CustomEvent = FakeCustomEvent;
+  win.Event = FakeEvent;
+  win.requestAnimationFrame = contextObj.requestAnimationFrame;
+  win.cancelAnimationFrame = contextObj.cancelAnimationFrame;
+
+  const ctx = vm.createContext(contextObj);
+
+  function flushRaf() {
+    while (rafQueue.length > 0) {
+      const next = rafQueue.shift();
+      next.cb(performance.now());
+    }
+  }
+
+  function decodedFrames(ws) {
+    return ws.sent.map((bytes) => {
+      const kind = String.fromCharCode(bytes[0]);
+      const text = decoder.decode(bytes.slice(1));
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch (_) {}
+      return { kind, text, json, bytes };
+    });
+  }
+
+  function cleanup() {
+    for (const id of timers) {
+      clearTimeout(id);
+    }
+    for (const id of intervals) {
+      clearInterval(id);
+    }
+    timers.clear();
+    intervals.clear();
+  }
+
+  return {
+    ctx,
+    window: win,
+    document: doc,
+    sockets,
+    terminals,
+    flushRaf,
+    decodedFrames,
+    cleanup,
+  };
+}
+
+function makeDetail(overrides = {}) {
+  return {
+    id: "disc-1",
+    topic: "Storage engine selection",
+    workspacePath: "/tmp/external-proj",
+    isGitRepository: false,
+    state: "unread",
+    stateLabel: "Unread",
+    resolutionStatus: "verified",
+    resolutionLabel: "Agreed",
+    summaryRevision: 4,
+    burstNumber: 1,
+    turnCount: 2,
+    burstInProgress: false,
+    paused: false,
+    handoffEligible: true,
+    handoffIneligibleReason: "",
+    hasLiveImplementer: false,
+    boundImplementerSessionId: null,
+    boundImplementerProvider: null,
+    boundImplementerProviderLabel: null,
+    currentBrief: "Use JSONL log for append-only audit trail.",
+    handoffPromptPreview: "Implement the JSONL storage engine.\n",
+    participants: [
+      { wire: "antigravity", label: "Agy" },
+      { wire: "codex", label: "Codex" },
+    ],
+    points: [
+      {
+        pointId: "p1",
+        title: "Storage format",
+        revision: 1,
+        consensus: "agreed",
+        consensusLabel: "Agreed",
+        recommendation: "JSONL",
+        stances: [
+          { provider: "antigravity", providerLabel: "Agy", stance: "support", stanceLabel: "Support", rationale: "Simple", turnNumber: 1 },
+          { provider: "codex", providerLabel: "Codex", stance: "support", stanceLabel: "Support", rationale: "Auditable", turnNumber: 2 },
+        ],
+      },
+    ],
+    batchedUserDecisions: [
+      {
+        id: "u1",
+        question: "Pick storage backend",
+        recommendation: "JSONL",
+        options: ["SQLite", "JSONL"],
+      },
+      {
+        id: "u10",
+        question: "Pick layout",
+        recommendation: "Flat",
+        options: ["Flat", "Sharded"],
+      },
+      {
+        id: "u2",
+        question: "Provide any custom deployment constraint",
+        recommendation: "",
+        options: [],
+      },
+    ],
+    curatedTrail: [],
+    nudges: [],
+    totalNudges: 0,
+    ...overrides,
+  };
+}
+
+function findButtonByText(root, text) {
+  return root.querySelectorAll("button").find((b) => b.textContent.trim() === text) || null;
+}
+
+function assertJsonEqual(actual, expected, message) {
+  assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected, message);
+}
+
+// ---------------------------------------------------------------------------
+// 0. Syntax validation for all compiled browser JS assets
+// ---------------------------------------------------------------------------
+function testJsSyntaxValidation() {
+  new vm.Script(BROWSER_CLIENT_JS, { filename: "browser_client.js" });
+  new vm.Script(`(function(){ ${BROWSER_DISCUSSION_JS} })`, { filename: "browser_discussion.js" });
+  new vm.Script(MOBILE_JS, { filename: "mobile.js" });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Desktop createDiscussionController unit behavior (H3, H5, C2, H7, M1, M2, M5)
+// ---------------------------------------------------------------------------
+function testDesktopDiscussionControllerBehavior() {
+  const env = createBrowserEnv(BROWSER_HTML);
+  try {
+    vm.runInContext(
+      `${BROWSER_DISCUSSION_JS}\nwindow.__createDiscussionController = createDiscussionController;`,
+      env.ctx,
+    );
+
+    let activeOverlay = "none";
+    let agentQueue = { activeWorkspacePath: "/tmp/external-proj", activeWorkspaceIsGit: false };
+    let allowSend = true;
+    const sentDiscussion = [];
+    const sentAgent = [];
+    let focusActiveTerminalCalls = 0;
+
+    const controller = env.window.__createDiscussionController({
+      getActiveOverlay: () => activeOverlay,
+      getAgentQueue: () => agentQueue,
+      sendDiscussionAction: (payload) => {
+        if (!allowSend) {
+          return false;
+        }
+        sentDiscussion.push(payload);
+        return true;
+      },
+      sendAgentAction: (payload) => sentAgent.push(payload),
+      revealLedgerItem: () => {},
+      armPendingDesktopClaim: () => {},
+      focusActiveTerminal: () => {
+        focusActiveTerminalCalls += 1;
+      },
+      onPanelStateChange: () => {},
+    });
+
+    // H3: Opening discussion panel blurs an existing xterm helper textarea and focuses #discussion-panel.
+    const fakeXtermHelper = env.document.createElement("textarea");
+    env.document.getElementById("terminal").append(fakeXtermHelper);
+    fakeXtermHelper.focus();
+    assert.equal(env.document.activeElement, fakeXtermHelper);
+
+    controller.openDiscussion("disc-1");
+    assert.equal(env.document.getElementById("discussion-panel").hidden, false);
+    assert.equal(env.document.activeElement, env.document.getElementById("discussion-panel"));
+
+    // M5: markSeen must not poison lastAckedRevisionById when disconnected, and must send after reconnect.
+    allowSend = false;
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: { event: "discussionDetail", discussion: makeDetail({ summaryRevision: 4, state: "unread" }) },
+      }),
+    );
+    assert.equal(sentDiscussion.filter((a) => a.action === "markSeen").length, 0);
+
+    allowSend = true;
+    controller.onSocketOpen();
+    const markSeenCalls = sentDiscussion.filter((a) => a.action === "markSeen");
+    assert.equal(markSeenCalls.length, 1);
+    assert.equal(markSeenCalls[0].discussionId, "disc-1");
+    assert.equal(markSeenCalls[0].summaryRevision, 4);
+
+    // H5: Decision option switching (SQLite -> JSONL -> deselect -> reselect u1 + u10 + u2 optionless).
+    const bodyEl = env.document.getElementById("discussion-body");
+    const nudgeInput = env.document.getElementById("discussion-nudge-input");
+    const nudgeSendBtn = env.document.getElementById("discussion-nudge-send");
+
+    findButtonByText(bodyEl, "SQLite").click();
+    findButtonByText(bodyEl, "JSONL").click();
+    assert.equal(nudgeInput.value, "", "option selection must not mutate free-form textarea");
+
+    // Deselect JSONL leaves zero stale answers.
+    findButtonByText(bodyEl, "JSONL").click();
+    assert.equal(env.document.getElementById("discussion-composer-chips").hidden, true);
+
+    // Select JSONL for u1, Flat for u10, and Answer in nudge for optionless u2, plus custom note.
+    findButtonByText(bodyEl, "JSONL").click();
+    findButtonByText(bodyEl, "Flat").click();
+    const answerBtns = bodyEl.querySelectorAll("button").filter((b) => b.textContent.trim() === "Answer in nudge");
+    assert.equal(answerBtns.length, 1, "optionless u2 must expose Answer in nudge button");
+    answerBtns[0].click();
+    nudgeInput.value = "Keep WAL mode";
+
+    // M5: Disconnected submitNudge preserves draft and decision selections.
+    allowSend = false;
+    nudgeSendBtn.click();
+    assert.equal(nudgeInput.value, "Keep WAL mode");
+    assert.equal(env.document.getElementById("discussion-composer-notice").hidden, false);
+    assert.equal(env.document.getElementById("discussion-composer-chips").hidden, false);
+
+    // Connected submit emits exact structured lines without stale SQLite text.
+    allowSend = true;
+    sentDiscussion.length = 0;
+    nudgeSendBtn.click();
+    assert.equal(sentDiscussion.length, 1);
+    assertJsonEqual(sentDiscussion[0], {
+      action: "nudge",
+      discussionId: "disc-1",
+      message: "u1: JSONL\nu10: Flat\n\nKeep WAL mode",
+      answeredDecisionIds: ["u1", "u10", "u2"],
+    });
+    assert.equal(nudgeInput.value, "");
+    assert.equal(env.document.getElementById("discussion-composer-chips").hidden, true);
+
+    // H7: Ineligible discussion disables "Hand off" button and cannot open dialog.
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionDetail",
+          discussion: makeDetail({
+            state: "working",
+            burstInProgress: true,
+            handoffEligible: false,
+            handoffIneligibleReason: "Turn in progress",
+          }),
+        },
+      }),
+    );
+    const headerActions = env.document.getElementById("discussion-header-actions");
+    const disabledHandoffBtn = findButtonByText(headerActions, "Hand off");
+    assert.ok(disabledHandoffBtn);
+    assert.equal(disabledHandoffBtn.disabled, true);
+    disabledHandoffBtn.click();
+    assert.equal(env.document.getElementById("discussion-handoff-dialog").open, false);
+
+    // C2 + H7: Eligible detail opens handoff dialog bound to immutable disc-1 rev 4.
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 4,
+            handoffEligible: true,
+            hasLiveImplementer: true,
+            boundImplementerSessionId: "agent-old",
+          }),
+        },
+      }),
+    );
+    findButtonByText(headerActions, "Hand off").click();
+    const handoffDialog = env.document.getElementById("discussion-handoff-dialog");
+    const handoffPrompt = env.document.getElementById("discussion-handoff-prompt");
+    const handoffSubmit = env.document.getElementById("discussion-handoff-submit");
+    const handoffStale = env.document.getElementById("discussion-handoff-stale");
+    const handoffRefresh = env.document.getElementById("discussion-handoff-refresh");
+    const handoffReplaceWrap = env.document.getElementById("discussion-handoff-replace-wrap");
+    const handoffReplaceCheck = env.document.getElementById("discussion-handoff-replace");
+    const handoffError = env.document.getElementById("discussion-handoff-error");
+
+    assert.equal(handoffDialog.open, true);
+    assert.equal(handoffReplaceWrap.hidden, false);
+    assert.equal(handoffStale.hidden, true);
+    handoffPrompt.value = "Edited verbatim prompt\nwith newline\n";
+
+    // Broadcast openDiscussion("disc-2") + detail("disc-2") while dialog open must NOT retarget handoff!
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: { event: "openDiscussion", discussionId: "disc-2" },
+      }),
+    );
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: { event: "discussionDetail", discussion: makeDetail({ id: "disc-2", summaryRevision: 9 }) },
+      }),
+    );
+
+    // Live implementer guard blocks submit until checkbox checked.
+    sentDiscussion.length = 0;
+    handoffSubmit.click();
+    assert.equal(sentDiscussion.length, 0);
+    assert.equal(handoffError.hidden, false);
+
+    // Updating disc-1 to rev 5 marks dialog stale and blocks submission until Refresh Preview clicked.
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 5,
+            handoffEligible: true,
+            hasLiveImplementer: true,
+            boundImplementerSessionId: "agent-old",
+            handoffPromptPreview: "Updated rev 5 preview\n",
+          }),
+        },
+      }),
+    );
+    assert.equal(handoffStale.hidden, false);
+    assert.equal(handoffSubmit.disabled, true);
+
+    handoffRefresh.click();
+    assert.equal(handoffStale.hidden, true);
+    assert.equal(handoffSubmit.disabled, false);
+    assert.equal(handoffPrompt.value, "Updated rev 5 preview\n");
+
+    // Check replace box and submit -> must target disc-1 (NOT disc-2!) at rev 5 with allowReplaceLiveImplementer=true.
+    handoffReplaceCheck.click();
+    handoffPrompt.value = "Final rev 5 prompt\n";
+    sentDiscussion.length = 0;
+    handoffSubmit.click();
+    assert.equal(sentDiscussion.length, 1);
+    assertJsonEqual(sentDiscussion[0], {
+      action: "handoff",
+      discussionId: "disc-1",
+      summaryRevision: 5,
+      provider: "codex",
+      prompt: "Final rev 5 prompt\n",
+      allowReplaceLiveImplementer: true,
+    });
+    // Dialog stays open awaiting confirmation!
+    assert.equal(handoffDialog.open, true);
+
+    // Server rejection notice clears pending state, shows error, and preserves prompt/dialog!
+    controller.applyAgentQueueStatus({
+      openDiscussionId: "disc-2",
+      notice: "Handoff rejected by workspace check",
+      sessions: [{ kind: "discussion", id: "disc-1", boundImplementerSessionId: "agent-old" }],
+    });
+    // Note: serverOpenId !== disc-1 only closes if it transitioned after handoff; wait:
+    // let's also test disconnect retaining prompt on a clean disc-2 handoff!
+    controller.openDiscussion("disc-2");
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-2",
+            summaryRevision: 9,
+            handoffEligible: true,
+            hasLiveImplementer: false,
+            boundImplementerSessionId: null,
+          }),
+        },
+      }),
+    );
+    findButtonByText(headerActions, "Hand off").click();
+    handoffPrompt.value = "Custom disc-2 prompt";
+    sentDiscussion.length = 0;
+    handoffSubmit.click();
+    assert.equal(handoffDialog.open, true);
+    controller.onSocketClose();
+    assert.equal(handoffDialog.open, true, "disconnect must preserve handoff dialog and prompt");
+    assert.equal(handoffPrompt.value, "Custom disc-2 prompt");
+    assert.equal(handoffError.hidden, false);
+
+    // Server rejection notice while openDiscussionId stays disc-2 keeps dialog open with error.
+    handoffSubmit.click();
+    controller.applyAgentQueueStatus({
+      openDiscussionId: "disc-2",
+      notice: "Handoff failed: directory missing",
+      sessions: [{ kind: "discussion", id: "disc-2", boundImplementerSessionId: null }],
+    });
+    assert.equal(handoffDialog.open, true);
+    assert.equal(handoffError.textContent, "Handoff failed: directory missing");
+
+    // Re-submit and deliver server confirmation -> closes dialog.
+    handoffSubmit.click();
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-2",
+            summaryRevision: 9,
+            boundImplementerSessionId: "agent-new-7",
+          }),
+        },
+      }),
+    );
+    assert.equal(handoffDialog.open, false);
+
+    // M1 + M2: Transcript correlation, lossless prose byte-offset continuation, and socket-close reset.
+    sentDiscussion.length = 0;
+    const toggleBtn = env.document.getElementById("discussion-transcript-toggle");
+    toggleBtn.click();
+    const loadReq1 = sentDiscussion.find((a) => a.action === "loadTranscript");
+    assert.ok(loadReq1 && typeof loadReq1.requestId === "string" && loadReq1.requestId.length > 0);
+    assert.equal(loadReq1.fromIndex, 0);
+    assert.equal(loadReq1.fromProseByteOffset, 0);
+
+    // Uncorrelated response (wrong requestId) is ignored.
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionTranscriptPage",
+          discussionId: "disc-2",
+          requestId: "wrong-req-id",
+          fromIndex: 0,
+          fromProseByteOffset: 0,
+          totalTurns: 1,
+          nextIndex: 1,
+          nextProseByteOffset: 0,
+          hasMore: false,
+          turns: [{ turnNumber: 1, burstNumber: 1, provider: "antigravity", role: "propose", verdict: "propose", prose: "STALE" }],
+        },
+      }),
+    );
+    assert.equal(bodyEl.querySelectorAll(".disc-turn-card").length, 0);
+
+    // Correlated page 1: partial prose chunk.
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionTranscriptPage",
+          discussionId: "disc-2",
+          requestId: loadReq1.requestId,
+          fromIndex: 0,
+          fromProseByteOffset: 0,
+          totalTurns: 1,
+          nextIndex: 0,
+          nextProseByteOffset: 7,
+          hasMore: true,
+          turns: [{
+            turnNumber: 1,
+            burstNumber: 1,
+            provider: "antigravity",
+            providerLabel: "Agy",
+            role: "propose",
+            verdict: "propose",
+            prose: "Part A ",
+            proseTruncated: true,
+            proseByteOffset: 0,
+            proseTotalBytes: 13,
+          }],
+        },
+      }),
+    );
+    const loadMoreBtn = findButtonByText(bodyEl, "Load remaining prose (Turn 1/1)");
+    assert.ok(loadMoreBtn, "expected remaining-prose continuation button");
+
+    sentDiscussion.length = 0;
+    loadMoreBtn.click();
+    const loadReq2 = sentDiscussion.find((a) => a.action === "loadTranscript");
+    assert.ok(loadReq2);
+    assert.equal(loadReq2.fromIndex, 0);
+    assert.equal(loadReq2.fromProseByteOffset, 7);
+
+    // Correlated page 2: continuation chunk appends losslessly.
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionTranscriptPage",
+          discussionId: "disc-2",
+          requestId: loadReq2.requestId,
+          fromIndex: 0,
+          fromProseByteOffset: 7,
+          totalTurns: 1,
+          nextIndex: 1,
+          nextProseByteOffset: 0,
+          hasMore: false,
+          turns: [{
+            turnNumber: 1,
+            burstNumber: 1,
+            provider: "antigravity",
+            providerLabel: "Agy",
+            role: "propose",
+            verdict: "propose",
+            prose: "Part B",
+            proseTruncated: false,
+            proseByteOffset: 7,
+            proseTotalBytes: 13,
+          }],
+        },
+      }),
+    );
+    const turnProse = bodyEl.querySelector(".disc-turn-prose");
+    assert.equal(turnProse.textContent, "Part A Part B");
+
+    // Socket close clears in-flight transcript loading so reconnect can retry cleanly.
+    controller.openDiscussion("disc-3");
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: { event: "discussionDetail", discussion: makeDetail({ id: "disc-3", turnCount: 1 }) },
+      }),
+    );
+    sentDiscussion.length = 0;
+    env.document.getElementById("discussion-transcript-toggle").click();
+    assert.equal(sentDiscussion.filter((a) => a.action === "loadTranscript").length, 1);
+    controller.onSocketClose();
+    sentDiscussion.length = 0;
+    controller.onSocketOpen();
+    assert.equal(sentDiscussion.filter((a) => a.action === "loadTranscript").length, 1);
+
+    controller.closePanel();
+    assert.ok(focusActiveTerminalCalls >= 1);
+  } finally {
+    env.cleanup();
+  }
+}
+
+const BRIDGE_PARENT_STATUS = "1";
+const BRIDGE_UI_EVENT = "4";
+const BROWSER_TERMINAL_INPUT = "0";
+const BROWSER_PANE_INPUT = "4";
+const BROWSER_DISCUSSION_ACTION = "H";
+
+// ---------------------------------------------------------------------------
+// 2. Full Desktop browser_client_js() behavior (H3 terminal isolation, H10 Y/N archive confirm)
+// ---------------------------------------------------------------------------
+async function testDesktopClientIntegrationBehavior() {
+  const env = createBrowserEnv(BROWSER_HTML);
+  try {
+    vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+    // Let the async IIFE advance past awaitTerminalFont().
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(env.sockets.length, 1);
+    const ws = env.sockets[0];
+    ws.simulateOpen();
+
+    // Deliver parent.status with an active pane and NO open discussion.
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneMode: "none",
+        paneView: {
+          trayKey: "anonymous:1",
+          focusedPane: "1",
+          maximized: false,
+          selection: null,
+          move: null,
+          layout: { id: "leaf-1", pane: "1" },
+        },
+        agentQueue: {
+          openDiscussionId: "",
+          sessions: [],
+        },
+      }),
+    );
+    env.flushRaf();
+
+    // Terminal 0 is primary, terminal 1 is pane 1.
+    assert.ok(env.terminals.length >= 2);
+    const paneTerm = env.terminals[1];
+    ws.sent.length = 0;
+    paneTerm.emitData("echo ok\r");
+    const paneInputsBefore = env.decodedFrames(ws).filter((f) => f.kind === BROWSER_PANE_INPUT);
+    assert.equal(paneInputsBefore.length, 1, "pane terminal should send input when discussion closed");
+
+    // Open discussion -> covered pane terminal MUST NOT send input and focus moves into #discussion-panel.
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneMode: "none",
+        paneView: {
+          trayKey: "anonymous:1",
+          focusedPane: "1",
+          maximized: false,
+          selection: null,
+          move: null,
+          layout: { id: "leaf-1", pane: "1" },
+        },
+        agentQueue: {
+          openDiscussionId: "disc-1",
+          pendingArchiveDiscussionId: "disc-1",
+          pendingArchiveDiscussionGeneration: 7,
+          sessions: [
+            {
+              kind: "discussion",
+              id: "disc-1",
+              topic: "Test",
+              state: "working",
+              stateLabel: "Working",
+              summaryRevision: 1,
+              turnCount: 0,
+            },
+          ],
+        },
+      }),
+    );
+    env.flushRaf();
+
+    assert.equal(env.document.getElementById("discussion-panel").hidden, false);
+    assert.equal(env.document.activeElement, env.document.getElementById("discussion-panel"));
+
+    ws.sent.length = 0;
+    paneTerm.emitData("rm -rf /\r");
+    env.terminals[0].emitData("primary-leak\r");
+    const leakedInputs = env.decodedFrames(ws).filter(
+      (f) => f.kind === BROWSER_TERMINAL_INPUT || f.kind === BROWSER_PANE_INPUT,
+    );
+    assert.equal(leakedInputs.length, 0, "covered terminals must never leak keystrokes while discussion is open");
+
+    // H10: Typing 'y' inside #discussion-nudge-input (editable textarea) must NOT confirm archive!
+    const nudgeInput = env.document.getElementById("discussion-nudge-input");
+    nudgeInput.focus();
+    ws.sent.length = 0;
+    nudgeInput.dispatchEvent(new FakeEvent("keydown", { key: "y", code: "KeyY" }));
+    const confirmWhileTyping = env.decodedFrames(ws).filter(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive",
+    );
+    assert.equal(confirmWhileTyping.length, 0, "typing 'y' inside nudge textarea must not trigger confirmArchive");
+
+    // H10: Typing 'y' while focus is on #discussion-panel (non-editable) DOES confirm archive with exact id & generation!
+    env.document.getElementById("discussion-panel").focus();
+    ws.sent.length = 0;
+    env.document.getElementById("discussion-panel").dispatchEvent(
+      new FakeEvent("keydown", { key: "y", code: "KeyY" }),
+    );
+    const confirmKeyFrames = env.decodedFrames(ws).filter(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive",
+    );
+    assert.equal(confirmKeyFrames.length, 1);
+    assertJsonEqual(confirmKeyFrames[0].json, {
+      action: "confirmArchive",
+      discussionId: "disc-1",
+      confirmationGeneration: 7,
+      confirmed: true,
+    });
+
+    // Clicking Cancel button sends confirmed: false with exact discussionId + generation.
+    ws.sent.length = 0;
+    env.document.getElementById("agent-archive-confirm-no").click();
+    const cancelBtnFrames = env.decodedFrames(ws).filter(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive",
+    );
+    assert.equal(cancelBtnFrames.length, 1);
+    assertJsonEqual(cancelBtnFrames[0].json, {
+      action: "confirmArchive",
+      discussionId: "disc-1",
+      confirmationGeneration: 7,
+      confirmed: false,
+    });
+  } finally {
+    env.cleanup();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Full Mobile mobile_js() behavior (M3, M4, H5, C2, H7, H10, M1, M2, M5)
+// ---------------------------------------------------------------------------
+function testMobileDiscussionBehavior() {
+  const env = createBrowserEnv(MOBILE_HTML);
+  try {
+    vm.runInContext(MOBILE_JS, env.ctx);
+    assert.equal(env.sockets.length, 1);
+    const ws = env.sockets[0];
+    ws.simulateOpen();
+
+    // M3: Initial parent.status with BOTH an agent session AND openDiscussionId restores openDiscussionId.
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true },
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: false, activeTray: true, agentSessionId: "agent-1" },
+        ],
+        agentQueue: {
+          openDiscussionId: "disc-1",
+          sessions: [
+            { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", resolutionStatus: "verified", resolutionLabel: "Agreed", summaryRevision: 3, turnCount: 2 },
+          ],
+        },
+      }),
+    );
+    assert.equal(env.document.getElementById("mobile-discussion-view").hidden, false);
+    assert.equal(env.document.getElementById("mobile-compose-form").hidden, false);
+
+    // M4: Switching to a raw-mode shell pane hides compose form, then switching back to disc-1 MUST unhide it!
+    env.document.getElementById("mobile-queue-btn").click();
+    env.document.getElementById("mobile-tab-panes").click();
+    const shellCard = env.document.getElementById("mobile-queue-list").querySelectorAll(".queue-card")[0];
+    assert.ok(shellCard);
+    shellCard.click();
+    assert.equal(env.document.getElementById("mobile-discussion-view").hidden, true);
+    assert.equal(env.document.getElementById("mobile-compose-form").hidden, true, "shell pane enters raw keyboard mode");
+
+    ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+    assert.equal(env.document.getElementById("mobile-discussion-view").hidden, false);
+    assert.equal(env.document.getElementById("mobile-compose-form").hidden, false, "discussion view must restore composer from raw mode");
+
+    // Deliver detail with optionless u2 + options u1.
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionDetail",
+        discussion: makeDetail({ id: "disc-1", summaryRevision: 3, turnCount: 1 }),
+      }),
+    );
+
+    const discBody = env.document.getElementById("mobile-discussion-body");
+    const composeForm = env.document.getElementById("mobile-compose-form");
+    const composeInput = env.document.getElementById("mobile-compose-input");
+
+    // M4 + H5: Option switching + optionless "Answer in nudge" + independent draft.
+    findButtonByText(discBody, "SQLite").click();
+    findButtonByText(discBody, "JSONL").click();
+    const answerInNudgeBtns = discBody.querySelectorAll("button").filter(
+      (b) => b.textContent.trim() === "Answer in nudge",
+    );
+    assert.ok(answerInNudgeBtns.length >= 1, "optionless decision must offer Answer in nudge on mobile");
+    answerInNudgeBtns[answerInNudgeBtns.length - 1].click();
+    composeInput.value = "Ship it";
+
+    // M5: Disconnected submit preserves mobile draft and selected chips.
+    ws.readyState = env.ctx.WebSocket.CLOSED;
+    composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+    assert.equal(composeInput.value, "Ship it");
+    assert.equal(env.document.getElementById("mobile-discussion-chips").hidden, false);
+
+    // Connected submit emits exact nudge without stale SQLite.
+    ws.readyState = env.ctx.WebSocket.OPEN;
+    ws.sent.length = 0;
+    composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+    const nudgeFrames = env.decodedFrames(ws).filter(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
+    );
+    assert.equal(nudgeFrames.length, 1);
+    assertJsonEqual(nudgeFrames[0].json, {
+      action: "nudge",
+      discussionId: "disc-1",
+      message: "u1: JSONL\n\nShip it",
+      answeredDecisionIds: ["u1", "u2"],
+    });
+    assert.equal(composeInput.value, "");
+
+    // M1 + M2: Mobile transcript correlation & lossless continuation.
+    ws.sent.length = 0;
+    findButtonByText(discBody, "Show Full Transcript (1 turns)").click();
+    const mLoad1 = env.decodedFrames(ws).find(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadTranscript",
+    );
+    assert.ok(mLoad1 && mLoad1.json.requestId);
+
+    // Wrong requestId ignored.
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionTranscriptPage",
+        discussionId: "disc-1",
+        requestId: "wrong",
+        fromIndex: 0,
+        fromProseByteOffset: 0,
+        totalTurns: 1,
+        nextIndex: 1,
+        nextProseByteOffset: 0,
+        hasMore: false,
+        turns: [{ turnNumber: 1, provider: "codex", role: "propose", verdict: "propose", prose: "WRONG" }],
+      }),
+    );
+    assert.equal(discBody.querySelectorAll(".m-disc-turn-card").length, 0);
+
+    // Correlated chunk 1 + chunk 2 reassemble cleanly.
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionTranscriptPage",
+        discussionId: "disc-1",
+        requestId: mLoad1.json.requestId,
+        fromIndex: 0,
+        fromProseByteOffset: 0,
+        totalTurns: 1,
+        nextIndex: 0,
+        nextProseByteOffset: 6,
+        hasMore: true,
+        turns: [{ turnNumber: 1, provider: "codex", providerLabel: "Codex", role: "propose", verdict: "propose", prose: "Hello ", proseTruncated: true, proseByteOffset: 0 }],
+      }),
+    );
+    ws.sent.length = 0;
+    findButtonByText(discBody, "Load remaining prose").click();
+    const mLoad2 = env.decodedFrames(ws).find(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadTranscript",
+    );
+    assert.ok(mLoad2);
+    assert.equal(mLoad2.json.fromProseByteOffset, 6);
+
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionTranscriptPage",
+        discussionId: "disc-1",
+        requestId: mLoad2.json.requestId,
+        fromIndex: 0,
+        fromProseByteOffset: 6,
+        totalTurns: 1,
+        nextIndex: 1,
+        nextProseByteOffset: 0,
+        hasMore: false,
+        turns: [{ turnNumber: 1, provider: "codex", providerLabel: "Codex", role: "propose", verdict: "propose", prose: "Mobile", proseTruncated: false, proseByteOffset: 6 }],
+      }),
+    );
+    const turnCard = discBody.querySelector(".m-disc-turn-card");
+    assert.ok(turnCard.textContent.includes("Hello Mobile"));
+
+    // C2 + H7 + M3: Mobile handoff sheet binds rev 3, detects stale rev 4, refreshes, and
+    // follows ONLY authoritative boundImplementerSessionId (ignoring unrelated same-provider sessions).
+    const discBar = env.document.getElementById("mobile-discussion-bar");
+    findButtonByText(discBar, "Hand off").click();
+    const handoffSheet = env.document.getElementById("mobile-handoff-sheet");
+    const handoffStale = env.document.getElementById("mobile-handoff-stale");
+    const handoffRefresh = env.document.getElementById("mobile-handoff-refresh-btn");
+    const handoffSubmit = env.document.getElementById("mobile-handoff-submit-btn");
+    assert.equal(handoffSheet.hidden, false);
+    assert.equal(handoffStale.hidden, true);
+
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionDetail",
+        discussion: makeDetail({ id: "disc-1", summaryRevision: 4, handoffPromptPreview: "Mobile rev 4 prompt\n" }),
+      }),
+    );
+    assert.equal(handoffStale.hidden, false);
+    assert.equal(handoffSubmit.disabled, true);
+
+    handoffRefresh.click();
+    assert.equal(handoffStale.hidden, true);
+    assert.equal(handoffSubmit.disabled, false);
+
+    ws.sent.length = 0;
+    handoffSubmit.click();
+    const mHandoff = env.decodedFrames(ws).find(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff",
+    );
+    assert.ok(mHandoff);
+    assert.equal(mHandoff.json.discussionId, "disc-1");
+    assert.equal(mHandoff.json.summaryRevision, 4);
+    assert.equal(handoffSheet.hidden, false, "mobile handoff sheet must wait for server confirmation");
+
+    // Unrelated newly spawned codex session must NOT hijack handoff selection!
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: false, activeTray: true, agentSessionId: "agent-1" },
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: false, focused: false, activeTray: true, agentSessionId: "agent-unrelated" },
+        ],
+        agentQueue: {
+          openDiscussionId: "disc-1",
+          sessions: [
+            { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            { kind: "agent", id: "agent-unrelated", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "working", stateLabel: "Working" },
+            { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 4, boundImplementerSessionId: null },
+          ],
+        },
+      }),
+    );
+    assert.equal(handoffSheet.hidden, false, "unrelated same-provider session must not complete mobile handoff");
+
+    // Authoritative boundImplementerSessionId completes handoff and selects agent-bound-99!
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "4", busy: false, focused: true, activeTray: true, agentSessionId: "agent-bound-99" },
+        ],
+        agentQueue: {
+          openDiscussionId: "",
+          pendingArchiveDiscussionId: "disc-1",
+          pendingArchiveDiscussionGeneration: 9,
+          sessions: [
+            { kind: "agent", id: "agent-bound-99", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "4", state: "working", stateLabel: "Working" },
+            { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "idle", stateLabel: "Idle", summaryRevision: 4, boundImplementerSessionId: "agent-bound-99" },
+          ],
+        },
+      }),
+    );
+    assert.equal(handoffSheet.hidden, true);
+    assert.equal(env.document.getElementById("mobile-discussion-view").hidden, true);
+    assert.ok(env.document.getElementById("mobile-active-title").textContent.includes("Codex"));
+
+    // H10: Mobile archive confirmation sends exact discussionId + confirmationGeneration.
+    ws.sent.length = 0;
+    env.document.getElementById("mobile-archive-yes").click();
+    const mConfirm = env.decodedFrames(ws).find(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive",
+    );
+    assert.ok(mConfirm);
+    assertJsonEqual(mConfirm.json, {
+      action: "confirmArchive",
+      discussionId: "disc-1",
+      confirmationGeneration: 9,
+      confirmed: true,
+    });
+  } finally {
+    env.cleanup();
+  }
+}
+
+async function main() {
+  testJsSyntaxValidation();
+  testDesktopDiscussionControllerBehavior();
+  await testDesktopClientIntegrationBehavior();
+  testMobileDiscussionBehavior();
+  console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

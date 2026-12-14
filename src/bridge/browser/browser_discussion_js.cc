@@ -1455,9 +1455,9 @@ std::string browser_discussion_js() {
             (fromIdx === 0 && fromOff === 0)) {
           transcriptState = {
             discussionId: detail.discussionId,
-            totalTurns: Number(detail.totalTurns || 0),
-            nextIndex: Number(detail.nextIndex || incoming.length),
-            nextProseByteOffset: Number(detail.nextProseByteOffset || 0),
+            totalTurns: Number(detail.totalTurns ?? 0),
+            nextIndex: Number(detail.nextIndex ?? incoming.length),
+            nextProseByteOffset: Number(detail.nextProseByteOffset ?? 0),
             hasMore: Boolean(detail.hasMore),
             turns: incoming.map((t) => ({ ...t })),
           };
@@ -1474,9 +1474,9 @@ std::string browser_discussion_js() {
               transcriptState.turns.push({ ...t });
             }
           }
-          transcriptState.totalTurns = Number(detail.totalTurns || transcriptState.turns.length);
-          transcriptState.nextIndex = Number(detail.nextIndex || transcriptState.turns.length);
-          transcriptState.nextProseByteOffset = Number(detail.nextProseByteOffset || 0);
+          transcriptState.totalTurns = Number(detail.totalTurns ?? transcriptState.turns.length);
+          transcriptState.nextIndex = Number(detail.nextIndex ?? transcriptState.turns.length);
+          transcriptState.nextProseByteOffset = Number(detail.nextProseByteOffset ?? 0);
           transcriptState.hasMore = Boolean(detail.hasMore);
         }
         renderBody();

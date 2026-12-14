@@ -71,9 +71,38 @@ class BrowserLedgerAndSpawnIntegrationTest(unittest.TestCase):
         )
 
         env_log = tmp_dir / "codex-ledger-env.log"
+        agy_disc_log = tmp_dir / "agy-ledger-discussion.log"
+        codex_disc_log = tmp_dir / "codex-ledger-discussion.log"
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-ledger.sh",
+            f"""#!/bin/sh
+printf 'RAN_IN=%s\\n' "$(pwd)" >> "{agy_disc_log}"
+printf '%s\\n' '{{"event":"result","result":{{"conversation_id":"agy-ledger-1","status":"SUCCESS","response":"Ledger discussion proposal.\\n```json\\n{{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Add a CSS-variable theme switcher persisted in localStorage.\\",\\"points\\":[{{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Theme storage\\",\\"recommendation\\":\\"Use localStorage + CSS variables\\"}}],\\"point_stances\\":[{{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Zero server coupling\\"}}]}}\\n```"}}}}'
+""",
+        )
         fake_codex = write_executable_script(
             tmp_dir / "fake-codex-ledger.sh",
             f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  printf 'RAN_IN=%s\\n' "$(pwd)" >> "{codex_disc_log}"
+  cat <<'EOF' > "$out"
+Agreed on CSS-variable theme switcher.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Simple and self-contained"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
 {{
   printf 'ARGS=%s\\n' "$*"
   printf 'LEDGER_ID=%s\\n' "$MOE_LEDGER_ITEM_ID"
@@ -90,6 +119,7 @@ sleep 30
             cwd=main_worktree,
             extra_environment={
                 "HOME": str(tmp_dir),
+                "MOE_AGY_COMMAND": fake_agy,
                 "MOE_CODEX_COMMAND": fake_codex,
                 "MOE_GIT_EXECUTABLE": runfile_path("test/fixtures/fake_git"),
                 "MOE_FAKE_GIT_WORKTREE_LIST": runtime_porcelain,
@@ -178,7 +208,8 @@ sleep 30
             )
             self.assertEqual(reloaded["counts"]["open"], 2)
 
-            # 3. Verify multi-provider discussion dispatch starts and links a real discussion.
+            # 3. Verify multi-provider discussion dispatch starts, executes both fake
+            # providers deterministically, and links a real discussion.
             client.send_ledger_action(
                 {
                     "action": "dispatch",
@@ -192,13 +223,17 @@ sleep 30
                 lambda s: any(
                     session.get("kind") == "discussion"
                     and session.get("ledgerItemId") == "ldg-2"
+                    and session.get("resolutionStatus") == "verified"
                     for session in s.get("agentQueue", {}).get("sessions", [])
                 ),
-                "discussion dispatch seam creates and links multi-provider discussion",
+                "discussion dispatch seam runs fake providers and converges to verified",
+                timeout_seconds=12.0,
             )
             self.assertEqual(seam_status["ledger"]["counts"]["open"], 1)
             self.assertEqual(seam_status["ledger"]["counts"]["inProgress"], 1)
             self.assertTrue(seam_status["agentQueue"].get("openDiscussionId"))
+            self.assertIn("RAN_IN=", wait_for_file(agy_disc_log))
+            self.assertIn("RAN_IN=", wait_for_file(codex_disc_log))
 
             # 4. Dispatch ldg-1 to a new worktree tray with Codex.
             client.send_ledger_action(

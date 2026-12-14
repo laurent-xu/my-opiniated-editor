@@ -92,6 +92,11 @@ def start_bridge(
         os.environ["TEST_TMPDIR"], "shared-bridge-xdg-state"
     )
     environment["MOE_FZF_EXECUTABLE"] = runfile_path("test/fixtures/fake_fzf")
+    # Default provider commands fail closed so tests can never invoke real installed CLIs
+    # when an explicit fake command override is omitted.
+    environment["MOE_AGY_COMMAND"] = "/bin/false"
+    environment["MOE_CODEX_COMMAND"] = "/bin/false"
+    environment["MOE_CLAUDE_COMMAND"] = "/bin/false"
     if extra_environment is not None:
         environment.update(extra_environment)
     working_directory = os.fspath(cwd) if cwd is not None else os.environ["TEST_TMPDIR"]
