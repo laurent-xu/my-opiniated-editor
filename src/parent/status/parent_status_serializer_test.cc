@@ -859,6 +859,29 @@ TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtecte
   EXPECT_LE(attached_bounded.size(), ATTACHED_BUDGET);
   EXPECT_NE(attached_bounded.find(R"("id":"agent-40")"), std::string::npos);
   EXPECT_NE(attached_bounded.find(R"("sessionsTruncated":true)"), std::string::npos);
+
+  // R7-M1: Serializer MUST NEVER emit a half-stripped agentQueue with openDiscussionId removed!
+  moe::parent::AgentQueueStatus partial_queue;
+  partial_queue.side_pane_open = true;
+  partial_queue.counts = {.agents = 1U, .working = 0U, .action = 0U, .unread = 1U};
+  partial_queue.open_discussion_id = std::string(1400U, 'D');
+  moe::parent::ParentStatus partial_status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .agent_queue = std::move(partial_queue),
+      .trays = {},
+      .panes = {},
+      .repositories = {},
+      .repository_nicknames = {},
+  };
+  constexpr std::size_t PARTIAL_BUDGET = 1024U;
+  std::string const partial_bounded = moe::parent::serialize_parent_status_bounded(
+      std::move(partial_status), pane_view, PARTIAL_BUDGET);
+  EXPECT_LE(partial_bounded.size(), PARTIAL_BUDGET);
+  EXPECT_EQ(partial_bounded.find(R"("agentQueue")"), std::string::npos);
 }
 
 }  // namespace

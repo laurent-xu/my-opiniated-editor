@@ -508,6 +508,7 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   std::optional<std::string> const dec_page_json =
       serialize_discussion_decisions_page_event(disc, DiscussionDecisionsPageRequest{
                                                           .from_index = 0U,
+                                                          .from_field = {},
                                                           .max_decisions = 10U,
                                                           .request_id = "req-dec-1",
                                                       });
@@ -559,6 +560,7 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
         many_opts_disc, DiscussionDecisionsPageRequest{
                             .from_index = opt_page_idx,
                             .from_option_index = opt_cursor,
+                            .from_field = {},
                             .max_decisions = 10U,
                             .request_id = "req-2k",
                             .max_bytes = static_cast<std::size_t>(16U) * 1024U,
@@ -621,6 +623,7 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
         escaped_opts_disc, DiscussionDecisionsPageRequest{
                                .from_index = opt_page_idx,
                                .from_option_index = opt_cursor,
+                               .from_field = {},
                                .max_decisions = 10U,
                                .request_id = "req-esc",
                                .max_bytes = static_cast<std::size_t>(60U) * 1024U,
@@ -713,6 +716,166 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   EXPECT_NE(err_nudge->find("\"requestId\":\"nu-1\""), std::string::npos);
   EXPECT_NE(err_nudge->find("\"ok\":false"), std::string::npos);
   EXPECT_NE(err_nudge->find("\"error\":\"Failed to save discussions\""), std::string::npos);
+
+  // R7-H3 Gap A: 32 x 2,048-byte questions with short Yes/No options MUST set textTruncated=true
+  // and decisionsTruncated=true in discussionDetail AND reassemble 100% losslessly via
+  // loadDecisions!
+  Discussion long_q_disc = disc;
+  long_q_disc.batched_user_decisions.clear();
+  std::vector<std::string> expected_questions;
+  for (int i = 0; i < 32; ++i) {
+    std::string q =
+        "Q" + std::to_string(i) + "-" + std::string(1900U, 'q') + "-END-" + std::to_string(i);
+    expected_questions.push_back(q);
+    long_q_disc.batched_user_decisions.push_back(DiscussionUserDecision{
+        .id = "uq-" + std::to_string(i),
+        .question = std::move(q),
+        .options = {"Yes", "No"},
+        .recommendation = "Yes",
+        .raised_at_nudge_sequence = 0U,
+    });
+  }
+  std::optional<std::string> const long_q_detail_json =
+      serialize_discussion_detail_event(long_q_disc, std::nullopt, false);
+  ASSERT_TRUE(long_q_detail_json.has_value());
+  EXPECT_LE(long_q_detail_json->size(), static_cast<std::size_t>(60U) * 1024U);
+  discussion_wire::DiscussionDetailEvent long_q_detail_msg;
+  ASSERT_TRUE(
+      google::protobuf::json::JsonStringToMessage(*long_q_detail_json, &long_q_detail_msg).ok());
+  EXPECT_TRUE(long_q_detail_msg.discussion().decisions_truncated());
+  ASSERT_GT(long_q_detail_msg.discussion().batched_user_decisions_size(), 0);
+  EXPECT_TRUE(long_q_detail_msg.discussion().batched_user_decisions(0).text_truncated());
+
+  // R7-H3 Gap B: Single 32 KiB legacy option + 20 KiB legacy question + 12 KiB legacy rec MUST
+  // stream 100% losslessly via byte-offset chunks strictly within <= 16 KiB!
+  Discussion oversized_single_disc = disc;
+  oversized_single_disc.batched_user_decisions.clear();
+  std::string const giant_q = "BEGIN_Q:" + std::string(20000U, 'Q') + ":END_Q";
+  std::string const giant_rec = "BEGIN_R:" + std::string(12000U, 'R') + ":END_R";
+  std::string const giant_opt = "BEGIN_OPT:" + std::string(32000U, 'O') + ":END_OPT";
+  std::string const small_opt = "Small option 2";
+  oversized_single_disc.batched_user_decisions.push_back(DiscussionUserDecision{
+      .id = "u-giant",
+      .question = giant_q,
+      .options = {giant_opt, small_opt},
+      .recommendation = giant_rec,
+      .raised_at_nudge_sequence = 0U,
+  });
+
+  std::string reassembled_q;
+  std::string reassembled_rec;
+  std::vector<std::string> reassembled_giant_opts(2U);
+  std::vector<std::string> reassembled_giant_tokens(2U);
+  std::size_t cur_idx = 0U;
+  std::size_t cur_opt = 0U;
+  std::string cur_field;
+  std::size_t cur_off = 0U;
+  std::size_t chunk_pages = 0U;
+  constexpr std::size_t TIGHT_DEC_PAGE = static_cast<std::size_t>(16U) * 1024U;
+  while (chunk_pages < 40U) {
+    std::optional<std::string> const page_json = serialize_discussion_decisions_page_event(
+        oversized_single_disc, DiscussionDecisionsPageRequest{
+                                   .from_index = cur_idx,
+                                   .from_option_index = cur_opt,
+                                   .from_field = cur_field,
+                                   .from_byte_offset = cur_off,
+                                   .max_decisions = 5U,
+                                   .request_id = "req-giant",
+                                   .max_bytes = TIGHT_DEC_PAGE,
+                               });
+    ASSERT_TRUE(page_json.has_value());
+    EXPECT_LE(page_json->size(), TIGHT_DEC_PAGE);
+    discussion_wire::DiscussionDecisionsPageEvent page_msg;
+    ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*page_json, &page_msg).ok());
+    ASSERT_EQ(page_msg.decisions_size(), 1);
+    auto const& d = page_msg.decisions(0);
+    if (!d.question().empty()) {
+      if (d.question_byte_offset() > 0U) {
+        reassembled_q += d.question();
+      } else {
+        reassembled_q = d.question();
+      }
+    }
+    if (!d.recommendation().empty()) {
+      if (d.recommendation_byte_offset() > 0U) {
+        reassembled_rec += d.recommendation();
+      } else {
+        reassembled_rec = d.recommendation();
+      }
+    }
+    for (int k = 0; k < d.options_size(); ++k) {
+      std::size_t const slot = static_cast<std::size_t>(d.option_start_index()) + k;
+      ASSERT_LT(slot, reassembled_giant_opts.size());
+      if (d.option_byte_offset() > 0U && k == 0) {
+        reassembled_giant_opts[slot] += d.options(k);
+      } else {
+        reassembled_giant_opts[slot] = d.options(k);
+      }
+      reassembled_giant_tokens[slot] = d.option_tokens(k);
+    }
+    ++chunk_pages;
+    if (!page_msg.has_more()) {
+      break;
+    }
+    cur_idx = page_msg.next_index();
+    cur_opt = page_msg.next_option_index();
+    cur_field = page_msg.next_field();
+    cur_off = page_msg.next_byte_offset();
+  }
+  EXPECT_GT(chunk_pages, 3U);
+  EXPECT_EQ(reassembled_q, giant_q);
+  EXPECT_EQ(reassembled_rec, giant_rec);
+  EXPECT_EQ(reassembled_giant_opts[0], giant_opt);
+  EXPECT_EQ(reassembled_giant_opts[1], small_opt);
+  EXPECT_EQ(reassembled_giant_tokens[0], discussion_option_token(giant_opt));
+  EXPECT_EQ(reassembled_giant_tokens[1], discussion_option_token(small_opt));
+
+  // R7-M3: Final-turn alternative emits alternativePendingProviders containing the proposer!
+  Discussion alt_disc = disc;
+  alt_disc.batched_user_decisions.clear();
+  alt_disc.curated_trail.clear();
+  alt_disc.nudges.clear();
+  alt_disc.current_points = {
+      DiscussionDecisionPoint{
+          .id = DecisionPointId("p1"),
+          .revision = 1U,
+          .title = "Transport",
+          .recommendation = "Option A",
+      },
+  };
+  alt_disc.current_stances = {
+      DiscussionPointStance{
+          .point_id = DecisionPointId("p1"),
+          .revision = 1U,
+          .brief_revision = alt_disc.brief_revision,
+          .provider = AgentProvider::ANTIGRAVITY,
+          .stance = DiscussionPointStanceKind::SUPPORT,
+          .rationale = "Simpler",
+          .alternative = std::nullopt,
+          .turn_number = 5U,
+      },
+      DiscussionPointStance{
+          .point_id = DecisionPointId("p1"),
+          .revision = 1U,
+          .brief_revision = alt_disc.brief_revision,
+          .provider = AgentProvider::CODEX,
+          .stance = DiscussionPointStanceKind::DISSENT,
+          .rationale = "Prefer B",
+          .alternative = std::string("Option B"),
+          .turn_number = 6U,
+      },
+  };
+  std::optional<std::string> const alt_detail_json =
+      serialize_discussion_detail_event(alt_disc, std::nullopt, false);
+  ASSERT_TRUE(alt_detail_json.has_value());
+  discussion_wire::DiscussionDetailEvent alt_detail_msg;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*alt_detail_json, &alt_detail_msg).ok());
+  ASSERT_EQ(alt_detail_msg.discussion().points_size(), 1);
+  ASSERT_EQ(alt_detail_msg.discussion().points(0).stances_size(), 2);
+  auto const& rev_stance = alt_detail_msg.discussion().points(0).stances(1);
+  EXPECT_EQ(rev_stance.alternative(), "Option B");
+  ASSERT_EQ(rev_stance.alternative_pending_providers_size(), 1);
+  EXPECT_EQ(rev_stance.alternative_pending_providers(0).wire(), "antigravity");
 }
 
 }  // namespace

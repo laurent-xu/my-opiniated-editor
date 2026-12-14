@@ -96,6 +96,8 @@ std::string browser_discussion_js() {
       coveredIndices: new Set(),
       nextIndex: 0,
       nextOptionIndex: 0,
+      nextField: "",
+      nextByteOffset: 0,
       hasMore: false,
       totalDecisions: 0,
     };
@@ -113,49 +115,104 @@ std::string browser_discussion_js() {
         coveredIndices: new Set(),
         nextIndex: 0,
         nextOptionIndex: 0,
+        nextField: "",
+        nextByteOffset: 0,
         hasMore: false,
         totalDecisions: 0,
       };
+    }
+
+    const utf8Encoder = new TextEncoder();
+    function utf8ByteLength(value) {
+      return utf8Encoder.encode(String(value || "")).length;
     }
 
     function mergeDecisionOptions(existingDec, incomingDec) {
       const optStart = Number(incomingDec.optionStartIndex || 0);
       const incomingOpts = Array.isArray(incomingDec.options) ? incomingDec.options : [];
       const incomingTokens = Array.isArray(incomingDec.optionTokens) ? incomingDec.optionTokens : [];
-      const totalOpts = Number(incomingDec.totalOptions || (optStart + incomingOpts.length));
-      if (optStart > 0 && existingDec) {
-        const mergedOpts = Array.isArray(existingDec.options) ? existingDec.options.slice() : [];
-        const mergedTokens = Array.isArray(existingDec.optionTokens)
-          ? existingDec.optionTokens.slice()
-          : [];
+      const totalOpts = Number(
+        incomingDec.totalOptions ||
+        Math.max(existingDec ? Number(existingDec.totalOptions || 0) : 0, optStart + incomingOpts.length),
+      );
+      const qOffset = Number(incomingDec.questionByteOffset || 0);
+      const rOffset = Number(incomingDec.recommendationByteOffset || 0);
+      const optByteOffset = Number(incomingDec.optionByteOffset || 0);
+      const optTotalBytes = Number(incomingDec.optionTotalBytes || 0);
+      const qTotalBytes = Number(incomingDec.questionTotalBytes || 0);
+      const rTotalBytes = Number(incomingDec.recommendationTotalBytes || 0);
+
+      let mergedQuestion = existingDec ? (existingDec.question || "") : "";
+      if (qOffset > 0 && incomingDec.question) {
+        mergedQuestion = `${mergedQuestion}${incomingDec.question}`;
+      } else if (incomingDec.question) {
+        mergedQuestion = incomingDec.question;
+      }
+
+      let mergedRec = existingDec ? (existingDec.recommendation || "") : "";
+      if (rOffset > 0 && incomingDec.recommendation) {
+        mergedRec = `${mergedRec}${incomingDec.recommendation}`;
+      } else if (incomingDec.recommendation) {
+        mergedRec = incomingDec.recommendation;
+      }
+
+      const partialOpts = new Set(
+        existingDec && existingDec.partialOptionIndices ? existingDec.partialOptionIndices : [],
+      );
+      const mergedOpts = existingDec && Array.isArray(existingDec.options)
+        ? existingDec.options.slice()
+        : [];
+      const mergedTokens = existingDec && Array.isArray(existingDec.optionTokens)
+        ? existingDec.optionTokens.slice()
+        : [];
+
+      if (optByteOffset > 0 && incomingOpts.length > 0) {
+        mergedOpts[optStart] = `${mergedOpts[optStart] || ""}${incomingOpts[0] || ""}`;
+        if (typeof incomingTokens[0] === "string" && incomingTokens[0]) {
+          mergedTokens[optStart] = incomingTokens[0];
+        }
+        if (optTotalBytes > 0 && (optByteOffset + utf8ByteLength(incomingOpts[0])) < optTotalBytes) {
+          partialOpts.add(optStart);
+        } else {
+          partialOpts.delete(optStart);
+        }
+      } else if (incomingOpts.length > 0) {
+        if (optStart === 0 && !existingDec) {
+          mergedOpts.length = 0;
+          mergedTokens.length = 0;
+        }
         for (let k = 0; k < incomingOpts.length; ++k) {
           mergedOpts[optStart + k] = incomingOpts[k];
           mergedTokens[optStart + k] = typeof incomingTokens[k] === "string"
             ? incomingTokens[k]
             : "";
+          if (k === 0 && optTotalBytes > 0 && utf8ByteLength(incomingOpts[0]) < optTotalBytes) {
+            partialOpts.add(optStart);
+          } else {
+            partialOpts.delete(optStart + k);
+          }
         }
-        const effectiveTotal = Math.max(totalOpts, mergedOpts.length);
-        return {
-          ...existingDec,
-          question: existingDec.question || incomingDec.question || "",
-          recommendation: existingDec.recommendation || incomingDec.recommendation || "",
-          options: mergedOpts,
-          optionTokens: mergedTokens,
-          optionStartIndex: 0,
-          totalOptions: effectiveTotal,
-          optionsTruncated: Boolean(incomingDec.optionsTruncated) ||
-            mergedOpts.length < effectiveTotal,
-        };
       }
-      const effectiveTotal = Math.max(totalOpts, incomingOpts.length);
+
+      const effectiveTotal = Math.max(totalOpts, mergedOpts.length);
+      const qIncomplete = qTotalBytes > 0 && (qOffset + utf8ByteLength(incomingDec.question)) < qTotalBytes;
+      const rIncomplete = rTotalBytes > 0 && (rOffset + utf8ByteLength(incomingDec.recommendation)) < rTotalBytes;
+      const textTruncated = Boolean(incomingDec.textTruncated) || qIncomplete || rIncomplete;
+      const optsTruncated = Boolean(incomingDec.optionsTruncated) ||
+        partialOpts.size > 0 ||
+        mergedOpts.length < effectiveTotal;
       return {
+        ...(existingDec || {}),
         ...incomingDec,
-        options: incomingOpts.slice(),
-        optionTokens: incomingTokens.slice(),
+        question: mergedQuestion,
+        recommendation: mergedRec,
+        options: mergedOpts,
+        optionTokens: mergedTokens,
+        partialOptionIndices: Array.from(partialOpts),
         optionStartIndex: 0,
         totalOptions: effectiveTotal,
-        optionsTruncated: Boolean(incomingDec.optionsTruncated) ||
-          incomingOpts.length < effectiveTotal,
+        textTruncated,
+        optionsTruncated: optsTruncated,
       };
     }
 
@@ -184,10 +241,13 @@ std::string browser_discussion_js() {
 
     function computeDecisionsCursor(totalDecisions) {
       const total = Math.max(0, Number(totalDecisions || 0));
-      if (decisionsPagination.nextOptionIndex > 0) {
+      if (decisionsPagination.nextOptionIndex > 0 || decisionsPagination.nextField ||
+          decisionsPagination.nextByteOffset > 0) {
         return {
           fromIndex: decisionsPagination.nextIndex,
           fromOptionIndex: decisionsPagination.nextOptionIndex,
+          fromField: decisionsPagination.nextField || "",
+          fromByteOffset: decisionsPagination.nextByteOffset || 0,
           hasMore: true,
         };
       }
@@ -198,6 +258,8 @@ std::string browser_discussion_js() {
       return {
         fromIndex: firstUncovered,
         fromOptionIndex: 0,
+        fromField: "",
+        fromByteOffset: 0,
         hasMore: firstUncovered < total,
       };
     }
@@ -443,7 +505,12 @@ std::string browser_discussion_js() {
       }
     }
 
-    function requestDecisionsPage(fromIndex, fromOptionIndex = 0) {
+    function requestDecisionsPage(
+      fromIndex,
+      fromOptionIndex = 0,
+      fromField = "",
+      fromByteOffset = 0,
+    ) {
       if (!openId || decisionsLoading) {
         return;
       }
@@ -454,6 +521,8 @@ std::string browser_discussion_js() {
         summaryRevision: Number(activeDetail?.summaryRevision || 0),
         fromIndex,
         fromOptionIndex,
+        fromField: String(fromField || ""),
+        fromByteOffset: Number(fromByteOffset || 0),
       };
       decisionsLoading = true;
       renderBody();
@@ -466,6 +535,12 @@ std::string browser_discussion_js() {
       };
       if (fromOptionIndex > 0) {
         actionPayload.fromOptionIndex = fromOptionIndex;
+      }
+      if (fromField) {
+        actionPayload.fromField = String(fromField);
+      }
+      if (fromByteOffset > 0) {
+        actionPayload.fromByteOffset = Number(fromByteOffset);
       }
       const sent = sendDiscussionAction(actionPayload);
       if (sent !== true) {
@@ -957,6 +1032,21 @@ std::string browser_discussion_js() {
                 const alt = document.createElement("div");
                 alt.className = "disc-stance-alt";
                 alt.textContent = `Alternative: ${st.alternative}`;
+                const altPending = Array.isArray(st.alternativePendingProviders)
+                  ? st.alternativePendingProviders
+                  : (Array.isArray(pt.stances)
+                      ? pt.stances
+                          .filter((o) => o && o.provider !== st.provider &&
+                            Number(o.turnNumber || 0) < Number(st.turnNumber || 0))
+                          .map((o) => ({ wire: o.provider, label: o.providerLabel || o.provider }))
+                      : []);
+                if (altPending.length > 0) {
+                  const pendBadge = document.createElement("span");
+                  pendBadge.className = "disc-stance-badge disc-stance-pending";
+                  pendBadge.textContent =
+                    ` ${altPending.map((p) => p.label || p.wire).join(", ")}: Pending`;
+                  alt.append(pendBadge);
+                }
                 stanceList.append(alt);
               }
             }
@@ -981,14 +1071,22 @@ std::string browser_discussion_js() {
         ? activeDetail.batchedUserDecisions
         : [];
       const totalDecisions = Number(activeDetail.totalBatchedUserDecisions || decisions.length);
-      const hasTruncatedOptions = decisions.some((d) => Boolean(d.optionsTruncated));
+      const hasIncompleteDecision = decisions.some(
+        (d) => Boolean(d.optionsTruncated) || Boolean(d.textTruncated),
+      );
       const decCursor = decisionsPagination.discussionId === activeDetail.id
         ? computeDecisionsCursor(totalDecisions)
-        : { fromIndex: hasTruncatedOptions ? 0 : decisions.length, fromOptionIndex: 0, hasMore: false };
+        : {
+            fromIndex: hasIncompleteDecision ? 0 : decisions.length,
+            fromOptionIndex: 0,
+            fromField: "",
+            fromByteOffset: 0,
+            hasMore: false,
+          };
       const needsFullDecisions = Boolean(decisionsPagination.hasMore) ||
         decCursor.hasMore ||
         Boolean(activeDetail.decisionsTruncated) ||
-        hasTruncatedOptions ||
+        hasIncompleteDecision ||
         totalDecisions > decisions.length;
       if (decisions.length > 0 || totalDecisions > 0) {
         const selectedDecisions = decisionsMapFor(openId);
@@ -1032,17 +1130,23 @@ std::string browser_discussion_js() {
           optRow.className = "disc-decision-options";
           const options = Array.isArray(dec.options) ? dec.options : [];
           const optionTokens = Array.isArray(dec.optionTokens) ? dec.optionTokens : [];
+          const partialSet = new Set(Array.isArray(dec.partialOptionIndices) ? dec.partialOptionIndices : []);
           for (let optIdx = 0; optIdx < options.length; ++optIdx) {
             const opt = options[optIdx];
             const optToken = typeof optionTokens[optIdx] === "string" ? optionTokens[optIdx] : "";
+            const isPartialOption = partialSet.has(optIdx);
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "disc-option-pill";
+            btn.disabled = isPartialOption;
             if (curSel && curSel.optionIndex === optIdx) {
               btn.classList.add("active");
             }
-            btn.textContent = opt;
+            btn.textContent = isPartialOption ? `${opt} (loading more text...)` : opt;
             btn.addEventListener("click", () => {
+              if (isPartialOption) {
+                return;
+              }
               const existing = selectedDecisions.get(dec.id);
               if (existing && existing.optionIndex === optIdx) {
                 selectedDecisions.delete(dec.id);
@@ -1089,15 +1193,19 @@ std::string browser_discussion_js() {
           loadDecBtn.disabled = decisionsLoading;
           const nextIdx = decCursor.fromIndex;
           const nextOptIdx = decCursor.fromOptionIndex;
+          const nextField = decCursor.fromField || "";
+          const nextByteOffset = decCursor.fromByteOffset || 0;
           loadDecBtn.textContent = decisionsLoading
             ? "Loading decisions..."
-            : (nextOptIdx > 0
-                ? `Load more options (from #${nextOptIdx + 1})`
-                : (hasTruncatedOptions && decisionsPagination.coveredIndices.size === 0
-                    ? "Load full decisions"
-                    : `Load more decisions (${decisionsPagination.coveredIndices.size}/${totalDecisions})`));
+            : (nextByteOffset > 0 || nextField
+                ? `Load remaining decision text (${nextField || "option"})`
+                : (nextOptIdx > 0
+                    ? `Load more options (from #${nextOptIdx + 1})`
+                    : (hasIncompleteDecision && decisionsPagination.coveredIndices.size === 0
+                        ? "Load full decisions"
+                        : `Load more decisions (${decisionsPagination.coveredIndices.size}/${totalDecisions})`)));
           loadDecBtn.addEventListener("click", () => {
-            requestDecisionsPage(nextIdx, nextOptIdx);
+            requestDecisionsPage(nextIdx, nextOptIdx, nextField, nextByteOffset);
           });
           decSection.append(loadDecBtn);
         }
@@ -1257,6 +1365,18 @@ std::string browser_discussion_js() {
               trunc.textContent = "(turn prose continues on next page)";
               card.append(trunc);
             }
+            if (turn.brief) {
+              const b = document.createElement("div");
+              b.className = "disc-turn-extra";
+              b.textContent = `Brief: ${turn.brief}`;
+              card.append(b);
+            }
+            if (turn.hardBlockReason) {
+              const hb = document.createElement("div");
+              hb.className = "disc-turn-extra";
+              hb.textContent = `Hard block: ${turn.hardBlockReason}`;
+              card.append(hb);
+            }
             if (turn.disputedDecision) {
               const d = document.createElement("div");
               d.className = "disc-turn-extra";
@@ -1274,6 +1394,18 @@ std::string browser_discussion_js() {
               r.className = "disc-turn-extra";
               r.textContent = `Resolution condition: ${turn.resolutionCondition}`;
               card.append(r);
+            }
+            if (Array.isArray(turn.workingAssumptions) && turn.workingAssumptions.length > 0) {
+              const wa = document.createElement("div");
+              wa.className = "disc-turn-extra";
+              wa.textContent = `Assumptions: ${turn.workingAssumptions.join("; ")}`;
+              card.append(wa);
+            }
+            if (Array.isArray(turn.refs) && turn.refs.length > 0) {
+              const rf = document.createElement("div");
+              rf.className = "disc-turn-extra";
+              rf.textContent = `Refs: ${turn.refs.join(", ")}`;
+              card.append(rf);
             }
             if (turn.stderrDiagnostics) {
               const diag = document.createElement("details");
@@ -1639,6 +1771,11 @@ std::string browser_discussion_js() {
         return;
       }
       const promptValue = handoffPromptInput ? handoffPromptInput.value : "";
+      if (promptValue.includes("\0")) {
+        setHandoffError("Handoff prompt must not contain embedded NUL characters.");
+        handoffPromptInput?.focus();
+        return;
+      }
       if (!promptValue.trim()) {
         setHandoffError("Handoff prompt must not be empty.");
         handoffPromptInput?.focus();
@@ -1861,11 +1998,11 @@ std::string browser_discussion_js() {
           decisionsPagination.totalDecisions = totalDecisions;
           for (let i = 0; i < incomingDecisions.length; ++i) {
             const dec = incomingDecisions[i];
-            if (dec && dec.id && !dec.optionsTruncated) {
+            if (dec && dec.id && !dec.optionsTruncated && !dec.textTruncated) {
               const norm = mergeDecisionOptions(null, dec);
               decisionsPagination.fullById.set(dec.id, norm);
               decisionsPagination.orderByIndex.set(i, dec.id);
-              if (!norm.optionsTruncated) {
+              if (!norm.optionsTruncated && !norm.textTruncated) {
                 decisionsPagination.coveredIndices.add(i);
               }
             }
@@ -1873,6 +2010,8 @@ std::string browser_discussion_js() {
           const cursor = computeDecisionsCursor(totalDecisions);
           decisionsPagination.nextIndex = cursor.fromIndex;
           decisionsPagination.nextOptionIndex = cursor.fromOptionIndex;
+          decisionsPagination.nextField = cursor.fromField || "";
+          decisionsPagination.nextByteOffset = cursor.fromByteOffset || 0;
           decisionsPagination.hasMore = Boolean(next.decisionsTruncated) || cursor.hasMore;
           activeDetail = next;
         } else {
@@ -1884,11 +2023,12 @@ std::string browser_discussion_js() {
           );
           for (let i = 0; i < incomingDecisions.length; ++i) {
             const dec = incomingDecisions[i];
-            if (dec && dec.id && !dec.optionsTruncated && !decisionsPagination.fullById.has(dec.id)) {
+            if (dec && dec.id && !dec.optionsTruncated && !dec.textTruncated &&
+                !decisionsPagination.fullById.has(dec.id)) {
               const norm = mergeDecisionOptions(null, dec);
               decisionsPagination.fullById.set(dec.id, norm);
               decisionsPagination.orderByIndex.set(i, dec.id);
-              if (!norm.optionsTruncated) {
+              if (!norm.optionsTruncated && !norm.textTruncated) {
                 decisionsPagination.coveredIndices.add(i);
               }
             }
@@ -1897,6 +2037,8 @@ std::string browser_discussion_js() {
           const cursor = computeDecisionsCursor(decisionsPagination.totalDecisions);
           decisionsPagination.nextIndex = cursor.fromIndex;
           decisionsPagination.nextOptionIndex = cursor.fromOptionIndex;
+          decisionsPagination.nextField = cursor.fromField || "";
+          decisionsPagination.nextByteOffset = cursor.fromByteOffset || 0;
           decisionsPagination.hasMore = cursor.hasMore;
           activeDetail = {
             ...next,
@@ -1943,10 +2085,14 @@ std::string browser_discussion_js() {
       if (detail.event === "discussionDecisionsPage" && detail.discussionId) {
         const fromIdx = Number(detail.fromIndex ?? 0);
         const fromOptIdx = Number(detail.fromOptionIndex ?? 0);
+        const fromField = String(detail.fromField ?? "");
+        const fromByteOffset = Number(detail.fromByteOffset ?? 0);
         if (!pendingDecisionsRequest || detail.discussionId !== openId ||
             detail.requestId !== pendingDecisionsRequest.requestId ||
             fromIdx !== pendingDecisionsRequest.fromIndex ||
             fromOptIdx !== pendingDecisionsRequest.fromOptionIndex ||
+            fromField !== String(pendingDecisionsRequest.fromField || "") ||
+            fromByteOffset !== Number(pendingDecisionsRequest.fromByteOffset || 0) ||
             (activeDetail && Number(activeDetail.summaryRevision || 0) !== pendingDecisionsRequest.summaryRevision)) {
           return;
         }
@@ -1956,6 +2102,8 @@ std::string browser_discussion_js() {
           const incoming = Array.isArray(detail.decisions) ? detail.decisions : [];
           const serverNextIdx = Number(detail.nextIndex ?? (fromIdx + incoming.length));
           const serverNextOptIdx = Number(detail.nextOptionIndex ?? 0);
+          const serverNextField = String(detail.nextField ?? "");
+          const serverNextByteOffset = Number(detail.nextByteOffset ?? 0);
           const totalDecisions = Number(detail.totalDecisions ?? activeDetail.totalBatchedUserDecisions ?? incoming.length);
           const mergedIncoming = [];
           for (let offset = 0; offset < incoming.length; ++offset) {
@@ -1968,8 +2116,10 @@ std::string browser_discussion_js() {
             const merged = mergeDecisionOptions(prevDec, dec);
             decisionsPagination.fullById.set(dec.id, merged);
             decisionsPagination.orderByIndex.set(serverIdx, dec.id);
-            const decisionComplete = serverIdx < serverNextIdx ||
-              (serverIdx === serverNextIdx && serverNextOptIdx === 0 && !merged.optionsTruncated);
+            const decisionComplete = !merged.optionsTruncated && !merged.textTruncated &&
+              (serverIdx < serverNextIdx ||
+               (serverIdx === serverNextIdx && serverNextOptIdx === 0 &&
+                !serverNextField && serverNextByteOffset === 0));
             if (decisionComplete) {
               decisionsPagination.coveredIndices.add(serverIdx);
             }
@@ -1978,12 +2128,16 @@ std::string browser_discussion_js() {
           decisionsPagination.discussionId = activeDetail.id;
           decisionsPagination.summaryRevision = Number(activeDetail.summaryRevision || 0);
           decisionsPagination.totalDecisions = totalDecisions;
-          if (serverNextOptIdx > 0) {
+          if (serverNextOptIdx > 0 || serverNextField || serverNextByteOffset > 0) {
             decisionsPagination.nextIndex = serverNextIdx;
             decisionsPagination.nextOptionIndex = serverNextOptIdx;
+            decisionsPagination.nextField = serverNextField;
+            decisionsPagination.nextByteOffset = serverNextByteOffset;
             decisionsPagination.hasMore = true;
           } else {
             decisionsPagination.nextOptionIndex = 0;
+            decisionsPagination.nextField = "";
+            decisionsPagination.nextByteOffset = 0;
             const cursor = computeDecisionsCursor(totalDecisions);
             decisionsPagination.nextIndex = cursor.fromIndex;
             decisionsPagination.hasMore = Boolean(detail.hasMore) || cursor.hasMore;
@@ -2103,6 +2257,9 @@ std::string browser_discussion_js() {
 
     function applyAgentQueueStatus(queue) {
       if (!queue || typeof queue !== "object") {
+        return;
+      }
+      if (queue.sessionsTruncated && typeof queue.openDiscussionId !== "string") {
         return;
       }
       const serverOpenId = typeof queue?.openDiscussionId === "string" &&

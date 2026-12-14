@@ -656,6 +656,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                                              DiscussionDecisionsPageRequest{
                                                  .from_index = action.from_index,
                                                  .from_option_index = action.from_option_index,
+                                                 .from_field = action.from_field,
+                                                 .from_byte_offset = action.from_byte_offset,
                                                  .max_decisions = action.max_turns,
                                                  .request_id = action.request_id,
                                              });

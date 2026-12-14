@@ -935,21 +935,12 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
   }
 
   // Pass 5: unconditional final budget invariant — drop paneView and oversized top-level fields
-  // if they alone exceed max_bytes.
+  // if they alone exceed max_bytes. R7-M1: NEVER strip open_discussion_id while leaving agent_queue
+  // intact (which looks like an authoritative closed discussion to clients!); if agent_queue with
+  // its open_discussion_id does not fit, drop agent_queue entirely.
   serialized = serialize_parent_status(status);
   if (serialized.size() <= max_bytes) {
     return serialized;
-  }
-  if (status.agent_queue.has_value()) {
-    status.agent_queue->open_discussion_id.reset();
-    status.agent_queue->pending_archive_discussion_id.reset();
-    status.agent_queue->pending_archive_discussion_generation.reset();
-    status.agent_queue->pending_archive_session_id.reset();
-    status.agent_queue->pending_archive_session_generation.reset();
-    serialized = serialize_parent_status(status);
-    if (serialized.size() <= max_bytes) {
-      return serialized;
-    }
   }
   status.agent_queue.reset();
   status.worktree_launch_provider.reset();

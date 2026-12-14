@@ -3817,12 +3817,21 @@ async function testDesktopAndMobileRound4Hardening() {
           },
         }),
       );
-      assert.equal(composeInput.value, "", "R4-H1: shell draft must NOT leak when agent attaches under truncated status");
+      assert.equal(composeInput.value, "", "R4-H1 + R7-H1: shell draft must NOT leak when agent attaches under truncated status");
+      assert.ok(
+        !activeTitle.textContent.includes("Zsh") && activeTitle.textContent.includes("Pane ownership changed"),
+        `R7-H1: involuntary shell->agent attachment must invalidate destination (got: ${activeTitle.textContent})`,
+      );
+      assert.equal(composeForm.hidden, false, "R4-H1: syncing agent pane must not fall into raw shell mode");
+
+      // Explicitly select pane 2 in Panes tab -> now shows Agent syncing (still blocks raw input while syncing)!
+      env.document.getElementById("mobile-queue-btn").click();
+      env.document.getElementById("mobile-queue-tabs").querySelectorAll("button").find((b) => b.dataset.tab === "panes").click();
+      env.document.getElementById("mobile-queue-list").children.find((el) => el.textContent.includes("pane 2")).click();
       assert.ok(
         !activeTitle.textContent.includes("Zsh") && activeTitle.textContent.includes("Agent syncing"),
         `R4-H1: header must show Agent syncing instead of Zsh (got: ${activeTitle.textContent})`,
       );
-      assert.equal(composeForm.hidden, false, "R4-H1: syncing agent pane must not fall into raw shell mode");
 
       // Typing & submitting while agent-3 is still syncing MUST block raw pane input and preserve draft!
       composeInput.value = "Prompt waiting for agent-3";
@@ -5054,7 +5063,7 @@ async function testDesktopAndMobileRound6Hardening() {
       composeInput.value = "echo saved-shell-draft";
       composeInput.dispatchEvent(new FakeEvent("input"));
 
-      // Attach Codex agent-1 to pane 2 and enter private draft.
+      // Attach Codex agent-1 to pane 2, explicitly select it, and enter private draft.
       ws.simulateFrame(
         BRIDGE_PARENT_STATUS,
         JSON.stringify({
@@ -5073,6 +5082,9 @@ async function testDesktopAndMobileRound6Hardening() {
           },
         }),
       );
+      env.document.getElementById("mobile-queue-btn").click();
+      queueTabs.querySelectorAll("button").find((b) => b.dataset.tab === "agents").click();
+      queueList.children.find((el) => el.textContent.includes("Codex")).click();
       composeInput.value = "private codex draft";
       composeInput.dispatchEvent(new FakeEvent("input"));
 

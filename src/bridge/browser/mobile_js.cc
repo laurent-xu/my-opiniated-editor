@@ -190,6 +190,7 @@ std::string mobile_js() {
   let selectedDiscussionId = null;
   let selectedDiscussionSeenInStatus = false;
   let mobileReconnectSyncPending = false;
+  let mobileAuthorityPending = true;
   let activeDiscussionDetail = null;
   let discussionTranscriptExpanded = false;
   let discussionTranscriptLoading = false;
@@ -220,6 +221,8 @@ std::string mobile_js() {
     coveredIndices: new Set(),
     nextIndex: 0,
     nextOptionIndex: 0,
+    nextField: "",
+    nextByteOffset: 0,
     hasMore: false,
     totalDecisions: 0,
   };
@@ -228,6 +231,10 @@ std::string mobile_js() {
   const mobileDiscussionNoticeById = new Map();
   const mobileDraftsByTarget = new Map();
   const lastAckedDiscussionRev = new Map();
+
+  function utf8ByteLength(value) {
+    return encoder.encode(String(value || "")).length;
+  }
 
   function resetMobileDecisionsPagination(discussionId, summaryRevision = 0) {
     mobileDecisionsPagination = {
@@ -238,6 +245,8 @@ std::string mobile_js() {
       coveredIndices: new Set(),
       nextIndex: 0,
       nextOptionIndex: 0,
+      nextField: "",
+      nextByteOffset: 0,
       hasMore: false,
       totalDecisions: 0,
     };
@@ -247,40 +256,88 @@ std::string mobile_js() {
     const optStart = Number(incomingDec.optionStartIndex || 0);
     const incomingOpts = Array.isArray(incomingDec.options) ? incomingDec.options : [];
     const incomingTokens = Array.isArray(incomingDec.optionTokens) ? incomingDec.optionTokens : [];
-    const totalOpts = Number(incomingDec.totalOptions || (optStart + incomingOpts.length));
-    if (optStart > 0 && existingDec) {
-      const mergedOpts = Array.isArray(existingDec.options) ? existingDec.options.slice() : [];
-      const mergedTokens = Array.isArray(existingDec.optionTokens)
-        ? existingDec.optionTokens.slice()
-        : [];
+    const totalOpts = Number(
+      incomingDec.totalOptions ||
+      Math.max(existingDec ? Number(existingDec.totalOptions || 0) : 0, optStart + incomingOpts.length),
+    );
+    const qOffset = Number(incomingDec.questionByteOffset || 0);
+    const rOffset = Number(incomingDec.recommendationByteOffset || 0);
+    const optByteOffset = Number(incomingDec.optionByteOffset || 0);
+    const optTotalBytes = Number(incomingDec.optionTotalBytes || 0);
+    const qTotalBytes = Number(incomingDec.questionTotalBytes || 0);
+    const rTotalBytes = Number(incomingDec.recommendationTotalBytes || 0);
+
+    let mergedQuestion = existingDec ? (existingDec.question || "") : "";
+    if (qOffset > 0 && incomingDec.question) {
+      mergedQuestion = `${mergedQuestion}${incomingDec.question}`;
+    } else if (incomingDec.question) {
+      mergedQuestion = incomingDec.question;
+    }
+
+    let mergedRec = existingDec ? (existingDec.recommendation || "") : "";
+    if (rOffset > 0 && incomingDec.recommendation) {
+      mergedRec = `${mergedRec}${incomingDec.recommendation}`;
+    } else if (incomingDec.recommendation) {
+      mergedRec = incomingDec.recommendation;
+    }
+
+    const partialOpts = new Set(
+      existingDec && existingDec.partialOptionIndices ? existingDec.partialOptionIndices : [],
+    );
+    const mergedOpts = existingDec && Array.isArray(existingDec.options)
+      ? existingDec.options.slice()
+      : [];
+    const mergedTokens = existingDec && Array.isArray(existingDec.optionTokens)
+      ? existingDec.optionTokens.slice()
+      : [];
+
+    if (optByteOffset > 0 && incomingOpts.length > 0) {
+      mergedOpts[optStart] = `${mergedOpts[optStart] || ""}${incomingOpts[0] || ""}`;
+      if (typeof incomingTokens[0] === "string" && incomingTokens[0]) {
+        mergedTokens[optStart] = incomingTokens[0];
+      }
+      if (optTotalBytes > 0 && (optByteOffset + utf8ByteLength(incomingOpts[0])) < optTotalBytes) {
+        partialOpts.add(optStart);
+      } else {
+        partialOpts.delete(optStart);
+      }
+    } else if (incomingOpts.length > 0) {
+      if (optStart === 0 && !existingDec) {
+        mergedOpts.length = 0;
+        mergedTokens.length = 0;
+      }
       for (let k = 0; k < incomingOpts.length; ++k) {
         mergedOpts[optStart + k] = incomingOpts[k];
         mergedTokens[optStart + k] = typeof incomingTokens[k] === "string"
           ? incomingTokens[k]
           : "";
+        if (k === 0 && optTotalBytes > 0 && utf8ByteLength(incomingOpts[0]) < optTotalBytes) {
+          partialOpts.add(optStart);
+        } else {
+          partialOpts.delete(optStart + k);
+        }
       }
-      const effectiveTotal = Math.max(totalOpts, mergedOpts.length);
-      return {
-        ...existingDec,
-        question: existingDec.question || incomingDec.question || "",
-        recommendation: existingDec.recommendation || incomingDec.recommendation || "",
-        options: mergedOpts,
-        optionTokens: mergedTokens,
-        optionStartIndex: 0,
-        totalOptions: effectiveTotal,
-        optionsTruncated: Boolean(incomingDec.optionsTruncated) ||
-          mergedOpts.length < effectiveTotal,
-      };
     }
-    const effectiveTotal = Math.max(totalOpts, incomingOpts.length);
+
+    const effectiveTotal = Math.max(totalOpts, mergedOpts.length);
+    const qIncomplete = qTotalBytes > 0 && (qOffset + utf8ByteLength(incomingDec.question)) < qTotalBytes;
+    const rIncomplete = rTotalBytes > 0 && (rOffset + utf8ByteLength(incomingDec.recommendation)) < rTotalBytes;
+    const textTruncated = Boolean(incomingDec.textTruncated) || qIncomplete || rIncomplete;
+    const optsTruncated = Boolean(incomingDec.optionsTruncated) ||
+      partialOpts.size > 0 ||
+      mergedOpts.length < effectiveTotal;
     return {
+      ...(existingDec || {}),
       ...incomingDec,
-      options: incomingOpts.slice(),
-      optionTokens: incomingTokens.slice(),
+      question: mergedQuestion,
+      recommendation: mergedRec,
+      options: mergedOpts,
+      optionTokens: mergedTokens,
+      partialOptionIndices: Array.from(partialOpts),
       optionStartIndex: 0,
       totalOptions: effectiveTotal,
-      optionsTruncated: Boolean(incomingDec.optionsTruncated) ||
-        incomingOpts.length < effectiveTotal,
+      textTruncated,
+      optionsTruncated: optsTruncated,
     };
   }
 
@@ -309,10 +366,13 @@ std::string mobile_js() {
 
   function computeMobileDecisionsCursor(totalDecisions) {
     const total = Math.max(0, Number(totalDecisions || 0));
-    if (mobileDecisionsPagination.nextOptionIndex > 0) {
+    if (mobileDecisionsPagination.nextOptionIndex > 0 || mobileDecisionsPagination.nextField ||
+        mobileDecisionsPagination.nextByteOffset > 0) {
       return {
         fromIndex: mobileDecisionsPagination.nextIndex,
         fromOptionIndex: mobileDecisionsPagination.nextOptionIndex,
+        fromField: mobileDecisionsPagination.nextField || "",
+        fromByteOffset: mobileDecisionsPagination.nextByteOffset || 0,
         hasMore: true,
       };
     }
@@ -323,6 +383,8 @@ std::string mobile_js() {
     return {
       fromIndex: firstUncovered,
       fromOptionIndex: 0,
+      fromField: "",
+      fromByteOffset: 0,
       hasMore: firstUncovered < total,
     };
   }
@@ -566,9 +628,25 @@ std::string mobile_js() {
     if (!socket || socket.readyState !== WebSocket.OPEN || !trayKey || !paneId) {
       return;
     }
+    if (mobileAuthorityPending || destinationInvalidated !== null || selectedDiscussionId !== null) {
+      return;
+    }
     const target = activePaneTarget();
-    if (target && target.trayKey === trayKey && String(target.paneId) === String(paneId)) {
-      claimActivePaneSize();
+    if (!target || target.trayKey !== trayKey || String(target.paneId) !== String(paneId) ||
+        isNonWritableAgentTarget(target)) {
+      return;
+    }
+    claimActivePaneSize();
+    if (target.session) {
+      sendAgentAction({
+        action: "sendInput",
+        sessionId: target.session.id,
+        initialPrompt: data,
+      });
+      return;
+    }
+    if (!target.pane || target.pane.agentSessionId) {
+      return;
     }
     const trayBytes = encoder.encode(trayKey);
     const inputBytes = encoder.encode(data);
@@ -630,7 +708,7 @@ std::string mobile_js() {
         String(session.reason || "").toLowerCase().includes("interrupt")) {
       return false;
     }
-    if (!pane || pane.agentSessionId !== session.id) {
+    if (!pane || !pane.busy || pane.agentSessionId !== session.id) {
       return false;
     }
     return true;
@@ -750,7 +828,8 @@ std::string mobile_js() {
     };
     syncTerminalInputMode(record);
     terminal.onData((data) => {
-      if (activeMountedKey === record.key && !isNonWritableAgentTarget(activePaneTarget()) &&
+      if (activeMountedKey === record.key && !mobileAuthorityPending &&
+          destinationInvalidated === null && !isNonWritableAgentTarget(activePaneTarget()) &&
           (rawKeyboardMode || data.startsWith("\x1b[<"))) {
         sendPaneInput(record.trayKey, record.paneId, data);
       }
@@ -1235,7 +1314,12 @@ std::string mobile_js() {
     }
   }
 
-  function requestMobileDecisionsPage(fromIndex, fromOptionIndex = 0) {
+  function requestMobileDecisionsPage(
+    fromIndex,
+    fromOptionIndex = 0,
+    fromField = "",
+    fromByteOffset = 0,
+  ) {
     if (!selectedDiscussionId || mobileDecisionsLoading) {
       return;
     }
@@ -1246,6 +1330,8 @@ std::string mobile_js() {
       summaryRevision: Number(activeDiscussionDetail?.summaryRevision || 0),
       fromIndex,
       fromOptionIndex,
+      fromField: String(fromField || ""),
+      fromByteOffset: Number(fromByteOffset || 0),
     };
     mobileDecisionsLoading = true;
     renderMobileDiscussionView();
@@ -1258,6 +1344,12 @@ std::string mobile_js() {
     };
     if (fromOptionIndex > 0) {
       actionPayload.fromOptionIndex = fromOptionIndex;
+    }
+    if (fromField) {
+      actionPayload.fromField = String(fromField);
+    }
+    if (fromByteOffset > 0) {
+      actionPayload.fromByteOffset = Number(fromByteOffset);
     }
     const sent = sendDiscussionAction(actionPayload);
     if (sent !== true) {
@@ -1602,6 +1694,35 @@ std::string mobile_js() {
     pBrief.textContent = detail.currentBrief ||
       (detail.state === "working" ? "First proposal is being generated..." : "No brief yet.");
     briefCard.append(hBrief, pBrief);
+    const assumptions = Array.isArray(detail.workingAssumptions) ? detail.workingAssumptions : [];
+    if (assumptions.length > 0) {
+      const sub = document.createElement("div");
+      sub.className = "queue-card-meta";
+      sub.textContent = "Working Assumptions";
+      const ul = document.createElement("ul");
+      ul.className = "m-disc-list";
+      for (const item of assumptions) {
+        const li = document.createElement("li");
+        li.textContent = item;
+        ul.append(li);
+      }
+      briefCard.append(sub, ul);
+    }
+    const refs = Array.isArray(detail.currentRefs) ? detail.currentRefs : [];
+    if (refs.length > 0) {
+      const sub = document.createElement("div");
+      sub.className = "queue-card-meta";
+      sub.textContent = "Key References";
+      const refRow = document.createElement("div");
+      refRow.className = "m-disc-options";
+      for (const ref of refs) {
+        const chip = document.createElement("code");
+        chip.className = "pill pill-shell";
+        chip.textContent = ref;
+        refRow.append(chip);
+      }
+      briefCard.append(sub, refRow);
+    }
     discussionBodyEl.append(briefCard);
 
     // 2. Decision points & stances (Red Controversial -> Neutral Pending -> Green Agreed)
@@ -1651,6 +1772,21 @@ std::string mobile_js() {
             const alt = document.createElement("div");
             alt.className = "queue-card-sub";
             alt.textContent = `Alternative: ${st.alternative}`;
+            const altPending = Array.isArray(st.alternativePendingProviders)
+              ? st.alternativePendingProviders
+              : (Array.isArray(pt.stances)
+                  ? pt.stances
+                      .filter((o) => o && o.provider !== st.provider &&
+                        Number(o.turnNumber || 0) < Number(st.turnNumber || 0))
+                      .map((o) => ({ wire: o.provider, label: o.providerLabel || o.provider }))
+                  : []);
+            if (altPending.length > 0) {
+              const pendBadge = document.createElement("span");
+              pendBadge.className = "pill pill-pending";
+              pendBadge.textContent =
+                `${altPending.map((p) => p.label || p.wire).join(", ")}: Pending`;
+              alt.append(" ", pendBadge);
+            }
             box.append(alt);
           }
         }
@@ -1668,14 +1804,22 @@ std::string mobile_js() {
     // 3. Batched User Decisions
     const decisions = Array.isArray(detail.batchedUserDecisions) ? detail.batchedUserDecisions : [];
     const totalDecisions = Number(detail.totalBatchedUserDecisions || decisions.length);
-    const hasTruncatedOptions = decisions.some((d) => Boolean(d.optionsTruncated));
+    const hasIncompleteDecision = decisions.some(
+      (d) => Boolean(d.optionsTruncated) || Boolean(d.textTruncated),
+    );
     const decCursor = mobileDecisionsPagination.discussionId === detail.id
       ? computeMobileDecisionsCursor(totalDecisions)
-      : { fromIndex: hasTruncatedOptions ? 0 : decisions.length, fromOptionIndex: 0, hasMore: false };
+      : {
+          fromIndex: hasIncompleteDecision ? 0 : decisions.length,
+          fromOptionIndex: 0,
+          fromField: "",
+          fromByteOffset: 0,
+          hasMore: false,
+        };
     const needsFullDecisions = Boolean(mobileDecisionsPagination.hasMore) ||
       decCursor.hasMore ||
       Boolean(detail.decisionsTruncated) ||
-      hasTruncatedOptions ||
+      hasIncompleteDecision ||
       totalDecisions > decisions.length;
     if (decisions.length > 0 || totalDecisions > 0) {
       const selectedDecisions = mobileDecisionsMapFor(detail.id);
@@ -1703,17 +1847,23 @@ std::string mobile_js() {
         opts.className = "m-disc-options";
         const optionList = Array.isArray(dec.options) ? dec.options : [];
         const optionTokens = Array.isArray(dec.optionTokens) ? dec.optionTokens : [];
+        const partialSet = new Set(Array.isArray(dec.partialOptionIndices) ? dec.partialOptionIndices : []);
         for (let optIdx = 0; optIdx < optionList.length; ++optIdx) {
           const opt = optionList[optIdx];
           const optToken = typeof optionTokens[optIdx] === "string" ? optionTokens[optIdx] : "";
+          const isPartialOption = partialSet.has(optIdx);
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "m-disc-opt-btn";
+          btn.disabled = isPartialOption;
           if (curSel && curSel.optionIndex === optIdx) {
             btn.classList.add("active");
           }
-          btn.textContent = opt;
+          btn.textContent = isPartialOption ? `${opt} (loading more text...)` : opt;
           btn.addEventListener("click", () => {
+            if (isPartialOption) {
+              return;
+            }
             const existing = selectedDecisions.get(dec.id);
             if (existing && existing.optionIndex === optIdx) {
               selectedDecisions.delete(dec.id);
@@ -1761,15 +1911,19 @@ std::string mobile_js() {
         loadDecBtn.disabled = mobileDecisionsLoading;
         const nextIdx = decCursor.fromIndex;
         const nextOptIdx = decCursor.fromOptionIndex;
+        const nextField = decCursor.fromField || "";
+        const nextByteOffset = decCursor.fromByteOffset || 0;
         loadDecBtn.textContent = mobileDecisionsLoading
           ? "Loading decisions..."
-          : (nextOptIdx > 0
-              ? `Load more options (from #${nextOptIdx + 1})`
-              : (hasTruncatedOptions && mobileDecisionsPagination.coveredIndices.size === 0
-                  ? "Load full decisions"
-                  : `Load more decisions (${mobileDecisionsPagination.coveredIndices.size}/${totalDecisions})`));
+          : (nextByteOffset > 0 || nextField
+              ? `Load remaining decision text (${nextField || "option"})`
+              : (nextOptIdx > 0
+                  ? `Load more options (from #${nextOptIdx + 1})`
+                  : (hasIncompleteDecision && mobileDecisionsPagination.coveredIndices.size === 0
+                      ? "Load full decisions"
+                      : `Load more decisions (${mobileDecisionsPagination.coveredIndices.size}/${totalDecisions})`)));
         loadDecBtn.addEventListener("click", () => {
-          requestMobileDecisionsPage(nextIdx, nextOptIdx);
+          requestMobileDecisionsPage(nextIdx, nextOptIdx, nextField, nextByteOffset);
         });
         decCard.append(loadDecBtn);
       }
@@ -1858,6 +2012,65 @@ std::string mobile_js() {
         tp.className = "m-disc-brief";
         tp.textContent = t.prose || "";
         tc.append(th, tp);
+        if (t.proseTruncated) {
+          const trunc = document.createElement("div");
+          trunc.className = "queue-card-sub";
+          trunc.textContent = "(turn prose continues on next page)";
+          tc.append(trunc);
+        }
+        if (t.brief) {
+          const b = document.createElement("div");
+          b.className = "queue-card-sub";
+          b.textContent = `Brief: ${t.brief}`;
+          tc.append(b);
+        }
+        if (t.hardBlockReason) {
+          const hb = document.createElement("div");
+          hb.className = "queue-card-sub";
+          hb.textContent = `Hard block: ${t.hardBlockReason}`;
+          tc.append(hb);
+        }
+        if (t.disputedDecision) {
+          const d = document.createElement("div");
+          d.className = "queue-card-sub";
+          d.textContent = `Disputed: ${t.disputedDecision}`;
+          tc.append(d);
+        }
+        if (t.evidence) {
+          const e = document.createElement("div");
+          e.className = "queue-card-sub";
+          e.textContent = `Evidence: ${t.evidence}`;
+          tc.append(e);
+        }
+        if (t.resolutionCondition) {
+          const r = document.createElement("div");
+          r.className = "queue-card-sub";
+          r.textContent = `Resolution condition: ${t.resolutionCondition}`;
+          tc.append(r);
+        }
+        if (Array.isArray(t.workingAssumptions) && t.workingAssumptions.length > 0) {
+          const wa = document.createElement("div");
+          wa.className = "queue-card-sub";
+          wa.textContent = `Assumptions: ${t.workingAssumptions.join("; ")}`;
+          tc.append(wa);
+        }
+        if (Array.isArray(t.refs) && t.refs.length > 0) {
+          const rf = document.createElement("div");
+          rf.className = "queue-card-sub";
+          rf.textContent = `Refs: ${t.refs.join(", ")}`;
+          tc.append(rf);
+        }
+        if (t.stderrDiagnostics) {
+          const diag = document.createElement("details");
+          const sum = document.createElement("summary");
+          sum.textContent = t.toolDenialDetected
+            ? "Diagnostics (tool denial)"
+            : (t.diagnosticsTruncated ? "Diagnostics (compacted)" : "Diagnostics");
+          const pre = document.createElement("pre");
+          pre.textContent = t.stderrDiagnostics;
+          diag.append(sum, pre);
+          tc.append(diag);
+        }
         if (t.auxContinuation) {
           const auxDetails = document.createElement("details");
           const sum = document.createElement("summary");
@@ -3494,6 +3707,11 @@ std::string mobile_js() {
     saveCurrentMobileDraft();
     const statusIncomplete = Boolean(status?.statusTruncated || !status?.agentQueue);
     const queueIncomplete = isIncompleteQueueStatus(status);
+    const partialQueueOmittedOpenDisc = Boolean(
+      status?.agentQueue?.sessionsTruncated &&
+      typeof status.agentQueue.openDiscussionId !== "string" &&
+      latestStatus?.agentQueue?.openDiscussionId,
+    );
     if (statusIncomplete && latestStatus) {
       latestStatus = {
         ...latestStatus,
@@ -3508,10 +3726,19 @@ std::string mobile_js() {
           ? status.trayOperation
           : latestStatus.trayOperation,
       };
+    } else if (partialQueueOmittedOpenDisc) {
+      latestStatus = {
+        ...status,
+        agentQueue: {
+          ...status.agentQueue,
+          openDiscussionId: latestStatus.agentQueue.openDiscussionId,
+        },
+      };
     } else {
       latestStatus = status;
     }
     if (!statusIncomplete) {
+      mobileAuthorityPending = false;
       syncArmedMobileArchive(status);
     }
     if (status.hostResources) {
@@ -3680,7 +3907,18 @@ std::string mobile_js() {
       if (!destinationInvalidated && !selectedSessionId && !selectedDiscussionId && selectedPaneRef) {
         const pane = findPane(selectedPaneRef.trayKey, selectedPaneRef.paneId);
         if (pane && pane.agentSessionId) {
-          selectedSessionId = pane.agentSessionId;
+          const rep = findSession(pane.agentSessionId);
+          const nextOwnerLabel = rep
+            ? `${rep.providerLabel || rep.provider} \u00b7 ${rep.trayLabel}`
+            : `Agent on pane ${pane.paneId} \u00b7 ${pane.trayLabel}`;
+          destinationInvalidated = {
+            previousSessionId: null,
+            reason: "Pane ownership changed",
+            nextOwnerLabel,
+          };
+          if (composeInput) {
+            composeInput.value = "";
+          }
         }
       }
 
@@ -3770,6 +4008,9 @@ std::string mobile_js() {
       return;
     }
     connectionState = "connecting";
+    if (latestStatus !== null) {
+      mobileAuthorityPending = true;
+    }
     renderHeader();
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${protocol}//${window.location.host}/ws`, "workspace-pty");
@@ -3932,11 +4173,11 @@ std::string mobile_js() {
               mobileDecisionsPagination.totalDecisions = initTotal;
               for (let i = 0; i < initDecisions.length; ++i) {
                 const dec = initDecisions[i];
-                if (dec && dec.id && !dec.optionsTruncated) {
+                if (dec && dec.id && !dec.optionsTruncated && !dec.textTruncated) {
                   const norm = mergeMobileDecisionOptions(null, dec);
                   mobileDecisionsPagination.fullById.set(dec.id, norm);
                   mobileDecisionsPagination.orderByIndex.set(i, dec.id);
-                  if (!norm.optionsTruncated) {
+                  if (!norm.optionsTruncated && !norm.textTruncated) {
                     mobileDecisionsPagination.coveredIndices.add(i);
                   }
                 }
@@ -3944,6 +4185,8 @@ std::string mobile_js() {
               const initCursor = computeMobileDecisionsCursor(initTotal);
               mobileDecisionsPagination.nextIndex = initCursor.fromIndex;
               mobileDecisionsPagination.nextOptionIndex = initCursor.fromOptionIndex;
+              mobileDecisionsPagination.nextField = initCursor.fromField;
+              mobileDecisionsPagination.nextByteOffset = initCursor.fromByteOffset;
               mobileDecisionsPagination.hasMore = Boolean(next.decisionsTruncated) || initCursor.hasMore;
               restoreMobileDraftForCurrentTarget();
               renderHeader();
@@ -3971,11 +4214,11 @@ std::string mobile_js() {
                 mobileDecisionsPagination.totalDecisions = totalDecisions;
                 for (let i = 0; i < incomingDecisions.length; ++i) {
                   const dec = incomingDecisions[i];
-                  if (dec && dec.id && !dec.optionsTruncated) {
+                  if (dec && dec.id && !dec.optionsTruncated && !dec.textTruncated) {
                     const norm = mergeMobileDecisionOptions(null, dec);
                     mobileDecisionsPagination.fullById.set(dec.id, norm);
                     mobileDecisionsPagination.orderByIndex.set(i, dec.id);
-                    if (!norm.optionsTruncated) {
+                    if (!norm.optionsTruncated && !norm.textTruncated) {
                       mobileDecisionsPagination.coveredIndices.add(i);
                     }
                   }
@@ -3983,6 +4226,8 @@ std::string mobile_js() {
                 const cursor = computeMobileDecisionsCursor(totalDecisions);
                 mobileDecisionsPagination.nextIndex = cursor.fromIndex;
                 mobileDecisionsPagination.nextOptionIndex = cursor.fromOptionIndex;
+                mobileDecisionsPagination.nextField = cursor.fromField;
+                mobileDecisionsPagination.nextByteOffset = cursor.fromByteOffset;
                 mobileDecisionsPagination.hasMore = Boolean(next.decisionsTruncated) || cursor.hasMore;
                 activeDiscussionDetail = next;
               } else {
@@ -3994,12 +4239,12 @@ std::string mobile_js() {
                 );
                 for (let i = 0; i < incomingDecisions.length; ++i) {
                   const dec = incomingDecisions[i];
-                  if (dec && dec.id && !dec.optionsTruncated &&
+                  if (dec && dec.id && !dec.optionsTruncated && !dec.textTruncated &&
                       !mobileDecisionsPagination.fullById.has(dec.id)) {
                     const norm = mergeMobileDecisionOptions(null, dec);
                     mobileDecisionsPagination.fullById.set(dec.id, norm);
                     mobileDecisionsPagination.orderByIndex.set(i, dec.id);
-                    if (!norm.optionsTruncated) {
+                    if (!norm.optionsTruncated && !norm.textTruncated) {
                       mobileDecisionsPagination.coveredIndices.add(i);
                     }
                   }
@@ -4008,6 +4253,8 @@ std::string mobile_js() {
                 const cursor = computeMobileDecisionsCursor(mobileDecisionsPagination.totalDecisions);
                 mobileDecisionsPagination.nextIndex = cursor.fromIndex;
                 mobileDecisionsPagination.nextOptionIndex = cursor.fromOptionIndex;
+                mobileDecisionsPagination.nextField = cursor.fromField;
+                mobileDecisionsPagination.nextByteOffset = cursor.fromByteOffset;
                 mobileDecisionsPagination.hasMore = cursor.hasMore;
                 activeDiscussionDetail = {
                   ...next,
@@ -4057,11 +4304,15 @@ std::string mobile_js() {
                      uiEvent.discussionId) {
             const fromIdx = Number(uiEvent.fromIndex ?? 0);
             const fromOptIdx = Number(uiEvent.fromOptionIndex ?? 0);
+            const fromField = String(uiEvent.fromField ?? "");
+            const fromByteOffset = Number(uiEvent.fromByteOffset ?? 0);
             if (pendingMobileDecisionsRequest &&
                 selectedDiscussionId === uiEvent.discussionId &&
                 uiEvent.requestId === pendingMobileDecisionsRequest.requestId &&
                 fromIdx === pendingMobileDecisionsRequest.fromIndex &&
                 fromOptIdx === pendingMobileDecisionsRequest.fromOptionIndex &&
+                fromField === String(pendingMobileDecisionsRequest.fromField || "") &&
+                fromByteOffset === Number(pendingMobileDecisionsRequest.fromByteOffset || 0) &&
                 (!activeDiscussionDetail ||
                  Number(activeDiscussionDetail.summaryRevision || 0) === pendingMobileDecisionsRequest.summaryRevision)) {
               pendingMobileDecisionsRequest = null;
@@ -4070,6 +4321,8 @@ std::string mobile_js() {
                 const incoming = Array.isArray(uiEvent.decisions) ? uiEvent.decisions : [];
                 const serverNextIdx = Number(uiEvent.nextIndex ?? (fromIdx + incoming.length));
                 const serverNextOptIdx = Number(uiEvent.nextOptionIndex ?? 0);
+                const serverNextField = String(uiEvent.nextField ?? "");
+                const serverNextByteOffset = Number(uiEvent.nextByteOffset ?? 0);
                 const totalDecisions = Number(
                   uiEvent.totalDecisions ?? activeDiscussionDetail.totalBatchedUserDecisions ?? incoming.length,
                 );
@@ -4084,8 +4337,10 @@ std::string mobile_js() {
                   const merged = mergeMobileDecisionOptions(prevDec, dec);
                   mobileDecisionsPagination.fullById.set(dec.id, merged);
                   mobileDecisionsPagination.orderByIndex.set(serverIdx, dec.id);
-                  const decisionComplete = serverIdx < serverNextIdx ||
-                    (serverIdx === serverNextIdx && serverNextOptIdx === 0 && !merged.optionsTruncated);
+                  const decisionComplete = !merged.optionsTruncated && !merged.textTruncated &&
+                    (serverIdx < serverNextIdx ||
+                     (serverIdx === serverNextIdx && serverNextOptIdx === 0 &&
+                      !serverNextField && serverNextByteOffset === 0));
                   if (decisionComplete) {
                     mobileDecisionsPagination.coveredIndices.add(serverIdx);
                   }
@@ -4094,12 +4349,16 @@ std::string mobile_js() {
                 mobileDecisionsPagination.discussionId = activeDiscussionDetail.id;
                 mobileDecisionsPagination.summaryRevision = Number(activeDiscussionDetail.summaryRevision || 0);
                 mobileDecisionsPagination.totalDecisions = totalDecisions;
-                if (serverNextOptIdx > 0) {
+                if (serverNextOptIdx > 0 || serverNextField || serverNextByteOffset > 0) {
                   mobileDecisionsPagination.nextIndex = serverNextIdx;
                   mobileDecisionsPagination.nextOptionIndex = serverNextOptIdx;
+                  mobileDecisionsPagination.nextField = serverNextField;
+                  mobileDecisionsPagination.nextByteOffset = serverNextByteOffset;
                   mobileDecisionsPagination.hasMore = true;
                 } else {
                   mobileDecisionsPagination.nextOptionIndex = 0;
+                  mobileDecisionsPagination.nextField = "";
+                  mobileDecisionsPagination.nextByteOffset = 0;
                   const cursor = computeMobileDecisionsCursor(totalDecisions);
                   mobileDecisionsPagination.nextIndex = cursor.fromIndex;
                   mobileDecisionsPagination.hasMore = Boolean(uiEvent.hasMore) || cursor.hasMore;
@@ -4226,6 +4485,7 @@ std::string mobile_js() {
       }
       socket = null;
       mobileReconnectSyncPending = true;
+      mobileAuthorityPending = true;
       if (pendingMobileTranscriptRequest !== null || discussionTranscriptLoading) {
         mobileTranscriptRetryOnOpen = true;
       }
@@ -4329,6 +4589,10 @@ std::string mobile_js() {
       };
       return;
     }
+    if (mobileAuthorityPending) {
+      showNotice("Reconnecting \u2014 waiting for authoritative workspace status; draft preserved.");
+      return;
+    }
     const target = activePaneTarget();
     if (!target) {
       showNotice("Select an agent first");
@@ -4383,6 +4647,10 @@ std::string mobile_js() {
   });
 
   function sendKeyName(name) {
+    if (mobileAuthorityPending) {
+      showNotice("Reconnecting \u2014 waiting for authoritative workspace status.");
+      return;
+    }
     const seq = KEY_SEQUENCES[name];
     const target = activePaneTarget();
     if (!seq || !target) {
@@ -4628,6 +4896,10 @@ std::string mobile_js() {
   }
 
   bindKeybarButton(kbdModeBtn, () => {
+    if (mobileAuthorityPending) {
+      showNotice("Reconnecting \u2014 waiting for authoritative workspace status.");
+      return;
+    }
     const target = activePaneTarget();
     if (isNonWritableAgentTarget(target)) {
       showNotice(
@@ -5668,6 +5940,10 @@ std::string mobile_js() {
         return;
       }
       const promptValue = handoffPromptInput ? handoffPromptInput.value : "";
+      if (promptValue.includes("\0")) {
+        showNotice("Handoff prompt must not contain embedded NUL characters.");
+        return;
+      }
       if (!promptValue.trim()) {
         showNotice("Handoff prompt must not be empty.");
         return;

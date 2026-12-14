@@ -1549,6 +1549,10 @@ std::string browser_client_js() {
       return;
     }
     const statusIncomplete = Boolean(status.statusTruncated || !status.agentQueue);
+    const discussionAuthorityIncomplete = statusIncomplete || Boolean(
+      status.agentQueue?.sessionsTruncated &&
+      typeof status.agentQueue?.openDiscussionId !== "string",
+    );
     if (!statusIncomplete || status.worktreeControls) {
       worktreeControls = status.worktreeControls || null;
     }
@@ -1629,7 +1633,7 @@ std::string browser_client_js() {
       requestAnimationFrame(() => paneTextSelection.render());
     }
     renderWorktreeOverlayBackground();
-    if (!statusIncomplete) {
+    if (!discussionAuthorityIncomplete) {
       discussionPanel.applyAgentQueueStatus(agentQueue);
     }
     renderAgentSidePane();
@@ -2611,6 +2615,9 @@ std::string browser_client_js() {
 
     event.preventDefault();
     if (action.type === KeyActionType.SWITCH_TRAY) {
+      if (discussionPanel.isOpen()) {
+        discussionPanel.closePanel();
+      }
       armPendingDesktopClaim();
       sendTraySwitch(action.trayNumber);
     } else if (action.type === KeyActionType.FIT_DISPLAY) {

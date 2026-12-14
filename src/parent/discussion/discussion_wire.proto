@@ -145,6 +145,8 @@ message BrowserDiscussionAction {
   uint32 from_option_index = 22;
   bool from_aux_continuation = 23;
   uint32 from_aux_byte_offset = 24;
+  string from_field = 25;
+  uint32 from_byte_offset = 26;
 }
 
 message OpenDiscussionEvent {
@@ -165,6 +167,7 @@ message DiscussionPointStanceEvent {
   string rationale = 5;
   optional string alternative = 6;
   uint32 turn_number = 7;
+  repeated DiscussionParticipantEvent alternative_pending_providers = 8;
 }
 
 message DiscussionPointSummaryEvent {
@@ -197,6 +200,13 @@ message DiscussionUserDecisionEvent {
   repeated string option_tokens = 6;
   uint32 option_start_index = 7;
   uint32 total_options = 8;
+  bool text_truncated = 9;
+  uint32 question_byte_offset = 10;
+  uint32 question_total_bytes = 11;
+  uint32 recommendation_byte_offset = 12;
+  uint32 recommendation_total_bytes = 13;
+  uint32 option_byte_offset = 14;
+  uint32 option_total_bytes = 15;
 }
 
 message DiscussionUserNudgeEvent {
@@ -271,6 +281,10 @@ message DiscussionDecisionsPageEvent {
   repeated DiscussionUserDecisionEvent decisions = 8;
   uint32 from_option_index = 9;
   uint32 next_option_index = 10;
+  string from_field = 11;
+  uint32 from_byte_offset = 12;
+  string next_field = 13;
+  uint32 next_byte_offset = 14;
 }
 
 message DiscussionTranscriptTurnEvent {
