@@ -303,16 +303,19 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
             client.read_parent_status_until({"trayKey": "anonymous:1"})
 
             client.open_worktree_manager()
+            open_terminal = bytearray()
             overlay_status = client.read_parent_status_where(
                 lambda status: status.get("commandMode") is False
                 and status.get("overlay") == "worktreeManagement"
                 and isinstance(status.get("worktreeOverlayStartRow"), int)
                 and status["worktreeOverlayStartRow"] > 0,
                 "worktree overlay opens at bottom over live panes",
+                captured_terminal=open_terminal,
             )
             self.assertNotIn("panePreview", overlay_status)
             self.assertNotIn("trayKey", overlay_status.get("paneView", {}))
-            client.read_terminal_output_until("/anonymous/2")
+            if "/anonymous/2" not in open_terminal.decode(errors="replace"):
+                client.read_terminal_output_until("/anonymous/2")
             client.send_worktree_overlay_navigation("down")
             preview_status = client.read_parent_status_where(
                 lambda status: status.get("overlay") == "worktreeManagement"
@@ -330,10 +333,14 @@ class BrowserInputRoutingIntegrationTest(unittest.TestCase):
                 "running": False,
             }
             client.send_worktree_picker_command("c")
+            confirm_terminal = bytearray()
             client.read_parent_status_until(
-                {"worktreeControls": {**worktree_controls, "confirming": True}}
+                {"worktreeControls": {**worktree_controls, "confirming": True}},
+                captured_terminal=confirm_terminal,
             )
-            confirmation = client.read_terminal_output_until("[y/N]")
+            confirmation = confirm_terminal.decode(errors="replace")
+            if "[y/N]" not in confirmation:
+                confirmation += client.read_terminal_output_until("[y/N]")
             self.assertIn("Clear /anonymous/2? [y/N]", confirmation)
             client.send_escape()
             client.read_parent_status_until(
