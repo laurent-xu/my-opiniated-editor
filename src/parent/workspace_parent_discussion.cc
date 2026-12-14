@@ -387,7 +387,7 @@ void finalize_discussion_handoff_launch(
     std::string_view const launched_tray_key, std::optional<PaneId> const launched_pane_id,
     AgentSessionId const& session_id, ParentChannels const channels, bool const browser_pane_view,
     std::optional<std::string> const& extra_warning,
-    std::optional<base::ProcessId> const committed_pgid) {
+    std::optional<CommittedLaunchIdentity> const committed_launch) {
   DiscussionManager& manager = services.discussion.manager;
   UnifiedQueueCoordinator& queue = services.discussion.queue;
 
@@ -409,18 +409,9 @@ void finalize_discussion_handoff_launch(
     }
   }
   if (stale_reason.has_value()) {
-    if (launched_pane_id.has_value() && committed_pgid.has_value()) {
-      std::optional<base::ProcessId> const current_fg =
-          trays.pane_foreground_process_group(launched_tray_key, *launched_pane_id);
-      if (current_fg.has_value() && *current_fg == *committed_pgid) {
-        static_cast<void>(::kill(-committed_pgid->value(), SIGTERM));
-        agent.pending_kills.push_back(PendingProcessKill{
-            .tray_key = std::string(launched_tray_key),
-            .pane_id = *launched_pane_id,
-            .process_group = *committed_pgid,
-            .escalate_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500),
-        });
-      }
+    if (launched_pane_id.has_value() && committed_launch.has_value()) {
+      terminate_committed_verified_launch(trays, agent, launched_tray_key, *launched_pane_id,
+                                          *committed_launch, std::chrono::milliseconds(1500));
     }
     try {
       agent.runtime.rollback_launch(session_id, /*allow_identified=*/true);

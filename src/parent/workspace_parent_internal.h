@@ -63,11 +63,26 @@ inline constexpr std::string_view CLEAR_TERMINAL_SURFACE =
     "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?2026l"
     "\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J";
 
+struct ProcStatIdentity {
+  char state = '\0';
+  base::ProcessId ppid{0};
+  base::ProcessId pgrp{0};
+  std::uint64_t starttime = 0U;
+};
+
+struct CommittedLaunchIdentity {
+  base::ProcessId process_group{0};
+  std::optional<base::ProcessId> supervisor_pid = std::nullopt;
+  std::optional<std::uint64_t> supervisor_starttime = std::nullopt;
+};
+
 struct PendingProcessKill {
   std::string tray_key;
   PaneId pane_id;
   base::ProcessId process_group;
   std::chrono::steady_clock::time_point escalate_at;
+  std::optional<base::ProcessId> supervisor_pid = std::nullopt;
+  std::optional<std::uint64_t> supervisor_starttime = std::nullopt;
 };
 
 struct FileSearchContext {
@@ -551,7 +566,15 @@ void finalize_discussion_handoff_launch(
     std::string_view launched_tray_key, std::optional<PaneId> launched_pane_id,
     AgentSessionId const& session_id, ParentChannels channels, bool browser_pane_view,
     std::optional<std::string> const& extra_warning = std::nullopt,
-    std::optional<base::ProcessId> committed_pgid = std::nullopt);
+    std::optional<CommittedLaunchIdentity> committed_launch = std::nullopt);
+
+// Process identity and verified-launch tree termination helpers (workspace_parent.cc /
+// workspace_parent_agent.cc).
+[[nodiscard]] std::optional<ProcStatIdentity> read_proc_stat_identity(base::ProcessId pid) noexcept;
+void terminate_committed_verified_launch(TrayManager const& trays, AgentContext& agent,
+                                         std::string_view tray_key, PaneId pane_id,
+                                         CommittedLaunchIdentity const& identity,
+                                         std::chrono::milliseconds grace_period);
 void fail_discussion_handoff_launch(TrayManager const& trays,
                                     ParentCommandDispatcher const& dispatcher,
                                     AgentContext const& agent, WorkspaceServices& services,

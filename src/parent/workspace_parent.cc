@@ -1,5 +1,6 @@
 #include "src/parent/workspace_parent.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/prctl.h>
@@ -29,6 +30,8 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -91,6 +94,84 @@ void handle_stop_signal(int const signal_number) {
 }  // namespace
 
 bool is_parent_shutdown_requested() noexcept { return stop_requested != 0; }
+
+std::optional<ProcStatIdentity> read_proc_stat_identity(base::ProcessId const pid) noexcept {
+  if (pid.value() <= 0) {
+    return std::nullopt;
+  }
+  std::array<char, 64> path_buf{};
+  int const path_len = std::snprintf(path_buf.data(), path_buf.size(), "/proc/%d/stat",
+                                     static_cast<int>(pid.value()));
+  if (path_len <= 0 || static_cast<std::size_t>(path_len) >= path_buf.size()) {
+    return std::nullopt;
+  }
+  int const fd = ::open(path_buf.data(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  std::array<char, 1024> buf{};
+  ssize_t const n = ::read(fd, buf.data(), buf.size());
+  ::close(fd);
+  if (n <= 0) {
+    return std::nullopt;
+  }
+  std::string_view const content(buf.data(), static_cast<std::size_t>(n));
+  std::size_t const rparen = content.rfind(')');
+  if (rparen == std::string_view::npos || rparen + 2U >= content.size()) {
+    return std::nullopt;
+  }
+  std::string_view rest = content.substr(rparen + 2U);
+  // Fields after ") ": 0=state, 1=ppid, 2=pgrp, ..., 19=starttime.
+  char state = '\0';
+  pid_t ppid = 0;
+  pid_t pgrp = 0;
+  std::uint64_t starttime = 0U;
+  std::size_t field_index = 0U;
+  std::size_t pos = 0U;
+  while (pos < rest.size() && field_index <= 19U) {
+    while (pos < rest.size() && (rest[pos] == ' ' || rest[pos] == '\n' || rest[pos] == '\r')) {
+      ++pos;
+    }
+    if (pos >= rest.size()) {
+      break;
+    }
+    std::size_t end = pos;
+    while (end < rest.size() && rest[end] != ' ' && rest[end] != '\n' && rest[end] != '\r') {
+      ++end;
+    }
+    std::string_view const tok = rest.substr(pos, end - pos);
+    if (field_index == 0U) {
+      if (tok.empty()) {
+        return std::nullopt;
+      }
+      state = tok[0];
+    } else if (field_index == 1U) {
+      auto const [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), ppid);
+      if (ec != std::errc{} || ptr != tok.data() + tok.size()) {
+        return std::nullopt;
+      }
+    } else if (field_index == 2U) {
+      auto const [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), pgrp);
+      if (ec != std::errc{} || ptr != tok.data() + tok.size()) {
+        return std::nullopt;
+      }
+    } else if (field_index == 19U) {
+      auto const [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), starttime);
+      if (ec != std::errc{} || ptr != tok.data() + tok.size()) {
+        return std::nullopt;
+      }
+      return ProcStatIdentity{
+          .state = state,
+          .ppid = base::ProcessId(ppid),
+          .pgrp = base::ProcessId(pgrp),
+          .starttime = starttime,
+      };
+    }
+    ++field_index;
+    pos = end;
+  }
+  return std::nullopt;
+}
 
 namespace {
 
@@ -712,6 +793,7 @@ std::string generate_verified_launch_ack_token() {
 }
 
 sig_atomic_t volatile verified_launch_sigchld_write_fd = -1;
+sig_atomic_t volatile verified_launch_sigterm_write_fd = -1;
 
 void handle_verified_launch_sigchld(int /*signum*/) noexcept {
   int const saved_errno = errno;
@@ -721,6 +803,97 @@ void handle_verified_launch_sigchld(int /*signum*/) noexcept {
     static_cast<void>(::write(fd, &marker, 1U));
   }
   errno = saved_errno;
+}
+
+void handle_verified_launch_sigterm(int /*signum*/) noexcept {
+  int const saved_errno = errno;
+  int const fd = verified_launch_sigterm_write_fd;
+  if (fd >= 0) {
+    char const marker = 'T';
+    static_cast<void>(::write(fd, &marker, 1U));
+  }
+  errno = saved_errno;
+}
+
+struct DescendantProcessInfo {
+  pid_t pid = 0;
+  pid_t pgrp = 0;
+  char state = '\0';
+};
+
+struct DescendantTreeQuery {
+  pid_t root_pid = 0;
+  pid_t direct_child = 0;
+};
+
+std::vector<DescendantProcessInfo> collect_live_descendant_processes(
+    DescendantTreeQuery const query) {
+  std::unordered_map<pid_t, std::vector<DescendantProcessInfo>> by_ppid;
+  DIR* const proc_dir = ::opendir("/proc");
+  if (proc_dir != nullptr) {
+    while (dirent const* const entry = ::readdir(proc_dir)) {
+      std::string_view const name(entry->d_name);
+      if (name.empty()) {
+        continue;
+      }
+      pid_t parsed_pid = 0;
+      auto const [ptr, ec] = std::from_chars(name.data(), name.data() + name.size(), parsed_pid);
+      if (ec != std::errc{} || ptr != name.data() + name.size() || parsed_pid <= 0) {
+        continue;
+      }
+      std::optional<ProcStatIdentity> const stat =
+          read_proc_stat_identity(base::ProcessId(parsed_pid));
+      if (!stat.has_value()) {
+        continue;
+      }
+      by_ppid[stat->ppid.value()].push_back(DescendantProcessInfo{
+          .pid = parsed_pid,
+          .pgrp = stat->pgrp.value(),
+          .state = stat->state,
+      });
+    }
+    ::closedir(proc_dir);
+  }
+
+  std::vector<DescendantProcessInfo> descendants;
+  std::unordered_set<pid_t> visited;
+  std::vector<pid_t> queue;
+  visited.insert(query.root_pid);
+  queue.push_back(query.root_pid);
+
+  auto push_if_new = [&](DescendantProcessInfo const& info) {
+    if (visited.insert(info.pid).second) {
+      queue.push_back(info.pid);
+      if (info.state != 'Z' && info.state != 'X') {
+        descendants.push_back(info);
+      }
+    }
+  };
+
+  if (query.direct_child > 0) {
+    if (std::optional<ProcStatIdentity> const child_stat =
+            read_proc_stat_identity(base::ProcessId(query.direct_child));
+        child_stat.has_value()) {
+      push_if_new(DescendantProcessInfo{
+          .pid = query.direct_child,
+          .pgrp = child_stat->pgrp.value(),
+          .state = child_stat->state,
+      });
+    }
+  }
+
+  std::size_t q_idx = 0U;
+  while (q_idx < queue.size()) {
+    pid_t const parent = queue[q_idx++];
+    auto const it = by_ppid.find(parent);
+    if (it == by_ppid.end()) {
+      continue;
+    }
+    for (DescendantProcessInfo const& child_info : it->second) {
+      push_if_new(child_info);
+    }
+  }
+  return descendants;
 }
 
 bool is_executable_regular_file(std::filesystem::path const& path) noexcept {
@@ -1012,17 +1185,32 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   }
   exec_argv.push_back(nullptr);
 
-  // R11-H4: Zero-allowlist, zero-timer, zero-ptrace launch confirmation contract:
-  // 1. Live provider confirmation: child inherits a per-launch private 0600 ack FIFO + random
-  //    token (`MOE_VERIFIED_LAUNCH_ACK_FIFO` / `MOE_VERIFIED_LAUNCH_ACK_TOKEN`). Any real provider
-  //    hook forwarded via `workspace_parent --forward-agent-hook-event` anywhere in the launched
-  //    process tree (direct binary, `nice`, `timeout`, `python3`, or non-`exec` shell wrapper)
-  //    emits `<token>\n` to the FIFO and immediately confirms launch while the provider runs.
-  // 2. Clean fast-exit confirmation: if child exits before any hook, supervisor inspects unreaped
-  //    `/proc/<child>/comm` via waitid(WNOWAIT) (proving `execve()` replaced `arm_comm`) and
-  //    confirms ONLY on clean `WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0`.
-  // 3. Everything else (any nonzero exit, signal, pre-exec error, broken intermediate launcher, or
-  //    silent non-provider hang) fails closed without ever publishing "ok".
+  // R11-H4 + R12-H3 + R12-H4: Hook-confirmed zero-allowlist, zero-timer verified launch contract
+  // with full subreaper process-tree ownership:
+  // 1. Supervisor enables PR_SET_CHILD_SUBREAPER so wrappers that create new process groups (such
+  //    as GNU `timeout`) or spawn descendants remain inside supervisor's process tree and are
+  //    cleanly terminated & reaped on SIGTERM (launch timeout, provisional archive, stale handoff).
+  // 2. Positive confirmation ("ok") requires a valid launch-bound provider lifecycle hook token
+  //    (`<token>\n`) written by `workspace_parent --forward-agent-hook-event` to the private 0600
+  //    per-launch FIFO after delivering a recognized provider hook to `MOE_AGENT_EVENT_SOCKET`.
+  // 3. Clean exit (status 0) WITHOUT hook confirmation is reported separately as
+  //    `"unconfirmed_clean_exit"` (NEVER `"ok"`), failing closed on masked-failure pipelines,
+  //    cleanup wrappers, and conditional no-ops. Every nonzero exit, signal, pre-exec error, or
+  //    silent unconfirmed hang likewise fails closed.
+  static_cast<void>(::prctl(PR_SET_CHILD_SUBREAPER, 1UL, 0UL, 0UL, 0UL));
+  pid_t const supervisor_pid = ::getpid();
+  pid_t const supervisor_pgid = ::getpgrp();
+  std::optional<ProcStatIdentity> const self_stat =
+      read_proc_stat_identity(base::ProcessId(supervisor_pid));
+  std::string committed_identity_text = std::to_string(supervisor_pgid);
+  if (self_stat.has_value()) {
+    committed_identity_text.push_back(' ');
+    committed_identity_text.append(std::to_string(supervisor_pid));
+    committed_identity_text.push_back(' ');
+    committed_identity_text.append(std::to_string(self_stat->starttime));
+  }
+  committed_identity_text.push_back('\n');
+
   std::string const tmp_status_path = std::string(status_path) + ".tmp";
   int const status_fd =
       ::open(tmp_status_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -1052,11 +1240,26 @@ int run_verified_launch_command(std::span<char*> const arguments) {
                                         std::string("exec_fail:") + std::strerror(saved));
     return 127;
   }
+  std::array<int, 2> sigterm_pipe{-1, -1};
+  if (::pipe2(sigterm_pipe.data(), O_NONBLOCK | O_CLOEXEC) != 0) {
+    int const saved = errno;
+    ::close(sigchld_pipe[0]);
+    ::close(sigchld_pipe[1]);
+    ::close(exec_pipe[0]);
+    ::close(exec_pipe[1]);
+    ::close(status_fd);
+    static_cast<void>(::unlink(tmp_status_path.c_str()));
+    write_verified_launch_status_atomic(status_path,
+                                        std::string("exec_fail:") + std::strerror(saved));
+    return 127;
+  }
 
   std::string const ack_fifo_path = std::string(committed_path) + ".ack";
   static_cast<void>(::unlink(ack_fifo_path.c_str()));
   if (::mkfifo(ack_fifo_path.c_str(), 0600) != 0) {
     int const saved = errno;
+    ::close(sigterm_pipe[0]);
+    ::close(sigterm_pipe[1]);
     ::close(sigchld_pipe[0]);
     ::close(sigchld_pipe[1]);
     ::close(exec_pipe[0]);
@@ -1071,6 +1274,8 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   if (ack_fifo_fd < 0) {
     int const saved = errno;
     static_cast<void>(::unlink(ack_fifo_path.c_str()));
+    ::close(sigterm_pipe[0]);
+    ::close(sigterm_pipe[1]);
     ::close(sigchld_pipe[0]);
     ::close(sigchld_pipe[1]);
     ::close(exec_pipe[0]);
@@ -1083,7 +1288,6 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   }
 
   std::string const ack_token = generate_verified_launch_ack_token();
-  std::string const pgid_text = std::to_string(::getpgrp()) + "\n";
   std::string const exec_basename = std::filesystem::path(exec_argv[0]).filename().string();
   std::string const arm_comm = (exec_basename.substr(0U, 15U) == "moe_vlaunch_ar")
                                    ? std::string("moe_vlaunch_a2")
@@ -1107,12 +1311,31 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   sigchld_action.sa_flags = SA_RESTART | SA_NOCLDSTOP;
   verified_launch_sigchld_write_fd = sigchld_pipe[1];
   bool sigchld_installed = (::sigaction(SIGCHLD, &sigchld_action, &prev_sigchld_action) == 0);
-  if (!sigchld_installed) {
+
+  struct sigaction prev_sigterm_action{};
+  struct sigaction sigterm_action{};
+  sigterm_action.sa_handler = handle_verified_launch_sigterm;
+  sigemptyset(&sigterm_action.sa_mask);
+  sigterm_action.sa_flags = SA_RESTART;
+  verified_launch_sigterm_write_fd = sigterm_pipe[1];
+  bool sigterm_installed =
+      sigchld_installed && (::sigaction(SIGTERM, &sigterm_action, &prev_sigterm_action) == 0);
+
+  if (!sigchld_installed || !sigterm_installed) {
     int const saved = errno;
+    verified_launch_sigterm_write_fd = -1;
     verified_launch_sigchld_write_fd = -1;
+    if (sigterm_installed) {
+      static_cast<void>(::sigaction(SIGTERM, &prev_sigterm_action, nullptr));
+    }
+    if (sigchld_installed) {
+      static_cast<void>(::sigaction(SIGCHLD, &prev_sigchld_action, nullptr));
+    }
     static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
     ::close(ack_fifo_fd);
     static_cast<void>(::unlink(ack_fifo_path.c_str()));
+    ::close(sigterm_pipe[0]);
+    ::close(sigterm_pipe[1]);
     ::close(sigchld_pipe[0]);
     ::close(sigchld_pipe[1]);
     ::close(exec_pipe[0]);
@@ -1127,11 +1350,15 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   pid_t const child = ::fork();
   if (child < 0) {
     int const saved = errno;
+    verified_launch_sigterm_write_fd = -1;
     verified_launch_sigchld_write_fd = -1;
+    static_cast<void>(::sigaction(SIGTERM, &prev_sigterm_action, nullptr));
     static_cast<void>(::sigaction(SIGCHLD, &prev_sigchld_action, nullptr));
     static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
     ::close(ack_fifo_fd);
     static_cast<void>(::unlink(ack_fifo_path.c_str()));
+    ::close(sigterm_pipe[0]);
+    ::close(sigterm_pipe[1]);
     ::close(sigchld_pipe[0]);
     ::close(sigchld_pipe[1]);
     ::close(exec_pipe[0]);
@@ -1143,16 +1370,25 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     return 127;
   }
   if (child == 0) {
+    verified_launch_sigterm_write_fd = -1;
     verified_launch_sigchld_write_fd = -1;
+    static_cast<void>(::sigaction(SIGTERM, &prev_sigterm_action, nullptr));
     static_cast<void>(::sigaction(SIGCHLD, &prev_sigchld_action, nullptr));
     ::close(status_fd);
     ::close(exec_pipe[0]);
     ::close(sigchld_pipe[0]);
     ::close(sigchld_pipe[1]);
+    ::close(sigterm_pipe[0]);
+    ::close(sigterm_pipe[1]);
     ::close(ack_fifo_fd);
     static_cast<void>(std::signal(SIGINT, SIG_DFL));
     static_cast<void>(std::signal(SIGTERM, SIG_DFL));
     static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
+    // Ensure direct child receives SIGTERM if supervisor is ever forcefully killed (SIGKILL).
+    static_cast<void>(::prctl(PR_SET_PDEATHSIG, SIGTERM, 0UL, 0UL, 0UL));
+    if (::getppid() != supervisor_pid) {
+      ::_exit(125);
+    }
 
     // Deterministic test hook: simulates child dying BEFORE Phase 2 commit.
     if (char const* const kill_file =
@@ -1171,17 +1407,17 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       }
     }
 
-    // Record foreground PGID into the already-existing claimed_path (NO O_CREAT) so if parent
-    // already revoked claimed_path we abort without recreating it.
+    // Record supervisor PGID + PID + starttime into the already-existing claimed_path (NO O_CREAT)
+    // so if parent already revoked claimed_path we abort without recreating it.
     int const claimed_fd = ::open(claimed_path, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
     if (claimed_fd < 0) {
       static_cast<void>(::write(exec_pipe[1], &EXEC_CANCELED_BYTE, 1U));
       ::close(exec_pipe[1]);
       ::_exit(125);
     }
-    bool const wrote_pgid = write_fd_all(claimed_fd, pgid_text);
+    bool const wrote_identity = write_fd_all(claimed_fd, committed_identity_text);
     ::close(claimed_fd);
-    if (!wrote_pgid) {
+    if (!wrote_identity) {
       static_cast<void>(::write(exec_pipe[1], &EXEC_CANCELED_BYTE, 1U));
       ::close(exec_pipe[1]);
       ::_exit(125);
@@ -1258,11 +1494,12 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     ::_exit(127);
   }
 
-  // Supervisor ignores SIGINT/SIGTERM so the foreground provider receives them directly, monitors
-  // exec_pipe + ack FIFO + SIGCHLD self-pipe without timers or executable-name allowlists, writes
-  // status atomically, and reaps child before returning control to the pane shell.
+  // Supervisor ignores SIGINT (so Ctrl-C reaches the interactive foreground provider), handles
+  // SIGTERM (via sigterm_pipe so cancellation tears down the entire subreaper descendant tree,
+  // including process-group-changing wrappers such as `timeout`), monitors exec_pipe + ack FIFO +
+  // SIGCHLD self-pipe without timers or allowlists, writes status atomically, and reaps child
+  // before returning control to the pane shell.
   static_cast<void>(std::signal(SIGINT, SIG_IGN));
-  static_cast<void>(std::signal(SIGTERM, SIG_IGN));
   static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
   ::close(exec_pipe[1]);
 
@@ -1279,14 +1516,36 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   bool exec_image_replaced = false;
   bool ack_token_matched = false;
   bool provider_confirmed = false;
+  bool terminate_requested = false;
   int wstatus = 0;
   std::string ack_buffer;
 
-  auto cleanup_verification_channels = [&]() noexcept {
+  auto cleanup_ack_channel = [&]() noexcept {
+    if (ack_fifo_fd >= 0) {
+      ::close(ack_fifo_fd);
+      ack_fifo_fd = -1;
+    }
+    static_cast<void>(::unlink(ack_fifo_path.c_str()));
+  };
+
+  auto cleanup_signal_channels = [&]() noexcept {
+    if (sigterm_installed) {
+      verified_launch_sigterm_write_fd = -1;
+      static_cast<void>(::sigaction(SIGTERM, &prev_sigterm_action, nullptr));
+      sigterm_installed = false;
+    }
     if (sigchld_installed) {
       verified_launch_sigchld_write_fd = -1;
       static_cast<void>(::sigaction(SIGCHLD, &prev_sigchld_action, nullptr));
       sigchld_installed = false;
+    }
+    if (sigterm_pipe[0] >= 0) {
+      ::close(sigterm_pipe[0]);
+      sigterm_pipe[0] = -1;
+    }
+    if (sigterm_pipe[1] >= 0) {
+      ::close(sigterm_pipe[1]);
+      sigterm_pipe[1] = -1;
     }
     if (sigchld_pipe[0] >= 0) {
       ::close(sigchld_pipe[0]);
@@ -1296,11 +1555,6 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       ::close(sigchld_pipe[1]);
       sigchld_pipe[1] = -1;
     }
-    if (ack_fifo_fd >= 0) {
-      ::close(ack_fifo_fd);
-      ack_fifo_fd = -1;
-    }
-    static_cast<void>(::unlink(ack_fifo_path.c_str()));
   };
 
   auto drain_exec_pipe = [&]() noexcept {
@@ -1361,11 +1615,13 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     }
   };
 
-  auto drain_sigchld_pipe = [&]() noexcept {
+  auto drain_pipe = [](int const fd) noexcept -> bool {
+    bool read_any = false;
     std::array<char, 64> drain_buf{};
-    while (sigchld_pipe[0] >= 0) {
-      ssize_t const n = ::read(sigchld_pipe[0], drain_buf.data(), drain_buf.size());
+    while (fd >= 0) {
+      ssize_t const n = ::read(fd, drain_buf.data(), drain_buf.size());
       if (n > 0) {
+        read_any = true;
         continue;
       }
       if (n < 0 && errno == EINTR) {
@@ -1373,6 +1629,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       }
       break;
     }
+    return read_any;
   };
 
   auto probe_child_exit = [&]() {
@@ -1384,7 +1641,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
           return;
         }
         // Inspect unreaped zombie /proc/<child>/comm strictly BEFORE reaping so we have positive
-        // kernel proof whether execve() replaced `arm_comm` even for instantaneous exit-0 commands.
+        // kernel proof whether execve() replaced `arm_comm`.
         std::optional<std::string> const child_comm = read_proc_comm(child);
         exec_image_replaced = child_comm.has_value() && *child_comm != arm_comm;
         while (::waitpid(child, &wstatus, 0) < 0) {
@@ -1405,7 +1662,87 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     }
   };
 
-  while (!provider_confirmed && !child_reaped) {
+  auto reap_any_exited_children = [&]() noexcept {
+    while (true) {
+      int st = 0;
+      pid_t const reaped = ::waitpid(-1, &st, WNOHANG);
+      if (reaped > 0) {
+        if (reaped == child) {
+          child_reaped = true;
+          wstatus = st;
+        }
+        continue;
+      }
+      if (reaped < 0 && errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+  };
+
+  auto terminate_descendant_tree = [&]() {
+    auto signal_tree = [&](int const sig) -> std::size_t {
+      std::vector<DescendantProcessInfo> const descendants =
+          collect_live_descendant_processes(DescendantTreeQuery{
+              .root_pid = supervisor_pid, .direct_child = child_reaped ? 0 : child});
+      std::unordered_set<pid_t> signaled_pgids;
+      for (DescendantProcessInfo const& info : descendants) {
+        if (info.pgrp > 1 && info.pgrp != supervisor_pgid &&
+            signaled_pgids.insert(info.pgrp).second) {
+          static_cast<void>(::kill(-info.pgrp, sig));
+        }
+      }
+      for (DescendantProcessInfo const& info : descendants) {
+        static_cast<void>(::kill(info.pid, sig));
+      }
+      if (!child_reaped) {
+        static_cast<void>(::kill(child, sig));
+      }
+      return descendants.size();
+    };
+
+    static_cast<void>(signal_tree(SIGTERM));
+    auto const grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
+    while (std::chrono::steady_clock::now() < grace_deadline) {
+      reap_any_exited_children();
+      if (child_reaped && collect_live_descendant_processes(
+                              DescendantTreeQuery{.root_pid = supervisor_pid, .direct_child = 0})
+                              .empty()) {
+        return;
+      }
+      pollfd pfd{.fd = sigchld_pipe[0], .events = POLLIN, .revents = 0};
+      int const ready = ::poll(&pfd, 1U, 25);
+      if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        static_cast<void>(drain_pipe(sigchld_pipe[0]));
+      }
+    }
+
+    // Escalate to SIGKILL for any surviving descendants (including PGID-changing wrappers that
+    // ignored SIGTERM) and reap all subreaped children until ECHILD or bounded safety deadline.
+    auto const kill_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < kill_deadline) {
+      std::size_t const remaining = signal_tree(SIGKILL);
+      reap_any_exited_children();
+      if (child_reaped && remaining == 0U &&
+          collect_live_descendant_processes(
+              DescendantTreeQuery{.root_pid = supervisor_pid, .direct_child = 0})
+              .empty()) {
+        break;
+      }
+      pollfd pfd{.fd = sigchld_pipe[0], .events = POLLIN, .revents = 0};
+      int const ready = ::poll(&pfd, 1U, 20);
+      if (ready > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        static_cast<void>(drain_pipe(sigchld_pipe[0]));
+      }
+    }
+    reap_any_exited_children();
+  };
+
+  while (!provider_confirmed && !child_reaped && !terminate_requested) {
+    if (drain_pipe(sigterm_pipe[0])) {
+      terminate_requested = true;
+      break;
+    }
     drain_exec_pipe();
     drain_ack_fifo();
     probe_child_exit();
@@ -1419,11 +1756,12 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       break;
     }
 
-    std::array<pollfd, 3> fds{};
+    std::array<pollfd, 4> fds{};
     nfds_t nfds = 0U;
     int exec_poll_idx = -1;
     int ack_poll_idx = -1;
     int sigchld_poll_idx = -1;
+    int sigterm_poll_idx = -1;
     if (!exec_pipe_eof) {
       exec_poll_idx = static_cast<int>(nfds);
       fds[nfds++] = pollfd{.fd = exec_pipe[0], .events = POLLIN, .revents = 0};
@@ -1432,6 +1770,8 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     fds[nfds++] = pollfd{.fd = ack_fifo_fd, .events = POLLIN, .revents = 0};
     sigchld_poll_idx = static_cast<int>(nfds);
     fds[nfds++] = pollfd{.fd = sigchld_pipe[0], .events = POLLIN, .revents = 0};
+    sigterm_poll_idx = static_cast<int>(nfds);
+    fds[nfds++] = pollfd{.fd = sigterm_pipe[0], .events = POLLIN, .revents = 0};
 
     int const ready = ::poll(fds.data(), nfds, -1);
     if (ready < 0) {
@@ -1441,9 +1781,15 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       wait_failed = true;
       break;
     }
+    if (sigterm_poll_idx >= 0 &&
+        (fds[sigterm_poll_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+      if (drain_pipe(sigterm_pipe[0])) {
+        terminate_requested = true;
+      }
+    }
     if (sigchld_poll_idx >= 0 &&
         (fds[sigchld_poll_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-      drain_sigchld_pipe();
+      static_cast<void>(drain_pipe(sigchld_pipe[0]));
     }
     if (exec_poll_idx >= 0 && (fds[exec_poll_idx].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
       drain_exec_pipe();
@@ -1453,16 +1799,19 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     }
   }
 
-  if (child_reaped && !wait_failed) {
+  // R12-H3: A fast-exiting provider that ALREADY emitted a recognized launch-bound hook token
+  // before exiting cleanly (status 0) is confirmed ("ok"). A clean exit 0 WITHOUT hook
+  // confirmation is NEVER confirmed as "ok" — it is emitted separately as "unconfirmed_clean_exit".
+  if (child_reaped && !wait_failed && !terminate_requested) {
     drain_exec_pipe();
     drain_ack_fifo();
-    if (received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE && exec_image_replaced &&
-        WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) {
+    if (ack_token_matched && received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE &&
+        exec_image_replaced && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) {
       provider_confirmed = true;
     }
   }
 
-  cleanup_verification_channels();
+  cleanup_ack_channel();
   ::close(exec_pipe[0]);
 
   bool const canceled = (received >= 1U && pipe_buf[0] == EXEC_CANCELED_BYTE);
@@ -1474,8 +1823,11 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     static_cast<void>(::unlink(tmp_status_path.c_str()));
   } else {
     std::string payload;
-    if (provider_confirmed && received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE) {
+    if (provider_confirmed && !terminate_requested && received == 1U &&
+        pipe_buf[0] == EXEC_ARMED_BYTE) {
       payload = "ok";
+    } else if (terminate_requested) {
+      payload = "exec_fail:provider launch terminated";
     } else if (received == 1U + sizeof(int) &&
                (pipe_buf[0] == EXEC_ARMED_BYTE || pipe_buf[0] == EXEC_ERROR_BYTE)) {
       int exec_errno = 0;
@@ -1489,6 +1841,8 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       } else if (child_reaped && WIFSIGNALED(wstatus)) {
         payload = "exec_fail:provider terminated by signal " + std::to_string(WTERMSIG(wstatus)) +
                   " during launch";
+      } else if (child_reaped && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) {
+        payload = "unconfirmed_clean_exit";
       } else if (child_reaped && WIFEXITED(wstatus)) {
         payload = "exec_fail:provider exited with status " + std::to_string(WEXITSTATUS(wstatus)) +
                   " during launch";
@@ -1505,14 +1859,48 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     }
   }
 
-  if (!child_reaped) {
-    while (::waitpid(child, &wstatus, 0) < 0) {
+  // Phase B: Keep monitoring SIGTERM while waiting for the launched command to exit so timeouts,
+  // provisional archives, stale handoffs, and normal session archives cleanly terminate the entire
+  // descendant process tree (including PGID-changing wrappers such as `timeout`).
+  if (terminate_requested) {
+    terminate_descendant_tree();
+    cleanup_signal_channels();
+    return 128 + SIGTERM;
+  }
+  while (!child_reaped) {
+    if (drain_pipe(sigterm_pipe[0])) {
+      terminate_descendant_tree();
+      cleanup_signal_channels();
+      return 128 + SIGTERM;
+    }
+    reap_any_exited_children();
+    if (child_reaped) {
+      break;
+    }
+    std::array<pollfd, 2> wait_fds{
+        pollfd{.fd = sigchld_pipe[0], .events = POLLIN, .revents = 0},
+        pollfd{.fd = sigterm_pipe[0], .events = POLLIN, .revents = 0},
+    };
+    int const ready = ::poll(wait_fds.data(), wait_fds.size(), -1);
+    if (ready < 0) {
       if (errno == EINTR) {
         continue;
       }
-      return 1;
+      break;
+    }
+    if ((wait_fds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+      if (drain_pipe(sigterm_pipe[0])) {
+        terminate_descendant_tree();
+        cleanup_signal_channels();
+        return 128 + SIGTERM;
+      }
+    }
+    if ((wait_fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+      static_cast<void>(drain_pipe(sigchld_pipe[0]));
     }
   }
+  reap_any_exited_children();
+  cleanup_signal_channels();
   if (WIFEXITED(wstatus)) {
     return WEXITSTATUS(wstatus);
   }

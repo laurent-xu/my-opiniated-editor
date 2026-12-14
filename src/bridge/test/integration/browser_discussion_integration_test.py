@@ -4,10 +4,12 @@ from pathlib import Path
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -29,6 +31,74 @@ def write_executable_script(path: Path, content: str) -> str:
     path.write_text(content, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return str(path)
+
+
+class LocalEventSocketServer:
+    """Minimal AF_UNIX listener mimicking parent's MOE_AGENT_EVENT_SOCKET in standalone tests."""
+
+    def __init__(self) -> None:
+        self._dir = Path(tempfile.mkdtemp(prefix="moe-ev-", dir="/tmp"))
+        self.socket_path = self._dir / "e.sock"
+        self.received_lines: list[str] = []
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(str(self.socket_path))
+        self._sock.listen(16)
+        self._sock.settimeout(0.05)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(0.5)
+                chunks: list[bytes] = []
+                while True:
+                    try:
+                        data = conn.recv(4096)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    chunks.append(data)
+                if chunks:
+                    self.received_lines.append(
+                        b"".join(chunks).decode("utf-8", errors="replace")
+                    )
+
+    def env_for(
+        self,
+        parent_bin: str,
+        provider: str = "codex",
+        launch_id: str = "agent-test-1",
+    ) -> dict[str, str]:
+        return {
+            "MOE_AGENT_HOOK_FORWARDER": parent_bin,
+            "MOE_AGENT_EVENT_SOCKET": str(self.socket_path),
+            "MOE_AGENT_PROVIDER": provider,
+            "MOE_AGENT_LAUNCH_ID": launch_id,
+        }
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2.0)
+        shutil.rmtree(self._dir, ignore_errors=True)
+
+    def __enter__(self) -> "LocalEventSocketServer":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
 
 
 def wait_for_file(path: Path, timeout_seconds: float = 10.0) -> str:
@@ -1682,7 +1752,8 @@ wait "$child_pid"
             wait_for_file(exec_status, timeout_seconds=3.0).startswith("exec_fail:")
         )
 
-        # (d) Valid wrapped command unwraps prompt + env, executes in project_dir, and writes "ok".
+        # (d) Valid wrapped command unwraps prompt + env, executes in project_dir, emits a
+        # recognized provider hook to MOE_AGENT_EVENT_SOCKET, and writes "ok".
         ok_ticket = tmp_dir / "ok.ticket"
         ok_claimed = tmp_dir / "ok.claimed"
         ok_committed = tmp_dir / "ok.committed"
@@ -1695,33 +1766,39 @@ wait "$child_pid"
             tmp_dir / "fake-ok-bin.sh",
             f"""#!/bin/sh
 printf 'PWD=%s|ENV=%s|ARG=%s\\n' "$(pwd)" "$MOE_TEST_VAR" "$1" > "{ok_out}"
+printf '{{"hook_event_name":"SessionStart"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
 """,
         )
-        ok_res = subprocess.run(
-            [
-                parent_bin,
-                "--verified-launch",
-                str(ok_ticket),
-                str(ok_claimed),
-                str(ok_committed),
-                str(ok_status),
-                str(project_dir),
-                "--",
-                "sh",
-                "-c",
-                'p=$(cat "$1"; printf x); rm -f "$1"; p=${p%x}; shift; exec "$@" "$p"',
-                "_",
-                str(ok_prompt),
-                "env",
-                "MOE_TEST_VAR=present",
-                ok_bin,
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(ok_res.returncode, 0)
-        self.assertEqual(wait_for_file(ok_status, timeout_seconds=3.0).strip(), "ok")
+        with LocalEventSocketServer() as ev_server:
+            ok_res = subprocess.run(
+                [
+                    parent_bin,
+                    "--verified-launch",
+                    str(ok_ticket),
+                    str(ok_claimed),
+                    str(ok_committed),
+                    str(ok_status),
+                    str(project_dir),
+                    "--",
+                    "sh",
+                    "-c",
+                    'p=$(cat "$1"; printf x); rm -f "$1"; p=${p%x}; shift; exec "$@" "$p"',
+                    "_",
+                    str(ok_prompt),
+                    "env",
+                    "MOE_TEST_VAR=present",
+                    ok_bin,
+                ],
+                env={**os.environ, **ev_server.env_for(parent_bin)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_res.returncode, 0)
+            self.assertEqual(
+                wait_for_file(ok_status, timeout_seconds=3.0).strip(), "ok"
+            )
+            self.assertTrue(ev_server.received_lines)
         self.assertEqual(
             wait_for_file(ok_out, timeout_seconds=3.0).strip(),
             f"PWD={project_dir}|ENV=present|ARG=Verbatim prompt payload",
@@ -2014,11 +2091,11 @@ EOF
   exit 0
 fi
 printf 'ran\\n' > "{live_marker}"
-if [ -f "{handoff_exit_flag}" ]; then
-  exit 0
-fi
 if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
   printf '{{"hook_event_name":"SessionStart"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
+fi
+if [ -f "{handoff_exit_flag}" ]; then
+  exit 0
 fi
 exec sleep 30
 """,
@@ -3128,8 +3205,8 @@ exec sleep 30
             f"R6-H2: post-arm pre-exec death must emit exec_fail, got: {arm_status_text!r}",
         )
 
-        # Also verify fast-exiting `exit 0` provider still succeeds with "ok" via unreaped
-        # zombie /proc/<child>/comm check!
+        # Unconfirmed clean exit 0 emits "unconfirmed_clean_exit" (NEVER false-positive "ok"),
+        # while a fast-exiting hook-confirmed provider emits "ok".
         fast_ticket = tmp_dir / "fast.ticket"
         fast_claimed = tmp_dir / "fast.claimed"
         fast_committed = tmp_dir / "fast.committed"
@@ -3156,7 +3233,42 @@ exec sleep 30
         )
         self.assertEqual(fast_proc.returncode, 0)
         self.assertTrue(fast_committed.exists())
-        self.assertEqual(wait_for_file(fast_status, timeout_seconds=5.0).strip(), "ok")
+        self.assertEqual(
+            wait_for_file(fast_status, timeout_seconds=5.0).strip(),
+            "unconfirmed_clean_exit",
+        )
+
+        fast_hook_ticket = tmp_dir / "fast-hook.ticket"
+        fast_hook_claimed = tmp_dir / "fast-hook.claimed"
+        fast_hook_committed = tmp_dir / "fast-hook.committed"
+        fast_hook_status = tmp_dir / "fast-hook.status"
+        fast_hook_ticket.write_text("launch\n", encoding="utf-8")
+        with LocalEventSocketServer() as ev_server:
+            fast_hook_proc = subprocess.run(
+                [
+                    parent_bin,
+                    "--verified-launch",
+                    str(fast_hook_ticket),
+                    str(fast_hook_claimed),
+                    str(fast_hook_committed),
+                    str(fast_hook_status),
+                    str(project_dir),
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    'printf \'{"hook_event_name":"SessionStart"}\' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null',
+                ],
+                env={**os.environ, **ev_server.env_for(parent_bin)},
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(fast_hook_proc.returncode, 0)
+            self.assertTrue(fast_hook_committed.exists())
+            self.assertEqual(
+                wait_for_file(fast_hook_status, timeout_seconds=5.0).strip(), "ok"
+            )
 
         # 2. Live bridge checks for R6-H6, R6-H8, R6-H5, and R6-M2.
         watcher_fail_flag = tmp_dir / "r6-watcher-fail.flag"
@@ -3650,7 +3762,7 @@ exec sleep 30
             f"R7-H2: prctl failure must emit exec_fail, got: {prctl_status_text!r}",
         )
 
-        #    (c) Fast `exit 0` provider still succeeds with "ok".
+        #    (c) Fast unconfirmed exit 0 reports "unconfirmed_clean_exit" separately from "ok".
         fast_ticket = tmp_dir / "r7-fast.ticket"
         fast_claimed = tmp_dir / "r7-fast.claimed"
         fast_committed = tmp_dir / "r7-fast.committed"
@@ -3676,7 +3788,10 @@ exec sleep 30
             check=False,
         )
         self.assertEqual(fast_proc.returncode, 0)
-        self.assertEqual(wait_for_file(fast_status, timeout_seconds=5.0).strip(), "ok")
+        self.assertEqual(
+            wait_for_file(fast_status, timeout_seconds=5.0).strip(),
+            "unconfirmed_clean_exit",
+        )
 
         # 2. Live bridge checks for R7-H6, R7-H7, R7-H5, and R7-H1.
         watcher_fail_flag = tmp_dir / "r7-watcher-fail.flag"
@@ -4079,7 +4194,7 @@ exec sleep 30
             f"R8-H2: expected ld-linux shared-library error in drained stderr, got: {stderr_tail!r}",
         )
 
-        # Normal fast-exiting dynamic ELF binary (`true`) reaches AT_ENTRY and emits "ok"!
+        # Uninstrumented `true` exits cleanly without hook confirmation -> "unconfirmed_clean_exit".
         ok_ticket = tmp_dir / "r8-ok-true.ticket"
         ok_claimed = tmp_dir / "r8-ok-true.claimed"
         ok_committed = tmp_dir / "r8-ok-true.committed"
@@ -4103,7 +4218,10 @@ exec sleep 30
             check=False,
         )
         self.assertEqual(ok_proc.returncode, 0)
-        self.assertEqual(wait_for_file(ok_status, timeout_seconds=5.0).strip(), "ok")
+        self.assertEqual(
+            wait_for_file(ok_status, timeout_seconds=5.0).strip(),
+            "unconfirmed_clean_exit",
+        )
 
         # ------------------------------------------------------------------
         # Set up a fresh REAL Git repository (`git init`) with an initial
@@ -4737,23 +4855,23 @@ for line in sys.stdin:
             f"R9-H4 chained sh -> broken ELF: got {st!r}",
         )
 
-        # Valid #!/bin/sh wrapper exec'ing dynamic ELF `true` -> MUST emit "ok" with rc=0!
+        # Uninstrumented clean-exit wrappers (`true`, `exit 0`) MUST emit "unconfirmed_clean_exit"
+        # rather than false-positive "ok".
         ok_sh_wrapper = write_executable_script(
             tmp_dir / "ok-sh-wrapper.sh",
             f'#!/bin/sh\nexec "{true_bin}" "$@"\n',
         )
         rc, st = run_verified_helper("ok-sh-wrapper", [ok_sh_wrapper])
         self.assertEqual(rc, 0)
-        self.assertEqual(st, "ok")
+        self.assertEqual(st, "unconfirmed_clean_exit")
 
-        # Fast successful exit-0 shell script -> MUST emit "ok" with rc=0!
         fast_sh = write_executable_script(
             tmp_dir / "fast-sh.sh",
             "#!/bin/sh\nexit 0\n",
         )
         rc, st = run_verified_helper("fast-sh", [fast_sh])
         self.assertEqual(rc, 0)
-        self.assertEqual(st, "ok")
+        self.assertEqual(st, "unconfirmed_clean_exit")
 
         # ------------------------------------------------------------------
         # Live bridge checks for R9-H3 (deferred launch exception safety),
@@ -5219,7 +5337,7 @@ exec sleep 30
         )
         rc, st = run_verified_helper("delayed-ok", [delayed_ok_sh])
         self.assertEqual(rc, 0)
-        self.assertEqual(st, "ok")
+        self.assertEqual(st, "unconfirmed_clean_exit")
 
         fast_exit0_sh = write_executable_script(
             tmp_dir / "fast-exit0.sh",
@@ -5227,7 +5345,7 @@ exec sleep 30
         )
         rc, st = run_verified_helper("fast-exit0", [fast_exit0_sh])
         self.assertEqual(rc, 0)
-        self.assertEqual(st, "ok")
+        self.assertEqual(st, "unconfirmed_clean_exit")
 
         # ------------------------------------------------------------------
         # Check 2 (R10-H4) & Check 3 (R10-M3): Live deferred split-pane
@@ -5569,41 +5687,55 @@ exit 0
             committed = tmp_dir / f"r11-live-{name}.committed"
             status_file = tmp_dir / f"r11-live-{name}.status"
             ticket.write_text("launch\n", encoding="utf-8")
-            env = dict(os.environ)
-            env["MOE_AGENT_HOOK_FORWARDER"] = parent_bin
-            if extra_env:
-                env.update(extra_env)
-            proc = subprocess.Popen(
-                [
-                    parent_bin,
-                    "--verified-launch",
-                    str(ticket),
-                    str(claimed),
-                    str(committed),
-                    str(status_file),
-                    str(project_dir),
-                    "--",
-                    *cmd,
-                ],
-                env=env,
-                start_new_session=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            try:
-                status_text = wait_for_file(status_file, timeout_seconds=5.0).strip()
-                # Process must still be running live right after hook confirmation!
-                self.assertIsNone(
-                    proc.poll(),
-                    f"R11-H4 ({name}): live provider should still be running after 'ok'",
+            with LocalEventSocketServer() as ev_server:
+                env = dict(os.environ)
+                env.update(ev_server.env_for(parent_bin))
+                if extra_env:
+                    env.update(extra_env)
+                proc = subprocess.Popen(
+                    [
+                        parent_bin,
+                        "--verified-launch",
+                        str(ticket),
+                        str(claimed),
+                        str(committed),
+                        str(status_file),
+                        str(project_dir),
+                        "--",
+                        *cmd,
+                    ],
+                    env=env,
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                 )
-                return status_text
-            finally:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait(timeout=5.0)
+                    status_text = wait_for_file(
+                        status_file, timeout_seconds=5.0
+                    ).strip()
+                    # Process must still be running live right after hook confirmation!
+                    self.assertIsNone(
+                        proc.poll(),
+                        f"R11-H4 ({name}): live provider should still be running after 'ok'",
+                    )
+                    self.assertTrue(
+                        ev_server.received_lines,
+                        f"R12-H3 ({name}): expected forwarded hook delivery on event socket",
+                    )
+                    return status_text
+                finally:
+                    try:
+                        os.kill(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        proc.wait(timeout=5.0)
 
         # ------------------------------------------------------------------
         # 1. R11-H4 Negative intermediate launchers MUST fail closed with
@@ -5731,7 +5863,7 @@ exec sleep 30
         )
         rc, st = run_verified_exit("non-exec-true", [non_exec_true_sh])
         self.assertEqual(rc, 0)
-        self.assertEqual(st, "ok")
+        self.assertEqual(st, "unconfirmed_clean_exit")
 
         # ------------------------------------------------------------------
         # 3. R11-H2 Live bridge unwritable-store (chmod 0500 state_dir):
@@ -5820,6 +5952,451 @@ sleep 30
         finally:
             if state_dir.exists():
                 os.chmod(state_dir, 0o700)
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_round12_launch_confirmation_and_timeout_tree_cleanup(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r12-{port}"
+        home_dir = (tmp_dir / "fake-home").resolve()
+        project_dir = (tmp_dir / "r12-project").resolve()
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        parent_bin = runfile_path("src/parent/workspace_parent")
+        timeout_bin = shutil.which("timeout") or "/usr/bin/timeout"
+
+        def run_verified_exit(
+            name: str, cmd: list[str], extra_env: dict[str, str] | None = None
+        ) -> tuple[int, str]:
+            ticket = tmp_dir / f"r12-{name}.ticket"
+            claimed = tmp_dir / f"r12-{name}.claimed"
+            committed = tmp_dir / f"r12-{name}.committed"
+            status_file = tmp_dir / f"r12-{name}.status"
+            ticket.write_text("launch\n", encoding="utf-8")
+            env = dict(os.environ)
+            if extra_env:
+                env.update(extra_env)
+            proc = subprocess.run(
+                [
+                    parent_bin,
+                    "--verified-launch",
+                    str(ticket),
+                    str(claimed),
+                    str(committed),
+                    str(status_file),
+                    str(project_dir),
+                    "--",
+                    *cmd,
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            return proc.returncode, wait_for_file(
+                status_file, timeout_seconds=5.0
+            ).strip()
+
+        # ------------------------------------------------------------------
+        # 1. R12-H3: Clean-exit wrappers that mask missing providers MUST
+        #    NEVER confirm as "ok" (report "unconfirmed_clean_exit" instead),
+        #    and unknown/cross-provider/undelivered hooks MUST NOT confirm!
+        # ------------------------------------------------------------------
+        masked_pipe_sh = write_executable_script(
+            tmp_dir / "masked-pipe.sh",
+            '#!/bin/sh\n/nonexistent-r12-provider "$@" 2>&1 | cat\n',
+        )
+        rc, st = run_verified_exit("masked-pipe", [masked_pipe_sh])
+        self.assertEqual(rc, 0)
+        self.assertEqual(st, "unconfirmed_clean_exit")
+
+        cleanup_wrapper_sh = write_executable_script(
+            tmp_dir / "cleanup-wrapper.sh",
+            '#!/bin/sh\n/nonexistent-r12-provider "$@" || printf "cleanup ok\\n"\n',
+        )
+        rc, st = run_verified_exit("cleanup-wrapper", [cleanup_wrapper_sh])
+        self.assertEqual(rc, 0)
+        self.assertEqual(st, "unconfirmed_clean_exit")
+
+        conditional_noop_sh = write_executable_script(
+            tmp_dir / "conditional-noop.sh",
+            '#!/bin/sh\nif [ -x /nonexistent-r12-provider ]; then exec /nonexistent-r12-provider "$@"; fi\n',
+        )
+        rc, st = run_verified_exit("conditional-noop", [conditional_noop_sh])
+        self.assertEqual(rc, 0)
+        self.assertEqual(st, "unconfirmed_clean_exit")
+
+        unknown_method_sh = write_executable_script(
+            tmp_dir / "unknown-method.sh",
+            '#!/bin/sh\nprintf \'{"method":"unknown"}\' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null\n',
+        )
+        with LocalEventSocketServer() as ev_server:
+            rc, st = run_verified_exit(
+                "unknown-method",
+                [unknown_method_sh],
+                extra_env=ev_server.env_for(parent_bin, provider="codex"),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(st, "unconfirmed_clean_exit")
+
+            cross_provider_sh = write_executable_script(
+                tmp_dir / "cross-provider.sh",
+                '#!/bin/sh\nprintf \'{"method":"thread/started"}\' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null\n',
+            )
+            rc, st = run_verified_exit(
+                "cross-provider",
+                [cross_provider_sh],
+                extra_env=ev_server.env_for(parent_bin, provider="antigravity"),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(st, "unconfirmed_clean_exit")
+
+            # Dead/unreachable event socket MUST NOT confirm even for a valid SessionStart!
+            dead_sock_env = ev_server.env_for(parent_bin, provider="codex")
+            dead_sock_env["MOE_AGENT_EVENT_SOCKET"] = str(tmp_dir / "missing.sock")
+            valid_hook_exit_sh = write_executable_script(
+                tmp_dir / "valid-hook-exit.sh",
+                '#!/bin/sh\nprintf \'{"hook_event_name":"SessionStart"}\' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null\n',
+            )
+            rc, st = run_verified_exit(
+                "dead-socket", [valid_hook_exit_sh], extra_env=dead_sock_env
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(st, "unconfirmed_clean_exit")
+
+            # Recognized Codex method (`thread/started`) with live socket DOES confirm "ok"!
+            rc, st = run_verified_exit(
+                "codex-thread-started",
+                [cross_provider_sh],
+                extra_env=ev_server.env_for(parent_bin, provider="codex"),
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(st, "ok")
+
+        # ------------------------------------------------------------------
+        # 2. R12-H4 standalone check: `timeout 30 <trapped_child>` creates a
+        #    DISTINCT process group; sending SIGTERM ONLY to supervisor PID
+        #    MUST kill and reap BOTH `timeout` AND the SIGTERM-trapping child!
+        # ------------------------------------------------------------------
+        child_meta = tmp_dir / "r12-standalone-timeout-child.meta"
+        trapped_child_py = tmp_dir / "r12_trapped_child.py"
+        trapped_child_py.write_text(
+            "import os, signal, subprocess, sys, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"with open({str(child_meta)!r}, 'w', encoding='utf-8') as f:\n"
+            "    f.write(f'{os.getpid()} {os.getpgrp()}\\n')\n"
+            "if os.environ.get('R12_EMIT_HOOK') == '1':\n"
+            "    subprocess.run([os.environ['MOE_AGENT_HOOK_FORWARDER'], '--forward-agent-hook-event'], "
+            'input=\'{"hook_event_name":"SessionStart"}\', text=True, check=True, stdout=subprocess.DEVNULL)\n'
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        timeout_wrapper_sh = write_executable_script(
+            tmp_dir / "r12-standalone-timeout.sh",
+            f'#!/bin/sh\nexec "{timeout_bin}" 30 {shlex.quote(sys.executable)} "{trapped_child_py}" "$@"\n',
+        )
+        with LocalEventSocketServer() as ev_server:
+            st_ticket = tmp_dir / "r12-to-stand.ticket"
+            st_claimed = tmp_dir / "r12-to-stand.claimed"
+            st_committed = tmp_dir / "r12-to-stand.committed"
+            st_status = tmp_dir / "r12-to-stand.status"
+            st_ticket.write_text("launch\n", encoding="utf-8")
+            env = {
+                **os.environ,
+                **ev_server.env_for(parent_bin, provider="codex"),
+                "R12_EMIT_HOOK": "1",
+            }
+            sup_proc = subprocess.Popen(
+                [
+                    parent_bin,
+                    "--verified-launch",
+                    str(st_ticket),
+                    str(st_claimed),
+                    str(st_committed),
+                    str(st_status),
+                    str(project_dir),
+                    "--",
+                    timeout_wrapper_sh,
+                ],
+                env=env,
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                self.assertEqual(
+                    wait_for_file(st_status, timeout_seconds=5.0).strip(), "ok"
+                )
+                committed_parts = wait_for_file(
+                    st_committed, timeout_seconds=5.0
+                ).split()
+                sup_pgid = int(committed_parts[0])
+                child_parts = wait_for_file(child_meta, timeout_seconds=5.0).split()
+                child_pid, child_pgid = int(child_parts[0]), int(child_parts[1])
+                self.assertNotEqual(
+                    child_pgid,
+                    sup_pgid,
+                    "R12-H4 fixture sanity: GNU timeout must place child in a distinct PGID",
+                )
+                # Send SIGTERM ONLY to supervisor PID (not child_pgid!): supervisor must escalate
+                # to SIGKILL across the separate PGID because child ignores SIGTERM!
+                os.kill(sup_proc.pid, signal.SIGTERM)
+                sup_proc.wait(timeout=5.0)
+                wait_for_process_exit(child_pid, timeout_seconds=3.0)
+            finally:
+                if sup_proc.poll() is None:
+                    sup_proc.kill()
+                    sup_proc.wait(timeout=5.0)
+
+        # ------------------------------------------------------------------
+        # 3. R12-H3 + R12-H4 LIVE BRIDGE verification across ALL 3 cancellation
+        #    paths for a `timeout`-wrapped provider (separate PGID!) PLUS an
+        #    uninstrumented long-running provider AND unrelated foreground check!
+        # ------------------------------------------------------------------
+        mode_file = tmp_dir / "r12-codex-mode.txt"
+        release_hook_file = tmp_dir / "r12-release-hook.flag"
+        live_child_meta = tmp_dir / "r12-live-child.meta"
+        watcher_fail_flag = tmp_dir / "r12-watcher-fail.flag"
+        unrelated_pid_file = tmp_dir / "r12-unrelated-fg.pid"
+
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r12.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r12-1","status":"SUCCESS","response":"Proposal for R12.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Verify hook confirmation and timeout tree ownership.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Ownership\\",\\"recommendation\\":\\"Reap timeout descendants\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Safe\\"}]}\\n```"}}'
+""",
+        )
+        live_child_py = tmp_dir / "r12_live_child.py"
+        live_child_py.write_text(
+            "import os, pathlib, subprocess, time\n"
+            f"mode_path = pathlib.Path({str(mode_file)!r})\n"
+            f"release_path = pathlib.Path({str(release_hook_file)!r})\n"
+            f"meta_path = pathlib.Path({str(live_child_meta)!r})\n"
+            "mode = mode_path.read_text(encoding='utf-8').strip() if mode_path.exists() else 'unhooked'\n"
+            "meta_path.write_text(f'{os.getpid()} {os.getpgrp()}\\n', encoding='utf-8')\n"
+            "if mode == 'delayed_hook':\n"
+            "    deadline = time.monotonic() + 10.0\n"
+            "    while not release_path.exists() and time.monotonic() < deadline:\n"
+            "        time.sleep(0.03)\n"
+            "    subprocess.run([os.environ['MOE_AGENT_HOOK_FORWARDER'], '--forward-agent-hook-event'], "
+            'input=\'{"hook_event_name":"SessionStart"}\', text=True, check=False, stdout=subprocess.DEVNULL)\n'
+            "elif mode == 'immediate_hook':\n"
+            "    subprocess.run([os.environ['MOE_AGENT_HOOK_FORWARDER'], '--forward-agent-hook-event'], "
+            'input=\'{"hook_event_name":"SessionStart"}\', text=True, check=False, stdout=subprocess.DEVNULL)\n'
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r12.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed on R12 plan.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Verified"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+exec "{timeout_bin}" 30 {shlex.quote(sys.executable)} "{live_child_py}" "$@"
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_TEST_VERIFIED_LAUNCH_WATCHER_FAIL_FILE": str(watcher_fail_flag),
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R12_READY")
+            )
+            client.read_pane_output_until("R12_READY", timeout_seconds=5.0)
+
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Round 12 timeout cleanup and uninstrumented fail-closed",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled for R12 live checks",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # Path A (R12-H3 + R12-H4): Uninstrumented long-running `timeout 30 <child>`
+            # expires without recognized provider hook -> handoff fails closed AND descendant
+            # in `timeout`'s separate PGID is terminated!
+            mode_file.write_text("unhooked\n", encoding="utf-8")
+            if live_child_meta.exists():
+                live_child_meta.unlink()
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "R12 uninstrumented timeout check",
+                    "requestId": "req-r12-unhooked",
+                }
+            )
+            unhooked_pid, unhooked_pgid = (
+                int(x)
+                for x in wait_for_file(live_child_meta, timeout_seconds=8.0).split()
+            )
+            ho_unhooked = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r12-unhooked",
+                "R12-H3 uninstrumented long-running handoff fails closed",
+                timeout_seconds=12.0,
+            )
+            self.assertIs(ho_unhooked.get("ok"), False)
+            self.assertIn("provider hook", str(ho_unhooked.get("error", "")).lower())
+            wait_for_process_exit(unhooked_pid, timeout_seconds=4.0)
+            self.assertGreater(unhooked_pgid, 0)
+
+            # Wait briefly for pane shell to return to prompt after supervisor exit.
+            time.sleep(0.25)
+
+            # Path B (R12-H4): Provisional session archival while `timeout 30 <child>` is running
+            # MUST terminate the managed descendant in its separate PGID!
+            mode_file.write_text("unhooked\n", encoding="utf-8")
+            if live_child_meta.exists():
+                live_child_meta.unlink()
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "R12 provisional archive timeout check",
+                    "requestId": "req-r12-archive-timeout",
+                }
+            )
+            arch_pid, _ = (
+                int(x)
+                for x in wait_for_file(live_child_meta, timeout_seconds=8.0).split()
+            )
+            prov_status = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion" and r.get("provider") == "codex"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "provisional agent visible before archive",
+                timeout_seconds=5.0,
+            )
+            prov_id = next(
+                r["id"]
+                for r in prov_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion" and r.get("provider") == "codex"
+            )
+            client.send_agent_action({"action": "archive", "sessionId": prov_id})
+            ho_arch = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r12-archive-timeout",
+                "R12-H4 provisional archive fails handoff",
+                timeout_seconds=8.0,
+            )
+            self.assertIs(ho_arch.get("ok"), False)
+            wait_for_process_exit(arch_pid, timeout_seconds=4.0)
+            time.sleep(0.25)
+
+            # Path C (R12-H4): Stale handoff completion after intervening discussion archive
+            # MUST terminate `timeout`'s managed descendant in its separate PGID!
+            mode_file.write_text("delayed_hook\n", encoding="utf-8")
+            if release_hook_file.exists():
+                release_hook_file.unlink()
+            if live_child_meta.exists():
+                live_child_meta.unlink()
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "R12 stale handoff timeout check",
+                    "requestId": "req-r12-stale-timeout",
+                }
+            )
+            stale_pid, _ = (
+                int(x)
+                for x in wait_for_file(live_child_meta, timeout_seconds=8.0).split()
+            )
+            # Archive discussion while hook is held -> handoff becomes stale when hook confirms!
+            client.send_discussion_action(
+                {"action": "archive", "discussionId": "disc-1"}
+            )
+            client.read_parent_status_where(
+                lambda s: not any(
+                    r.get("kind") == "discussion" and r.get("id") == "disc-1"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 archived before delayed hook release",
+                timeout_seconds=5.0,
+            )
+            release_hook_file.write_text("go\n", encoding="utf-8")
+            ho_stale = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r12-stale-timeout",
+                "R12-H4 stale handoff fails cleanly",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(ho_stale.get("ok"), False)
+            wait_for_process_exit(stale_pid, timeout_seconds=4.0)
+
+            # Unrelated foreground process check: start an unrelated sleep in pane 1 after all
+            # cancelled launches finished and verify it stays alive and undisturbed!
+            time.sleep(0.3)
+            client.send_pane_input(
+                "anonymous:1",
+                pane1_id,
+                f"sh -c 'echo $$ > \"{unrelated_pid_file}\"; exec sleep 30'\r".encode(
+                    "utf-8"
+                ),
+            )
+            unrelated_pid = int(
+                wait_for_file(unrelated_pid_file, timeout_seconds=5.0).strip()
+            )
+            time.sleep(0.4)
+            os.kill(unrelated_pid, 0)
+            self.assertIsNone(process.poll())
+        finally:
             if client is not None:
                 client.close()
             stop_bridge(process)

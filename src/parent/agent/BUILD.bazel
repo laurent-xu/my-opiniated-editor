@@ -258,7 +258,10 @@ cc_library(
     hdrs = ["agent_provider_event_forwarder.h"],
     visibility = ["//src/parent:__pkg__"],
     deps = [
+        ":agent_lifecycle_event",
+        ":agent_session",
         ":provider_event_wire_cc_proto",
+        ":provider_hook_adapter",
         "//src/base:file_descriptor",
         "//src/base:owned_file_descriptor",
         "@protobuf//src/google/protobuf/json",

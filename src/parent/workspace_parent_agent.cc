@@ -277,22 +277,70 @@ std::string read_launch_status_file_nonblocking(std::filesystem::path const& sta
   return {};
 }
 
-std::optional<base::ProcessId> read_committed_pgid_nonblocking(
+std::optional<CommittedLaunchIdentity> read_committed_launch_identity_nonblocking(
     std::filesystem::path const& committed_file) {
   std::string const raw = read_launch_status_file_nonblocking(committed_file);
   if (raw.empty()) {
     return std::nullopt;
   }
-  pid_t value = 0;
-  std::from_chars_result const parsed = std::from_chars(raw.data(), raw.data() + raw.size(), value);
-  if (parsed.ec != std::errc{} || parsed.ptr != raw.data() + raw.size() || value <= 0) {
+  std::string_view view(raw);
+  auto next_token = [&view]() -> std::string_view {
+    while (!view.empty() && (view.front() == ' ' || view.front() == '\t')) {
+      view.remove_prefix(1U);
+    }
+    std::size_t const sep = view.find_first_of(" \t");
+    if (sep == std::string_view::npos) {
+      std::string_view const tok = view;
+      view = {};
+      return tok;
+    }
+    std::string_view const tok = view.substr(0U, sep);
+    view.remove_prefix(sep + 1U);
+    return tok;
+  };
+  std::string_view const pgid_tok = next_token();
+  pid_t pgid_val = 0;
+  auto const [pg_ptr, pg_ec] =
+      std::from_chars(pgid_tok.data(), pgid_tok.data() + pgid_tok.size(), pgid_val);
+  if (pg_ec != std::errc{} || pg_ptr != pgid_tok.data() + pgid_tok.size() || pgid_val <= 0) {
     return std::nullopt;
   }
-  return base::ProcessId(value);
+  CommittedLaunchIdentity identity{.process_group = base::ProcessId(pgid_val)};
+  std::string_view const pid_tok = next_token();
+  std::string_view const start_tok = next_token();
+  if (!pid_tok.empty() && !start_tok.empty()) {
+    pid_t pid_val = 0;
+    std::uint64_t start_val = 0U;
+    auto const [p_ptr, p_ec] =
+        std::from_chars(pid_tok.data(), pid_tok.data() + pid_tok.size(), pid_val);
+    auto const [s_ptr, s_ec] =
+        std::from_chars(start_tok.data(), start_tok.data() + start_tok.size(), start_val);
+    if (p_ec == std::errc{} && p_ptr == pid_tok.data() + pid_tok.size() && pid_val > 0 &&
+        s_ec == std::errc{} && s_ptr == start_tok.data() + start_tok.size()) {
+      identity.supervisor_pid = base::ProcessId(pid_val);
+      identity.supervisor_starttime = start_val;
+    }
+  }
+  return identity;
+}
+
+bool supervisor_identity_still_matches(CommittedLaunchIdentity const& identity) noexcept {
+  if (!identity.supervisor_pid.has_value() || !identity.supervisor_starttime.has_value()) {
+    return false;
+  }
+  std::optional<ProcStatIdentity> const stat = read_proc_stat_identity(*identity.supervisor_pid);
+  if (!stat.has_value() || stat->state == 'Z' || stat->state == 'X') {
+    return false;
+  }
+  return stat->starttime == *identity.supervisor_starttime && stat->pgrp == identity.process_group;
 }
 
 std::string format_verified_launch_error(std::string_view const launch_status,
                                          std::filesystem::path const& workspace_path) {
+  if (launch_status == "unconfirmed_clean_exit") {
+    return "Handoff failed: command exited cleanly (status 0) without recognized provider hook "
+           "confirmation";
+  }
   if (launch_status.starts_with("cd_fail:")) {
     return "Handoff failed: unable to enter workspace directory " + workspace_path.string() + " (" +
            std::string(launch_status.substr(8U)) + ")";
@@ -972,8 +1020,8 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
       bool const committed_exists =
           std::filesystem::exists(pending.verified_paths->committed_file, commit_ec) && !commit_ec;
       if (launch_status == "ok" && committed_exists) {
-        std::optional<base::ProcessId> const committed_pgid =
-            read_committed_pgid_nonblocking(pending.verified_paths->committed_file);
+        std::optional<CommittedLaunchIdentity> const committed_launch =
+            read_committed_launch_identity_nonblocking(pending.verified_paths->committed_file);
         PendingAgentLaunch completed = std::move(pending);
         erase_current();
         cleanup_verified_launch_files(*completed.verified_paths);
@@ -982,7 +1030,7 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
           finalize_discussion_handoff_launch(trays, dispatcher, agent, services, *completed.handoff,
                                              completed.tray_key, completed.pane_id,
                                              *completed.launched_session_id, channels,
-                                             browser_pane_view, std::nullopt, committed_pgid);
+                                             browser_pane_view, std::nullopt, committed_launch);
         } else {
           if (completed.success_notice.has_value()) {
             agent.runtime.set_status_notice(*completed.success_notice);
@@ -1061,29 +1109,20 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         continue;
       }
 
-      // R5-H2 + R6-H8: WAITING_FOR_COMMITTED_STATUS expired without a confirmed "ok" status — NEVER
-      // emit a false-positive successful handoff or bind an unconfirmed implementer! Only terminate
-      // the pane foreground process group if it still matches the exact PGID recorded in
-      // committed_file (never killing an unrelated subsequent foreground command), and
-      // force-discard the provisional registration even if a provider hook already attached a
-      // provider session ID.
-      std::optional<base::ProcessId> const committed_pgid =
-          read_committed_pgid_nonblocking(pending.verified_paths->committed_file);
+      // R5-H2 + R6-H8 + R12-H4: WAITING_FOR_COMMITTED_STATUS expired without a confirmed "ok"
+      // status — NEVER emit a false-positive successful handoff or bind an unconfirmed implementer!
+      // Terminate ONLY our verified supervisor/PGID identity (which cleanly sweeps its entire
+      // subreaper descendant tree including PGID-changing wrappers like `timeout`, while never
+      // signaling any unrelated subsequent foreground command), and force-discard the provisional
+      // registration even if a provider hook already attached a provider session ID.
+      std::optional<CommittedLaunchIdentity> const committed_launch =
+          read_committed_launch_identity_nonblocking(pending.verified_paths->committed_file);
       PendingAgentLaunch unconfirmed = std::move(pending);
       erase_current();
       cleanup_verified_launch_files(*unconfirmed.verified_paths);
-      if (committed_pgid.has_value()) {
-        std::optional<base::ProcessId> const current_fg =
-            trays.pane_foreground_process_group(unconfirmed.tray_key, unconfirmed.pane_id);
-        if (current_fg.has_value() && *current_fg == *committed_pgid) {
-          static_cast<void>(::kill(-committed_pgid->value(), SIGTERM));
-          agent.pending_kills.push_back(PendingProcessKill{
-              .tray_key = unconfirmed.tray_key,
-              .pane_id = unconfirmed.pane_id,
-              .process_group = *committed_pgid,
-              .escalate_at = now + ARCHIVE_STOP_GRACE_PERIOD,
-          });
-        }
+      if (committed_launch.has_value()) {
+        terminate_committed_verified_launch(trays, agent, unconfirmed.tray_key, unconfirmed.pane_id,
+                                            *committed_launch, ARCHIVE_STOP_GRACE_PERIOD);
       }
       rollback_unverified_launch_session(agent, *unconfirmed.launched_session_id,
                                          unconfirmed.owned_prompt_file, /*allow_identified=*/true);
@@ -1093,10 +1132,11 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
           unconfirmed.handoff.has_value()) {
         fail_discussion_handoff_launch(
             trays, dispatcher, agent, services, *unconfirmed.handoff,
-            "Implementer launch confirmation was not received; handoff aborted.", channels);
+            "Implementer launch was not confirmed by a recognized provider hook; handoff aborted.",
+            channels);
       } else {
         agent.runtime.set_status_notice(
-            "Agent launch confirmation was not received; launch aborted");
+            "Agent launch was not confirmed by a recognized provider hook; launch aborted");
         any_publish = true;
       }
     } catch (std::exception const& error) {
@@ -1350,6 +1390,33 @@ FocusOrResumeResult focus_or_resume_session(
   return {.changed = true, .sources_invalidated = sources_invalidated};
 }
 
+void terminate_committed_verified_launch(TrayManager const& trays, AgentContext& agent,
+                                         std::string_view const tray_key, PaneId const pane_id,
+                                         CommittedLaunchIdentity const& identity,
+                                         std::chrono::milliseconds const grace_period) {
+  bool const supervisor_matches = supervisor_identity_still_matches(identity);
+  std::optional<base::ProcessId> const current_fg =
+      trays.pane_foreground_process_group(tray_key, pane_id);
+  bool const fg_matches = current_fg.has_value() && *current_fg == identity.process_group;
+  if (!supervisor_matches && !fg_matches) {
+    return;
+  }
+  if (supervisor_matches && identity.supervisor_pid.has_value()) {
+    static_cast<void>(::kill(identity.supervisor_pid->value(), SIGTERM));
+  }
+  if (fg_matches) {
+    static_cast<void>(::kill(-identity.process_group.value(), SIGTERM));
+  }
+  agent.pending_kills.push_back(PendingProcessKill{
+      .tray_key = std::string(tray_key),
+      .pane_id = pane_id,
+      .process_group = identity.process_group,
+      .escalate_at = std::chrono::steady_clock::now() + grace_period,
+      .supervisor_pid = supervisor_matches ? identity.supervisor_pid : std::nullopt,
+      .supervisor_starttime = supervisor_matches ? identity.supervisor_starttime : std::nullopt,
+  });
+}
+
 void process_pending_kills(TrayManager const& trays, AgentContext& agent) {
   if (agent.pending_kills.empty()) {
     return;
@@ -1358,13 +1425,25 @@ void process_pending_kills(TrayManager const& trays, AgentContext& agent) {
   std::vector<PendingProcessKill> remaining;
   remaining.reserve(agent.pending_kills.size());
   for (PendingProcessKill& pending : agent.pending_kills) {
+    CommittedLaunchIdentity const identity{
+        .process_group = pending.process_group,
+        .supervisor_pid = pending.supervisor_pid,
+        .supervisor_starttime = pending.supervisor_starttime,
+    };
+    bool const supervisor_matches = supervisor_identity_still_matches(identity);
     std::optional<base::ProcessId> const current_pgid =
         trays.pane_foreground_process_group(pending.tray_key, pending.pane_id);
-    if (!current_pgid.has_value() || *current_pgid != pending.process_group) {
+    bool const fg_matches = current_pgid.has_value() && *current_pgid == pending.process_group;
+    if (!supervisor_matches && !fg_matches) {
       continue;
     }
     if (now >= pending.escalate_at) {
-      static_cast<void>(::kill(-pending.process_group.value(), SIGKILL));
+      if (supervisor_matches && pending.supervisor_pid.has_value()) {
+        static_cast<void>(::kill(pending.supervisor_pid->value(), SIGKILL));
+      }
+      if (fg_matches) {
+        static_cast<void>(::kill(-pending.process_group.value(), SIGKILL));
+      }
       continue;
     }
     remaining.push_back(std::move(pending));
@@ -1680,28 +1759,21 @@ bool cancel_pending_launch_on_archive(TrayManager& trays, ParentCommandDispatche
   PendingAgentLaunch cancelled = std::move(*it);
   agent.pending_launches.erase(it);
 
-  std::optional<base::ProcessId> committed_pgid;
+  std::optional<CommittedLaunchIdentity> committed_launch;
   if (cancelled.verified_paths.has_value()) {
-    // Revoke ticket/claimed first if not yet committed, then read committed_pgid before cleanup.
+    // Revoke ticket/claimed first if not yet committed, then read committed identity before
+    // cleanup.
     static_cast<void>(::unlink(cancelled.verified_paths->ticket_file.c_str()));
     static_cast<void>(::unlink(cancelled.verified_paths->claimed_file.c_str()));
-    committed_pgid = read_committed_pgid_nonblocking(cancelled.verified_paths->committed_file);
+    committed_launch =
+        read_committed_launch_identity_nonblocking(cancelled.verified_paths->committed_file);
     cleanup_verified_launch_files(*cancelled.verified_paths);
   }
   // R9-H5: Clean up ONLY the explicitly owned private prompt file created by MOE for this launch.
   cleanup_owned_prompt_file(cancelled.owned_prompt_file);
-  if (committed_pgid.has_value()) {
-    std::optional<base::ProcessId> const current_fg =
-        trays.pane_foreground_process_group(cancelled.tray_key, cancelled.pane_id);
-    if (current_fg.has_value() && *current_fg == *committed_pgid) {
-      static_cast<void>(::kill(-committed_pgid->value(), SIGTERM));
-      agent.pending_kills.push_back(PendingProcessKill{
-          .tray_key = cancelled.tray_key,
-          .pane_id = cancelled.pane_id,
-          .process_group = *committed_pgid,
-          .escalate_at = std::chrono::steady_clock::now() + ARCHIVE_STOP_GRACE_PERIOD,
-      });
-    }
+  if (committed_launch.has_value()) {
+    terminate_committed_verified_launch(trays, agent, cancelled.tray_key, cancelled.pane_id,
+                                        *committed_launch, ARCHIVE_STOP_GRACE_PERIOD);
   }
   if (cancelled.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
       cancelled.handoff.has_value()) {
