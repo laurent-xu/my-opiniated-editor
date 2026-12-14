@@ -84,70 +84,76 @@ bool DiscussionTurnWorker::start_turn(DiscussionTurnWorkerRequest request) {
 
   DiscussionId const entry_id = request.discussion_id;
   std::uint64_t const entry_attempt_id = request.plan.attempt_id;
-  WorkerEntry entry{
+  // R12-L1: Pre-emplace the worker slot BEFORE constructing std::thread so vector growth cannot
+  // throw after thread creation and trigger std::terminate() on a joinable local std::thread.
+  workers.push_back(WorkerEntry{
       .discussion_id = entry_id,
       .attempt_id = entry_attempt_id,
       .cancel_flag = cancel_flag,
       .done = done_flag,
-      .thread = std::thread([this, req = std::move(request), cancel_flag, done_flag]() {
-        DiscussionTurnExecutionResult result;
-        try {
-          std::string const prompt = build_discussion_turn_prompt(
-              req.discussion_snapshot, req.plan.provider, req.plan.role, req.plan.turn_number);
-          DiscussionTurnExecutionContext context;
-          context.role = req.plan.role;
-          context.current_points = req.discussion_snapshot.current_points;
-          context.semantic_validator = [&req](ParsedDiscussionTurnPayload const& candidate) {
-            return validate_turn_payload_for_dispatch(req.discussion_snapshot, req.plan.role,
-                                                      candidate);
-          };
-          result =
-              execute_discussion_turn(req.plan.provider, req.discussion_snapshot.location, prompt,
-                                      req.plan.turn_number, req.config, cancel_flag.get(), context);
-        } catch (std::exception const& ex) {
-          result.failure = DiscussionTurnFailureInput{
-              .attempt_id = req.plan.attempt_id,
-              .message = ex.what(),
-              .stderr_diagnostics = ex.what(),
-              .blocking_tool_denial = false,
-          };
-        } catch (...) {
-          result.failure = DiscussionTurnFailureInput{
-              .attempt_id = req.plan.attempt_id,
-              .message = "unexpected error while running discussion turn",
-              .stderr_diagnostics = "unexpected non-standard exception",
-              .blocking_tool_denial = false,
-          };
-        }
+      .thread = {},
+  });
+  try {
+    workers.back().thread = std::thread([this, req = std::move(request), cancel_flag, done_flag]() {
+      DiscussionTurnExecutionResult result;
+      try {
+        std::string const prompt = build_discussion_turn_prompt(
+            req.discussion_snapshot, req.plan.provider, req.plan.role, req.plan.turn_number);
+        DiscussionTurnExecutionContext context;
+        context.role = req.plan.role;
+        context.current_points = req.discussion_snapshot.current_points;
+        context.semantic_validator = [&req](ParsedDiscussionTurnPayload const& candidate) {
+          return validate_turn_payload_for_dispatch(req.discussion_snapshot, req.plan.role,
+                                                    candidate);
+        };
+        result =
+            execute_discussion_turn(req.plan.provider, req.discussion_snapshot.location, prompt,
+                                    req.plan.turn_number, req.config, cancel_flag.get(), context);
+      } catch (std::exception const& ex) {
+        result.failure = DiscussionTurnFailureInput{
+            .attempt_id = req.plan.attempt_id,
+            .message = ex.what(),
+            .stderr_diagnostics = ex.what(),
+            .blocking_tool_denial = false,
+        };
+      } catch (...) {
+        result.failure = DiscussionTurnFailureInput{
+            .attempt_id = req.plan.attempt_id,
+            .message = "unexpected error while running discussion turn",
+            .stderr_diagnostics = "unexpected non-standard exception",
+            .blocking_tool_denial = false,
+        };
+      }
 
-        if (result.failure.has_value()) {
-          result.failure->attempt_id = req.plan.attempt_id;
-        } else if (!result.payload.has_value() && !result.canceled && !cancel_flag->load()) {
-          result.failure = DiscussionTurnFailureInput{
-              .attempt_id = req.plan.attempt_id,
-              .message = "discussion turn exited without structured output",
-              .stderr_diagnostics = result.stderr_diagnostics,
-              .blocking_tool_denial = false,
-          };
-        }
+      if (result.failure.has_value()) {
+        result.failure->attempt_id = req.plan.attempt_id;
+      } else if (!result.payload.has_value() && !result.canceled && !cancel_flag->load()) {
+        result.failure = DiscussionTurnFailureInput{
+            .attempt_id = req.plan.attempt_id,
+            .message = "discussion turn exited without structured output",
+            .stderr_diagnostics = result.stderr_diagnostics,
+            .blocking_tool_denial = false,
+        };
+      }
 
-        if (!cancel_flag->load() && !result.canceled) {
-          std::scoped_lock const lock(mutex);
-          completed.push_back(DiscussionTurnWorkerCompletion{
-              .discussion_id = req.discussion_id,
-              .plan = req.plan,
-              .result = std::move(result),
-          });
-        }
-        // Always mark done and wake the parent event loop, even after cancellation, so
-        // cancelled worker threads are reaped promptly and deferred restarts can proceed
-        // without ever overlapping subprocesses.
-        done_flag->store(true);
-        notify_ready();
-      }),
-  };
-
-  workers.push_back(std::move(entry));
+      if (!cancel_flag->load() && !result.canceled) {
+        std::scoped_lock const lock(mutex);
+        completed.push_back(DiscussionTurnWorkerCompletion{
+            .discussion_id = req.discussion_id,
+            .plan = req.plan,
+            .result = std::move(result),
+        });
+      }
+      // Always mark done and wake the parent event loop, even after cancellation, so
+      // cancelled worker threads are reaped promptly and deferred restarts can proceed
+      // without ever overlapping subprocesses.
+      done_flag->store(true);
+      notify_ready();
+    });
+  } catch (...) {
+    workers.pop_back();
+    throw;
+  }
   return true;
 }
 

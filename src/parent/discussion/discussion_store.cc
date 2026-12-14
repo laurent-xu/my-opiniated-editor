@@ -28,6 +28,7 @@
 #include "src/base/owned_file_descriptor.h"
 #include "src/base/private_temp_file.h"
 #include "src/base/sha256.h"
+#include "src/parent/agent/agent_session_id.h"
 #include "src/parent/discussion/discussion_reducer.h"
 #include "src/parent/discussion/discussion_store.pb.h"
 
@@ -873,11 +874,26 @@ DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
       if (raw_id.empty()) {
         continue;
       }
-      normalized_entry = std::string(DISC_PREFIX) +
-                         discussion_id_mapper.normalize(raw_id, "priority discussion id");
+      if (is_valid_discussion_identifier(raw_id)) {
+        normalized_entry = raw_entry;
+      } else {
+        try {
+          std::string const normalized_id =
+              discussion_id_mapper.normalize(raw_id, "priority discussion id");
+          if (!is_valid_discussion_identifier(normalized_id) ||
+              !seen_discussion_ids.contains(normalized_id)) {
+            continue;
+          }
+          normalized_entry = std::string(DISC_PREFIX) + normalized_id;
+        } catch (std::invalid_argument const&) {
+          continue;
+        }
+      }
     } else if (raw_entry.starts_with(AGENT_PREFIX)) {
       std::string_view const raw_id = std::string_view(raw_entry).substr(AGENT_PREFIX.size());
-      if (raw_id.empty()) {
+      // R12-H5: Reject control characters / embedded NUL / DEL in optional agent priority
+      // metadata so malformed persisted entries can never throw out of parent startup.
+      if (!is_valid_agent_identifier(raw_id)) {
         continue;
       }
       normalized_entry = raw_entry;

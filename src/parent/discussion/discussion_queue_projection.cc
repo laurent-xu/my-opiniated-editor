@@ -9,6 +9,9 @@
 #include <utility>
 #include <vector>
 
+#include "src/parent/agent/agent_session_id.h"
+#include "src/parent/discussion/discussion_id.h"
+
 namespace moe::parent {
 namespace {
 
@@ -124,15 +127,45 @@ std::vector<QueueItemKey> UnifiedQueueCoordinator::effective_priority_order(
   std::vector<QueueItemKey> effective = priority_order;
   std::erase_if(effective, [&](QueueItemKey const& key) {
     if (key.kind == QueueItemKind::AGENT_SESSION) {
+      // R12-H5: Defensively ignore malformed identifiers instead of throwing std::invalid_argument.
+      if (!is_valid_agent_identifier(key.id)) {
+        return true;
+      }
       AgentSession const* const session = agents.find(AgentSessionId(key.id));
       if (session == nullptr || !is_priority_eligible(session->state)) {
         return true;
       }
       return !agents.priority_rank(session->id).has_value();
     }
+    if (!is_valid_discussion_identifier(key.id)) {
+      return true;
+    }
     Discussion const* const discussion = discussions.find(DiscussionId(key.id));
     return discussion == nullptr || !is_priority_eligible(discussion->state);
   });
+
+  // R12-M3: AgentSessionRuntime is authoritative for relative agent-to-agent priority order
+  // (for example, if agent_sessions.pb saved a newer agent reorder while discussions.pb failed to
+  // persist). Reconcile surviving agent slots in-place so discussions keep their interleaved
+  // positions while agent-relative ordering always honors the authoritative agent registry.
+  std::vector<std::size_t> agent_slot_indices;
+  std::vector<std::pair<std::size_t, QueueItemKey>> surviving_agents;
+  for (std::size_t idx = 0U; idx < effective.size(); ++idx) {
+    if (effective[idx].kind != QueueItemKind::AGENT_SESSION) {
+      continue;
+    }
+    std::optional<std::size_t> const rank = agents.priority_rank(AgentSessionId(effective[idx].id));
+    if (!rank.has_value()) {
+      continue;
+    }
+    agent_slot_indices.push_back(idx);
+    surviving_agents.emplace_back(*rank, effective[idx]);
+  }
+  std::ranges::sort(surviving_agents,
+                    [](auto const& lhs, auto const& rhs) { return lhs.first < rhs.first; });
+  for (std::size_t slot = 0U; slot < agent_slot_indices.size(); ++slot) {
+    effective[agent_slot_indices[slot]] = std::move(surviving_agents[slot].second);
+  }
 
   std::vector<std::pair<std::size_t, AgentSessionId>> missing_agents;
   for (AgentSession const* const session : agents.ordered_active_sessions()) {
@@ -173,13 +206,13 @@ void UnifiedQueueCoordinator::restore_persisted_priority_order(
     QueueItemKey key;
     if (entry.starts_with(DISC_PREFIX)) {
       std::string_view const raw_id = std::string_view(entry).substr(DISC_PREFIX.size());
-      if (raw_id.empty()) {
+      if (!is_valid_discussion_identifier(raw_id)) {
         continue;
       }
       key = QueueItemKey{.kind = QueueItemKind::DISCUSSION, .id = std::string(raw_id)};
     } else if (entry.starts_with(AGENT_PREFIX)) {
       std::string_view const raw_id = std::string_view(entry).substr(AGENT_PREFIX.size());
-      if (raw_id.empty()) {
+      if (!is_valid_agent_identifier(raw_id)) {
         continue;
       }
       key = QueueItemKey{.kind = QueueItemKind::AGENT_SESSION, .id = std::string(raw_id)};
@@ -219,6 +252,9 @@ bool UnifiedQueueCoordinator::toggle_priority(QueueItemKey const& key, AgentSess
   sync_from_sources(agents, discussions);
 
   if (key.kind == QueueItemKind::AGENT_SESSION) {
+    if (!is_valid_agent_identifier(key.id)) {
+      return false;
+    }
     if (!agents.toggle_priority(AgentSessionId(key.id))) {
       return false;
     }
@@ -233,6 +269,9 @@ bool UnifiedQueueCoordinator::toggle_priority(QueueItemKey const& key, AgentSess
     return true;
   }
 
+  if (!is_valid_discussion_identifier(key.id)) {
+    return false;
+  }
   Discussion const* const discussion = discussions.find(DiscussionId(key.id));
   if (discussion == nullptr || !is_priority_eligible(discussion->state)) {
     return false;

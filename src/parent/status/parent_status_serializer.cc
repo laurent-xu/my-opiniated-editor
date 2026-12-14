@@ -896,9 +896,9 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
   }
   if (status.agent_queue.has_value()) {
     AgentQueueStatus& queue = *status.agent_queue;
-    if (queue.active_workspace_path.has_value()) {
-      queue.active_workspace_path = truncate_utf8_status_field(*queue.active_workspace_path, 96U);
-    }
+    // R12-M2: NEVER corrupt routing/creation path active_workspace_path with "..." ellipsis
+    // truncation! Either preserve active_workspace_path verbatim or omit it cleanly along with
+    // active_workspace_is_git when tighter compaction is needed.
     if (queue.notice.has_value()) {
       queue.notice = truncate_utf8_status_field(*queue.notice, 96U);
     }
@@ -922,13 +922,19 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
     if (serialized.size() <= max_bytes) {
       return serialized;
     }
+    // Omit active_workspace_path + notice before dropping surviving rows.
+    queue.active_workspace_path.reset();
+    queue.active_workspace_is_git = false;
+    queue.notice.reset();
+    queue.pending_archive_discussion_topic.reset();
+    serialized = serialize_parent_status(status, pane_view);
+    if (serialized.size() <= max_bytes) {
+      return serialized;
+    }
     if (!queue.sessions.empty()) {
       queue.sessions.clear();
       queue.sessions_truncated = true;
     }
-    queue.active_workspace_path.reset();
-    queue.notice.reset();
-    queue.pending_archive_discussion_topic.reset();
   }
   status.ledger.reset();
   serialized = serialize_parent_status(status, pane_view);

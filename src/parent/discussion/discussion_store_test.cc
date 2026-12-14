@@ -818,7 +818,26 @@ TEST(DiscussionStoreTest, UnifiedPriorityOrderRoundTripsAndIgnoresMalformedEntri
       },
       DiscussionTimestamp(1000));
   DiscussionStore const store(store_file);
-  store.save({d}, {"disc:disc-1", "agent:agent-2", "disc:disc-1", "malformed", "disc:", "agent:"});
+  std::string embedded_nul_agent("agent:bad");
+  embedded_nul_agent.push_back('\0');
+  embedded_nul_agent.append("id");
+  std::string embedded_nul_disc("disc:bad");
+  embedded_nul_disc.push_back('\0');
+  embedded_nul_disc.append("id");
+  store.save({d}, {
+                      "disc:disc-1",
+                      "agent:bad\nid",
+                      embedded_nul_agent,
+                      "agent:bad\x7fid",
+                      "disc:bad\nid",
+                      embedded_nul_disc,
+                      "disc:bad\x7fid",
+                      "agent:agent-2",
+                      "disc:disc-1",
+                      "malformed",
+                      "disc:",
+                      "agent:",
+                  });
 
   DiscussionStoreSnapshot const snapshot = store.load_snapshot();
   ASSERT_EQ(snapshot.discussions.size(), 1U);

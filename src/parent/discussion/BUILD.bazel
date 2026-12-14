@@ -107,6 +107,7 @@ cc_library(
         "//src/base:owned_file_descriptor",
         "//src/base:private_temp_file",
         "//src/base:sha256",
+        "//src/parent/agent:agent_session_id",
     ],
 )
 
@@ -219,9 +220,11 @@ cc_library(
     hdrs = ["discussion_queue_projection.h"],
     visibility = ["//src/parent:__pkg__"],
     deps = [
+        ":discussion_identity",
         ":discussion_manager",
         ":discussion_model",
         "//src/parent/agent:agent_session",
+        "//src/parent/agent:agent_session_id",
         "//src/parent/agent:agent_session_picker_model",
         "//src/parent/agent:agent_session_runtime",
     ],

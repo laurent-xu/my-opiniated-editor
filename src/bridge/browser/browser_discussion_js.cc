@@ -1753,16 +1753,27 @@ std::string browser_discussion_js() {
       }
     }
 
+    function isUsableActiveWorkspacePath(path) {
+      // R12-M2: Never treat compacted/ellipsis-abbreviated paths as authoritative creation inputs.
+      return typeof path === "string" && path.length > 0 && !path.endsWith("...");
+    }
+
     function updateCreateWorkspaceHint() {
       if (!createWorkspaceHint || !createWorkspaceInput) {
         return;
       }
       const q = getAgentQueue();
       const val = createWorkspaceInput.value.trim();
-      if (q && q.activeWorkspacePath && val === q.activeWorkspacePath) {
+      const activePath = q && isUsableActiveWorkspacePath(q.activeWorkspacePath)
+        ? q.activeWorkspacePath
+        : "";
+      if (activePath && val === activePath) {
         createWorkspaceHint.textContent = q.activeWorkspaceIsGit
           ? "Detected Git repository (frozen for all turns and handoff)."
           : "Detected non-Git directory (frozen for all turns and handoff).";
+      } else if (!val && !activePath) {
+        createWorkspaceHint.textContent =
+          "Leave blank to use the active workspace directory (or enter an absolute path). Frozen for all turns and handoff.";
       } else {
         createWorkspaceHint.textContent =
           "Absolute project directory (Git repo or non-Git folder). Frozen for all turns and handoff.";
@@ -1778,7 +1789,7 @@ std::string browser_discussion_js() {
         createTopicInput.value = "";
       }
       if (createWorkspaceInput) {
-        createWorkspaceInput.value = (q && typeof q.activeWorkspacePath === "string")
+        createWorkspaceInput.value = (q && isUsableActiveWorkspacePath(q.activeWorkspacePath))
           ? q.activeWorkspacePath
           : "";
       }

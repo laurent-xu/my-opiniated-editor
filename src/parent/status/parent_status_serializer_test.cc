@@ -885,6 +885,56 @@ TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtecte
       std::move(partial_status), pane_view, PARTIAL_BUDGET);
   EXPECT_LE(partial_bounded.size(), PARTIAL_BUDGET);
   EXPECT_EQ(partial_bounded.find(R"("agentQueue")"), std::string::npos);
+
+  // R12-M2: Pass 4 compaction MUST NEVER truncate active_workspace_path with "..." ellipsis!
+  // Either preserve the full verbatim path when it fits, or omit activeWorkspacePath and clear
+  // activeWorkspaceIsGit cleanly under tighter budgets.
+  std::string const long_workspace_path =
+      "/tmp/moe-r12-workspace/organization/division/service-cluster/"
+      "deeply-nested-project-directory-exceeding-ninety-six-bytes-verbatim";
+  ASSERT_GT(long_workspace_path.size(), 96U);
+  auto make_workspace_status = [&](std::size_t const filler_len) {
+    moe::parent::AgentQueueStatus ws_queue;
+    ws_queue.side_pane_open = true;
+    ws_queue.counts = {.agents = 1U, .working = 1U, .action = 0U, .unread = 0U};
+    ws_queue.open_discussion_id = "disc-ws";
+    ws_queue.active_workspace_path = long_workspace_path;
+    ws_queue.active_workspace_is_git = true;
+    moe::parent::AgentQueueStatusItem ws_item;
+    ws_item.id = "disc-ws";
+    ws_item.state = moe::parent::AgentSessionState::WORKING;
+    ws_item.tray_key = "anonymous:1";
+    ws_item.tray_label = std::string(filler_len, 'L');
+    ws_item.age_label = "1s";
+    ws_queue.sessions.push_back(std::move(ws_item));
+    return moe::parent::ParentStatus{
+        .command_mode = false,
+        .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+        .overlay = moe::parent::ParentOverlayKind::NONE,
+        .pane_mode = moe::parent::ParentPaneMode::NONE,
+        .pane_selected_nodes = 0,
+        .agent_queue = std::move(ws_queue),
+        .trays = {},
+        .panes = {},
+        .repositories = {},
+        .repository_nicknames = {},
+    };
+  };
+  // Pass 4a: tray_label (2000 bytes) triggers Pass 4 compaction, but verbatim workspace path fits!
+  std::string const ws_pass4a =
+      moe::parent::serialize_parent_status_bounded(make_workspace_status(2000U), pane_view, 1200U);
+  EXPECT_LE(ws_pass4a.size(), 1200U);
+  EXPECT_NE(ws_pass4a.find(R"("activeWorkspacePath":")" + long_workspace_path + R"(")"),
+            std::string::npos);
+  EXPECT_NE(ws_pass4a.find(R"("activeWorkspaceIsGit":true)"), std::string::npos);
+
+  // Pass 4b: tight budget forces dropping active_workspace_path cleanly (omitted, NOT "..."
+  // truncated) AND clears activeWorkspaceIsGit!
+  std::string const ws_pass4b =
+      moe::parent::serialize_parent_status_bounded(make_workspace_status(2000U), pane_view, 700U);
+  EXPECT_LE(ws_pass4b.size(), 700U);
+  EXPECT_EQ(ws_pass4b.find(R"("activeWorkspacePath")"), std::string::npos);
+  EXPECT_EQ(ws_pass4b.find(R"("activeWorkspaceIsGit":true)"), std::string::npos);
 }
 
 }  // namespace
