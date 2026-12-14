@@ -1,5 +1,7 @@
+import fcntl
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -3950,6 +3952,583 @@ sleep 30
             self.assertFalse(
                 shell_leak_file.exists(),
                 "R7-H1: rejected sendInput for closed agent must never leak bytes into the shell",
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_round8_delayed_loader_oversized_handoff_real_git_and_navigation_guards(
+        self,
+    ):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"disc-r8-{port}"
+        home_dir = tmp_dir / "home"
+        real_git_repo = tmp_dir / "real-git-project"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        real_git_repo.mkdir(parents=True, exist_ok=True)
+        parent_bin = runfile_path("src/parent/workspace_parent")
+
+        # ------------------------------------------------------------------
+        # Check 1 (R8-H2): Delayed dynamic-loader failure (RLIMIT_AS=4550000
+        # with a completely full stderr pipe stalling ld-linux in writev for
+        # >100ms before exit 127) MUST NEVER emit "ok" and MUST emit
+        # exec_fail:, while normal fast exit-0 execution emits "ok".
+        # ------------------------------------------------------------------
+        true_bin = shutil.which("true")
+        self.assertTrue(true_bin, "expected dynamically-linked `true` binary on PATH")
+        delayed_ticket = tmp_dir / "r8-delayed.ticket"
+        delayed_claimed = tmp_dir / "r8-delayed.claimed"
+        delayed_committed = tmp_dir / "r8-delayed.committed"
+        delayed_status = tmp_dir / "r8-delayed.status"
+        delayed_ticket.write_text("launch\n", encoding="utf-8")
+        delayed_env = dict(os.environ)
+        delayed_env["MOE_TEST_VERIFIED_LAUNCH_RLIMIT_AS_BYTES"] = "4550000"
+
+        r_fd, w_fd = os.pipe()
+        try:
+            orig_flags = fcntl.fcntl(w_fd, fcntl.F_GETFL)
+            fcntl.fcntl(w_fd, fcntl.F_SETFL, orig_flags | os.O_NONBLOCK)
+            filler_bytes = 0
+            while True:
+                try:
+                    filler_bytes += os.write(w_fd, b"X" * 4096)
+                except BlockingIOError:
+                    break
+            fcntl.fcntl(w_fd, fcntl.F_SETFL, orig_flags)
+            self.assertGreater(filler_bytes, 0)
+
+            delayed_proc = subprocess.Popen(
+                [
+                    parent_bin,
+                    "--verified-launch",
+                    str(delayed_ticket),
+                    str(delayed_claimed),
+                    str(delayed_committed),
+                    str(delayed_status),
+                    str(real_git_repo),
+                    "--",
+                    true_bin,
+                ],
+                env=delayed_env,
+                stdout=subprocess.DEVNULL,
+                stderr=w_fd,
+            )
+            os.close(w_fd)
+            w_fd = -1
+
+            wait_for_file(delayed_committed, timeout_seconds=5.0)
+            # Stall for 120ms while ld-linux is blocked inside writev() on the full pipe.
+            time.sleep(0.12)
+            self.assertFalse(
+                delayed_status.exists(),
+                "R8-H2: supervisor must NOT publish 'ok' while ld-linux is blocked before AT_ENTRY",
+            )
+
+            drained = bytearray()
+            while True:
+                chunk = os.read(r_fd, 65536)
+                if not chunk:
+                    break
+                drained.extend(chunk)
+            delayed_rc = delayed_proc.wait(timeout=10.0)
+        finally:
+            if w_fd >= 0:
+                os.close(w_fd)
+            os.close(r_fd)
+
+        self.assertNotEqual(delayed_rc, 0)
+        delayed_status_text = wait_for_file(delayed_status, timeout_seconds=5.0).strip()
+        self.assertTrue(
+            delayed_status_text.startswith("exec_fail:"),
+            f"R8-H2: delayed ld-linux failure must emit exec_fail, got: {delayed_status_text!r}",
+        )
+        stderr_tail = bytes(drained[filler_bytes:]).decode("utf-8", errors="replace")
+        self.assertIn(
+            "error while loading shared libraries",
+            stderr_tail,
+            f"R8-H2: expected ld-linux shared-library error in drained stderr, got: {stderr_tail!r}",
+        )
+
+        # Normal fast-exiting dynamic ELF binary (`true`) reaches AT_ENTRY and emits "ok"!
+        ok_ticket = tmp_dir / "r8-ok-true.ticket"
+        ok_claimed = tmp_dir / "r8-ok-true.claimed"
+        ok_committed = tmp_dir / "r8-ok-true.committed"
+        ok_status = tmp_dir / "r8-ok-true.status"
+        ok_ticket.write_text("launch\n", encoding="utf-8")
+        ok_proc = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(ok_ticket),
+                str(ok_claimed),
+                str(ok_committed),
+                str(ok_status),
+                str(real_git_repo),
+                "--",
+                true_bin,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(ok_proc.returncode, 0)
+        self.assertEqual(wait_for_file(ok_status, timeout_seconds=5.0).strip(), "ok")
+
+        # ------------------------------------------------------------------
+        # Set up a fresh REAL Git repository (`git init`) with an initial
+        # commit so we verify real-Git discussion-to-handoff AND final clean
+        # `git status --porcelain`!
+        # ------------------------------------------------------------------
+        git_env = dict(os.environ)
+        git_env["HOME"] = str(home_dir)
+        git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        git_env["GIT_AUTHOR_NAME"] = "MOE Test"
+        git_env["GIT_AUTHOR_EMAIL"] = "moe-test@example.com"
+        git_env["GIT_COMMITTER_NAME"] = "MOE Test"
+        git_env["GIT_COMMITTER_EMAIL"] = "moe-test@example.com"
+        subprocess.run(
+            ["git", "init", "-b", "main", str(real_git_repo)],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        (real_git_repo / "README.md").write_text(
+            "# Real Git Fixture\n", encoding="utf-8"
+        )
+        subprocess.run(
+            ["git", "-C", str(real_git_repo), "add", "README.md"],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(real_git_repo), "commit", "-m", "Initial commit"],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+
+        # Fake providers: fast 2-turn verified settlement + interactive Codex logging cwd/prompt/stdin.
+        pause_flag = tmp_dir / "r8-pause.flag"
+        codex_launch_log = tmp_dir / "r8-codex-launches.log"
+        codex_stdin_log = tmp_dir / "r8-codex-stdin.log"
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r8.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r8-1","status":"SUCCESS","response":"Proposal in real git repo.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Implement feature in real git repo.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Approach\\",\\"recommendation\\":\\"Keep minimal\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Simple\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r8.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed on real git plan.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Verified"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+printf 'CWD=%s|ARGS=%s\\n' "$(pwd)" "$*" >> {codex_launch_log}
+if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
+  printf '{{"session_id":"codex-r8-%s","hook_event_name":"Stop","prompt":"Interactive"}}' "$$" | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
+fi
+while IFS= read -r line; do
+  printf 'STDIN=%s\\n' "$line" >> {codex_stdin_log}
+done
+""",
+        )
+
+        runtime_dir = (tmp_dir / "runtime").resolve()
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        verified_dir = runtime_dir / f"moe-verified-launch-{os.getuid()}"
+        prompts_dir = runtime_dir / f"moe-prompts-{os.getuid()}"
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "XDG_RUNTIME_DIR": str(runtime_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_TEST_VERIFIED_LAUNCH_PAUSE_FILE": str(pause_flag),
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R8_WARMUP")
+            )
+            client.read_pane_output_until("R8_WARMUP", timeout_seconds=5.0)
+
+            # Create discussion in the fresh REAL Git repository and verify isGitRepository=True!
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Round 8 real git repository discussion",
+                    "workspacePath": str(real_git_repo),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled in real git repo",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+            client.send_discussion_action(
+                {"action": "refreshDetail", "discussionId": "disc-1"}
+            )
+            detail_evt = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1",
+                "real git discussion detail loaded",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(detail_evt["discussion"].get("isGitRepository"), True)
+            self.assertEqual(
+                detail_evt["discussion"].get("workspacePath"),
+                str(real_git_repo.resolve()),
+            )
+
+            # ------------------------------------------------------------------
+            # Check 2 (R8-H4): Live bridge handoff with >120 KiB (122,881 bytes)
+            # prompt MUST fail closed before launch with clear byte-limit error!
+            # ------------------------------------------------------------------
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "A" * 122881,
+                    "requestId": "req-r8-h4-oversized",
+                }
+            )
+            oversized_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r8-h4-oversized",
+                "R8-H4 oversized handoff rejected",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(oversized_res.get("ok"), False)
+            self.assertIn("120 KiB", str(oversized_res.get("error", "")))
+            self.assertIn("122880", str(oversized_res.get("error", "")))
+            self.assertFalse(codex_launch_log.exists())
+
+            # ------------------------------------------------------------------
+            # Check 3 (R8-M4): Archiving a provisional multiline handoff BEFORE
+            # Phase 2 commit MUST unlink its private prompt file immediately!
+            # ------------------------------------------------------------------
+            pause_flag.write_text("hold\n", encoding="utf-8")
+            m4_req_id = start_claimed_handoff(
+                client,
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Multiline handoff line 1\nMultiline handoff line 2\n",
+                    "requestId": "req-r8-m4-archive-prompt-cleanup",
+                },
+                verified_dir,
+            )
+            prompt_files_before = list(prompts_dir.glob("prompt-*"))
+            self.assertGreaterEqual(
+                len(prompt_files_before),
+                1,
+                "R8-M4: expected private multiline prompt file before pre-commit archive",
+            )
+            # First provisional agent session created in this parent is "agent-1"; archiving it
+            # before Phase 2 commit invokes cancel_pending_launch_on_archive and unlinks its prompt!
+            client.send_agent_action({"action": "archive", "sessionId": "agent-1"})
+            m4_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == m4_req_id,
+                "R8-M4 archived provisional handoff failed cleanly",
+                timeout_seconds=8.0,
+            )
+            self.assertIs(m4_res.get("ok"), False)
+            self.assertIn("archived", str(m4_res.get("error", "")).lower())
+            self.assertEqual(
+                list(prompts_dir.glob("prompt-*")),
+                [],
+                "R8-M4: provisional archive must unlink the private prompt file immediately",
+            )
+            pause_flag.unlink()
+            # Wait briefly for the revoked helper on tray 1 to finish exiting to shell.
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R8_AFTER_M4_ARCHIVE")
+            )
+            client.read_pane_output_until("R8_AFTER_M4_ARCHIVE", timeout_seconds=5.0)
+
+            # ------------------------------------------------------------------
+            # Check 4 (R8-M5): sendInput AND injectPrompt omitting / empty
+            # sessionId while agentPicker highlights a live session MUST be
+            # rejected with ZERO bytes reaching the highlighted session!
+            # ------------------------------------------------------------------
+            client.send_tray_switch(2)
+            tray2_status = client.read_parent_status_where(
+                lambda s: s.get("trayKey") == "anonymous:2",
+                "switched to anonymous:2 for R8-M5 & previousTray setup",
+                timeout_seconds=6.0,
+            )
+            tray2_pane_id = int(tray2_status["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:2", tray2_pane_id, shell_marker_command("R8_TRAY2_READY")
+            )
+            client.read_pane_output_until("R8_TRAY2_READY", timeout_seconds=5.0)
+            live_status = launch_codex_when_prompt_ready(
+                client,
+                lambda s: any(
+                    r.get("kind") != "discussion"
+                    and r.get("trayKey") == "anonymous:2"
+                    and r.get("resumable") is True
+                    and r.get("state") not in ("closed", "archived")
+                    and any(
+                        p.get("trayKey") == "anonymous:2"
+                        and p.get("busy") is True
+                        and p.get("agentSessionId") == r.get("id")
+                        for p in s.get("panes", [])
+                    )
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "live identified codex session busy on tray 2",
+                timeout_seconds=14.0,
+            )
+            live_agent_id = next(
+                r["id"]
+                for r in live_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion"
+                and r.get("trayKey") == "anonymous:2"
+                and r.get("resumable") is True
+                and r.get("state") not in ("closed", "archived")
+            )
+            # Open agent picker overlay so live_agent_id is highlighted in agent.overlay!
+            client.send_agent_action({"action": "togglePicker"})
+            client.read_parent_status_where(
+                lambda s: s.get("overlay") == "agentPicker",
+                "agentPicker opened for R8-M5 test",
+                timeout_seconds=6.0,
+            )
+            client.send_agent_action(
+                {
+                    "action": "sendInput",
+                    "initialPrompt": "MUST_NOT_LEAK_SEND_INPUT\r",
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: "explicit sessionid is required"
+                in str(s.get("agentQueue", {}).get("notice", "")).lower(),
+                "R8-M5 sendInput missing sessionId rejected",
+                timeout_seconds=6.0,
+            )
+            client.send_agent_action(
+                {
+                    "action": "injectPrompt",
+                    "sessionId": "",
+                    "initialPrompt": "MUST_NOT_LEAK_INJECT_PROMPT",
+                    "submit": True,
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: "explicit sessionid is required"
+                in str(s.get("agentQueue", {}).get("notice", "")).lower(),
+                "R8-M5 injectPrompt empty sessionId rejected",
+                timeout_seconds=6.0,
+            )
+            # Close picker, send an explicit valid sendInput marker, and prove neither rejected
+            # payload reached the live agent!
+            client.send_agent_action({"action": "togglePicker"})
+            client.read_parent_status_where(
+                lambda s: s.get("overlay") == "none",
+                "agentPicker closed after R8-M5 checks",
+                timeout_seconds=6.0,
+            )
+            client.send_agent_action(
+                {
+                    "action": "sendInput",
+                    "sessionId": live_agent_id,
+                    "initialPrompt": "EXPLICIT_SESSION_OK\n",
+                }
+            )
+            stdin_text = wait_for_file(codex_stdin_log, timeout_seconds=5.0)
+            self.assertIn("EXPLICIT_SESSION_OK", stdin_text)
+            self.assertNotIn("MUST_NOT_LEAK_SEND_INPUT", stdin_text)
+            self.assertNotIn("MUST_NOT_LEAK_INJECT_PROMPT", stdin_text)
+
+            # ------------------------------------------------------------------
+            # Check 5 (Real Git handoff + SwitchPreviousTray + Worktree overlay
+            # navigation guards + final clean `git status --porcelain`!):
+            # ------------------------------------------------------------------
+            # Switch back to tray 1 so previousTray points to anonymous:2!
+            client.send_tray_switch(1)
+            client.read_parent_status_where(
+                lambda s: s.get("trayKey") == "anonymous:1",
+                "returned to anonymous:1 with previousTray=anonymous:2",
+                timeout_seconds=6.0,
+            )
+            pause_flag.write_text("hold\n", encoding="utf-8")
+            prev_req_id = start_claimed_handoff(
+                client,
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Real git handoff during previousTray switch",
+                    "requestId": "req-r8-prev-tray",
+                },
+                verified_dir,
+            )
+            client.switch_to_previous_tray()
+            client.read_parent_status_where(
+                lambda s: s.get("trayKey") == "anonymous:2",
+                "switched via SwitchPreviousTray to anonymous:2 during held handoff",
+                timeout_seconds=6.0,
+            )
+            pause_flag.unlink()
+            interleaved_prev: list[dict] = []
+            prev_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == prev_req_id,
+                "held handoff succeeds while user stays on previousTray anonymous:2",
+                timeout_seconds=10.0,
+                captured_statuses=interleaved_prev,
+            )
+            self.assertIs(prev_res.get("ok"), True)
+            first_impl_id = str(prev_res.get("sessionId", ""))
+            self.assertTrue(first_impl_id)
+            prev_bound_pred = lambda s: any(
+                r.get("kind") == "discussion"
+                and r.get("id") == "disc-1"
+                and r.get("boundImplementerSessionId") == first_impl_id
+                for r in s.get("agentQueue", {}).get("sessions", [])
+            )
+            matched_prev = [s for s in interleaved_prev if prev_bound_pred(s)]
+            after_prev = (
+                matched_prev[-1]
+                if matched_prev
+                else client.read_parent_status_where(
+                    prev_bound_pred,
+                    "disc-1 bound to first real-git implementer",
+                    timeout_seconds=8.0,
+                )
+            )
+            self.assertEqual(
+                after_prev.get("trayKey"),
+                "anonymous:2",
+                "completed handoff must NOT hijack tray back after SwitchPreviousTray",
+            )
+
+            # Now test ToggleWorktreeOverlay during a held replacement handoff!
+            rev2 = int(
+                next(
+                    r
+                    for r in after_prev["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+            pause_flag.write_text("hold\n", encoding="utf-8")
+            wt_req_id = start_claimed_handoff(
+                client,
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev2,
+                    "provider": "codex",
+                    "prompt": "Real git replacement handoff during Worktrees overlay",
+                    "allowReplaceLiveImplementer": True,
+                    "requestId": "req-r8-worktrees-overlay",
+                },
+                verified_dir,
+            )
+            client.open_worktree_manager()
+            client.read_parent_status_where(
+                lambda s: s.get("overlay") == "worktreeManagement",
+                "worktreeManagement overlay opened during held handoff",
+                timeout_seconds=6.0,
+            )
+            pause_flag.unlink()
+            interleaved_wt: list[dict] = []
+            wt_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == wt_req_id,
+                "replacement handoff succeeds while worktreeManagement overlay stays open",
+                timeout_seconds=10.0,
+                captured_statuses=interleaved_wt,
+            )
+            self.assertIs(wt_res.get("ok"), True)
+            second_impl_id = str(wt_res.get("sessionId", ""))
+            self.assertTrue(second_impl_id and second_impl_id != first_impl_id)
+            wt_bound_pred = lambda s: any(
+                r.get("kind") == "discussion"
+                and r.get("id") == "disc-1"
+                and r.get("boundImplementerSessionId") == second_impl_id
+                for r in s.get("agentQueue", {}).get("sessions", [])
+            )
+            matched_wt = [s for s in interleaved_wt if wt_bound_pred(s)]
+            after_wt = (
+                matched_wt[-1]
+                if matched_wt
+                else client.read_parent_status_where(
+                    wt_bound_pred,
+                    "disc-1 bound to replacement real-git implementer",
+                    timeout_seconds=8.0,
+                )
+            )
+            self.assertEqual(
+                after_wt.get("overlay"),
+                "worktreeManagement",
+                "completed handoff must NOT hijack or dismiss open worktreeManagement overlay",
+            )
+
+            # Verify frozen real-Git cwd + exact approved prompts AND clean `git status --porcelain`!
+            launch_text = wait_for_file(codex_launch_log, timeout_seconds=5.0)
+            self.assertIn(f"CWD={real_git_repo.resolve()}|", launch_text)
+            self.assertIn("Real git handoff during previousTray switch", launch_text)
+            self.assertIn(
+                "Real git replacement handoff during Worktrees overlay", launch_text
+            )
+            git_status = subprocess.run(
+                ["git", "-C", str(real_git_repo), "status", "--porcelain"],
+                env=git_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(
+                git_status.stdout.strip(),
+                "",
+                f"Real Git repository must remain clean after discussion + handoff, got: {git_status.stdout!r}",
             )
         finally:
             if client is not None:
