@@ -97,6 +97,7 @@ struct DiscussionTranscriptPageRequest {
   std::size_t from_prose_byte_offset = 0U;
   std::size_t max_turns = DEFAULT_DISCUSSION_TRANSCRIPT_PAGE_TURNS;
   std::size_t max_bytes = MAX_DISCUSSION_TRANSCRIPT_PAGE_BYTES;
+  std::size_t extra_envelope_bytes = 0U;
 };
 
 struct DiscussionTranscriptPageTurn {
@@ -105,6 +106,7 @@ struct DiscussionTranscriptPageTurn {
   std::size_t prose_total_bytes = 0U;
   bool prose_truncated = false;
   bool stderr_truncated = false;
+  bool diagnostics_truncated = false;
 };
 
 struct DiscussionTranscriptPage {

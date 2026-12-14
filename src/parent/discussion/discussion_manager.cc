@@ -677,8 +677,9 @@ DiscussionTranscriptPage slice_discussion_transcript(
       .turns = {},
   };
 
-  constexpr std::size_t ENVELOPE_OVERHEAD_BYTES = 512U;
-  std::size_t used_bytes = ENVELOPE_OVERHEAD_BYTES;
+  std::size_t const envelope_overhead_bytes =
+      512U + estimate_json_string_bytes(discussion.id.value()) + request.extra_envelope_bytes;
+  std::size_t used_bytes = envelope_overhead_bytes;
   for (std::size_t index = start_index;
        index < discussion.turns.size() && page.turns.size() < clamped_turns; ++index) {
     DiscussionTurn const& original = discussion.turns[index];
@@ -688,8 +689,9 @@ DiscussionTranscriptPage slice_discussion_transcript(
     DiscussionTurn copy = original;
     copy.prose.clear();
     bool stderr_truncated = false;
+    bool diagnostics_truncated = false;
     std::size_t const available_page_bytes =
-        clamped_bytes > ENVELOPE_OVERHEAD_BYTES ? (clamped_bytes - ENVELOPE_OVERHEAD_BYTES) : 512U;
+        clamped_bytes > envelope_overhead_bytes ? (clamped_bytes - envelope_overhead_bytes) : 512U;
     std::size_t const max_aux_total = std::min<std::size_t>(
         available_page_bytes / 3U, std::max<std::size_t>(256U, available_page_bytes / 3U));
     if (is_continuation) {
@@ -726,31 +728,38 @@ DiscussionTranscriptPage slice_discussion_transcript(
         std::size_t const consumed = estimate_json_string_bytes(value);
         aux_remaining = (consumed < aux_remaining) ? (aux_remaining - consumed) : 0U;
       };
-      auto cap_optional_field = [&cap_string_field](std::optional<std::string>& opt,
-                                                    std::size_t const field_cap) {
+      auto cap_optional_field = [&cap_string_field, &diagnostics_truncated](
+                                    std::optional<std::string>& opt, std::size_t const field_cap) {
         if (!opt.has_value()) {
           return;
         }
-        bool ignored = false;
-        cap_string_field(*opt, field_cap, ignored);
+        cap_string_field(*opt, field_cap, diagnostics_truncated);
       };
-      auto cap_string_list = [&aux_remaining](std::vector<std::string>& items,
-                                              std::size_t const per_item_cap) {
+      auto cap_string_list = [&aux_remaining, &diagnostics_truncated](
+                                 std::vector<std::string>& items, std::size_t const per_item_cap) {
         std::vector<std::string> bounded;
         bounded.reserve(items.size());
         for (std::string const& entry : items) {
           if (aux_remaining <= 16U) {
+            diagnostics_truncated = true;
             break;
           }
           std::size_t const allowed = std::min(per_item_cap, aux_remaining - 8U);
           std::size_t end_off = 0U;
           std::string clipped = slice_utf8_for_json_budget(entry, 0U, allowed, end_off);
+          if (clipped.size() < entry.size()) {
+            diagnostics_truncated = true;
+          }
           std::size_t const consumed = estimate_json_string_bytes(clipped) + 4U;
           if (consumed > aux_remaining) {
+            diagnostics_truncated = true;
             break;
           }
           aux_remaining -= consumed;
           bounded.push_back(std::move(clipped));
+        }
+        if (bounded.size() < items.size()) {
+          diagnostics_truncated = true;
         }
         items = std::move(bounded);
       };
@@ -775,6 +784,12 @@ DiscussionTranscriptPage slice_discussion_transcript(
       copy.stderr_diagnostics.clear();
       if (!original.stderr_diagnostics.empty()) {
         stderr_truncated = true;
+      }
+      if (copy.brief.has_value() || copy.disputed_decision.has_value() ||
+          copy.evidence.has_value() || copy.resolution_condition.has_value() ||
+          copy.hard_block_reason.has_value() || !copy.refs.empty() ||
+          !copy.working_assumptions.empty()) {
+        diagnostics_truncated = true;
       }
       copy.brief.reset();
       copy.disputed_decision.reset();
@@ -808,6 +823,7 @@ DiscussionTranscriptPage slice_discussion_transcript(
         .prose_total_bytes = original.prose.size(),
         .prose_truncated = more_prose_in_turn,
         .stderr_truncated = stderr_truncated,
+        .diagnostics_truncated = diagnostics_truncated,
     });
 
     if (more_prose_in_turn) {

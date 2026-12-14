@@ -187,6 +187,7 @@ std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
       .from_prose_byte_offset = proto.from_prose_byte_offset(),
       .request_id = proto.request_id(),
       .allow_replace_live_implementer = proto.allow_replace_live_implementer(),
+      .selected_options = {},
   };
   action.participants.reserve(static_cast<std::size_t>(proto.participants_size()));
   for (std::string const& participant : proto.participants()) {
@@ -196,6 +197,13 @@ std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
       static_cast<std::size_t>(proto.answered_decision_ids_size()));
   for (std::string const& decision_id : proto.answered_decision_ids()) {
     action.answered_decision_ids.push_back(decision_id);
+  }
+  action.selected_options.reserve(static_cast<std::size_t>(proto.selected_options_size()));
+  for (discussion_wire::BrowserDiscussionSelectedOption const& opt : proto.selected_options()) {
+    action.selected_options.push_back(BrowserDiscussionSelectedOptionPayload{
+        .decision_id = opt.decision_id(),
+        .option_index = opt.option_index(),
+    });
   }
   return action;
 }
@@ -497,11 +505,44 @@ std::string sanitize_utf8_wire_text(std::string_view const raw, std::size_t cons
   return out;
 }
 
+std::string middle_elide_utf8_wire_text(std::string_view const raw, std::size_t const max_bytes,
+                                        bool& truncated) {
+  std::string sanitized = sanitize_utf8_wire_text(raw, raw.size());
+  if (sanitized.size() <= max_bytes) {
+    return sanitized;
+  }
+  truncated = true;
+  constexpr std::string_view ELLIPSIS = " ... ";
+  if (max_bytes <= ELLIPSIS.size() + 4U) {
+    return sanitize_utf8_wire_text(sanitized, max_bytes);
+  }
+  std::size_t const body_budget = max_bytes - ELLIPSIS.size();
+  std::size_t head_len = body_budget / 2U;
+  std::size_t const tail_budget = body_budget - head_len;
+  while (head_len > 0U && (static_cast<unsigned char>(sanitized[head_len]) & 0xC0U) == 0x80U) {
+    --head_len;
+  }
+  std::size_t tail_start = sanitized.size() - tail_budget;
+  while (tail_start < sanitized.size() &&
+         (static_cast<unsigned char>(sanitized[tail_start]) & 0xC0U) == 0x80U) {
+    ++tail_start;
+  }
+  if (tail_start <= head_len) {
+    return sanitize_utf8_wire_text(sanitized, max_bytes);
+  }
+  std::string out;
+  out.reserve(head_len + ELLIPSIS.size() + (sanitized.size() - tail_start));
+  out.append(sanitized.data(), head_len);
+  out.append(ELLIPSIS);
+  out.append(sanitized.data() + tail_start, sanitized.size() - tail_start);
+  return out;
+}
+
 }  // namespace
 
 std::optional<std::string> serialize_discussion_detail_event(
     Discussion const& discussion, std::optional<std::size_t> const priority_rank,
-    bool const has_live_implementer) {
+    bool const has_live_implementer, std::size_t const max_bytes) {
   constexpr std::size_t MAX_DETAIL_NUDGES = 20U;
   constexpr std::size_t MAX_DETAIL_NUDGE_BYTES = 4096U;
   constexpr std::size_t MAX_DETAIL_HANDOFF_PREVIEW_BYTES = static_cast<std::size_t>(64U) * 1024U;
@@ -537,6 +578,9 @@ std::optional<std::string> serialize_discussion_detail_event(
   out->set_last_seen_summary_revision(discussion.last_seen_summary_revision);
   out->set_handoff_summary_revision(discussion.handoff_summary_revision);
   out->set_summary_truncated(false);
+  out->set_total_batched_user_decisions(
+      static_cast<std::uint32_t>(discussion.batched_user_decisions.size()));
+  out->set_decisions_truncated(false);
   if (priority_rank.has_value()) {
     out->set_priority_rank(static_cast<std::uint32_t>(*priority_rank));
   }
@@ -660,9 +704,9 @@ std::optional<std::string> serialize_discussion_detail_event(
         sanitize_utf8_wire_text(discussion.last_failure_diagnostics, MAX_DIAG_BYTES));
   }
 
-  constexpr std::size_t MAX_DETAIL_EVENT_BYTES = static_cast<std::size_t>(60U) * 1024U;
+  std::size_t const max_detail_event_bytes = std::max<std::size_t>(max_bytes, 1024U);
   std::optional<std::string> serialized = serialize_ui_proto(envelope);
-  if (!serialized.has_value() || serialized->size() <= MAX_DETAIL_EVENT_BYTES) {
+  if (!serialized.has_value() || serialized->size() <= max_detail_event_bytes) {
     return serialized;
   }
 
@@ -701,7 +745,7 @@ std::optional<std::string> serialize_discussion_detail_event(
     }
   }
   serialized = serialize_ui_proto(envelope);
-  if (!serialized.has_value() || serialized->size() <= MAX_DETAIL_EVENT_BYTES) {
+  if (!serialized.has_value() || serialized->size() <= max_detail_event_bytes) {
     return serialized;
   }
 
@@ -723,7 +767,7 @@ std::optional<std::string> serialize_discussion_detail_event(
     out->mutable_nudges()->DeleteSubrange(0, out->nudges_size() - 3);
   }
   serialized = serialize_ui_proto(envelope);
-  if (!serialized.has_value() || serialized->size() <= MAX_DETAIL_EVENT_BYTES) {
+  if (!serialized.has_value() || serialized->size() <= max_detail_event_bytes) {
     return serialized;
   }
 
@@ -734,45 +778,51 @@ std::optional<std::string> serialize_discussion_detail_event(
   out->clear_handoff_prompt_preview();
   out->clear_last_failure_diagnostics();
   serialized = serialize_ui_proto(envelope);
-  if (!serialized.has_value() || serialized->size() <= MAX_DETAIL_EVENT_BYTES) {
+  if (!serialized.has_value() || serialized->size() <= max_detail_event_bytes) {
     return serialized;
   }
   while (out->points_size() > 0 && serialized.has_value() &&
-         serialized->size() > MAX_DETAIL_EVENT_BYTES) {
+         serialized->size() > max_detail_event_bytes) {
     int const drop_count = std::max(1, out->points_size() / 2);
     out->mutable_points()->DeleteSubrange(out->points_size() - drop_count, drop_count);
     serialized = serialize_ui_proto(envelope);
   }
-  if (!serialized.has_value() || serialized->size() <= MAX_DETAIL_EVENT_BYTES) {
+  if (!serialized.has_value() || serialized->size() <= max_detail_event_bytes) {
     return serialized;
   }
 
-  // Pass 4: compact decision text fields while keeping all decision IDs intact; only drop excess
-  // decisions in O(log N) if hundreds of decisions alone still exceed the 60 KiB cap.
+  // Pass 4: middle-elide long decision options (preserving distinguishing suffixes and setting
+  // options_truncated=true) while keeping option indices intact; drop excess decisions in O(log N)
+  // with decisions_truncated=true if hundreds of decisions alone still exceed
+  // max_detail_event_bytes.
   for (int i = 0; i < out->batched_user_decisions_size(); ++i) {
     auto* const dec = out->mutable_batched_user_decisions(i);
     dec->set_question(sanitize_utf8_wire_text(dec->question(), 256U));
     dec->set_recommendation(sanitize_utf8_wire_text(dec->recommendation(), 128U));
+    bool opts_truncated = dec->options_truncated();
     for (int j = 0; j < dec->options_size(); ++j) {
-      dec->set_options(j, sanitize_utf8_wire_text(dec->options(j), 128U));
+      dec->set_options(j, middle_elide_utf8_wire_text(dec->options(j), 128U, opts_truncated));
     }
+    dec->set_options_truncated(opts_truncated);
   }
   serialized = serialize_ui_proto(envelope);
-  if (!serialized.has_value() || serialized->size() <= MAX_DETAIL_EVENT_BYTES) {
+  if (!serialized.has_value() || serialized->size() <= max_detail_event_bytes) {
     return serialized;
   }
   while (out->batched_user_decisions_size() > 0 && serialized.has_value() &&
-         serialized->size() > MAX_DETAIL_EVENT_BYTES) {
+         serialized->size() > max_detail_event_bytes) {
     int const drop_count = std::max(1, out->batched_user_decisions_size() / 2);
     out->mutable_batched_user_decisions()->DeleteSubrange(
         out->batched_user_decisions_size() - drop_count, drop_count);
+    out->set_decisions_truncated(true);
     serialized = serialize_ui_proto(envelope);
   }
-  if (!serialized.has_value() || serialized->size() <= MAX_DETAIL_EVENT_BYTES) {
+  if (!serialized.has_value() || serialized->size() <= max_detail_event_bytes) {
     return serialized;
   }
 
-  // Final unconditional cap on remaining text fields so envelope never exceeds 60 KiB.
+  // Pass 5: shrink remaining display fields and strip optional identifiers/paths unconditionally
+  // so oversized workspace paths or tray keys NEVER push the envelope past max_detail_event_bytes!
   out->set_current_brief(sanitize_utf8_wire_text(out->current_brief(), 256U));
   out->set_topic(sanitize_utf8_wire_text(out->topic(), 128U));
   if (out->has_status_detail()) {
@@ -782,7 +832,104 @@ std::optional<std::string> serialize_discussion_detail_event(
     out->set_handoff_ineligible_reason(
         sanitize_utf8_wire_text(out->handoff_ineligible_reason(), 128U));
   }
+  serialized = serialize_ui_proto(envelope);
+  if (!serialized.has_value() || serialized->size() <= max_detail_event_bytes) {
+    return serialized;
+  }
+
+  out->clear_current_brief();
+  out->clear_status_detail();
+  out->clear_handoff_ineligible_reason();
+  out->clear_needs_action_reason();
+  out->clear_active_turn_provider();
+  out->clear_active_turn_provider_label();
+  out->clear_active_turn_role();
+  out->clear_participants();
+  out->clear_bound_implementer_session_id();
+  out->clear_bound_implementer_provider();
+  out->clear_bound_implementer_provider_label();
+  out->clear_ledger_item_id();
+  out->clear_tray_label();
+  serialized = serialize_ui_proto(envelope);
+  if (!serialized.has_value() || serialized->size() <= max_detail_event_bytes) {
+    return serialized;
+  }
+
+  // Final unconditional fallback: omit oversized workspace_path / tray_key verbatim rather than
+  // truncating them into bogus paths or violating max_detail_event_bytes.
+  out->clear_workspace_path();
+  out->clear_tray_key();
+  out->clear_topic();
   return serialize_ui_proto(envelope);
+}
+
+std::optional<std::string> serialize_discussion_decisions_page_event(
+    Discussion const& discussion, DiscussionDecisionsPageRequest const& request) {
+  constexpr std::size_t MAX_REQUEST_ID_BYTES = 128U;
+  std::size_t const clamped_max_bytes = std::max<std::size_t>(request.max_bytes, 1024U);
+  std::size_t const clamped_count =
+      std::clamp<std::size_t>(request.max_decisions == 0U ? 10U : request.max_decisions, 1U, 20U);
+  std::size_t const total = discussion.batched_user_decisions.size();
+  std::size_t const start = std::min(request.from_index, total);
+
+  discussion_wire::DiscussionDecisionsPageEvent message;
+  message.set_event("discussionDecisionsPage");
+  message.set_discussion_id(discussion.id.value());
+  message.set_request_id(sanitize_utf8_wire_text(request.request_id, MAX_REQUEST_ID_BYTES));
+  message.set_total_decisions(static_cast<std::uint32_t>(total));
+  message.set_from_index(static_cast<std::uint32_t>(start));
+
+  std::size_t next = start;
+  for (std::size_t idx = start; idx < total && (idx - start) < clamped_count; ++idx) {
+    DiscussionUserDecision const& dec = discussion.batched_user_decisions[idx];
+    discussion_wire::DiscussionUserDecisionEvent* const entry = message.add_decisions();
+    entry->set_id(dec.id);
+    entry->set_question(sanitize_utf8_wire_text(dec.question, dec.question.size()));
+    for (std::string const& opt : dec.options) {
+      entry->add_options(sanitize_utf8_wire_text(opt, opt.size()));
+    }
+    entry->set_recommendation(
+        sanitize_utf8_wire_text(dec.recommendation, dec.recommendation.size()));
+    entry->set_options_truncated(false);
+
+    message.set_next_index(static_cast<std::uint32_t>(idx + 1U));
+    message.set_has_more(idx + 1U < total);
+    std::optional<std::string> probe = serialize_ui_proto(message);
+    if (probe.has_value() && probe->size() <= clamped_max_bytes) {
+      next = idx + 1U;
+      continue;
+    }
+
+    if (message.decisions_size() > 1) {
+      message.mutable_decisions()->RemoveLast();
+      break;
+    }
+
+    // Even a single decision exceeded clamped_max_bytes: compact its text using middle-elision
+    // while keeping exact option indices intact so server-side selection still resolves verbatim!
+    entry->set_question(sanitize_utf8_wire_text(entry->question(), 1024U));
+    entry->set_recommendation(sanitize_utf8_wire_text(entry->recommendation(), 512U));
+    std::size_t opt_cap = 2048U;
+    while (opt_cap >= 32U) {
+      bool truncated = false;
+      for (int j = 0; j < entry->options_size(); ++j) {
+        entry->set_options(j, middle_elide_utf8_wire_text(dec.options[static_cast<std::size_t>(j)],
+                                                          opt_cap, truncated));
+      }
+      entry->set_options_truncated(truncated);
+      probe = serialize_ui_proto(message);
+      if (probe.has_value() && probe->size() <= clamped_max_bytes) {
+        break;
+      }
+      opt_cap /= 2U;
+    }
+    next = idx + 1U;
+    break;
+  }
+
+  message.set_next_index(static_cast<std::uint32_t>(next));
+  message.set_has_more(next < total);
+  return serialize_ui_proto(message);
 }
 
 std::optional<std::string> serialize_discussion_transcript_page_event(
@@ -844,6 +991,7 @@ std::optional<std::string> serialize_discussion_transcript_page_event(
           sanitize_utf8_wire_text(turn.stderr_diagnostics, MAX_SINGLE_TRANSCRIPT_TURN_BYTES));
     }
     out->set_stderr_truncated(wrapped.stderr_truncated);
+    out->set_diagnostics_truncated(wrapped.diagnostics_truncated);
     out->set_tool_denial_detected(turn.tool_denial_detected);
     out->set_created_at_ms(turn.created_at.milliseconds_since_epoch());
   }
@@ -870,6 +1018,11 @@ std::optional<std::string> serialize_discussion_transcript_page_event(
   }
   if (message.turns_size() == 1) {
     auto* const only = message.mutable_turns(0);
+    if (only->has_brief() || only->has_disputed_decision() || only->has_evidence() ||
+        only->has_resolution_condition() || only->has_hard_block_reason() ||
+        only->refs_size() > 0 || only->working_assumptions_size() > 0) {
+      only->set_diagnostics_truncated(true);
+    }
     only->clear_brief();
     only->clear_disputed_decision();
     only->clear_evidence();

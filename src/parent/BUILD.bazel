@@ -30,7 +30,9 @@ cc_test(
     deps = [
         ":workspace_parent_wire",
         "//src/parent/discussion:discussion_reducer",
+        "//src/parent/discussion:discussion_wire_cc_proto",
         "@googletest//:gtest_main",
+        "@protobuf//src/google/protobuf/json",
     ],
 )
 

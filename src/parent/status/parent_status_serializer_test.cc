@@ -804,6 +804,56 @@ TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtecte
   ASSERT_FALSE(top_bounded.empty());
   EXPECT_EQ(top_bounded.front(), '{');
   EXPECT_EQ(top_bounded.back(), '}');
+  // R4-M2: Pass 5 MUST NEVER fabricate "anonymous:1" for an oversized active worktree tray!
+  EXPECT_EQ(top_bounded.find("anonymous:1"), std::string::npos);
+  EXPECT_NE(top_bounded.find(R"("trayKey":"")"), std::string::npos);
+  EXPECT_NE(top_bounded.find(R"("statusTruncated":true)"), std::string::npos);
+
+  // R4-H1 defense-in-depth: shedding under budget MUST retain pane-attached agent sessions over
+  // unattached sessions before dropping them!
+  moe::parent::AgentQueueStatus attached_queue;
+  attached_queue.side_pane_open = true;
+  attached_queue.counts = {.agents = 40U, .working = 40U, .action = 0U, .unread = 0U};
+  for (std::uint64_t i = 0U; i < 40U; ++i) {
+    moe::parent::AgentQueueStatusItem row;
+    row.id = "agent-" + std::to_string(i + 1U);
+    row.provider = moe::parent::AgentProvider::CODEX;
+    row.state = moe::parent::AgentSessionState::WORKING;
+    row.tray_key = "anonymous:1";
+    row.tray_label = "tray 1";
+    row.pane_id = pane_id(i + 1U);
+    row.age_label = "1m";
+    row.prompt_snippet = std::string(300U, 'P');
+    attached_queue.sessions.push_back(std::move(row));
+  }
+  moe::parent::ParentStatus attached_status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .agent_queue = std::move(attached_queue),
+      .trays = {},
+      .panes =
+          {
+              moe::parent::LivePaneStatus{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "tray 1",
+                  .pane_id = pane_id(40),
+                  .active_tray = true,
+                  .focused = true,
+                  .busy = true,
+                  .agent_session_id = std::string("agent-40"),
+              },
+          },
+      .repositories = {},
+  };
+  constexpr std::size_t ATTACHED_BUDGET = static_cast<std::size_t>(6U) * 1024U;
+  std::string const attached_bounded = moe::parent::serialize_parent_status_bounded(
+      std::move(attached_status), pane_view, ATTACHED_BUDGET);
+  EXPECT_LE(attached_bounded.size(), ATTACHED_BUDGET);
+  EXPECT_NE(attached_bounded.find(R"("id":"agent-40")"), std::string::npos);
+  EXPECT_NE(attached_bounded.find(R"("sessionsTruncated":true)"), std::string::npos);
 }
 
 }  // namespace

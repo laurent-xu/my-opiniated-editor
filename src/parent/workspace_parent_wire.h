@@ -99,6 +99,11 @@ struct BrowserLedgerActionPayload {
   std::vector<std::string> clear_priority_scores;
 };
 
+struct BrowserDiscussionSelectedOptionPayload {
+  std::string decision_id;
+  std::uint32_t option_index = 0U;
+};
+
 struct BrowserDiscussionActionPayload {
   std::string action;
   std::string discussion_id;
@@ -120,6 +125,7 @@ struct BrowserDiscussionActionPayload {
   std::uint32_t from_prose_byte_offset = 0U;
   std::string request_id;
   bool allow_replace_live_implementer = false;
+  std::vector<BrowserDiscussionSelectedOptionPayload> selected_options;
 };
 
 std::optional<BrowserClipboardActionPayload> parse_browser_clipboard_action(
@@ -171,7 +177,18 @@ std::optional<std::string> serialize_open_discussion_event(DiscussionId const& d
 
 std::optional<std::string> serialize_discussion_detail_event(
     Discussion const& discussion, std::optional<std::size_t> priority_rank = std::nullopt,
-    bool has_live_implementer = false);
+    bool has_live_implementer = false,
+    std::size_t max_bytes = static_cast<std::size_t>(60U) * 1024U);
+
+struct DiscussionDecisionsPageRequest {
+  std::size_t from_index = 0U;
+  std::size_t max_decisions = 10U;
+  std::string_view request_id;
+  std::size_t max_bytes = static_cast<std::size_t>(60U) * 1024U;
+};
+
+std::optional<std::string> serialize_discussion_decisions_page_event(
+    Discussion const& discussion, DiscussionDecisionsPageRequest const& request);
 
 std::optional<std::string> serialize_discussion_transcript_page_event(
     DiscussionTranscriptPage const& page, std::string_view request_id = {});

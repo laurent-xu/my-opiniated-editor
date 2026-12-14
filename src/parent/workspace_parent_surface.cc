@@ -778,6 +778,16 @@ void send_discussion_detail_event(std::optional<base::FileDescriptor> const view
                                                            has_live_implementer));
 }
 
+void send_discussion_decisions_page_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                          Discussion const& discussion,
+                                          DiscussionDecisionsPageRequest const& request) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor,
+                         serialize_discussion_decisions_page_event(discussion, request));
+}
+
 void send_discussion_transcript_page_event(
     std::optional<base::FileDescriptor> const view_descriptor, DiscussionTranscriptPage const& page,
     std::string_view const request_id) {

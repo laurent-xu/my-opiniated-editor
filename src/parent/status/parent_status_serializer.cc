@@ -787,6 +787,15 @@ bool is_protected_queue_item(AgentQueueStatus const& queue, AgentQueueStatusItem
           item.id == *queue.pending_archive_session_id);
 }
 
+bool is_attached_pane_session(ParentStatus const& status, AgentQueueStatusItem const& item) {
+  if (item.discussion.has_value()) {
+    return false;
+  }
+  return std::ranges::any_of(status.panes, [&](LivePaneStatus const& pane) {
+    return pane.agent_session_id.has_value() && *pane.agent_session_id == item.id;
+  });
+}
+
 }  // namespace
 
 std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView const& pane_view,
@@ -826,27 +835,38 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
       return serialized;
     }
 
-    // Pass 2: trim trailing non-essential rows while preserving counts and active/open targets.
-    while (serialized.size() > max_bytes) {
-      std::size_t removable = 0U;
-      for (AgentQueueStatusItem const& item : queue.sessions) {
-        if (!is_protected_queue_item(queue, item)) {
-          ++removable;
+    // Pass 2: trim trailing non-essential rows while preserving counts, active/open targets, and
+    // prioritizing retention of sessions attached to live panes before shedding them.
+    auto trim_rows_matching = [&](auto const& can_drop) {
+      while (serialized.size() > max_bytes) {
+        std::size_t removable = 0U;
+        for (AgentQueueStatusItem const& item : queue.sessions) {
+          if (can_drop(item)) {
+            ++removable;
+          }
         }
-      }
-      if (removable == 0U) {
-        break;
-      }
-      queue.sessions_truncated = true;
-      std::size_t to_drop = std::max<std::size_t>(1U, (removable + 3U) / 4U);
-      for (std::size_t idx = queue.sessions.size(); idx > 0U && to_drop > 0U; --idx) {
-        if (!is_protected_queue_item(queue, queue.sessions[idx - 1U])) {
-          queue.sessions.erase(queue.sessions.begin() + static_cast<std::ptrdiff_t>(idx - 1U));
-          --to_drop;
+        if (removable == 0U) {
+          break;
         }
+        queue.sessions_truncated = true;
+        std::size_t to_drop = std::max<std::size_t>(1U, (removable + 3U) / 4U);
+        for (std::size_t idx = queue.sessions.size(); idx > 0U && to_drop > 0U; --idx) {
+          if (can_drop(queue.sessions[idx - 1U])) {
+            queue.sessions.erase(queue.sessions.begin() + static_cast<std::ptrdiff_t>(idx - 1U));
+            --to_drop;
+          }
+        }
+        serialized = serialize_parent_status(status, pane_view);
       }
-      serialized = serialize_parent_status(status, pane_view);
+    };
+    trim_rows_matching([&](AgentQueueStatusItem const& item) {
+      return !is_protected_queue_item(queue, item) && !is_attached_pane_session(status, item);
+    });
+    if (serialized.size() <= max_bytes) {
+      return serialized;
     }
+    trim_rows_matching(
+        [&](AgentQueueStatusItem const& item) { return !is_protected_queue_item(queue, item); });
     if (serialized.size() <= max_bytes) {
       return serialized;
     }
@@ -937,9 +957,19 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
   if (serialized.size() <= max_bytes) {
     return serialized;
   }
-  status.active_tray = TrayId::anonymous(TrayNumber::one());
-  serialized = serialize_parent_status(status);
-  return serialized;
+  // Never fabricate a bogus active tray key (such as "anonymous:1"): emit a minimal valid status
+  // frame with empty trayKey/trayLabel and explicit statusTruncated=true when active_tray itself
+  // exceeds max_bytes.
+  std::string minimal = R"({"type":"parent.status","commandMode":)";
+  minimal.append(status.command_mode ? "true" : "false");
+  minimal.append(R"(,"trayKey":"","trayLabel":"","statusTruncated":true,"overlay":)");
+  append_json_string(minimal, overlay_name(status.overlay));
+  minimal.append(R"(,"paneMode":)");
+  append_json_string(minimal, pane_mode_name(status.pane_mode));
+  minimal.append(R"(,"paneSelectedNodes":)");
+  minimal.append(std::to_string(status.pane_selected_nodes));
+  minimal.push_back('}');
+  return minimal;
 }
 
 }  // namespace moe::parent

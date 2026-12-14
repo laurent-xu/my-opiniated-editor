@@ -1,5 +1,6 @@
 #include "src/parent/workspace_parent_wire.h"
 
+#include <google/protobuf/json/json.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/discussion/discussion_wire.pb.h"
 
 namespace moe::parent {
 namespace {
@@ -358,8 +360,9 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   EXPECT_NE(bounded_detail->find("\"id\":\"u1\""), std::string::npos);
   EXPECT_NE(bounded_detail->find("\"id\":\"u2\""), std::string::npos);
 
-  // R3-M1: 20,000 '<' chars expand 6x (\u003c) in protobuf JSON + oversized aux metadata:
-  // EVERY serialized transcript page MUST stay <= 60 KiB and reassemble losslessly!
+  // R3-M1 + R4-M1: 20,000 '<' chars expand 6x (\u003c) in protobuf JSON + oversized aux metadata
+  // + worst-case 128-byte '<'-only requestId: EVERY serialized wire frame MUST stay <= 60 KiB,
+  // and reassembly MUST drive pagination strictly from the DESERIALIZED WIRE envelope fields!
   DiscussionTurn angle_turn;
   angle_turn.turn_number = 2U;
   angle_turn.burst_number = 1U;
@@ -372,11 +375,13 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   angle_turn.stderr_diagnostics = std::string(20000U, '<');
   disc.turns.push_back(std::move(angle_turn));
 
-  std::string const huge_req_id(2000U, 'q');
+  std::string const worst_case_req_id = std::string(128U, '<') + std::string(500U, 'q');
+  std::size_t const req_id_overhead = std::min<std::size_t>(worst_case_req_id.size(), 128U) * 6U;
   std::string reassembled_angles;
   std::size_t cur_index = 1U;
   std::size_t cur_offset = 0U;
   std::size_t page_count = 0U;
+  bool saw_diagnostics_truncated = false;
   while (page_count < 20U) {
     DiscussionTranscriptPage const p =
         slice_discussion_transcript(disc, DiscussionTranscriptPageRequest{
@@ -384,26 +389,118 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
                                               .from_prose_byte_offset = cur_offset,
                                               .max_turns = 5U,
                                               .max_bytes = static_cast<std::size_t>(48U) * 1024U,
+                                              .extra_envelope_bytes = req_id_overhead,
                                           });
     std::optional<std::string> const bounded_page =
-        serialize_discussion_transcript_page_event(p, huge_req_id);
+        serialize_discussion_transcript_page_event(p, worst_case_req_id);
     if (!bounded_page.has_value()) {
       FAIL() << "expected bounded transcript page JSON";
       return;
     }
     EXPECT_LE(bounded_page->size(), static_cast<std::size_t>(60U) * 1024U);
-    EXPECT_EQ(bounded_page->find(huge_req_id), std::string::npos);
-    ASSERT_EQ(p.turns.size(), 1U);
-    reassembled_angles.append(p.turns[0].turn.prose);
+    discussion_wire::DiscussionTranscriptPageEvent wire_page;
+    absl::Status const parse_status =
+        google::protobuf::json::JsonStringToMessage(*bounded_page, &wire_page);
+    ASSERT_TRUE(parse_status.ok()) << parse_status.message();
+    EXPECT_EQ(wire_page.request_id(), std::string(128U, '<'));
+    ASSERT_EQ(wire_page.turns_size(), 1);
+    if (wire_page.turns(0).diagnostics_truncated()) {
+      saw_diagnostics_truncated = true;
+    }
+    reassembled_angles.append(wire_page.turns(0).prose());
     ++page_count;
-    if (!p.has_more) {
+    if (!wire_page.has_more()) {
       break;
     }
-    cur_index = p.next_index;
-    cur_offset = p.next_prose_byte_offset;
+    cur_index = wire_page.next_index();
+    cur_offset = wire_page.next_prose_byte_offset();
   }
   EXPECT_GT(page_count, 1U);
+  EXPECT_TRUE(saw_diagnostics_truncated);
   EXPECT_EQ(reassembled_angles, std::string(20000U, '<'));
+
+  // R4-H6 + R4-M2: Shared-prefix decision options middle-elide distinguishing suffixes with
+  // optionsTruncated=true, decisionsTruncated/totalBatchedUserDecisions reflect omitted decisions,
+  // loadDecisions paginates full untruncated decisions within 60 KiB, selectedOptions parses exact
+  // indices, AND oversized workspace_path/tray_key STILL obey the 60 KiB detail bound!
+  std::optional<BrowserDiscussionActionPayload> const nudge_with_opts = parse_browser_discussion_action(
+      R"({"action":"nudge","discussionId":"disc-9","requestId":"r-opt","message":"Extra note","selectedOptions":[{"decisionId":"u1","optionIndex":1}]})");
+  if (!nudge_with_opts.has_value()) {
+    FAIL() << "expected parsed nudge action with selectedOptions";
+    return;
+  }
+  ASSERT_EQ(nudge_with_opts->selected_options.size(), 1U);
+  EXPECT_EQ(nudge_with_opts->selected_options[0].decision_id, "u1");
+  EXPECT_EQ(nudge_with_opts->selected_options[0].option_index, 1U);
+
+  std::string const shared_prefix(160U, 'P');
+  std::string const full_opt_a = shared_prefix + " -- OPTION_ALPHA";
+  std::string const full_opt_b = shared_prefix + " -- OPTION_BETA";
+  disc.batched_user_decisions.clear();
+  for (int i = 0; i < 60; ++i) {
+    disc.batched_user_decisions.push_back(DiscussionUserDecision{
+        .id = "u" + std::to_string(i + 1),
+        .question = "Decision question " + std::to_string(i + 1) + " " + std::string(1500U, 'Q'),
+        .options = {full_opt_a, full_opt_b},
+        .recommendation = full_opt_a,
+        .raised_at_nudge_sequence = 0U,
+    });
+  }
+  std::optional<std::string> const compact_dec_detail =
+      serialize_discussion_detail_event(disc, 1U, false, static_cast<std::size_t>(16U) * 1024U);
+  if (!compact_dec_detail.has_value()) {
+    FAIL() << "expected compacted discussion detail JSON";
+    return;
+  }
+  EXPECT_LE(compact_dec_detail->size(), static_cast<std::size_t>(16U) * 1024U);
+  discussion_wire::DiscussionDetailEvent wire_detail;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*compact_dec_detail, &wire_detail).ok());
+  EXPECT_EQ(wire_detail.discussion().total_batched_user_decisions(), 60U);
+  EXPECT_TRUE(wire_detail.discussion().decisions_truncated());
+  ASSERT_GT(wire_detail.discussion().batched_user_decisions_size(), 0);
+  auto const& first_dec = wire_detail.discussion().batched_user_decisions(0);
+  EXPECT_TRUE(first_dec.options_truncated());
+  ASSERT_EQ(first_dec.options_size(), 2);
+  EXPECT_NE(first_dec.options(0).find("OPTION_ALPHA"), std::string::npos);
+  EXPECT_NE(first_dec.options(1).find("OPTION_BETA"), std::string::npos);
+  EXPECT_NE(first_dec.options(0), first_dec.options(1));
+
+  // Paginated loadDecisions delivers FULL untruncated options inside <= 60 KiB!
+  std::optional<std::string> const dec_page_json =
+      serialize_discussion_decisions_page_event(disc, DiscussionDecisionsPageRequest{
+                                                          .from_index = 0U,
+                                                          .max_decisions = 10U,
+                                                          .request_id = "req-dec-1",
+                                                      });
+  if (!dec_page_json.has_value()) {
+    FAIL() << "expected decisions page JSON";
+    return;
+  }
+  EXPECT_LE(dec_page_json->size(), static_cast<std::size_t>(60U) * 1024U);
+  discussion_wire::DiscussionDecisionsPageEvent dec_page;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*dec_page_json, &dec_page).ok());
+  EXPECT_EQ(dec_page.event(), "discussionDecisionsPage");
+  EXPECT_EQ(dec_page.request_id(), "req-dec-1");
+  EXPECT_EQ(dec_page.total_decisions(), 60U);
+  EXPECT_TRUE(dec_page.has_more());
+  ASSERT_GT(dec_page.decisions_size(), 0);
+  EXPECT_FALSE(dec_page.decisions(0).options_truncated());
+  ASSERT_EQ(dec_page.decisions(0).options_size(), 2);
+  EXPECT_EQ(dec_page.decisions(0).options(0), full_opt_a);
+  EXPECT_EQ(dec_page.decisions(0).options(1), full_opt_b);
+
+  // R4-M2: Even gigantic workspace_path and tray_key MUST stay <= 60 KiB unconditionally!
+  Discussion huge_paths_disc = disc;
+  huge_paths_disc.location.workspace_path = "/" + std::string(100000U, 'W');
+  huge_paths_disc.location.tray_key = "external:/" + std::string(100000U, 'K');
+  huge_paths_disc.location.tray_label = std::string(50000U, 'L');
+  std::optional<std::string> const bounded_huge_paths =
+      serialize_discussion_detail_event(huge_paths_disc, 1U, false);
+  if (!bounded_huge_paths.has_value()) {
+    FAIL() << "expected bounded huge paths detail JSON";
+    return;
+  }
+  EXPECT_LE(bounded_huge_paths->size(), static_cast<std::size_t>(60U) * 1024U);
 
   // Correlated handoff & nudge result events (ok & error cases).
   std::optional<std::string> const ok_handoff =

@@ -114,6 +114,11 @@ message ClaudeJsonEnvelopeWire {
   string session_id = 5;
 }
 
+message BrowserDiscussionSelectedOption {
+  string decision_id = 1;
+  uint32 option_index = 2;
+}
+
 message BrowserDiscussionAction {
   string action = 1;
   string discussion_id = 2;
@@ -135,6 +140,7 @@ message BrowserDiscussionAction {
   uint32 from_prose_byte_offset = 18;
   string request_id = 19;
   bool allow_replace_live_implementer = 20;
+  repeated BrowserDiscussionSelectedOption selected_options = 21;
 }
 
 message OpenDiscussionEvent {
@@ -183,6 +189,7 @@ message DiscussionUserDecisionEvent {
   string question = 2;
   repeated string options = 3;
   string recommendation = 4;
+  bool options_truncated = 5;
 }
 
 message DiscussionUserNudgeEvent {
@@ -237,11 +244,24 @@ message DiscussionDetailPayload {
   bool has_live_implementer = 42;
   uint64 handoff_summary_revision = 43;
   bool summary_truncated = 44;
+  uint32 total_batched_user_decisions = 45;
+  bool decisions_truncated = 46;
 }
 
 message DiscussionDetailEvent {
   string event = 1;
   DiscussionDetailPayload discussion = 2;
+}
+
+message DiscussionDecisionsPageEvent {
+  string event = 1;
+  string discussion_id = 2;
+  string request_id = 3;
+  uint32 total_decisions = 4;
+  uint32 from_index = 5;
+  uint32 next_index = 6;
+  bool has_more = 7;
+  repeated DiscussionUserDecisionEvent decisions = 8;
 }
 
 message DiscussionTranscriptTurnEvent {
@@ -268,6 +288,7 @@ message DiscussionTranscriptTurnEvent {
   int64 created_at_ms = 21;
   uint32 prose_byte_offset = 22;
   uint32 prose_total_bytes = 23;
+  bool diagnostics_truncated = 24;
 }
 
 message DiscussionTranscriptPageEvent {

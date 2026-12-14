@@ -379,6 +379,9 @@ void send_discussion_detail_event(std::optional<base::FileDescriptor> view_descr
                                   Discussion const& discussion,
                                   UnifiedQueueCoordinator const& queue,
                                   AgentSessionRuntime const& agent_runtime);
+void send_discussion_decisions_page_event(std::optional<base::FileDescriptor> view_descriptor,
+                                          Discussion const& discussion,
+                                          DiscussionDecisionsPageRequest const& request);
 void send_discussion_transcript_page_event(std::optional<base::FileDescriptor> view_descriptor,
                                            DiscussionTranscriptPage const& page,
                                            std::string_view request_id = {});

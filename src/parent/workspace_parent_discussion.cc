@@ -540,11 +540,25 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
         send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
       }
     }
+  } else if (kind == "loadDecisions") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+        send_discussion_decisions_page_event(channels.view, *detail,
+                                             DiscussionDecisionsPageRequest{
+                                                 .from_index = action.from_index,
+                                                 .max_decisions = action.max_turns,
+                                                 .request_id = action.request_id,
+                                             });
+      }
+    }
   } else if (kind == "loadTranscript") {
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value()) {
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
         constexpr std::size_t WIRE_TRANSCRIPT_PAGE_BYTES = static_cast<std::size_t>(48U) * 1024U;
+        std::size_t const request_id_wire_overhead =
+            std::min<std::size_t>(action.request_id.size(), 128U) * 6U;
         DiscussionTranscriptPage const page = slice_discussion_transcript(
             *detail,
             DiscussionTranscriptPageRequest{
@@ -553,6 +567,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                 .max_turns = action.max_turns == 0U ? DEFAULT_DISCUSSION_TRANSCRIPT_PAGE_TURNS
                                                     : action.max_turns,
                 .max_bytes = WIRE_TRANSCRIPT_PAGE_BYTES,
+                .extra_envelope_bytes = request_id_wire_overhead,
             });
         send_discussion_transcript_page_event(channels.view, page, action.request_id);
       }
@@ -583,21 +598,70 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         !id.has_value()) {
       emit_nudge_error("Invalid discussion ID for nudge.");
-    } else if (manager.nudge(*id, action.message, action.answered_decision_ids, now)) {
-      reload_agent_overlay_if_open(agent, services);
-      if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
-      }
-      send_discussion_nudge_result_event(channels.view, DiscussionNudgeResultEventInput{
-                                                            .request_id = action.request_id,
-                                                            .discussion_id = id->value(),
-                                                            .ok = true,
-                                                        });
-      publish = true;
-      redraw = agent.overlay != nullptr;
     } else {
-      emit_nudge_error(
-          manager.status_notice().value_or("Unable to accept nudge for this discussion."));
+      std::string effective_message = action.message;
+      std::vector<std::string> effective_answered_ids = action.answered_decision_ids;
+      bool options_valid = true;
+      if (!action.selected_options.empty()) {
+        Discussion const* const target_disc = manager.find(*id);
+        if (target_disc == nullptr) {
+          emit_nudge_error("Discussion not found.");
+          options_valid = false;
+        } else {
+          std::string resolved_lines;
+          for (BrowserDiscussionSelectedOptionPayload const& sel : action.selected_options) {
+            auto const dec_it = std::ranges::find_if(
+                target_disc->batched_user_decisions,
+                [&](DiscussionUserDecision const& d) { return d.id == sel.decision_id; });
+            if (dec_it == target_disc->batched_user_decisions.end()) {
+              emit_nudge_error("Selected decision '" + sel.decision_id +
+                               "' is no longer open; refresh discussion.");
+              options_valid = false;
+              break;
+            }
+            if (sel.option_index >= dec_it->options.size()) {
+              emit_nudge_error("Selected option index for decision '" + sel.decision_id +
+                               "' is invalid.");
+              options_valid = false;
+              break;
+            }
+            if (!resolved_lines.empty()) {
+              resolved_lines.push_back('\n');
+            }
+            resolved_lines += "- " + dec_it->id + ": " + dec_it->options[sel.option_index];
+            if (std::ranges::find(effective_answered_ids, dec_it->id) ==
+                effective_answered_ids.end()) {
+              effective_answered_ids.push_back(dec_it->id);
+            }
+          }
+          if (options_valid) {
+            std::string const trimmed_free_text = base::trim_ascii_whitespace(action.message);
+            if (trimmed_free_text.empty()) {
+              effective_message = std::move(resolved_lines);
+            } else {
+              effective_message = resolved_lines + "\n\n" + trimmed_free_text;
+            }
+          }
+        }
+      }
+      if (options_valid) {
+        if (manager.nudge(*id, std::move(effective_message), effective_answered_ids, now)) {
+          reload_agent_overlay_if_open(agent, services);
+          if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+            send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+          }
+          send_discussion_nudge_result_event(channels.view, DiscussionNudgeResultEventInput{
+                                                                .request_id = action.request_id,
+                                                                .discussion_id = id->value(),
+                                                                .ok = true,
+                                                            });
+          publish = true;
+          redraw = agent.overlay != nullptr;
+        } else {
+          emit_nudge_error(
+              manager.status_notice().value_or("Unable to accept nudge for this discussion."));
+        }
+      }
     }
   } else if (kind == "pause") {
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
