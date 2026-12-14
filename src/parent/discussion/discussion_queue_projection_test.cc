@@ -1,0 +1,219 @@
+#include "src/parent/discussion/discussion_queue_projection.h"
+
+#include <gtest/gtest.h>
+#include <poll.h>
+#include <sys/stat.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace moe::parent {
+namespace {
+
+template <typename T>
+T const& require_value(std::optional<T> const& opt) {
+  if (!opt.has_value()) {
+    throw std::logic_error("expected optional to have value");
+  }
+  return opt.value();
+}
+
+std::filesystem::path unique_temp_dir(std::string const& name) {
+  char const* const tmp = std::getenv("TEST_TMPDIR");
+  std::filesystem::path const base = (tmp != nullptr && tmp[0] != '\0')
+                                         ? std::filesystem::path(tmp)
+                                         : std::filesystem::temp_directory_path();
+  std::filesystem::path const dir = base / ("moe_discussion_queue_test_" + name);
+  std::error_code ignored;
+  std::filesystem::remove_all(dir, ignored);
+  std::filesystem::create_directories(dir);
+  return dir;
+}
+
+std::filesystem::path write_executable_script(std::filesystem::path const& path,
+                                              std::string const& content) {
+  std::ofstream out(path);
+  out << content;
+  out.close();
+  ::chmod(path.c_str(), 0755);
+  return path;
+}
+
+void pump_until_settled(DiscussionManager& manager, DiscussionId const& id) {
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  std::int64_t ts = 2000;
+  while (std::chrono::steady_clock::now() < deadline) {
+    Discussion const* const current = manager.find(id);
+    if (current != nullptr && current->state != AgentSessionState::WORKING) {
+      return;
+    }
+    pollfd pfd{.fd = manager.notification_descriptor().value(), .events = POLLIN, .revents = 0};
+    if (::poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN) != 0) {
+      static_cast<void>(manager.poll_completed_turns(DiscussionTimestamp(ts)));
+      ts += 100;
+    }
+  }
+}
+
+TEST(DiscussionQueueProjectionTest, ProjectsOrderingCountsPriorityQuickJumpAndPickers) {
+  std::filesystem::path const dir = unique_temp_dir("unified");
+  std::filesystem::path const workspace = dir / "ws";
+  std::filesystem::create_directories(workspace);
+
+  std::filesystem::path const fake_agy = write_executable_script(
+      dir / "fake_agy.sh",
+      "#!/bin/sh\n"
+      "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a1\","
+      "\"status\":\"SUCCESS\",\"response\":\"ok\\n```json\\n"
+      "{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":\\\"Unified brief\\\","
+      "\\\"points\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+      "\\\"title\\\":\\\"T\\\",\\\"recommendation\\\":\\\"R\\\"}],"
+      "\\\"point_stances\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+      "\\\"stance\\\":\\\"support\\\",\\\"rationale\\\":\\\"ok\\\"}]}\\n```\"}}'\n");
+  std::filesystem::path const fake_codex = write_executable_script(
+      dir / "fake_codex.sh",
+      "#!/bin/sh\n"
+      "out=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  if [ \"$1\" = '-o' ] && [ $# -ge 2 ]; then out=\"$2\"; shift 2; continue; fi\n"
+      "  shift\n"
+      "done\n"
+      "cat <<'EOF' > \"$out\"\n"
+      "agree\n"
+      "```json\n"
+      "{\"verdict\":\"AGREED\",\"point_stances\":[{\"point_id\":\"p1\",\"revision\":1,"
+      "\"stance\":\"support\",\"rationale\":\"agree\"}]}\n"
+      "```\n"
+      "EOF\n"
+      "printf '%s\\n' '{\"type\":\"turn.completed\"}'\n");
+
+  PaneId const pane_one = require_value(PaneId::from_value(1U));
+  PaneId const pane_two = require_value(PaneId::from_value(2U));
+
+  AgentSessionRuntime agents = AgentSessionRuntime::load_or_recover(
+      dir / "agents.pb", AgentProviderCommands{}, AgentSessionTimestamp(1000));
+  AgentSessionId const a_working = agents.register_cli_launch(AgentProvider::CODEX,
+                                                              AgentSessionLocation{
+                                                                  .tray_key = "anonymous:1",
+                                                                  .tray_label = "ws",
+                                                                  .workspace_path = workspace,
+                                                                  .pane_id = pane_one,
+                                                              },
+                                                              AgentSessionTimestamp(1000));
+  AgentSessionId const a_idle = agents.register_cli_launch(AgentProvider::ANTIGRAVITY,
+                                                           AgentSessionLocation{
+                                                               .tray_key = "anonymous:1",
+                                                               .tray_label = "ws",
+                                                               .workspace_path = workspace,
+                                                               .pane_id = pane_two,
+                                                           },
+                                                           AgentSessionTimestamp(1050));
+  ASSERT_TRUE(agents.handle_program_status("anonymous:1", pane_one,
+                                           OscProgramStatusEvent{
+                                               .state = OscProgramState::WORKING,
+                                               .blocked_kind = std::nullopt,
+                                               .app = "codex",
+                                           },
+                                           /*pane_visible=*/false, AgentSessionTimestamp(1100)));
+  ASSERT_EQ(agents.find(a_working)->state, AgentSessionState::WORKING);
+  ASSERT_EQ(agents.find(a_idle)->state, AgentSessionState::SEEN_IDLE);
+
+  DiscussionProviderCommandConfig disc_cfg;
+  disc_cfg.commands.antigravity = {fake_agy.string()};
+  disc_cfg.commands.codex = {fake_codex.string()};
+  disc_cfg.scratch_directory = dir / "scratch";
+  DiscussionManager discussions = DiscussionManager::load_or_recover(
+      dir / "discussions.pb", disc_cfg, DiscussionTimestamp(1000));
+  std::string const workspace_str = workspace.string();
+  DiscussionLocation const loc =
+      require_value(resolve_discussion_location(DiscussionLocationInput{
+                                                    .tray_key = "anonymous:1",
+                                                    .tray_label = "ws",
+                                                    .workspace_path = workspace_str,
+                                                })
+                        .location);
+  DiscussionId const d_unread = require_value(
+      discussions
+          .create_and_start("Architecture", loc, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                            DiscussionTimestamp(1200))
+          .id);
+  pump_until_settled(discussions, d_unread);
+  ASSERT_EQ(discussions.find(d_unread)->state, AgentSessionState::UNREAD_FINISHED);
+
+  // Bind a_working as implementer; counts must still treat discussion and implementer separately.
+  ASSERT_TRUE(discussions.record_handoff(d_unread, AgentProvider::CODEX, "Handoff", a_working,
+                                         DiscussionTimestamp(2500)));
+
+  UnifiedQueueCoordinator queue;
+  AgentAttentionCounts const counts =
+      UnifiedQueueCoordinator::compute_attention_counts(agents, discussions);
+  EXPECT_EQ(counts.agents, 3U);
+  EXPECT_EQ(counts.action, 0U);
+  EXPECT_EQ(counts.unread, 1U);
+  EXPECT_EQ(counts.working, 1U);
+
+  // Queue ordering: B (d_unread) < C (a_working) < D (a_idle).
+  std::vector<ProjectedQueueRow> const rows = queue.project_active_queue(agents, discussions);
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0].kind, QueueItemKind::DISCUSSION);
+  EXPECT_EQ(rows[0].id, d_unread.value());
+  EXPECT_EQ(rows[1].kind, QueueItemKind::AGENT_SESSION);
+  EXPECT_EQ(rows[1].id, a_working.value());
+  EXPECT_EQ(rows[2].kind, QueueItemKind::AGENT_SESSION);
+  EXPECT_EQ(rows[2].id, a_idle.value());
+
+  // Unified P1/P2 across agent and discussion, plus move up/down.
+  QueueItemKey const key_agent{.kind = QueueItemKind::AGENT_SESSION, .id = a_idle.value()};
+  QueueItemKey const key_disc{.kind = QueueItemKind::DISCUSSION, .id = d_unread.value()};
+  EXPECT_TRUE(queue.toggle_priority(key_agent, agents, discussions));
+  EXPECT_TRUE(queue.toggle_priority(key_disc, agents, discussions));
+  EXPECT_EQ(queue.priority_rank(key_agent), 1U);
+  EXPECT_EQ(queue.priority_rank(key_disc), 2U);
+  EXPECT_TRUE(queue.move_priority(key_disc, AgentPriorityDirection::UP, agents, discussions));
+  EXPECT_EQ(queue.priority_rank(key_disc), 1U);
+  EXPECT_EQ(queue.priority_rank(key_agent), 2U);
+
+  // Quick-jump visits B (d_unread), D (a_idle), then C (a_working last).
+  QueueItemTarget const j1 =
+      require_value(queue.quick_jump_next(agents, discussions, std::nullopt));
+  ASSERT_TRUE(std::holds_alternative<QueueDiscussionTarget>(j1));
+  EXPECT_EQ(std::get<QueueDiscussionTarget>(j1).discussion_id, d_unread);
+
+  QueueItemTarget const j2 = require_value(queue.quick_jump_next(agents, discussions, key_disc));
+  ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(j2));
+  EXPECT_EQ(std::get<QueuePaneTarget>(j2).session_id, a_idle);
+
+  QueueItemTarget const j3 = require_value(queue.quick_jump_next(agents, discussions, key_agent));
+  ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(j3));
+  EXPECT_EQ(std::get<QueuePaneTarget>(j3).session_id, a_working);
+
+  // Recent picker includes both agents and discussion with priority label.
+  std::vector<AgentSessionPickerRow> const recent =
+      queue.build_unified_picker_rows(agents, discussions, AgentPickerView::RECENT, 3000);
+  ASSERT_EQ(recent.size(), 3U);
+  EXPECT_EQ(recent[0].discussion_id, d_unread.value());
+  EXPECT_FALSE(recent[0].id.has_value());
+  EXPECT_NE(recent[0].display_line.find("P1"), std::string::npos);
+
+  // Archiving discussion clears its priority and moves it to Archive picker.
+  EXPECT_EQ(discussions.request_archive(d_unread, DiscussionTimestamp(4000)),
+            AgentArchiveOutcome::ARCHIVED);
+  queue.sync_from_sources(agents, discussions);
+  EXPECT_FALSE(queue.priority_rank(key_disc).has_value());
+  EXPECT_EQ(queue.priority_rank(key_agent), 1U);
+
+  std::vector<AgentSessionPickerRow> const archived =
+      queue.build_unified_picker_rows(agents, discussions, AgentPickerView::ARCHIVE, 4500);
+  ASSERT_EQ(archived.size(), 1U);
+  EXPECT_EQ(archived[0].discussion_id, d_unread.value());
+}
+
+}  // namespace
+}  // namespace moe::parent

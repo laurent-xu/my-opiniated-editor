@@ -590,6 +590,9 @@ std::vector<Discussion> DiscussionStore::load() const {
                                             ? std::nullopt
                                             : std::optional<AgentSessionId>(AgentSessionId(
                                                   entry.bound_implementer_session_id())),
+        .bound_implementer_provider = from_optional_provider(entry.bound_implementer_provider()),
+        .approved_handoff_prompt = optional_string(entry.approved_handoff_prompt()),
+        .ledger_item_id = optional_string(entry.ledger_item_id()),
         .current_brief = entry.current_brief(),
         .current_points = {},
         .current_stances = {},
@@ -754,6 +757,18 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
     if (std::optional<AgentSessionId> const& implementer = discussion.bound_implementer_session_id;
         implementer.has_value()) {
       entry->set_bound_implementer_session_id(implementer.value().value());
+    }
+    if (std::optional<AgentProvider> const provider = discussion.bound_implementer_provider;
+        provider.has_value()) {
+      entry->set_bound_implementer_provider(to_proto(provider.value()));
+    }
+    if (std::optional<std::string> const& handoff_prompt = discussion.approved_handoff_prompt;
+        handoff_prompt.has_value()) {
+      entry->set_approved_handoff_prompt(*handoff_prompt);
+    }
+    if (std::optional<std::string> const& ledger_item = discussion.ledger_item_id;
+        ledger_item.has_value()) {
+      entry->set_ledger_item_id(*ledger_item);
     }
     entry->set_current_brief(discussion.current_brief);
     for (DiscussionDecisionPoint const& pt : discussion.current_points) {

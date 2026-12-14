@@ -90,4 +90,6 @@ bool retry_discussion_turn(Discussion& discussion, DiscussionTimestamp now);
 
 void archive_discussion(Discussion& discussion, DiscussionTimestamp now);
 
+bool reopen_archived_discussion(Discussion& discussion, DiscussionTimestamp now);
+
 }  // namespace moe::parent

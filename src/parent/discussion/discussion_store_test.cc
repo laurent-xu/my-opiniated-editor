@@ -150,6 +150,9 @@ TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
   mark_turn_dispatched(working, require_value(maybe_p2), DiscussionTimestamp(1300));
   append_discussion_nudge(working, "Yes, external state only.", DiscussionTimestamp(1350), {"u1"});
   working.bound_implementer_session_id = AgentSessionId("sess-99");
+  working.bound_implementer_provider = AgentProvider::CODEX;
+  working.approved_handoff_prompt = "Implement the approved brief carefully.";
+  working.ledger_item_id = "ledger-42";
 
   Discussion finished = create_discussion(
       DiscussionCreateRequest{

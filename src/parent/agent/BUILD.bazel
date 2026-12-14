@@ -324,6 +324,7 @@ cc_library(
     hdrs = ["agent_session_runtime.h"],
     visibility = [
         "//src/parent:__pkg__",
+        "//src/parent/discussion:__pkg__",
         "//src/parent/runtime:__pkg__",
         "//src/parent/status:__pkg__",
     ],
@@ -358,6 +359,7 @@ cc_library(
     hdrs = ["agent_session_picker_model.h"],
     visibility = [
         "//src/parent:__pkg__",
+        "//src/parent/discussion:__pkg__",
         "//src/parent/runtime:__pkg__",
     ],
     deps = [

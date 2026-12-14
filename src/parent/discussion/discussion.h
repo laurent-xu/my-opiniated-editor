@@ -192,6 +192,9 @@ struct Discussion {
   std::optional<DiscussionTurnRole> active_turn_role = std::nullopt;
   std::optional<DiscussionTimestamp> active_turn_started_at = std::nullopt;
   std::optional<AgentSessionId> bound_implementer_session_id = std::nullopt;
+  std::optional<AgentProvider> bound_implementer_provider = std::nullopt;
+  std::optional<std::string> approved_handoff_prompt = std::nullopt;
+  std::optional<std::string> ledger_item_id = std::nullopt;
   std::string current_brief;
   std::vector<DiscussionDecisionPoint> current_points;
   std::vector<DiscussionPointStance> current_stances;

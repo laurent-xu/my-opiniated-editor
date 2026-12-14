@@ -153,3 +153,81 @@ cc_test(
         "@googletest//:gtest_main",
     ],
 )
+
+cc_library(
+    name = "discussion_turn_worker",
+    srcs = ["discussion_turn_worker.cc"],
+    hdrs = ["discussion_turn_worker.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":discussion_model",
+        ":discussion_prompt_builder",
+        ":discussion_provider_runner",
+        ":discussion_reducer",
+        "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+    ],
+)
+
+cc_test(
+    name = "discussion_turn_worker_test",
+    srcs = ["discussion_turn_worker_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":discussion_turn_worker",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "discussion_manager",
+    srcs = ["discussion_manager.cc"],
+    hdrs = ["discussion_manager.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":discussion_model",
+        ":discussion_provider_runner",
+        ":discussion_reducer",
+        ":discussion_store",
+        ":discussion_turn_worker",
+        "//src/base:ascii_whitespace",
+        "//src/base:file_descriptor",
+        "//src/parent/agent:agent_session",
+        "//src/parent/agent:agent_session_runtime",
+    ],
+)
+
+cc_test(
+    name = "discussion_manager_test",
+    srcs = ["discussion_manager_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":discussion_manager",
+        ":discussion_reducer",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_library(
+    name = "discussion_queue_projection",
+    srcs = ["discussion_queue_projection.cc"],
+    hdrs = ["discussion_queue_projection.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":discussion_manager",
+        ":discussion_model",
+        "//src/parent/agent:agent_session",
+        "//src/parent/agent:agent_session_picker_model",
+        "//src/parent/agent:agent_session_runtime",
+    ],
+)
+
+cc_test(
+    name = "discussion_queue_projection_test",
+    srcs = ["discussion_queue_projection_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":discussion_queue_projection",
+        "@googletest//:gtest_main",
+    ],
+)

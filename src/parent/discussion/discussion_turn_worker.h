@@ -1,0 +1,68 @@
+#pragma once
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "src/base/file_descriptor.h"
+#include "src/base/owned_file_descriptor.h"
+#include "src/parent/discussion/discussion.h"
+#include "src/parent/discussion/discussion_provider_runner.h"
+#include "src/parent/discussion/discussion_reducer.h"
+
+namespace moe::parent {
+
+struct DiscussionTurnWorkerRequest {
+  DiscussionId discussion_id;
+  DiscussionDispatchPlan plan;
+  Discussion discussion_snapshot;
+  DiscussionProviderCommandConfig config;
+};
+
+struct DiscussionTurnWorkerCompletion {
+  DiscussionId discussion_id;
+  DiscussionDispatchPlan plan;
+  DiscussionTurnExecutionResult result;
+};
+
+class DiscussionTurnWorker {
+ public:
+  DiscussionTurnWorker();
+  DiscussionTurnWorker(DiscussionTurnWorker const&) = delete;
+  DiscussionTurnWorker& operator=(DiscussionTurnWorker const&) = delete;
+  ~DiscussionTurnWorker();
+
+  void start_turn(DiscussionTurnWorkerRequest request);
+  void cancel(DiscussionId const& discussion_id);
+  void cancel_all();
+
+  [[nodiscard]] base::FileDescriptor notification_descriptor() const noexcept {
+    return notify_read.get();
+  }
+  [[nodiscard]] std::vector<DiscussionTurnWorkerCompletion> take_completed();
+  [[nodiscard]] bool has_in_flight(DiscussionId const& discussion_id) const;
+
+ private:
+  struct WorkerEntry {
+    DiscussionId discussion_id;
+    std::uint64_t attempt_id = 0U;
+    std::shared_ptr<std::atomic<bool>> cancel_flag;
+    std::shared_ptr<std::atomic<bool>> done;
+    std::thread thread;
+  };
+
+  void notify_ready();
+  void drain_notifications();
+  void reap_finished_workers();
+  void shutdown_and_join();
+
+  base::OwnedFileDescriptor notify_read;
+  base::OwnedFileDescriptor notify_write;
+  mutable std::mutex mutex;
+  std::vector<DiscussionTurnWorkerCompletion> completed;
+  std::vector<WorkerEntry> workers;
+};
+
+}  // namespace moe::parent

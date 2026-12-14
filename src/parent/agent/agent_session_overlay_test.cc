@@ -62,6 +62,17 @@ TEST(AgentSessionOverlayTest, SelectsExactSessionIdAndReloadsArchiveView) {
   }
   ASSERT_TRUE(overlay->finished());
   EXPECT_EQ(overlay->selected_session_id(), AgentSessionId("agent-9"));
+  EXPECT_FALSE(overlay->selected_discussion_id().has_value());
+
+  // Verify discussion rows preserve discussion_id without a fake AgentSessionId.
+  std::vector<AgentSessionPickerRow> const disc_rows{
+      {.id = std::nullopt,
+       .display_line = "    Unread    Discuss tray 1  Verified  1m  Topic",
+       .discussion_id = "disc-1"},
+  };
+  overlay->reload(AgentPickerView::RECENT, disc_rows, std::nullopt, std::string("disc-1"));
+  EXPECT_FALSE(overlay->highlighted_session_id().has_value());
+  EXPECT_EQ(overlay->highlighted_discussion_id(), "disc-1");
 }
 
 }  // namespace

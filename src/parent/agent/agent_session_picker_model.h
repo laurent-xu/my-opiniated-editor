@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,8 +16,9 @@ enum class AgentPickerView : std::uint8_t {
 };
 
 struct AgentSessionPickerRow {
-  AgentSessionId id;
+  std::optional<AgentSessionId> id = std::nullopt;
   std::string display_line;
+  std::optional<std::string> discussion_id = std::nullopt;
 };
 
 [[nodiscard]] std::string format_agent_relative_age_ms(std::int64_t elapsed_ms);

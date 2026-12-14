@@ -1691,5 +1691,16 @@ TEST(DiscussionReducerTest,
   EXPECT_EQ(t1_prompt.find(R"("source_turns":[1,2])"), std::string::npos);
 }
 
+TEST(DiscussionReducerTest, ReopenArchivedDiscussionReturnsToSeenIdleWithoutAutoDispatch) {
+  Discussion discussion = make_test_discussion();
+  archive_discussion(discussion, DiscussionTimestamp(500));
+  ASSERT_EQ(discussion.state, AgentSessionState::ARCHIVED);
+  EXPECT_TRUE(reopen_archived_discussion(discussion, DiscussionTimestamp(600)));
+  EXPECT_EQ(discussion.state, AgentSessionState::SEEN_IDLE);
+  EXPECT_FALSE(discussion.burst_in_progress);
+  EXPECT_FALSE(next_discussion_dispatch(discussion).has_value());
+  EXPECT_FALSE(reopen_archived_discussion(discussion, DiscussionTimestamp(700)));
+}
+
 }  // namespace
 }  // namespace moe::parent

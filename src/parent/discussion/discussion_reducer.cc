@@ -1340,4 +1340,42 @@ void archive_discussion(Discussion& discussion, DiscussionTimestamp const now) {
   discussion.last_activity_at = now;
 }
 
+bool reopen_archived_discussion(Discussion& discussion, DiscussionTimestamp const now) {
+  if (discussion.state != AgentSessionState::ARCHIVED) {
+    return false;
+  }
+  discussion.active_attempt_id = 0U;
+  discussion.active_turn_provider = std::nullopt;
+  discussion.active_turn_role = std::nullopt;
+  discussion.active_turn_started_at = std::nullopt;
+  discussion.paused = false;
+  discussion.burst_in_progress = false;
+  if (!discussion.batched_user_decisions.empty()) {
+    discussion.state = AgentSessionState::NEEDS_ACTION;
+    discussion.resolution_status = DiscussionResolutionStatus::NEEDS_USER_DECISION;
+    discussion.needs_action_reason = DiscussionNeedsActionReason::BATCHED_USER_DECISION;
+    discussion.status_detail =
+        std::to_string(discussion.batched_user_decisions.size()) + " batched decision(s) needed";
+  } else {
+    std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
+    discussion.state = AgentSessionState::SEEN_IDLE;
+    discussion.needs_action_reason = std::nullopt;
+    if (is_brief_fully_verified(discussion)) {
+      discussion.resolution_status = DiscussionResolutionStatus::VERIFIED;
+      discussion.status_detail = "Verified";
+    } else if (any_point_has_dissent(summaries)) {
+      discussion.resolution_status = DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
+      discussion.status_detail = "Reopened";
+    } else {
+      discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
+      discussion.status_detail = "Reopened";
+    }
+  }
+  ++discussion.summary_revision;
+  discussion.last_seen_summary_revision = discussion.summary_revision;
+  discussion.state_entered_at = now;
+  discussion.last_activity_at = now;
+  return true;
+}
+
 }  // namespace moe::parent
