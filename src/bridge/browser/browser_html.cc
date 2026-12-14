@@ -168,6 +168,8 @@ std::string browser_html() {
           </span>
         </div>
         <div id="footer-actions">
+          <button id="restart-master" type="button"
+            title="Pull origin/master (--rebase) and restart from master, or refresh to reconnect when disconnected (Hold Escape + Shift + R)">Restart</button>
           <button id="fit-panes" type="button"
             title="Fit panes to desktop display (Hold Escape and press 0)">Fit</button>
           <button id="file-search-toggle" type="button" aria-controls="file-search-side-pane"
@@ -202,6 +204,7 @@ std::string browser_html() {
                 <dt><kbd>Esc+F</kbd></dt><dd>Toggle File Search side pane (Tab switch file/content, Up/Down browse matches &amp; preview, Enter Neovim tab, Shift+Enter new pane, Esc+Y / Esc+Shift+Y copy path / all, Esc+G/O/L/I quote)</dd>
                 <dt><kbd>Esc+B</kbd></dt><dd>Toggle Idea Ledger side pane (log ideas, pick and dispatch to agents or trays)</dd>
                 <dt><kbd>Esc+Shift+B</kbd></dt><dd>Open fuzzy Idea Ledger picker (Tab Active/All, Enter dispatch dialog, Esc+O/G/L quick-dispatch, Esc+J jump, Esc+D done, Esc+X archive)</dd>
+                <dt><kbd>Esc+Shift+R</kbd></dt><dd>Pull origin/master (--rebase) and restart instance from master (or refresh to reconnect when disconnected)</dd>
                 <dt><kbd>Esc+?</kbd></dt><dd>Open keyboard shortcuts</dd>
                 <dt><kbd>Esc</kbd></dt><dd>Cancel mode or confirmation, close overlay, or send Escape</dd>
               </dl>

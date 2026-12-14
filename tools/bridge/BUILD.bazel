@@ -16,6 +16,18 @@ py_test(
 )
 
 py_library(
+    name = "instance_restart",
+    srcs = ["instance_restart.py"],
+)
+
+py_test(
+    name = "instance_restart_test",
+    srcs = ["instance_restart_test.py"],
+    deps = [":instance_restart"],
+    tags = ["unit"],
+)
+
+py_library(
     name = "web_push",
     srcs = ["web_push.py"],
 )
@@ -31,7 +43,10 @@ py_binary(
     name = "https_proxy",
     srcs = ["https_proxy.py"],
     main = "https_proxy.py",
-    deps = [":web_push"],
+    deps = [
+        ":instance_restart",
+        ":web_push",
+    ],
 )
 
 py_test(
@@ -39,8 +54,12 @@ py_test(
     srcs = ["https_proxy_test.py"],
     data = [
         "https_proxy.py",
+        "instance_restart.py",
         "web_push.py",
     ],
-    deps = [":web_push"],
+    deps = [
+        ":instance_restart",
+        ":web_push",
+    ],
     tags = ["integration"],
 )

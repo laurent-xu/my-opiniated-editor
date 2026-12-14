@@ -39,6 +39,7 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+import instance_restart
 import web_push
 
 
@@ -236,14 +237,8 @@ def default_session_database(public_port: int) -> Path:
     configured = os.environ.get("MOE_BRIDGE_SESSION_DATABASE")
     if configured:
         return Path(configured)
-    state_root = Path(
-        os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")
-    )
     return (
-        state_root
-        / "my-opiniated-editor"
-        / "instances"
-        / f"port-{public_port}"
+        instance_restart.default_instance_state_directory(public_port)
         / "browser-sessions.sqlite3"
     )
 
@@ -1010,10 +1005,43 @@ class ProxyServer(ThreadingHTTPServer):
             web_push.PushSendResult,
         ] = web_push.send_web_push,
         status_poll_interval: float = 1.5,
+        public_port: int | None = None,
+        state_directory: Path | None = None,
+        current_worktree: Path | None = None,
+        master_worktree_resolver: Callable[
+            [Path], Path
+        ] = instance_restart.resolve_master_worktree,
+        master_worktree_verifier: Callable[
+            [Path], None
+        ] = instance_restart.verify_master_worktree,
+        restart_launcher: Callable[[int, Path, Path, str], str] | None = None,
     ) -> None:
         allowed_origins = validate_allowed_origins(allowed_origin)
         super().__init__(address, ProxyHandler)
         self.upstream_port = upstream_port
+        self.public_port = self.server_port if public_port is None else public_port
+        self.state_directory = (
+            instance_restart.default_instance_state_directory(self.public_port)
+            if state_directory is None
+            else state_directory
+        )
+        self.current_worktree = (
+            Path(
+                os.environ.get("MOE_BRIDGE_WORKTREE")
+                or Path(__file__).resolve().parent.parent.parent
+            )
+            if current_worktree is None
+            else current_worktree
+        )
+        self.instance_id = secrets.token_hex(8)
+        self._master_worktree_resolver = master_worktree_resolver
+        self._master_worktree_verifier = master_worktree_verifier
+        self._restart_launcher = (
+            restart_launcher
+            if restart_launcher is not None
+            else self._default_restart_launcher
+        )
+        self._restart_lock = threading.Lock()
         self.password_record = password_record
         self.session_store = session_store
         self.allowed_origins = allowed_origins
@@ -1033,6 +1061,109 @@ class ProxyServer(ThreadingHTTPServer):
                 daemon=True,
             )
             self._watcher_thread.start()
+
+    @staticmethod
+    def _default_restart_launcher(
+        public_port: int,
+        master_worktree: Path,
+        state_directory: Path,
+        request_id: str,
+    ) -> str:
+        return instance_restart.launch_detached_restart(
+            public_port,
+            master_worktree,
+            state_directory,
+            request_id,
+            proxy_script=Path(__file__).resolve(),
+        )
+
+    def start_master_restart(self) -> tuple[int, dict[str, object]]:
+        status_file = instance_restart.status_file_path(self.state_directory)
+        lock_file = instance_restart.lock_file_path(self.state_directory)
+        with self._restart_lock:
+            now = self.wall_time()
+            active = instance_restart.is_restart_in_progress(
+                status_file, lock_file, now=now
+            )
+            if active is not None:
+                return 202, {
+                    **active,
+                    "ok": True,
+                    "alreadyRunning": True,
+                    "proxyInstanceId": self.instance_id,
+                }
+            try:
+                master_worktree = self._master_worktree_resolver(self.current_worktree)
+                self._master_worktree_verifier(master_worktree)
+            except Exception as error:
+                return 409, {
+                    "ok": False,
+                    "error": str(error),
+                    "proxyInstanceId": self.instance_id,
+                }
+
+            request_id = secrets.token_hex(8)
+            now_int = int(now)
+            initial_status: dict[str, object] = {
+                "requestId": request_id,
+                "state": "running",
+                "phase": "pulling",
+                "message": "Pulling origin/master (--rebase)...",
+                "masterWorktree": str(master_worktree),
+                "startedAt": now_int,
+                "updatedAt": now_int,
+            }
+            instance_restart.write_restart_status(status_file, initial_status)
+            try:
+                unit_name = self._restart_launcher(
+                    self.public_port,
+                    master_worktree,
+                    self.state_directory,
+                    request_id,
+                )
+            except Exception as error:
+                failed_status: dict[str, object] = {
+                    **initial_status,
+                    "state": "failed",
+                    "phase": "starting",
+                    "message": "Failed to launch restart job",
+                    "error": str(error),
+                    "updatedAt": int(self.wall_time()),
+                }
+                instance_restart.write_restart_status(status_file, failed_status)
+                return 500, {
+                    **failed_status,
+                    "ok": False,
+                    "proxyInstanceId": self.instance_id,
+                }
+            response_payload: dict[str, object] = {
+                **initial_status,
+                "ok": True,
+                "unitName": unit_name,
+                "proxyInstanceId": self.instance_id,
+            }
+            return 202, response_payload
+
+    def master_restart_status(self) -> dict[str, object]:
+        status_file = instance_restart.status_file_path(self.state_directory)
+        lock_file = instance_restart.lock_file_path(self.state_directory)
+        status = instance_restart.read_restart_status(status_file)
+        if status is None:
+            return {"state": "idle", "proxyInstanceId": self.instance_id}
+        if status.get("state") == "running":
+            active = instance_restart.is_restart_in_progress(
+                status_file, lock_file, now=self.wall_time()
+            )
+            if active is None:
+                return {
+                    **status,
+                    "state": "failed",
+                    "error": str(
+                        status.get("error") or "Restart job ended unexpectedly"
+                    ),
+                    "proxyInstanceId": self.instance_id,
+                }
+        return {**status, "proxyInstanceId": self.instance_id}
 
     def authenticate_credentials(
         self, username: str, password: str
@@ -1161,6 +1292,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
         if request_path in {"/push/subscribe", "/push/unsubscribe", "/push/test"}:
             self._handle_push_post(request_path)
+            return
+        if request_path == "/instance/restart-master":
+            self._handle_restart_master_post()
             return
         self._send_body(405, b"method not allowed\n", "text/plain; charset=utf-8")
 
@@ -1309,6 +1443,24 @@ class ProxyHandler(BaseHTTPRequestHandler):
             web_push.PushSubscription(endpoint=endpoint, p256dh=p256dh, auth=auth)
         )
         self._send_json(200, {"ok": True})
+
+    def _handle_restart_master_post(self) -> None:
+        if (
+            self.proxy_server.allowed_origins
+            and self.headers.get("Origin") not in self.proxy_server.allowed_origins
+        ):
+            self._send_body(403, b"origin not allowed\n", "text/plain; charset=utf-8")
+            return
+        if self.headers.get("X-Moe-Request") != "1":
+            self._send_json(403, {"ok": False, "error": "missing X-Moe-Request header"})
+            return
+        if self._authenticated_session() is None:
+            self._send_body(
+                401, b"authentication required\n", "text/plain; charset=utf-8"
+            )
+            return
+        status_code, payload = self.proxy_server.start_master_restart()
+        self._send_json(status_code, payload)
 
     def _send_login_page(
         self,
@@ -1471,7 +1623,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         session = self._authenticated_session()
         if session is None:
-            if websocket_upgrade or request_path.startswith("/push/"):
+            if (
+                websocket_upgrade
+                or request_path.startswith("/push/")
+                or request_path.startswith("/instance/")
+            ):
                 self._send_body(
                     401,
                     b"authentication required\n",
@@ -1488,6 +1644,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     safe_next = sanitize_next_path(self.path)
                     login_location = f"/login?next={quote(safe_next, safe='')}"
                 self._redirect(login_location, cookie)
+            return
+        if request_path == "/instance/restart-status":
+            self._send_json(200, self.proxy_server.master_restart_status())
             return
         if request_path == "/push/config":
             if self.proxy_server.vapid_keys is None:
@@ -1829,6 +1988,8 @@ def serve_https(
         session_store,
         allowed_origin=allowed_origin,
         vapid_keys=vapid_keys,
+        public_port=public_port,
+        state_directory=instance_restart.default_instance_state_directory(public_port),
     )
     server.socket = context.wrap_socket(server.socket, server_side=True)
     print(
@@ -1866,11 +2027,26 @@ def parse_args() -> argparse.Namespace:
         "--allowed-origin",
         default=os.environ.get("MOE_BRIDGE_ALLOWED_ORIGIN"),
     )
+
+    restart_master = commands.add_parser("restart-master")
+    restart_master.add_argument("--https-port", required=True, type=_network_port)
+    restart_master.add_argument("--master-worktree", required=True, type=Path)
+    restart_master.add_argument("--state-directory", required=True, type=Path)
+    restart_master.add_argument("--request-id", required=True)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.command == "restart-master":
+        sys.exit(
+            instance_restart.execute_restart_master(
+                args.https_port,
+                args.master_worktree,
+                args.state_directory,
+                args.request_id,
+            )
+        )
     paths = default_secret_paths()
     if args.command == "create-secrets":
         create_secrets(args.username, paths)

@@ -19,6 +19,7 @@ from urllib.parse import urlencode
 sys.path.append(os.path.dirname(__file__))
 
 import https_proxy
+import instance_restart
 from https_proxy import (
     AUTHENTICATION_ATTEMPT_RETENTION_SECONDS,
     PERSISTENT_SESSION_DURATION_SECONDS,
@@ -1347,6 +1348,7 @@ class HttpsProxyTest(unittest.TestCase):
             work_dir = Path(temp_dir)
             proxy_copy = work_dir / "https_proxy.py"
             shutil.copyfile(https_proxy.__file__, proxy_copy)
+            shutil.copyfile(instance_restart.__file__, work_dir / "instance_restart.py")
             shutil.copyfile(web_push.__file__, work_dir / "web_push.py")
             env = {
                 key: value
@@ -1365,6 +1367,218 @@ class HttpsProxyTest(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse((work_dir / "__pycache__").exists())
+
+    def test_restart_master_endpoints_require_auth_csrf_and_origin_and_track_status(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            master_dir = root / "master"
+            master_dir.mkdir()
+            state_dir = root / "state"
+            launched: list[tuple[int, Path, Path, str]] = []
+            current_time = [10_000.0]
+
+            def fake_launcher(
+                port: int, worktree: Path, state: Path, request_id: str
+            ) -> str:
+                launched.append((port, worktree, state, request_id))
+                return f"moe-restart-master-{port}-{request_id}"
+
+            session_store = SessionStore(
+                ":memory:", self.record, current_time=lambda: current_time[0]
+            )
+            proxy = ProxyServer(
+                ("127.0.0.1", 0),
+                1,
+                self.record,
+                session_store,
+                allowed_origin=ALLOWED_ORIGIN,
+                wall_time=lambda: current_time[0],
+                public_port=7683,
+                state_directory=state_dir,
+                current_worktree=root / "feature",
+                master_worktree_resolver=lambda _cwd: master_dir,
+                master_worktree_verifier=lambda _path: None,
+                restart_launcher=fake_launcher,
+            )
+            self.start(proxy)
+            token, _expires_at = session_store.create(
+                USERNAME, SESSION_DURATION_SECONDS
+            )
+            cookie = f"{SESSION_COOKIE_NAME}={token}"
+            try:
+                # Unauthenticated status and restart return 401 (not 303 redirect).
+                status, _h, _b = self.request(
+                    proxy.server_port, "GET", "/instance/restart-status"
+                )
+                self.assertEqual(status, 401)
+                status, _h, _b = self.request(
+                    proxy.server_port,
+                    "POST",
+                    "/instance/restart-master",
+                    body=b"{}",
+                    headers={
+                        "Origin": ALLOWED_ORIGIN,
+                        "X-Moe-Request": "1",
+                        "Content-Length": "2",
+                    },
+                )
+                self.assertEqual(status, 401)
+
+                # Wrong origin is rejected with 403.
+                status, _h, _b = self.request(
+                    proxy.server_port,
+                    "POST",
+                    "/instance/restart-master",
+                    body=b"{}",
+                    headers={
+                        "Cookie": cookie,
+                        "Origin": "https://evil.example",
+                        "X-Moe-Request": "1",
+                        "Content-Length": "2",
+                    },
+                )
+                self.assertEqual(status, 403)
+
+                # Missing X-Moe-Request header is rejected with 403.
+                status, _h, _b = self.request(
+                    proxy.server_port,
+                    "POST",
+                    "/instance/restart-master",
+                    body=b"{}",
+                    headers={
+                        "Cookie": cookie,
+                        "Origin": ALLOWED_ORIGIN,
+                        "Content-Length": "2",
+                    },
+                )
+                self.assertEqual(status, 403)
+
+                # Initial status is idle with proxyInstanceId.
+                status, _h, body = self.request(
+                    proxy.server_port,
+                    "GET",
+                    "/instance/restart-status",
+                    headers={"Cookie": cookie},
+                )
+                self.assertEqual(status, 200)
+                idle_payload = json.loads(body)
+                self.assertEqual(idle_payload["state"], "idle")
+                self.assertEqual(idle_payload["proxyInstanceId"], proxy.instance_id)
+
+                # Authenticated restart launches detached job for public_port and master_dir.
+                status, _h, body = self.request(
+                    proxy.server_port,
+                    "POST",
+                    "/instance/restart-master",
+                    body=b"{}",
+                    headers={
+                        "Cookie": cookie,
+                        "Origin": ALLOWED_ORIGIN,
+                        "X-Moe-Request": "1",
+                        "Content-Length": "2",
+                    },
+                )
+                self.assertEqual(status, 202)
+                started = json.loads(body)
+                self.assertTrue(started["ok"])
+                self.assertEqual(started["state"], "running")
+                self.assertEqual(started["phase"], "pulling")
+                self.assertEqual(started["proxyInstanceId"], proxy.instance_id)
+                self.assertEqual(len(launched), 1)
+                self.assertEqual(launched[0][0], 7683)
+                self.assertEqual(launched[0][1], master_dir)
+                self.assertEqual(launched[0][2], state_dir)
+                self.assertEqual(launched[0][3], started["requestId"])
+
+                # Duplicate request while running deduplicates instead of double-launching.
+                status, _h, body = self.request(
+                    proxy.server_port,
+                    "POST",
+                    "/instance/restart-master",
+                    body=b"{}",
+                    headers={
+                        "Cookie": cookie,
+                        "Origin": ALLOWED_ORIGIN,
+                        "X-Moe-Request": "1",
+                        "Content-Length": "2",
+                    },
+                )
+                self.assertEqual(status, 202)
+                dup = json.loads(body)
+                self.assertTrue(dup["alreadyRunning"])
+                self.assertEqual(dup["requestId"], started["requestId"])
+                self.assertEqual(len(launched), 1)
+
+                # Status reflects updates written by the detached worker.
+                instance_restart.write_restart_status(
+                    instance_restart.status_file_path(state_dir),
+                    {
+                        "requestId": started["requestId"],
+                        "state": "succeeded",
+                        "phase": "restarted",
+                        "message": "Restarted from master",
+                    },
+                )
+                status, _h, body = self.request(
+                    proxy.server_port,
+                    "GET",
+                    f"/instance/restart-status?requestId={started['requestId']}",
+                    headers={"Cookie": cookie},
+                )
+                self.assertEqual(status, 200)
+                done_payload = json.loads(body)
+                self.assertEqual(done_payload["state"], "succeeded")
+                self.assertEqual(done_payload["phase"], "restarted")
+                self.assertEqual(done_payload["proxyInstanceId"], proxy.instance_id)
+            finally:
+                proxy.shutdown()
+                proxy.server_close()
+
+    def test_restart_master_returns_conflict_when_master_verification_fails(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            state_dir = root / "state"
+            session_store = SessionStore(":memory:", self.record)
+
+            def fail_verify(_path: Path) -> None:
+                raise RuntimeError("master worktree is not on branch master")
+
+            proxy = ProxyServer(
+                ("127.0.0.1", 0),
+                1,
+                self.record,
+                session_store,
+                public_port=7683,
+                state_directory=state_dir,
+                master_worktree_resolver=lambda _cwd: root / "master",
+                master_worktree_verifier=fail_verify,
+            )
+            self.start(proxy)
+            token, _expires_at = session_store.create(
+                USERNAME, SESSION_DURATION_SECONDS
+            )
+            cookie = f"{SESSION_COOKIE_NAME}={token}"
+            try:
+                status, _h, body = self.request(
+                    proxy.server_port,
+                    "POST",
+                    "/instance/restart-master",
+                    body=b"{}",
+                    headers={
+                        "Cookie": cookie,
+                        "X-Moe-Request": "1",
+                        "Content-Length": "2",
+                    },
+                )
+                self.assertEqual(status, 409)
+                payload = json.loads(body)
+                self.assertFalse(payload["ok"])
+                self.assertIn("not on branch master", payload["error"])
+            finally:
+                proxy.shutdown()
+                proxy.server_close()
 
 
 if __name__ == "__main__":

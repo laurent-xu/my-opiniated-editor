@@ -32,6 +32,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         'title="Open Recent/Archive picker (Hold Esc + A)">Picker</button>',
         html,
     )
+    test_case.assertIn('id="restart-master"', html)
     test_case.assertIn('id="fit-panes"', html)
     test_case.assertIn('id="agent-queue-toggle"', html)
     test_case.assertIn('id="host-resources"', html)
@@ -59,6 +60,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "<kbd>Esc+W</kbd>",
         "<kbd>Esc+1</kbd>&ndash;<kbd>9</kbd>",
         "<kbd>Esc+P</kbd>",
+        "<kbd>Esc+Shift+R</kbd>",
         "<kbd>Esc+?</kbd>",
         "<kbd>Esc+C</kbd> / <kbd>Esc+D</kbd>",
         "<kbd>Y</kbd> / <kbd>N</kbd> / <kbd>Enter</kbd>",
@@ -188,6 +190,15 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     )
     test_case.assertIn("function fitDisplayManually()", client_js)
     test_case.assertIn('FIT_DISPLAY: "fitDisplay"', client_js)
+    test_case.assertIn('RESTART_MASTER: "restartMaster"', client_js)
+    test_case.assertIn(
+        "async function triggerRestartFromMasterOrReconnect()", client_js
+    )
+    test_case.assertIn('fetch("/instance/restart-master"', client_js)
+    test_case.assertIn("fetch(`/instance/restart-status${query}`", client_js)
+    test_case.assertIn('fetch("/health", { cache: "no-store" })', client_js)
+    test_case.assertIn("masterRestart.sawDisconnect = true;", client_js)
+    test_case.assertIn("window.location.reload();", client_js)
     test_case.assertIn('if (event.code === "Digit0" || event.key === "0")', client_js)
     test_case.assertIn("record.fitAddon.fit()", client_js)
     test_case.assertIn("renderPaneView(status.paneView || null)", client_js)
@@ -483,6 +494,9 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
         "#workspace-body.file-search-side-pane-open.agent-side-pane-open {", css
     )
     test_case.assertIn("#file-search-side-pane {\n", css)
+    test_case.assertIn("#restart-master,", css)
+    test_case.assertIn("#restart-master.restarting", css)
+    test_case.assertIn("#restart-master.disconnected", css)
     test_case.assertIn("#fit-panes,", css)
     test_case.assertIn("#agent-side-pane", css)
     test_case.assertIn("#host-resources", css)
@@ -532,9 +546,12 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('data-key="ctrlo" aria-label="Ctrl+O">^O</button>', mobile_html)
     test_case.assertIn('data-key="ctrlr" aria-label="Ctrl+R">^R</button>', mobile_html)
     test_case.assertIn('id="mobile-host-bar"', mobile_html)
+    test_case.assertIn('id="mobile-restart-master-btn"', mobile_html)
     test_case.assertIn('id="mobile-host-cpu-value"', mobile_html)
     test_case.assertIn('id="mobile-host-mem-value"', mobile_html)
     test_case.assertIn('id="mobile-queue-host-bar"', mobile_html)
+    test_case.assertIn('id="mobile-queue-restart-master-btn"', mobile_html)
+    test_case.assertIn('id="mobile-queue-notice"', mobile_html)
     test_case.assertIn('id="mobile-compose-input"', mobile_html)
     test_case.assertIn('id="mobile-queue-sheet"', mobile_html)
     test_case.assertIn('id="mobile-tab-panes"', mobile_html)
@@ -576,8 +593,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("overscroll-behavior-x: contain;", mobile_css)
     test_case.assertIn(".key-btn.is-pressed", mobile_css)
     test_case.assertIn("#mobile-host-bar", mobile_css)
+    test_case.assertIn(".host-restart-btn", mobile_css)
     test_case.assertIn(".mobile-host-bar-fill", mobile_css)
     test_case.assertIn(".mobile-queue-host-bar", mobile_css)
+    test_case.assertIn(".mobile-sheet-notice", mobile_css)
     test_case.assertIn("touch-action: none;", mobile_css)
     test_case.assertIn("#mobile-selection-handles", mobile_css)
     test_case.assertIn(".mobile-sel-handle", mobile_css)
@@ -594,6 +613,21 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("function fitActiveTerminalForDisplay()", mobile_js)
     test_case.assertIn(
         'fitBtn.addEventListener("click", fitActiveTerminalForDisplay)', mobile_js
+    )
+    test_case.assertIn(
+        "async function triggerRestartFromMasterOrReconnect()", mobile_js
+    )
+    test_case.assertIn('fetch("/instance/restart-master"', mobile_js)
+    test_case.assertIn("fetch(`/instance/restart-status${query}`", mobile_js)
+    test_case.assertIn('fetch("/health", { cache: "no-store" })', mobile_js)
+    test_case.assertIn("masterRestart.sawDisconnect = true;", mobile_js)
+    test_case.assertIn(
+        'restartMasterBtn.addEventListener("click", triggerRestartFromMasterOrReconnect)',
+        mobile_js,
+    )
+    test_case.assertIn(
+        'queueRestartMasterBtn.addEventListener("click", triggerRestartFromMasterOrReconnect)',
+        mobile_js,
     )
     test_case.assertIn("function scrollTerminalLines(", mobile_js)
     test_case.assertIn("function setSelectMode(", mobile_js)

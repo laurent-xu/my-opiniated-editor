@@ -193,3 +193,13 @@ reboots. With no worktree argument, the restart helper uses its own checkout.
 
 Restarting the C++ bridge also restarts that instance's parent PTY. Browser
 reload and WebSocket reconnect do not.
+
+Authenticated desktop (`Hold Esc + Shift + R` or the footer `Restart` button)
+and mobile (`Restart` on the Host bar) clients can also trigger a pull and
+restart from the `master` worktree via `POST /instance/restart-master`. When
+connected, the HTTPS proxy runs a detached `systemd-run --user` job that executes
+`git pull --rebase origin master` on the `master` worktree and then runs
+`restart_bridge.sh` for the current instance port, while the browser waits for
+disconnect and automatically reconnects once the restarted instance is healthy.
+When the client is already disconnected, the shortcut/button skips pulling and
+refreshes the page to reconnect.

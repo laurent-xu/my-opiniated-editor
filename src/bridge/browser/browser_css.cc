@@ -912,6 +912,7 @@ body {
   white-space: nowrap;
 }
 
+#restart-master,
 #fit-panes,
 #ledger-toggle,
 #agent-queue-toggle,
@@ -924,6 +925,19 @@ body {
   cursor: pointer;
   font: inherit;
   padding: 2px 6px;
+}
+
+#restart-master.restarting {
+  background: #2b2114;
+  border-color: #8a6428;
+  color: #f5d06f;
+  cursor: wait;
+}
+
+#restart-master.disconnected {
+  background: #173439;
+  border-color: #3a7c87;
+  color: #7cdce8;
 }
 
 #ledger-toggle.has-items {

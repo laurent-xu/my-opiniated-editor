@@ -200,7 +200,8 @@ button:disabled {
   transition: opacity 160ms ease;
 }
 
-#mobile-host-bar.stale {
+#mobile-host-bar.stale .host-bar-title,
+#mobile-host-bar.stale .host-bar-metrics {
   opacity: 0.55;
 }
 
@@ -215,7 +216,47 @@ button:disabled {
 .host-bar-metrics {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.host-restart-btn {
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  border-radius: 7px;
+  min-height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.host-restart-btn:active {
+  opacity: 0.75;
+}
+
+.host-restart-btn.restarting {
+  background: #2b2114;
+  border-color: #8a6428;
+  color: #fde047;
+}
+
+.host-restart-btn.disconnected {
+  background: var(--accent-dark);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+@media (max-width: 380px) {
+  .host-bar-title {
+    display: none;
+  }
+
+  .mobile-host-track {
+    width: 24px;
+  }
 }
 
 .mobile-host-metric {
@@ -274,6 +315,10 @@ button:disabled {
 
 .mobile-queue-host-bar {
   flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 5px 14px;
   background: #0e1614;
   border-bottom: 1px solid var(--border);
@@ -281,6 +326,19 @@ button:disabled {
   font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+.mobile-sheet-notice {
+  flex: 0 0 auto;
+  padding: 6px 14px;
+  background: #1d2d28;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--accent);
+}
+
+.mobile-sheet-notice[hidden] {
+  display: none;
 }
 
 #mobile-notice-bar {

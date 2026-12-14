@@ -57,6 +57,9 @@ std::string mobile_html() {
             <span class="mobile-host-track" aria-hidden="true"><span id="mobile-host-mem-bar" class="mobile-host-bar-fill"></span></span>
           </span>
         </div>
+        <button id="mobile-restart-master-btn" type="button" class="host-restart-btn"
+          aria-label="Pull origin master and restart from master, or refresh when disconnected"
+          title="Pull origin/master (--rebase) and restart from master, or refresh when disconnected">Restart</button>
       </div>
 
       <div id="mobile-notice-bar" role="status" aria-live="polite" hidden></div>
@@ -120,7 +123,13 @@ std::string mobile_html() {
             <button id="mobile-queue-close-btn" type="button" class="btn-ghost btn-sm">Done</button>
           </div>
         </div>
-        <div id="mobile-queue-host-bar" class="mobile-queue-host-bar" aria-label="Host CPU and memory usage">Host &middot; CPU --% &middot; MEM --%</div>
+        <div id="mobile-queue-host-bar" class="mobile-queue-host-bar" aria-label="Host CPU and memory usage">
+          <span id="mobile-queue-host-text">Host &middot; CPU --% &middot; MEM --%</span>
+          <button id="mobile-queue-restart-master-btn" type="button" class="host-restart-btn"
+            aria-label="Pull origin master and restart from master, or refresh when disconnected"
+            title="Pull origin/master (--rebase) and restart from master, or refresh when disconnected">Restart</button>
+        </div>
+        <div id="mobile-queue-notice" class="mobile-sheet-notice" role="status" aria-live="polite" hidden></div>
         <div id="mobile-queue-tabs" class="sheet-tabs" role="tablist" aria-label="List view">
           <button id="mobile-tab-agents" type="button" class="seg-btn active" role="tab" aria-selected="true" data-tab="agents">Agents</button>
           <button id="mobile-tab-panes" type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="panes">Panes</button>

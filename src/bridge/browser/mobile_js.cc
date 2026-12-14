@@ -51,7 +51,11 @@ std::string mobile_js() {
   const hostMemBarEl = document.getElementById("mobile-host-mem-bar");
   const hostCpuMetricEl = hostBarEl?.querySelector('[data-metric="cpu"]') || null;
   const hostMemMetricEl = hostBarEl?.querySelector('[data-metric="memory"]') || null;
+  const restartMasterBtn = document.getElementById("mobile-restart-master-btn");
   const queueHostBarEl = document.getElementById("mobile-queue-host-bar");
+  const queueHostTextEl = document.getElementById("mobile-queue-host-text");
+  const queueRestartMasterBtn = document.getElementById("mobile-queue-restart-master-btn");
+  const queueNoticeEl = document.getElementById("mobile-queue-notice");
   const noticeBarEl = document.getElementById("mobile-notice-bar");
   const stageEl = document.getElementById("mobile-stage");
   const terminalSlotEl = document.getElementById("mobile-terminal-slot");
@@ -192,6 +196,16 @@ std::string mobile_js() {
   let visibilityHeartbeatTimer = null;
   let windowFocused = document.visibilityState === "visible";
   let swRegistration = null;
+  const masterRestart = {
+    active: false,
+    requestId: null,
+    initialProxyInstanceId: null,
+    phase: "idle",
+    sawDisconnect: false,
+    pollTimer: null,
+    pollInFlight: false,
+    newProxySeenAt: null,
+  };
 
   const KEY_SEQUENCES = Object.freeze({
     up: "\x1b[A",
@@ -206,20 +220,318 @@ std::string mobile_js() {
     ctrlr: "\x12",
   });
 
-  function showNotice(text) {
+  function showNotice(text, durationMs = 4500) {
     if (!text) {
       noticeBarEl.hidden = true;
+      if (queueNoticeEl) {
+        queueNoticeEl.hidden = true;
+      }
       return;
     }
     noticeBarEl.textContent = text;
     noticeBarEl.hidden = false;
+    if (queueNoticeEl) {
+      queueNoticeEl.textContent = text;
+      queueNoticeEl.hidden = false;
+    }
     if (noticeTimer !== null) {
       clearTimeout(noticeTimer);
-    }
-    noticeTimer = setTimeout(() => {
-      noticeBarEl.hidden = true;
       noticeTimer = null;
-    }, 4500);
+    }
+    if (durationMs > 0) {
+      noticeTimer = setTimeout(() => {
+        noticeBarEl.hidden = true;
+        if (queueNoticeEl) {
+          queueNoticeEl.hidden = true;
+        }
+        noticeTimer = null;
+      }, durationMs);
+    }
+  }
+
+  function isSocketConnected() {
+    return connectionState === "connected" && Boolean(socket && socket.readyState === WebSocket.OPEN);
+  }
+
+  function redirectToMobileLogin() {
+    const next = encodeURIComponent(window.location.pathname + window.location.search);
+    window.location.replace(`/login?next=${next}`);
+  }
+
+  function masterRestartNoticeText() {
+    if (!masterRestart.active) {
+      return "";
+    }
+    if (masterRestart.sawDisconnect || masterRestart.phase === "reconnecting") {
+      return "Disconnected - waiting for restarted server...";
+    }
+    if (masterRestart.phase === "building") {
+      return "Building and restarting from master...";
+    }
+    return "Pulling origin/master (--rebase)...";
+  }
+
+  function syncRestartMasterButtons() {
+    const connected = isSocketConnected();
+    const buttons = [restartMasterBtn, queueRestartMasterBtn].filter(Boolean);
+    for (const btn of buttons) {
+      if (masterRestart.active && !masterRestart.sawDisconnect && connected) {
+        btn.textContent = "Restarting...";
+        btn.disabled = true;
+        btn.classList.add("restarting");
+        btn.classList.remove("disconnected");
+      } else {
+        btn.disabled = false;
+        btn.classList.remove("restarting");
+        if (!connected) {
+          btn.textContent =
+            masterRestart.active && masterRestart.sawDisconnect ? "Reconnecting..." : "Reconnect";
+          btn.classList.add("disconnected");
+        } else {
+          btn.textContent = "Restart";
+          btn.classList.remove("disconnected");
+        }
+      }
+    }
+  }
+
+  function clearMasterRestart() {
+    if (masterRestart.pollTimer !== null) {
+      clearTimeout(masterRestart.pollTimer);
+      masterRestart.pollTimer = null;
+    }
+    masterRestart.active = false;
+    masterRestart.requestId = null;
+    masterRestart.initialProxyInstanceId = null;
+    masterRestart.phase = "idle";
+    masterRestart.sawDisconnect = false;
+    masterRestart.pollInFlight = false;
+    masterRestart.newProxySeenAt = null;
+    syncRestartMasterButtons();
+  }
+
+  async function isServerHealthy() {
+    try {
+      const response = await fetch("/health", { cache: "no-store" });
+      if (response.status === 401) {
+        redirectToMobileLogin();
+        return false;
+      }
+      if (!response.ok) {
+        return false;
+      }
+      const contentType = response.headers.get("content-type") || "";
+      if (!contentType.includes("application/json")) {
+        if (response.url && new URL(response.url, window.location.origin).pathname === "/login") {
+          redirectToMobileLogin();
+        }
+        return false;
+      }
+      const data = await response.json();
+      return Boolean(data && data.ok === true);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function scheduleMasterRestartPoll(delayMs = 700) {
+    if (!masterRestart.active) {
+      return;
+    }
+    if (masterRestart.pollTimer !== null) {
+      clearTimeout(masterRestart.pollTimer);
+    }
+    masterRestart.pollTimer = setTimeout(() => {
+      masterRestart.pollTimer = null;
+      pollMasterRestartStatus();
+    }, delayMs);
+  }
+
+  async function pollMasterRestartStatus() {
+    if (!masterRestart.active || masterRestart.pollInFlight) {
+      return;
+    }
+    masterRestart.pollInFlight = true;
+    try {
+      const query = masterRestart.requestId
+        ? `?requestId=${encodeURIComponent(masterRestart.requestId)}`
+        : "";
+      const response = await fetch(`/instance/restart-status${query}`, { cache: "no-store" });
+      if (!masterRestart.active) {
+        return;
+      }
+      if (response.status === 401) {
+        redirectToMobileLogin();
+        return;
+      }
+      if (response.status === 502 || response.status === 503 || response.status === 504) {
+        masterRestart.sawDisconnect = true;
+        masterRestart.phase = "reconnecting";
+        renderHeader();
+        showNotice(masterRestartNoticeText(), 0);
+        scheduleMasterRestartPoll(600);
+        return;
+      }
+      if (response.status === 404) {
+        if (masterRestart.sawDisconnect) {
+          if (await isServerHealthy()) {
+            window.location.reload();
+            return;
+          }
+          scheduleMasterRestartPoll(600);
+          return;
+        }
+        clearMasterRestart();
+        showNotice("Restart status unavailable on this server", 6000);
+        return;
+      }
+      if (!response.ok) {
+        scheduleMasterRestartPoll(800);
+        return;
+      }
+      const status = await response.json();
+      if (!masterRestart.active || !status || typeof status !== "object") {
+        return;
+      }
+      const serverRestarted = Boolean(
+        masterRestart.initialProxyInstanceId &&
+          status.proxyInstanceId &&
+          status.proxyInstanceId !== masterRestart.initialProxyInstanceId,
+      );
+      if (serverRestarted) {
+        masterRestart.sawDisconnect = true;
+        masterRestart.phase = "reconnecting";
+        if (masterRestart.newProxySeenAt === null) {
+          masterRestart.newProxySeenAt = performance.now();
+        }
+      }
+      const sameRequest =
+        !masterRestart.requestId ||
+        !status.requestId ||
+        status.requestId === masterRestart.requestId;
+      if (status.state === "failed" && sameRequest) {
+        if (serverRestarted && (await isServerHealthy())) {
+          window.location.reload();
+          return;
+        }
+        clearMasterRestart();
+        showNotice(`Restart failed: ${status.error || "unknown error"}`, 8000);
+        if (!isSocketConnected()) {
+          connectSocket();
+        }
+        return;
+      }
+      if (
+        (status.state === "succeeded" || status.state === "idle" || !sameRequest) &&
+        (masterRestart.sawDisconnect || serverRestarted || !isSocketConnected())
+      ) {
+        if (await isServerHealthy()) {
+          window.location.reload();
+          return;
+        }
+        renderHeader();
+        showNotice(masterRestartNoticeText(), 0);
+        scheduleMasterRestartPoll(500);
+        return;
+      }
+      if (
+        serverRestarted &&
+        masterRestart.newProxySeenAt !== null &&
+        performance.now() - masterRestart.newProxySeenAt >= 3000 &&
+        (await isServerHealthy())
+      ) {
+        window.location.reload();
+        return;
+      }
+      if (status.state === "running" && !serverRestarted && isSocketConnected()) {
+        masterRestart.sawDisconnect = false;
+      }
+      if (!masterRestart.sawDisconnect && typeof status.phase === "string" && status.phase) {
+        masterRestart.phase = status.phase;
+      }
+      renderHeader();
+      showNotice(masterRestartNoticeText(), 0);
+      scheduleMasterRestartPoll(masterRestart.sawDisconnect ? 600 : 800);
+    } catch (_) {
+      if (!masterRestart.active) {
+        return;
+      }
+      masterRestart.sawDisconnect = true;
+      masterRestart.phase = "reconnecting";
+      renderHeader();
+      showNotice(masterRestartNoticeText(), 0);
+      scheduleMasterRestartPoll(600);
+    } finally {
+      masterRestart.pollInFlight = false;
+    }
+  }
+
+  async function triggerRestartFromMasterOrReconnect() {
+    if (!isSocketConnected()) {
+      window.location.reload();
+      return;
+    }
+    if (masterRestart.active) {
+      showNotice("Restart from master already in progress", 3000);
+      return;
+    }
+    masterRestart.active = true;
+    masterRestart.requestId = null;
+    masterRestart.initialProxyInstanceId = null;
+    masterRestart.phase = "pulling";
+    masterRestart.sawDisconnect = false;
+    masterRestart.newProxySeenAt = null;
+    renderHeader();
+    showNotice(masterRestartNoticeText(), 0);
+    try {
+      const response = await fetch("/instance/restart-master", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Moe-Request": "1",
+        },
+        body: "{}",
+        cache: "no-store",
+      });
+      if (response.status === 401) {
+        clearMasterRestart();
+        redirectToMobileLogin();
+        return;
+      }
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch (_) {
+        payload = null;
+      }
+      if (!response.ok || !payload || payload.ok !== true) {
+        const message =
+          payload && typeof payload.error === "string" && payload.error
+            ? payload.error
+            : (response.status === 404
+                ? "Restart from master requires the HTTPS bridge service"
+                : `Restart request failed (HTTP ${response.status})`);
+        clearMasterRestart();
+        showNotice(`Restart failed: ${message}`, 8000);
+        return;
+      }
+      masterRestart.requestId = typeof payload.requestId === "string" ? payload.requestId : null;
+      masterRestart.initialProxyInstanceId =
+        typeof payload.proxyInstanceId === "string" ? payload.proxyInstanceId : null;
+      if (!masterRestart.sawDisconnect && typeof payload.phase === "string" && payload.phase) {
+        masterRestart.phase = payload.phase;
+      }
+      renderHeader();
+      showNotice(masterRestartNoticeText(), 0);
+      scheduleMasterRestartPoll(masterRestart.sawDisconnect ? 500 : 700);
+    } catch (_) {
+      if (!isSocketConnected()) {
+        window.location.reload();
+        return;
+      }
+      clearMasterRestart();
+      showNotice("Restart failed: unable to reach server", 8000);
+    }
   }
 
   function paneMapKey(trayKey, paneId) {
@@ -914,9 +1226,12 @@ std::string mobile_js() {
     }
     const cpuText = hostResources.cpuPercent !== null ? `${hostResources.cpuPercent}%` : "--%";
     const memText = hostResources.memoryPercent !== null ? `${hostResources.memoryPercent}%` : "--%";
-    if (queueHostBarEl) {
+    if (queueHostTextEl) {
+      queueHostTextEl.textContent = `Host \u00b7 CPU ${cpuText} \u00b7 MEM ${memText}`;
+    } else if (queueHostBarEl) {
       queueHostBarEl.textContent = `Host \u00b7 CPU ${cpuText} \u00b7 MEM ${memText}`;
     }
+    syncRestartMasterButtons();
   }
 
   function applyHostResources(resources) {
@@ -2161,6 +2476,9 @@ std::string mobile_js() {
   }
 
   function connectSocket() {
+    if (masterRestart.active && masterRestart.sawDisconnect) {
+      return;
+    }
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -2224,6 +2542,14 @@ std::string mobile_js() {
       }
       socket = null;
       connectionState = "reconnecting";
+      if (masterRestart.active) {
+        masterRestart.sawDisconnect = true;
+        masterRestart.phase = "reconnecting";
+        renderHeader();
+        showNotice(masterRestartNoticeText(), 0);
+        scheduleMasterRestartPoll(500);
+        return;
+      }
       renderHeader();
       fetch("/auth/session", { cache: "no-store" })
         .then((resp) => {
@@ -3372,6 +3698,12 @@ std::string mobile_js() {
     reportVisibility();
   }
 
+  if (restartMasterBtn) {
+    restartMasterBtn.addEventListener("click", triggerRestartFromMasterOrReconnect);
+  }
+  if (queueRestartMasterBtn) {
+    queueRestartMasterBtn.addEventListener("click", triggerRestartFromMasterOrReconnect);
+  }
   if (fitBtn) {
     fitBtn.addEventListener("click", fitActiveTerminalForDisplay);
   }
@@ -3943,6 +4275,9 @@ std::string mobile_js() {
   document.addEventListener("visibilitychange", () => {
     windowFocused = document.visibilityState === "visible";
     if (document.visibilityState === "visible") {
+      if (masterRestart.active) {
+        scheduleMasterRestartPoll(100);
+      }
       connectSocket();
       claimActivePaneSize();
       scheduleFit(120);
@@ -3954,6 +4289,9 @@ std::string mobile_js() {
 
   window.addEventListener("focus", () => {
     windowFocused = true;
+    if (masterRestart.active) {
+      scheduleMasterRestartPoll(100);
+    }
     connectSocket();
     claimActivePaneSize();
     reportVisibility(true);
