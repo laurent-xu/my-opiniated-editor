@@ -50,6 +50,88 @@ def wait_for_process_exit(pid: int, timeout_seconds: float = 3.0) -> None:
     raise AssertionError(f"process {pid} is still alive after {timeout_seconds}s")
 
 
+def start_claimed_handoff(
+    client: WebSocketClient,
+    base_payload: dict,
+    verified_dir: Path,
+    timeout_seconds: float = 10.0,
+) -> str:
+    """Send a held handoff, retrying if the shell hasn't emitted its precmd prompt yet."""
+    deadline = time.monotonic() + timeout_seconds
+    base_req_id = str(base_payload["requestId"])
+    attempt = 0
+    while time.monotonic() < deadline:
+        attempt += 1
+        req_id = base_req_id if attempt == 1 else f"{base_req_id}-try-{attempt}"
+        payload = dict(base_payload)
+        payload["requestId"] = req_id
+        client.send_discussion_action(payload)
+        attempt_deadline = min(deadline, time.monotonic() + 2.5)
+        retry_needed = False
+        while time.monotonic() < attempt_deadline:
+            if verified_dir.exists() and list(verified_dir.glob("*.claimed")):
+                return req_id
+            try:
+                evt = client.read_ui_event_where(
+                    lambda e, rid=req_id: e.get("event") == "discussionHandoffResult"
+                    and e.get("requestId") == rid,
+                    "check transient prompt-not-ready rejection",
+                    timeout_seconds=0.05,
+                )
+            except AssertionError:
+                continue
+            if evt.get("error") == "Pane is busy or shell prompt is not ready":
+                retry_needed = True
+                break
+            raise AssertionError(f"held handoff failed before claiming ticket: {evt!r}")
+        if retry_needed:
+            time.sleep(0.1)
+            continue
+    raise AssertionError(
+        f"timed out waiting for live *.claimed launch ticket ({base_req_id})"
+    )
+
+
+def launch_codex_when_prompt_ready(
+    client: WebSocketClient,
+    predicate,
+    description: str,
+    timeout_seconds: float = 14.0,
+) -> dict:
+    """Launch Codex, retrying cleanly if the shell precmd prompt isn't ready yet."""
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        client.send_agent_action({"action": "launch", "provider": "codex"})
+        status = client.read_parent_status_where(
+            lambda s: predicate(s)
+            or s.get("agentQueue", {}).get("notice")
+            == "Pane is busy or shell prompt is not ready"
+            or (
+                s.get("agentQueue", {}).get("notice") is None
+                and any(
+                    r.get("kind") != "discussion" and r.get("provider") == "codex"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                )
+            ),
+            f"{description} or transient prompt-not-ready",
+            timeout_seconds=min(4.0, max(0.5, deadline - time.monotonic())),
+        )
+        if predicate(status):
+            return status
+        if (
+            status.get("agentQueue", {}).get("notice")
+            == "Pane is busy or shell prompt is not ready"
+        ):
+            time.sleep(0.15)
+            continue
+        return client.read_parent_status_where(
+            predicate,
+            description,
+            timeout_seconds=max(0.5, deadline - time.monotonic()),
+        )
+    raise AssertionError(f"timed out waiting for {description}")
+
+
 class BrowserDiscussionIntegrationTest(unittest.TestCase):
     def test_external_nongit_discussion_nonblocking_stances_nudge_reconnect_queue_and_handoff(
         self,
@@ -2673,8 +2755,8 @@ sleep 30
             # shell (remaining in registry as state="closed"), then send injectPrompt for that
             # closed session -> MUST be rejected with zero bytes reaching the shell!
             closed_exit_flag.write_text("exit\n", encoding="utf-8")
-            client.send_agent_action({"action": "launch", "provider": "codex"})
-            closed_status = client.read_parent_status_where(
+            closed_status = launch_codex_when_prompt_ready(
+                client,
                 lambda s: any(
                     r.get("kind") != "discussion"
                     and r.get("provider") == "codex"
@@ -2682,7 +2764,7 @@ sleep 30
                     for r in s.get("agentQueue", {}).get("sessions", [])
                 ),
                 "codex session exits back to shell as closed",
-                timeout_seconds=12.0,
+                timeout_seconds=14.0,
             )
             closed_agent = next(
                 r
@@ -3260,7 +3342,8 @@ sleep 30
             # sessionId) MUST revoke a pending claimed-ticket handoff before Phase 2 commit!
             pause_flag.write_text("hold\n", encoding="utf-8")
             picker_archive_arm.write_text("arm\n", encoding="utf-8")
-            client.send_discussion_action(
+            picker_req_id = start_claimed_handoff(
+                client,
                 {
                     "action": "handoff",
                     "discussionId": "disc-1",
@@ -3268,16 +3351,8 @@ sleep 30
                     "provider": "codex",
                     "prompt": "Must be revoked by Recent picker archive",
                     "requestId": "req-r6-picker-archive",
-                }
-            )
-            claim_deadline = time.monotonic() + 6.0
-            while time.monotonic() < claim_deadline:
-                if verified_dir.exists() and list(verified_dir.glob("*.claimed")):
-                    break
-                time.sleep(0.02)
-            self.assertTrue(
-                verified_dir.exists() and bool(list(verified_dir.glob("*.claimed"))),
-                "expected live claimed launch ticket before picker archive",
+                },
+                verified_dir,
             )
             client.send_agent_action({"action": "togglePicker"})
             client.read_parent_status_where(
@@ -3288,7 +3363,7 @@ sleep 30
             client.send_agent_action({"action": "archive"})
             picker_res = client.read_ui_event_where(
                 lambda e: e.get("event") == "discussionHandoffResult"
-                and e.get("requestId") == "req-r6-picker-archive",
+                and e.get("requestId") == picker_req_id,
                 "Recent picker archive revokes pending handoff",
                 timeout_seconds=8.0,
             )
@@ -3354,7 +3429,8 @@ sleep 30
                 )["summaryRevision"]
             )
             pause_flag.write_text("hold\n", encoding="utf-8")
-            client.send_discussion_action(
+            focus_req_id = start_claimed_handoff(
+                client,
                 {
                     "action": "handoff",
                     "discussionId": "disc-1",
@@ -3362,16 +3438,8 @@ sleep 30
                     "provider": "codex",
                     "prompt": "Focus guard handoff",
                     "requestId": "req-r6-focus-guard",
-                }
-            )
-            claim_deadline = time.monotonic() + 6.0
-            while time.monotonic() < claim_deadline:
-                if verified_dir.exists() and list(verified_dir.glob("*.claimed")):
-                    break
-                time.sleep(0.02)
-            self.assertTrue(
-                verified_dir.exists() and bool(list(verified_dir.glob("*.claimed"))),
-                "expected claimed ticket before focus navigation",
+                },
+                verified_dir,
             )
             client.send_agent_action(
                 {
@@ -3391,7 +3459,7 @@ sleep 30
             interleaved_focus_statuses: list[dict] = []
             focus_res = client.read_ui_event_where(
                 lambda e: e.get("event") == "discussionHandoffResult"
-                and e.get("requestId") == "req-r6-focus-guard",
+                and e.get("requestId") == focus_req_id,
                 "held handoff succeeds after navigation",
                 timeout_seconds=10.0,
                 captured_statuses=interleaved_focus_statuses,
@@ -3778,7 +3846,8 @@ sleep 30
                 "reopened disc-1 for R7-H5 tray navigation check",
                 timeout_seconds=6.0,
             )
-            client.send_discussion_action(
+            h5_req_id = start_claimed_handoff(
+                client,
                 {
                     "action": "handoff",
                     "discussionId": "disc-1",
@@ -3786,16 +3855,8 @@ sleep 30
                     "provider": "codex",
                     "prompt": "Held handoff while switching to tray 2",
                     "requestId": "req-r7-h5-tray-switch",
-                }
-            )
-            claim_deadline = time.monotonic() + 6.0
-            while time.monotonic() < claim_deadline:
-                if verified_dir.exists() and list(verified_dir.glob("*.claimed")):
-                    break
-                time.sleep(0.02)
-            self.assertTrue(
-                verified_dir.exists() and bool(list(verified_dir.glob("*.claimed"))),
-                "expected claimed ticket before anonymous tray switch",
+                },
+                verified_dir,
             )
             client.send_tray_switch(2)
             client.read_parent_status_where(
@@ -3808,7 +3869,7 @@ sleep 30
             interleaved_h5_statuses: list[dict] = []
             h5_res = client.read_ui_event_where(
                 lambda e: e.get("event") == "discussionHandoffResult"
-                and e.get("requestId") == "req-r7-h5-tray-switch",
+                and e.get("requestId") == h5_req_id,
                 "held handoff succeeds while user stays on tray 2",
                 timeout_seconds=10.0,
                 captured_statuses=interleaved_h5_statuses,
@@ -3844,8 +3905,8 @@ sleep 30
             )
             client.read_pane_output_until("R7_TRAY2_READY", timeout_seconds=5.0)
             closed_exit_flag.write_text("exit\n", encoding="utf-8")
-            client.send_agent_action({"action": "launch", "provider": "codex"})
-            closed_status = client.read_parent_status_where(
+            closed_status = launch_codex_when_prompt_ready(
+                client,
                 lambda s: any(
                     r.get("kind") != "discussion"
                     and r.get("trayKey") == "anonymous:2"
@@ -3853,7 +3914,7 @@ sleep 30
                     for r in s.get("agentQueue", {}).get("sessions", [])
                 ),
                 "codex session on tray 2 exited to closed state",
-                timeout_seconds=12.0,
+                timeout_seconds=14.0,
             )
             closed_agent = next(
                 r

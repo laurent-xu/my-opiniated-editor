@@ -736,7 +736,8 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         continue;
       }
 
-      if (!trays.pane_is_prompt_ready(pending.tray_key, pending.pane_id)) {
+      if (!trays.pane_is_prompt_ready(pending.tray_key, pending.pane_id) ||
+          trays.pane_has_foreground_process(pending.tray_key, pending.pane_id)) {
         ++index;
         continue;
       }
@@ -1460,7 +1461,8 @@ AgentLaunchResult launch_agent_in_tray(
 
   bool const should_wait_for_prompt =
       !trays.pane_is_prompt_ready(target_tray_key, target_pane) &&
-      (did_split || trays.pane_prompt_generation(target_tray_key, target_pane) == 0U);
+      (did_split || stopping_archived_foreground ||
+       trays.pane_prompt_generation(target_tray_key, target_pane) == 0U);
   if (should_wait_for_prompt) {
     agent.pending_launches.push_back(PendingAgentLaunch{
         .kind = handoff.has_value() ? PendingAgentLaunchKind::DISCUSSION_HANDOFF
