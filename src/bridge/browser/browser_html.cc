@@ -91,6 +91,9 @@ std::string browser_html() {
               <input id="ledger-form-branch" type="text" placeholder="Suggested branch (optional)" spellcheck="false" autocomplete="off">
               <input id="ledger-form-tags" type="text" placeholder="Tags (comma-separated)" spellcheck="false" autocomplete="off">
             </div>
+            <div class="ledger-form-row">
+              <input id="ledger-form-score" type="number" min="0" max="100" step="1" placeholder="Human priority score (0-100, optional)" autocomplete="off">
+            </div>
             <div id="ledger-form-actions">
               <button id="ledger-form-cancel" type="button">Cancel</button>
               <button id="ledger-form-submit" type="submit">Save Idea</button>
@@ -106,6 +109,13 @@ std::string browser_html() {
             <div class="ledger-filter-row">
               <input id="ledger-search-input" type="search" placeholder="Filter ideas..." spellcheck="false" autocomplete="off">
               <button id="ledger-repo-scope" type="button" aria-pressed="false" title="Toggle between all repositories and active tray repository">All Repos</button>
+            </div>
+            <div class="ledger-filter-row">
+              <select id="ledger-sort-select" aria-label="Sort ledger items">
+                <option value="priority">Sort: Priority (Avg)</option>
+                <option value="human">Sort: Human</option>
+                <option value="recent">Sort: Recent</option>
+              </select>
             </div>
           </div>
           <div id="ledger-list" role="list"></div>

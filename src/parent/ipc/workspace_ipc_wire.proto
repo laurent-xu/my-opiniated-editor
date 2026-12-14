@@ -2,6 +2,11 @@ syntax = "proto3";
 
 package moe.parent.ipc_wire;
 
+message IpcPriorityScore {
+  string scorer = 1;
+  int32 score = 2;
+}
+
 message IpcEnvelope {
   // "clipboard_copy", "clipboard_paste", "clipboard_updated", "register_editor",
   // "get_visual_selection", "open_tab", "register_cli_agent",
@@ -41,4 +46,6 @@ message IpcEnvelope {
   bool focus = 30;
   uint32 spawn_depth = 31;
   optional string nickname = 32;
+  repeated IpcPriorityScore priority_scores = 33;
+  repeated string clear_scorers = 34;
 }

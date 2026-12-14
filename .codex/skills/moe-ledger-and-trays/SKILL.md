@@ -50,17 +50,27 @@ Useful flags:
 - `--details-file <path>` / `--details-stdin`: Supply longer multi-line notes.
 - `--by <author>`: Defaults automatically from `MOE_AGENT_PROVIDER` (`Agy`,
   `Codex`, `Claude`, or `user`).
+- `--score <0-100|scorer=0-100>` (repeatable) with optional
+  `--model <name> | --scorer <name> | --human`: Record optional priority scores
+  from `0` to `100` (one score per model plus `"human"`). Ledger items sort
+  within each status by average priority score descending (unscored last).
 
-Inspect and update items:
+Inspect, score, and update items:
 
 ```bash
-moe ledger list [--status open|in_progress|done|archived|all] [--repo <path>] [--json]
+moe ledger list [--status open|in_progress|done|archived|all] [--repo <path>] [--sort priority|recent|human|<model>] [--json]
 moe ledger show <ldg-id> [--json]
-moe ledger update <ldg-id> [--title ...] [--details ...] [--branch ...] [--tag ...] [--status ...] [--json]
+moe ledger score <ldg-id> <0-100> [--model <name> | --scorer <name> | --human] [--json]
+moe ledger score <ldg-id> --clear [--model <name> | --scorer <name> | --human] [--json]
+moe ledger update <ldg-id> [--title ...] [--details ...] [--branch ...] [--tag ...] [--status ...] [--score ...] [--clear-score <scorer>] [--json]
 moe ledger done <ldg-id>
 moe ledger reopen <ldg-id>
 moe ledger archive <ldg-id>
 ```
+
+When scoring an idea as an AI model, pass `--model <your-model-name>` (for
+example `--model gpt-5.4` or `--model claude-opus-4-6`) so each model records
+its own distinct score alongside the human score.
 
 When you were dispatched from a ledger item, `$MOE_LEDGER_ITEM_ID` is set in
 your environment. Once your work is complete and verified, mark it done:

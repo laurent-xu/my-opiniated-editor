@@ -199,6 +199,10 @@ std::string mobile_html() {
               <label class="field-label" for="mobile-ledger-add-branch">Suggested branch (optional)</label>
               <input id="mobile-ledger-add-branch" type="text" class="text-input" placeholder="feat/my-idea" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
             </div>
+            <div class="field-group">
+              <label class="field-label" for="mobile-ledger-add-score">Priority score (0-100, optional)</label>
+              <input id="mobile-ledger-add-score" type="number" min="0" max="100" step="1" inputmode="numeric" class="text-input" placeholder="Optional 0-100" autocomplete="off">
+            </div>
             <div class="tray-create-actions">
               <button id="mobile-ledger-add-cancel" type="button" class="btn-ghost btn-sm">Cancel</button>
               <button id="mobile-ledger-add-submit" type="button" class="btn-primary btn-sm">Save Idea</button>

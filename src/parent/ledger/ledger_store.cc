@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -183,6 +184,12 @@ void fill_item_proto(persistence::LedgerItemRecord* const out, LedgerItem const&
   if (item.linked_discussion_id.has_value()) {
     out->set_linked_discussion_id(*item.linked_discussion_id);
   }
+  for (LedgerPriorityScoreEntry const& entry :
+       ordered_ledger_priority_scores(item.priority_scores)) {
+    persistence::LedgerPriorityScoreRecord* const score_rec = out->add_priority_scores();
+    score_rec->set_scorer(entry.scorer);
+    score_rec->set_score(static_cast<std::uint32_t>(entry.score.value()));
+  }
 }
 
 LedgerItem from_item_proto(persistence::LedgerItemRecord const& rec) {
@@ -193,6 +200,20 @@ LedgerItem from_item_proto(persistence::LedgerItemRecord const& rec) {
   tags.reserve(static_cast<std::size_t>(rec.tags_size()));
   for (std::string const& tag : rec.tags()) {
     tags.push_back(tag);
+  }
+  std::map<std::string, LedgerPriorityScore> priority_scores;
+  for (persistence::LedgerPriorityScoreRecord const& entry : rec.priority_scores()) {
+    std::optional<std::string> const scorer = normalize_ledger_priority_scorer(entry.scorer());
+    if (!scorer.has_value() ||
+        entry.score() > static_cast<std::uint32_t>(LedgerPriorityScore::MAX_VALUE)) {
+      throw std::invalid_argument("invalid persisted ledger priority score");
+    }
+    std::optional<LedgerPriorityScore> const parsed_score =
+        LedgerPriorityScore::from_int(static_cast<int>(entry.score()));
+    if (!parsed_score.has_value()) {
+      throw std::invalid_argument("invalid persisted ledger priority score");
+    }
+    priority_scores.insert_or_assign(*scorer, *parsed_score);
   }
   return LedgerItem{
       .id = LedgerItemId(rec.id()),
@@ -221,6 +242,7 @@ LedgerItem from_item_proto(persistence::LedgerItemRecord const& rec) {
       .linked_discussion_id = rec.linked_discussion_id().empty()
                                   ? std::nullopt
                                   : std::optional<std::string>(rec.linked_discussion_id()),
+      .priority_scores = std::move(priority_scores),
   };
 }
 

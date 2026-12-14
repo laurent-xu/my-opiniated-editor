@@ -16,6 +16,11 @@ enum LedgerDispatchModeProto {
   LEDGER_DISPATCH_MODE_MULTI_AGENT_DISCUSSION = 2;
 }
 
+message LedgerPriorityScoreRecord {
+  string scorer = 1;
+  uint32 score = 2;
+}
+
 message LedgerItemRecord {
   string id = 1;
   string title = 2;
@@ -33,6 +38,7 @@ message LedgerItemRecord {
   string linked_tray_key = 14;
   string linked_session_id = 15;
   string linked_discussion_id = 16;
+  repeated LedgerPriorityScoreRecord priority_scores = 17;
 }
 
 message LedgerIndexRecord {

@@ -115,6 +115,7 @@ std::string mobile_js() {
   const ledgerAddDetailsInput = document.getElementById("mobile-ledger-add-details");
   const ledgerAddRepoSelect = document.getElementById("mobile-ledger-add-repo");
   const ledgerAddBranchInput = document.getElementById("mobile-ledger-add-branch");
+  const ledgerAddScoreInput = document.getElementById("mobile-ledger-add-score");
   const ledgerAddCancelBtn = document.getElementById("mobile-ledger-add-cancel");
   const ledgerAddSubmitBtn = document.getElementById("mobile-ledger-add-submit");
 
@@ -181,6 +182,7 @@ std::string mobile_js() {
   let ledgerItems = [];
   let ledgerStatusFilter = "open";
   let ledgerAddPanelOpen = false;
+  let mobileScoringLedgerId = null;
   let pendingDispatchLedgerItem = null;
   let lastLedgerNotice = "";
   let wasTrayOpRunning = false;
@@ -1466,6 +1468,61 @@ std::string mobile_js() {
     reportVisibility();
   }
 
+  function parseOptionalMobileScore(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) {
+      return { empty: true, valid: true, value: null };
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      return { empty: false, valid: false, value: null };
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
+      return { empty: false, valid: false, value: null };
+    }
+    return { empty: false, valid: true, value: parsed };
+  }
+
+  function summarizeMobileLedgerPriority(item) {
+    const entries = Array.isArray(item?.priorityScores) ? item.priorityScores : [];
+    let sum = 0;
+    let count = 0;
+    for (const entry of entries) {
+      if (entry && typeof entry.score === "number" && entry.score >= 0 && entry.score <= 100) {
+        sum += entry.score;
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      const tenths = Math.floor((sum * 10 + Math.floor(count / 2)) / count);
+      const whole = Math.floor(tenths / 10);
+      const frac = tenths % 10;
+      return {
+        hasScore: true,
+        value: sum / count,
+        label: frac === 0 ? String(whole) : `${whole}.${frac}`,
+      };
+    }
+    if (typeof item?.priorityScore === "number" && Number.isFinite(item.priorityScore)) {
+      return {
+        hasScore: true,
+        value: item.priorityScore,
+        label: String(Math.round(item.priorityScore * 10) / 10),
+      };
+    }
+    return { hasScore: false, value: null, label: "" };
+  }
+
+  function findMobileLedgerHumanScore(item) {
+    const entries = Array.isArray(item?.priorityScores) ? item.priorityScores : [];
+    for (const entry of entries) {
+      if (entry && entry.scorer === "human" && typeof entry.score === "number") {
+        return entry.score;
+      }
+    }
+    return null;
+  }
+
   function renderLedgerTab() {
     syncLedgerAddForm();
     if (ledgerStatusTabsEl) {
@@ -1528,6 +1585,20 @@ std::string mobile_js() {
         badges.append(repoPill);
       }
 
+      const priority = summarizeMobileLedgerPriority(item);
+      if (priority.hasScore) {
+        const scorePill = document.createElement("span");
+        let tierClass = "pill pill-priority";
+        if (priority.value >= 75) {
+          tierClass = "pill pill-priority pill-priority-high";
+        } else if (priority.value < 40) {
+          tierClass = "pill pill-priority pill-priority-low";
+        }
+        scorePill.className = tierClass;
+        scorePill.textContent = `P ${priority.label}`;
+        badges.append(scorePill);
+      }
+
       top.append(badges);
       card.append(top);
 
@@ -1553,6 +1624,90 @@ std::string mobile_js() {
           tags.append(pill);
         }
         card.append(tags);
+      }
+
+      const scoreEntries = Array.isArray(item.priorityScores) ? item.priorityScores : [];
+      if (scoreEntries.length > 0) {
+        const scoresEl = document.createElement("div");
+        scoresEl.className = "ledger-card-scores";
+        for (const entry of scoreEntries) {
+          const pill = document.createElement("span");
+          pill.className = entry.scorer === "human" ? "pill pill-score-human" : "pill";
+          const label = entry.scorer === "human" ? "Human" : entry.scorer;
+          pill.textContent = `${label}: ${entry.score}`;
+          scoresEl.append(pill);
+        }
+        card.append(scoresEl);
+      }
+
+      const humanScore = findMobileLedgerHumanScore(item);
+      if (mobileScoringLedgerId === item.id) {
+        const scoreRow = document.createElement("div");
+        scoreRow.className = "ledger-mobile-score-row";
+        const scoreInput = document.createElement("input");
+        scoreInput.type = "number";
+        scoreInput.min = "0";
+        scoreInput.max = "100";
+        scoreInput.step = "1";
+        scoreInput.inputMode = "numeric";
+        scoreInput.className = "text-input ledger-mobile-score-input";
+        scoreInput.placeholder = "0-100";
+        scoreInput.value = humanScore !== null ? String(humanScore) : "";
+        scoreRow.append(scoreInput);
+
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "btn-primary btn-sm";
+        saveBtn.textContent = "Save";
+        saveBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          const parsed = parseOptionalMobileScore(scoreInput.value);
+          if (parsed.empty) {
+            if (humanScore !== null) {
+              sendLedgerAction({ action: "clearScore", itemId: item.id, scorer: "human" });
+            }
+            mobileScoringLedgerId = null;
+            renderLedgerTab();
+            return;
+          }
+          if (!parsed.valid) {
+            showNotice("Priority score must be 0 to 100");
+            return;
+          }
+          mobileScoringLedgerId = null;
+          sendLedgerAction({
+            action: "setScore",
+            itemId: item.id,
+            scorer: "human",
+            score: parsed.value,
+          });
+        });
+        scoreRow.append(saveBtn);
+
+        if (humanScore !== null) {
+          const clearBtn = document.createElement("button");
+          clearBtn.type = "button";
+          clearBtn.className = "btn-ghost btn-sm";
+          clearBtn.textContent = "Clear";
+          clearBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            mobileScoringLedgerId = null;
+            sendLedgerAction({ action: "clearScore", itemId: item.id, scorer: "human" });
+          });
+          scoreRow.append(clearBtn);
+        }
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn-ghost btn-sm";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          mobileScoringLedgerId = null;
+          renderLedgerTab();
+        });
+        scoreRow.append(cancelBtn);
+        card.append(scoreRow);
       }
 
       const actions = document.createElement("div");
@@ -1592,6 +1747,17 @@ std::string mobile_js() {
         openNewSheetForLedgerItem(item);
       });
       actions.append(launchItemBtn);
+
+      const scoreBtn = document.createElement("button");
+      scoreBtn.type = "button";
+      scoreBtn.className = "btn-ghost btn-sm";
+      scoreBtn.textContent = "Score";
+      scoreBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        mobileScoringLedgerId = mobileScoringLedgerId === item.id ? null : item.id;
+        renderLedgerTab();
+      });
+      actions.append(scoreBtn);
 
       const nextStatus = (item.status === "done" || item.status === "archived") ? "open" : "done";
       const statusBtn = document.createElement("button");
@@ -3140,17 +3306,30 @@ std::string mobile_js() {
       ledgerAddTitleInput?.focus();
       return;
     }
-    sendLedgerAction({
+    const parsedScore = parseOptionalMobileScore(ledgerAddScoreInput?.value || "");
+    if (!parsedScore.valid) {
+      showNotice("Priority score must be 0 to 100");
+      ledgerAddScoreInput?.focus();
+      return;
+    }
+    const payload = {
       action: "add",
       title,
       details: (ledgerAddDetailsInput?.value || "").trim(),
       repositoryRoot: (ledgerAddRepoSelect?.value || "").trim(),
       suggestedBranch: (ledgerAddBranchInput?.value || "").trim(),
       createdBy: "user",
-    });
+    };
+    if (!parsedScore.empty) {
+      payload.priorityScores = [{ scorer: "human", score: parsedScore.value }];
+    }
+    sendLedgerAction(payload);
     ledgerAddTitleInput.value = "";
     ledgerAddDetailsInput.value = "";
     ledgerAddBranchInput.value = "";
+    if (ledgerAddScoreInput) {
+      ledgerAddScoreInput.value = "";
+    }
     ledgerAddPanelOpen = false;
     syncLedgerAddForm();
     showNotice("Saved idea to ledger");

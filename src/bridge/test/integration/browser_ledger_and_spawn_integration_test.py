@@ -298,18 +298,20 @@ sleep 30
         )
 
         agy_ledger_out = tmp_dir / "agy-ledger.json"
+        agy_score_out = tmp_dir / "agy-score.json"
         agy_trays_out = tmp_dir / "agy-trays.json"
         agy_spawn_out = tmp_dir / "agy-spawn.json"
         child_env_log = tmp_dir / "child-codex-env.log"
         grandchild_err_log = tmp_dir / "grandchild-spawn.err"
 
         # Fake Agy uses `moe` directly from PATH (non-interactive /bin/sh wrapper) to log a
-        # ledger item, inspect trays, and spawn a background Codex worktree tray.
+        # ledger item, score it over live IPC, inspect trays, and spawn a background Codex tray.
         fake_agy = write_executable_script(
             tmp_dir / "fake-agy-spawner.sh",
             f"""#!/bin/sh
 printf '{{"conversationId":"agy-parent-1","hookEventName":"PreInvocation","invocationNum":1,"lastUserInput":"Orchestrate child work"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
 moe ledger add "Idea discovered by agy" --details "Follow up later" --repo "{repository}" --json > "{agy_ledger_out}"
+moe ledger score ldg-1 88 --model gemini-2.5-pro --json > "{agy_score_out}"
 moe trays --json > "{agy_trays_out}"
 moe spawn --repo "{repository}" --branch feat/agy-child --provider codex --prompt "Implement child task" --json > "{agy_spawn_out}"
 sleep 30
@@ -406,6 +408,14 @@ sleep 30
             self.assertEqual(ledger_json["id"], "ldg-1")
             self.assertEqual(ledger_json["createdBy"], "Agy")
             self.assertEqual(ledger_json["title"], "Idea discovered by agy")
+
+            score_json = json.loads(wait_for_file(agy_score_out))
+            self.assertEqual(score_json["id"], "ldg-1")
+            self.assertEqual(score_json["priorityScore"], 88)
+            self.assertEqual(
+                score_json["priorityScores"],
+                [{"scorer": "gemini-2.5-pro", "score": 88}],
+            )
 
             trays_json = json.loads(wait_for_file(agy_trays_out))
             self.assertIn(str(repository), trays_json.get("repositories", []))
@@ -527,25 +537,74 @@ sleep 30
             self.assertEqual(toggled_done["ledger"]["counts"]["open"], 1)
 
             client.send_ledger_action({"action": "pickerToggleDone"})
-            toggled_open = client.read_parent_status_where(
-                lambda s: s.get("overlay") == "ledgerPicker"
-                and s.get("ledger", {}).get("counts", {}).get("open") == 2,
-                "highlighted picker item reopened",
+            toggled_open = None
+            picker_prompt_ready = False
+            picker_terminal_output = ""
+            reopen_deadline = time.monotonic() + 8.0
+            while (
+                toggled_open is None or not picker_prompt_ready
+            ) and time.monotonic() < reopen_deadline:
+                client.sock.settimeout(max(0.1, reopen_deadline - time.monotonic()))
+                try:
+                    opcode, payload = client.read_frame()
+                except TimeoutError:
+                    break
+                if opcode == 0x8:
+                    break
+                if opcode not in (0x1, 0x2) or not payload:
+                    continue
+                if payload[:1] == b"1":
+                    status = json.loads(payload[1:].decode())
+                    if (
+                        status.get("overlay") == "ledgerPicker"
+                        and status.get("ledger", {}).get("counts", {}).get("open") == 2
+                    ):
+                        toggled_open = status
+                elif payload[:1] == b"0":
+                    picker_terminal_output += payload[1:].decode(
+                        "utf-8", errors="replace"
+                    )
+                    if "Ledger (All)> " in picker_terminal_output:
+                        picker_prompt_ready = True
+            self.assertIsNotNone(toggled_open, "highlighted picker item reopened")
+            self.assertTrue(
+                picker_prompt_ready,
+                f"reloaded ledger picker prompt rendered; output was {picker_terminal_output!r}",
             )
             self.assertEqual(toggled_open["ledger"]["counts"]["done"], 0)
 
             # 4. Enter closes picker and emits openLedgerDispatch UI event for the selected item.
             client.read_terminal_output_until("Ledger (All)> ")
             client.send_worktree_overlay_navigation("enter")
-            dispatch_event = client.read_ui_event_where(
-                lambda e: e.get("event") == "openLedgerDispatch",
+            dispatch_event = None
+            closed = None
+            enter_deadline = time.monotonic() + 8.0
+            while (
+                dispatch_event is None or closed is None
+            ) and time.monotonic() < enter_deadline:
+                client.sock.settimeout(max(0.1, enter_deadline - time.monotonic()))
+                try:
+                    opcode, payload = client.read_frame()
+                except TimeoutError:
+                    break
+                if opcode == 0x8:
+                    break
+                if opcode not in (0x1, 0x2) or not payload:
+                    continue
+                if payload[:1] == b"4":
+                    event = json.loads(payload[1:].decode())
+                    if event.get("event") == "openLedgerDispatch":
+                        dispatch_event = event
+                elif payload[:1] == b"1":
+                    status = json.loads(payload[1:].decode())
+                    if status.get("overlay") == "none":
+                        closed = status
+            self.assertIsNotNone(
+                dispatch_event,
                 "openLedgerDispatch event emitted after Enter in picker",
             )
+            self.assertIsNotNone(closed, "ledger picker closed after Enter")
             self.assertEqual(dispatch_event.get("itemId"), "ldg-2")
-            closed = client.read_parent_status_where(
-                lambda s: s.get("overlay") == "none",
-                "ledger picker closed after Enter",
-            )
             self.assertNotIn("pickerView", closed.get("ledger", {}))
 
             # 5. Re-open picker and quick-dispatch highlighted item to Codex in active tray.
@@ -606,6 +665,309 @@ sleep 30
             client.read_parent_status_where(
                 lambda s: s.get("overlay") == "none",
                 "escape closes ledger picker",
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_ledger_priority_scores_per_model_and_human_sort_and_cli(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"ledger-scores-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        process = start_bridge(
+            port,
+            extra_environment={
+                "HOME": str(tmp_dir),
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            # 1. Add three items over WebSocket: one with initial human score, two unscored.
+            client.send_ledger_action(
+                {
+                    "action": "add",
+                    "title": "Low priority idea",
+                    "createdBy": "user",
+                    "priorityScores": [{"scorer": "human", "score": 20}],
+                }
+            )
+            client.read_ui_event_where(
+                lambda e: e.get("event") == "ledgerSnapshot"
+                and any(item.get("id") == "ldg-1" for item in e.get("items", [])),
+                "ldg-1 added with initial score",
+            )
+
+            client.send_ledger_action(
+                {
+                    "action": "add",
+                    "title": "Unscored newest idea",
+                    "createdBy": "user",
+                }
+            )
+            client.read_ui_event_where(
+                lambda e: e.get("event") == "ledgerSnapshot"
+                and any(item.get("id") == "ldg-2" for item in e.get("items", [])),
+                "ldg-2 added unscored",
+            )
+
+            client.send_ledger_action(
+                {
+                    "action": "add",
+                    "title": "Top consensus idea",
+                    "createdBy": "user",
+                }
+            )
+            snap_initial = client.read_ui_event_where(
+                lambda e: e.get("event") == "ledgerSnapshot"
+                and any(item.get("id") == "ldg-3" for item in e.get("items", [])),
+                "ldg-3 added unscored",
+            )
+            # Scored item ldg-1 (20) sorts ahead of unscored ldg-3 and ldg-2.
+            self.assertEqual(
+                [item["id"] for item in snap_initial["items"]],
+                ["ldg-1", "ldg-3", "ldg-2"],
+            )
+            self.assertNotIn("priorityScore", snap_initial["items"][1])
+
+            # 2. Score ldg-3 over WebSocket (human=90) and reject out-of-range score 101.
+            client.send_ledger_action(
+                {
+                    "action": "setScore",
+                    "itemId": "ldg-3",
+                    "scorer": "human",
+                    "score": 101,
+                }
+            )
+            invalid_status = client.read_parent_status_where(
+                lambda s: "0 to 100" in (s.get("ledger", {}).get("notice") or ""),
+                "out-of-range score rejected with notice",
+            )
+            self.assertIn("0 to 100", invalid_status["ledger"]["notice"])
+
+            client.send_ledger_action(
+                {
+                    "action": "setScore",
+                    "itemId": "ldg-3",
+                    "scorer": "human",
+                    "score": 90,
+                }
+            )
+            snap_human = client.read_ui_event_where(
+                lambda e: e.get("event") == "ledgerSnapshot"
+                and e.get("items", [{}])[0].get("id") == "ldg-3"
+                and e.get("items", [{}])[0].get("priorityScore") == 90,
+                "ldg-3 moves to top with human score 90",
+            )
+            self.assertEqual(
+                [item["id"] for item in snap_human["items"]],
+                ["ldg-3", "ldg-1", "ldg-2"],
+            )
+
+            # 3. Record model scores via offline direct-store CLI (`moe ledger score`,
+            #    `moe ledger add --score`, `moe ledger list --sort`, `moe ledger show`).
+            cli_env = dict(os.environ)
+            cli_env.pop("MOE_WORKSPACE_SOCKET", None)
+            cli_env["MOE_STATE_DIRECTORY"] = bridge_state_directory(port)
+            parent_bin = runfile_path("src/parent/workspace_parent")
+
+            # Add model scores on ldg-3 and replace one model's score (one per model).
+            subprocess.run(
+                [
+                    parent_bin,
+                    "--moe",
+                    "ledger",
+                    "score",
+                    "ldg-3",
+                    "70",
+                    "--model",
+                    "gpt-5.4",
+                    "--json",
+                ],
+                env=cli_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            replaced_model = subprocess.run(
+                [
+                    parent_bin,
+                    "--moe",
+                    "ledger",
+                    "score",
+                    "ldg-3",
+                    "80",
+                    "--model",
+                    "GPT-5.4",
+                    "--json",
+                ],
+                env=cli_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            ldg3_json = json.loads(replaced_model.stdout)
+            self.assertEqual(ldg3_json["priorityScore"], 85)
+            self.assertEqual(
+                ldg3_json["priorityScores"],
+                [
+                    {"scorer": "human", "score": 90},
+                    {"scorer": "gpt-5.4", "score": 80},
+                ],
+            )
+
+            # Score ldg-2 with 0 for human and 100 for claude-opus-4-6 (avg = 50).
+            subprocess.run(
+                [
+                    parent_bin,
+                    "--moe",
+                    "ledger",
+                    "update",
+                    "ldg-2",
+                    "--score",
+                    "human=0",
+                    "--score",
+                    "claude-opus-4-6=100",
+                    "--json",
+                ],
+                env=cli_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            # Out-of-range CLI score (-1 and 101) must fail cleanly with exit code 2.
+            bad_neg = subprocess.run(
+                [parent_bin, "--moe", "ledger", "score", "ldg-1", "-1"],
+                env=cli_env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_neg.returncode, 2)
+            bad_high = subprocess.run(
+                [parent_bin, "--moe", "ledger", "score", "ldg-1", "101"],
+                env=cli_env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_high.returncode, 2)
+
+            # Verify default priority sort: ldg-3 (85) > ldg-2 (50) > ldg-1 (20).
+            list_priority = json.loads(
+                subprocess.run(
+                    [parent_bin, "--moe", "ledger", "list", "--json"],
+                    env=cli_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+            )
+            self.assertEqual(
+                [item["id"] for item in list_priority["items"]],
+                ["ldg-3", "ldg-2", "ldg-1"],
+            )
+
+            # Verify --sort human: ldg-3 (90) > ldg-1 (20) > ldg-2 (0).
+            list_human = json.loads(
+                subprocess.run(
+                    [
+                        parent_bin,
+                        "--moe",
+                        "ledger",
+                        "list",
+                        "--sort",
+                        "human",
+                        "--json",
+                    ],
+                    env=cli_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+            )
+            self.assertEqual(
+                [item["id"] for item in list_human["items"]],
+                ["ldg-3", "ldg-1", "ldg-2"],
+            )
+
+            # Verify --sort claude-opus-4-6 puts ldg-2 (100) first.
+            list_claude = json.loads(
+                subprocess.run(
+                    [
+                        parent_bin,
+                        "--moe",
+                        "ledger",
+                        "list",
+                        "--sort",
+                        "claude-opus-4-6",
+                        "--json",
+                    ],
+                    env=cli_env,
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+            )
+            self.assertEqual(list_claude["items"][0]["id"], "ldg-2")
+
+            # Verify `moe ledger show` and `--ledger-preview` include priority breakdown.
+            show_out = subprocess.run(
+                [parent_bin, "--moe", "ledger", "show", "ldg-3"],
+                env=cli_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertIn("[P:85]", show_out)
+            self.assertIn("priority: 85 (human: 90, gpt-5.4: 80)", show_out)
+
+            preview_out = subprocess.run(
+                [
+                    parent_bin,
+                    "--ledger-preview",
+                    os.path.join(bridge_state_directory(port), "ledger"),
+                    "ldg-3",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertIn("Priority: 85 (human: 90, gpt-5.4: 80)", preview_out)
+
+            # 4. Refresh parent over WebSocket and verify reloaded scores + clearScore.
+            client.send_ledger_action({"action": "refresh"})
+            reloaded = client.read_ui_event_where(
+                lambda e: e.get("event") == "ledgerSnapshot"
+                and [item.get("id") for item in e.get("items", [])]
+                == ["ldg-3", "ldg-2", "ldg-1"],
+                "parent reloaded CLI priority scores in priority order",
+            )
+            self.assertEqual(reloaded["items"][1]["priorityScore"], 50)
+
+            client.send_ledger_action(
+                {
+                    "action": "clearScore",
+                    "itemId": "ldg-2",
+                    "scorer": "claude-opus-4-6",
+                }
+            )
+            after_clear = client.read_ui_event_where(
+                lambda e: e.get("event") == "ledgerSnapshot"
+                and [item.get("id") for item in e.get("items", [])]
+                == ["ldg-3", "ldg-1", "ldg-2"],
+                "clearing claude-opus-4-6 drops ldg-2 to human score 0 below ldg-1 (20)",
+            )
+            self.assertEqual(after_clear["items"][2]["priorityScore"], 0)
+            self.assertEqual(
+                after_clear["items"][2]["priorityScores"],
+                [{"scorer": "human", "score": 0}],
             )
         finally:
             if client is not None:

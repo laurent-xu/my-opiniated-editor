@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,14 @@ std::filesystem::path unique_test_dir(std::string const& name) {
   return root;
 }
 
+LedgerPriorityScore must_score(int const value) {
+  std::optional<LedgerPriorityScore> const parsed = LedgerPriorityScore::from_int(value);
+  if (!parsed.has_value()) {
+    throw std::invalid_argument("unexpected invalid test priority score");
+  }
+  return *parsed;
+}
+
 TEST(LedgerManagerTest, AddUpdateDispatchAndStatusLifecycle) {
   std::filesystem::path const dir = unique_test_dir("lifecycle");
   LedgerManager manager = LedgerManager::load_or_recover(dir);
@@ -32,6 +41,7 @@ TEST(LedgerManagerTest, AddUpdateDispatchAndStatusLifecycle) {
           .suggested_branch = "",
           .tags = {"agents", "trays", "agents", "  "},
           .created_by = "codex",
+          .priority_scores = {},
       },
       1000);
   ASSERT_TRUE(added.ok);
@@ -96,6 +106,7 @@ TEST(LedgerManagerTest, ExternalWritesMergeWithoutLostUpdates) {
           .suggested_branch = {},
           .tags = {},
           .created_by = "user",
+          .priority_scores = {},
       },
       100);
   ASSERT_TRUE(first.ok);
@@ -109,6 +120,7 @@ TEST(LedgerManagerTest, ExternalWritesMergeWithoutLostUpdates) {
           .suggested_branch = {},
           .tags = {},
           .created_by = "agy",
+          .priority_scores = {},
       },
       200);
   ASSERT_TRUE(second.ok);
@@ -149,6 +161,7 @@ TEST(LedgerManagerTest, RejectsEmptyTitleAndHandlesSuggestedBranch) {
           .suggested_branch = {},
           .tags = {},
           .created_by = {},
+          .priority_scores = {},
       },
       100);
   EXPECT_FALSE(empty.ok);
@@ -162,6 +175,7 @@ TEST(LedgerManagerTest, RejectsEmptyTitleAndHandlesSuggestedBranch) {
           .suggested_branch = "fix/my-custom-branch",
           .tags = {},
           .created_by = {},
+          .priority_scores = {},
       },
       200);
   ASSERT_TRUE(with_branch.ok);
@@ -194,6 +208,7 @@ TEST(LedgerManagerTest, SupportsLongTitlesUpTo2400BytesWithUtf8SafeTruncation) {
           .suggested_branch = {},
           .tags = {},
           .created_by = "user",
+          .priority_scores = {},
       },
       100);
   ASSERT_TRUE(kept.ok);
@@ -215,6 +230,7 @@ TEST(LedgerManagerTest, SupportsLongTitlesUpTo2400BytesWithUtf8SafeTruncation) {
           .suggested_branch = {},
           .tags = {},
           .created_by = "user",
+          .priority_scores = {},
       },
       200);
   ASSERT_TRUE(truncated.ok);
@@ -224,6 +240,218 @@ TEST(LedgerManagerTest, SupportsLongTitlesUpTo2400BytesWithUtf8SafeTruncation) {
   }
   EXPECT_EQ(truncated.item->title.size(), 2399U);
   EXPECT_EQ(truncated.item->title.find('\xC3'), std::string::npos);
+}
+
+TEST(LedgerManagerTest, RecordsOnePriorityScorePerModelAndHumanWithValidation) {
+  EXPECT_FALSE(LedgerPriorityScore::from_int(-1).has_value());
+  EXPECT_FALSE(LedgerPriorityScore::from_int(101).has_value());
+  EXPECT_TRUE(LedgerPriorityScore::from_int(0).has_value());
+  EXPECT_TRUE(LedgerPriorityScore::from_int(100).has_value());
+
+  EXPECT_EQ(normalize_ledger_priority_scorer("Human"), std::optional<std::string>("human"));
+  EXPECT_EQ(normalize_ledger_priority_scorer("  USER  "), std::optional<std::string>("human"));
+  EXPECT_EQ(normalize_ledger_priority_scorer(" GPT-5.4 "), std::optional<std::string>("gpt-5.4"));
+  EXPECT_EQ(normalize_ledger_priority_scorer("Claude-Opus-4-6"),
+            std::optional<std::string>("claude-opus-4-6"));
+  EXPECT_FALSE(normalize_ledger_priority_scorer("   ").has_value());
+  EXPECT_FALSE(normalize_ledger_priority_scorer("bad=name").has_value());
+  EXPECT_FALSE(normalize_ledger_priority_scorer(std::string_view("a\x01"
+                                                                 "b",
+                                                                 3U))
+                   .has_value());
+
+  std::filesystem::path const dir = unique_test_dir("priority_scores");
+  LedgerManager manager = LedgerManager::load_or_recover(dir);
+
+  LedgerMutationResult const added = manager.add(
+      LedgerAddRequest{
+          .title = "Priority test item",
+          .details = {},
+          .repository_root = {},
+          .suggested_branch = {},
+          .tags = {},
+          .created_by = "user",
+          .priority_scores =
+              {
+                  LedgerPriorityScoreEntry{.scorer = "GPT-5.4", .score = must_score(80)},
+                  LedgerPriorityScoreEntry{.scorer = "user", .score = must_score(90)},
+                  LedgerPriorityScoreEntry{.scorer = "Claude-Opus-4-6", .score = must_score(70)},
+              },
+      },
+      1000);
+  ASSERT_TRUE(added.ok);
+  if (!added.item.has_value()) {
+    FAIL() << "expected added ledger item";
+    return;
+  }
+  LedgerItemId const id = added.item->id;
+  ASSERT_EQ(added.item->priority_scores.size(), 3U);
+  EXPECT_EQ(added.item->priority_scores.at("human").value(), 90);
+  EXPECT_EQ(added.item->priority_scores.at("gpt-5.4").value(), 80);
+  EXPECT_EQ(added.item->priority_scores.at("claude-opus-4-6").value(), 70);
+
+  std::vector<LedgerPriorityScoreEntry> const ordered =
+      ordered_ledger_priority_scores(added.item->priority_scores);
+  ASSERT_EQ(ordered.size(), 3U);
+  EXPECT_EQ(ordered[0].scorer, "human");
+  EXPECT_EQ(ordered[1].scorer, "claude-opus-4-6");
+  EXPECT_EQ(ordered[2].scorer, "gpt-5.4");
+
+  // Updating an existing model replaces that model's score (one score per model).
+  LedgerMutationResult const replaced_model =
+      manager.set_priority_score(id, "gpt-5.4", must_score(95), 1100);
+  ASSERT_TRUE(replaced_model.ok);
+  if (!replaced_model.item.has_value()) {
+    FAIL() << "expected updated item";
+    return;
+  }
+  EXPECT_EQ(replaced_model.item->priority_scores.size(), 3U);
+  EXPECT_EQ(replaced_model.item->priority_scores.at("gpt-5.4").value(), 95);
+
+  // Setting human score to 0 preserves the 0 entry rather than erasing it.
+  LedgerMutationResult const zero_human =
+      manager.set_priority_score(id, "Human", must_score(0), 1200);
+  ASSERT_TRUE(zero_human.ok);
+  if (!zero_human.item.has_value()) {
+    FAIL() << "expected zero-scored item";
+    return;
+  }
+  EXPECT_EQ(zero_human.item->priority_scores.size(), 3U);
+  EXPECT_EQ(zero_human.item->priority_scores.at("human").value(), 0);
+
+  // Regular metadata updates preserve existing priority scores untouched.
+  LedgerMutationResult const metadata_updated = manager.update(
+      LedgerUpdateRequest{
+          .id = id,
+          .title = "Updated title",
+          .set_priority_scores = {},
+          .clear_priority_scores = {},
+      },
+      1300);
+  ASSERT_TRUE(metadata_updated.ok);
+  if (!metadata_updated.item.has_value()) {
+    FAIL() << "expected metadata updated item";
+    return;
+  }
+  EXPECT_EQ(metadata_updated.item->priority_scores.size(), 3U);
+  EXPECT_EQ(metadata_updated.item->priority_scores.at("human").value(), 0);
+
+  // Clearing one scorer leaves others intact.
+  LedgerMutationResult const cleared_model = manager.clear_priority_score(id, "GPT-5.4", 1400);
+  ASSERT_TRUE(cleared_model.ok);
+  if (!cleared_model.item.has_value()) {
+    FAIL() << "expected item after clearing gpt-5.4";
+    return;
+  }
+  EXPECT_EQ(cleared_model.item->priority_scores.size(), 2U);
+  EXPECT_FALSE(cleared_model.item->priority_scores.contains("gpt-5.4"));
+  EXPECT_EQ(cleared_model.item->priority_scores.at("human").value(), 0);
+  EXPECT_EQ(cleared_model.item->priority_scores.at("claude-opus-4-6").value(), 70);
+
+  // Clearing all remaining scores reverts the item to unscored and omits priorityScore in JSON.
+  ASSERT_TRUE(manager.clear_priority_score(id, "human", 1500).ok);
+  LedgerMutationResult const cleared_all =
+      manager.clear_priority_score(id, "claude-opus-4-6", 1600);
+  ASSERT_TRUE(cleared_all.ok);
+  if (!cleared_all.item.has_value()) {
+    FAIL() << "expected item after clearing all scores";
+    return;
+  }
+  EXPECT_TRUE(cleared_all.item->priority_scores.empty());
+  std::optional<std::string> const unscored_json = serialize_ledger_item_json(*cleared_all.item);
+  if (!unscored_json.has_value()) {
+    FAIL() << "expected unscored ledger item JSON";
+    return;
+  }
+  EXPECT_EQ(unscored_json->find("\"priorityScore\""), std::string::npos);
+  EXPECT_NE(unscored_json->find("\"priorityScores\":[]"), std::string::npos);
+
+  // Enforces maximum distinct scorers limit while still allowing overwrites.
+  for (std::size_t idx = 0U; idx < MAX_LEDGER_PRIORITY_SCORES; ++idx) {
+    ASSERT_TRUE(
+        manager.set_priority_score(id, "model-" + std::to_string(idx), must_score(50), 2000).ok);
+  }
+  EXPECT_TRUE(manager.set_priority_score(id, "model-0", must_score(99), 2001).ok);
+  LedgerMutationResult const overflow =
+      manager.set_priority_score(id, "model-overflow", must_score(10), 2002);
+  EXPECT_FALSE(overflow.ok);
+  EXPECT_TRUE(overflow.error.has_value());
+}
+
+TEST(LedgerManagerTest, SortsItemsByOptionalPriorityScoreDescendingWithUnscoredLast) {
+  std::filesystem::path const dir = unique_test_dir("priority_sort");
+  LedgerManager manager = LedgerManager::load_or_recover(dir);
+
+  auto add_item = [&](std::string title, std::int64_t ts,
+                      std::vector<LedgerPriorityScoreEntry> scores = {}) -> LedgerItemId {
+    LedgerMutationResult const res = manager.add(
+        LedgerAddRequest{
+            .title = std::move(title),
+            .details = {},
+            .repository_root = {},
+            .suggested_branch = {},
+            .tags = {},
+            .created_by = "user",
+            .priority_scores = std::move(scores),
+        },
+        ts);
+    EXPECT_TRUE(res.ok);
+    if (!res.item.has_value()) {
+      throw std::runtime_error("expected added ledger item");
+    }
+    return res.item->id;
+  };
+
+  // Exact rational comparison: (100 + 90 + 90) / 3 = 93.333... beats 93.
+  LedgerItemId const unscored_newest = add_item("Unscored newest", 5000);
+  LedgerItemId const scored_zero = add_item(
+      "Scored zero", 1000, {LedgerPriorityScoreEntry{.scorer = "human", .score = must_score(0)}});
+  LedgerItemId const scored_93 = add_item(
+      "Scored 93", 4000, {LedgerPriorityScoreEntry{.scorer = "human", .score = must_score(93)}});
+  LedgerItemId const scored_93_3 =
+      add_item("Scored 93.3", 2000,
+               {
+                   LedgerPriorityScoreEntry{.scorer = "human", .score = must_score(100)},
+                   LedgerPriorityScoreEntry{.scorer = "gpt-5.4", .score = must_score(90)},
+                   LedgerPriorityScoreEntry{.scorer = "claude-opus-4-6", .score = must_score(90)},
+               });
+  LedgerItemId const unscored_older = add_item("Unscored older", 3000);
+  LedgerItemId const active_low =
+      add_item("Active low priority", 1500,
+               {LedgerPriorityScoreEntry{.scorer = "human", .score = must_score(10)}});
+  ASSERT_TRUE(manager.set_status(active_low, LedgerItemStatus::IN_PROGRESS, 1500).ok);
+
+  std::vector<LedgerItem> const& items = manager.items();
+  ASSERT_EQ(items.size(), 6U);
+  // IN_PROGRESS stays ahead of OPEN.
+  EXPECT_EQ(items[0].id, active_low);
+  // Within OPEN: 93.333... > 93 > 0 > unscored newest > unscored older.
+  EXPECT_EQ(items[1].id, scored_93_3);
+  EXPECT_EQ(items[2].id, scored_93);
+  EXPECT_EQ(items[3].id, scored_zero);
+  EXPECT_EQ(items[4].id, unscored_newest);
+  EXPECT_EQ(items[5].id, unscored_older);
+
+  // Verify JSON serialization of score 0 includes priorityScore:0.
+  std::optional<std::string> const zero_json = serialize_ledger_item_json(items[3]);
+  if (!zero_json.has_value()) {
+    FAIL() << "expected zero-scored item JSON";
+    return;
+  }
+  EXPECT_NE(zero_json->find("\"priorityScore\":0"), std::string::npos);
+
+  // Verify format_ledger_priority_score integer-tenths formatting.
+  EXPECT_EQ(format_ledger_priority_score(summarize_ledger_priority(items[1].priority_scores)),
+            "93.3");
+  EXPECT_EQ(format_ledger_priority_score(summarize_ledger_priority(items[2].priority_scores)),
+            "93");
+  EXPECT_EQ(format_ledger_priority_score(summarize_ledger_priority(items[3].priority_scores)), "0");
+
+  // Reloading from disk preserves priority-based sort order.
+  LedgerManager const reloaded = LedgerManager::load(dir);
+  ASSERT_EQ(reloaded.items().size(), 6U);
+  EXPECT_EQ(reloaded.items()[1].id, scored_93_3);
+  EXPECT_EQ(reloaded.items()[3].id, scored_zero);
 }
 
 }  // namespace

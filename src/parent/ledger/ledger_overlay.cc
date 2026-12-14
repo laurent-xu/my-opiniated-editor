@@ -42,6 +42,12 @@ std::string format_picker_line(LedgerItem const& item,
   line.append("  [");
   line.append(ledger_status_display_label(item.status));
   line.push_back(']');
+  if (LedgerPrioritySummary const priority = summarize_ledger_priority(item.priority_scores);
+      priority.has_score()) {
+    line.append(" [P:");
+    line.append(format_ledger_priority_score(priority));
+    line.push_back(']');
+  }
   if (!item.created_by.empty()) {
     line.append(" (");
     line.append(item.created_by);
@@ -113,6 +119,19 @@ int run_ledger_preview_command(std::filesystem::path const& store_directory,
     std::cout << matched->id.value() << " [" << ledger_status_display_label(matched->status) << "] "
               << matched->title << '\n';
     std::cout << "Author: " << (matched->created_by.empty() ? "user" : matched->created_by) << '\n';
+    if (LedgerPrioritySummary const priority = summarize_ledger_priority(matched->priority_scores);
+        priority.has_score()) {
+      std::cout << "Priority: " << format_ledger_priority_score(priority) << " (";
+      std::vector<LedgerPriorityScoreEntry> const ordered =
+          ordered_ledger_priority_scores(matched->priority_scores);
+      for (std::size_t idx = 0U; idx < ordered.size(); ++idx) {
+        if (idx > 0U) {
+          std::cout << ", ";
+        }
+        std::cout << ordered[idx].scorer << ": " << ordered[idx].score.value();
+      }
+      std::cout << ")\n";
+    }
     std::cout << "Repo:   "
               << (matched->repository_root.empty() ? "Global" : matched->repository_root) << '\n';
     std::cout << "Branch: " << suggest_ledger_branch_name(*matched) << '\n';

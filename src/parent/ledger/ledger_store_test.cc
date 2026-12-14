@@ -4,10 +4,12 @@
 
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
 
+#include "src/parent/ledger/ledger_store.pb.h"
 #include "src/parent/test/support/test_paths.h"
 
 namespace moe::parent {
@@ -18,6 +20,14 @@ std::filesystem::path unique_test_dir(std::string const& name) {
       test_support::required_environment_path("TEST_TMPDIR") / ("ledger_store_" + name);
   std::filesystem::remove_all(root);
   return root;
+}
+
+LedgerPriorityScore must_score(int const value) {
+  std::optional<LedgerPriorityScore> const parsed = LedgerPriorityScore::from_int(value);
+  if (!parsed.has_value()) {
+    throw std::invalid_argument("unexpected invalid test priority score");
+  }
+  return *parsed;
 }
 
 TEST(LedgerStoreTest, LoadEmptyReturnsDefaultSnapshot) {
@@ -51,6 +61,12 @@ TEST(LedgerStoreTest, RoundTripPreservesAllFields) {
       .linked_tray_key = "worktree:/tmp/example-repo/feat-ledger",
       .linked_session_id = "agent-12",
       .linked_discussion_id = "disc-3",
+      .priority_scores =
+          {
+              {"claude-opus-4-6", must_score(100)},
+              {"gpt-5.4", must_score(85)},
+              {"human", must_score(0)},
+          },
   });
 
   {
@@ -82,6 +98,36 @@ TEST(LedgerStoreTest, RoundTripPreservesAllFields) {
             std::optional<std::string>("worktree:/tmp/example-repo/feat-ledger"));
   EXPECT_EQ(item.linked_session_id, std::optional<std::string>("agent-12"));
   EXPECT_EQ(item.linked_discussion_id, std::optional<std::string>("disc-3"));
+  ASSERT_EQ(item.priority_scores.size(), 3U);
+  EXPECT_EQ(item.priority_scores.at("human").value(), 0);
+  EXPECT_EQ(item.priority_scores.at("gpt-5.4").value(), 85);
+  EXPECT_EQ(item.priority_scores.at("claude-opus-4-6").value(), 100);
+}
+
+TEST(LedgerStoreTest, RejectsOutOfRangePersistedPriorityScore) {
+  std::filesystem::path const dir = unique_test_dir("invalid_score");
+  std::filesystem::create_directories(dir);
+  LedgerStore const store(dir);
+
+  persistence::LedgerIndexRecord record;
+  record.set_format_version(LedgerStore::FORMAT_VERSION);
+  record.set_next_item_id(2U);
+  record.set_revision(1U);
+  persistence::LedgerItemRecord* const item = record.add_items();
+  item->set_id("ldg-1");
+  item->set_title("Bad score item");
+  item->set_status(persistence::LEDGER_ITEM_STATUS_OPEN);
+  persistence::LedgerPriorityScoreRecord* const score = item->add_priority_scores();
+  score->set_scorer("human");
+  score->set_score(101U);
+
+  std::string serialized;
+  ASSERT_TRUE(record.SerializeToString(&serialized));
+  std::ofstream out(store.index_path(), std::ios::binary);
+  out << serialized;
+  out.close();
+
+  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
 }
 
 TEST(LedgerStoreTest, CorruptStoreThrowsOnLoad) {

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstddef>
@@ -242,6 +243,194 @@ std::string detect_default_author() {
   return "user";
 }
 
+std::string detect_default_scorer() {
+  if (char const* const model_env = std::getenv("MOE_AGENT_MODEL"); env_non_empty(model_env)) {
+    if (std::optional<std::string> const normalized = normalize_ledger_priority_scorer(model_env);
+        normalized.has_value()) {
+      return *normalized;
+    }
+  }
+  if (char const* const provider_env = std::getenv("MOE_AGENT_PROVIDER");
+      env_non_empty(provider_env)) {
+    if (std::optional<std::string> const normalized =
+            normalize_ledger_priority_scorer(provider_env);
+        normalized.has_value()) {
+      return *normalized;
+    }
+  }
+  return std::string(LEDGER_HUMAN_SCORER);
+}
+
+std::optional<LedgerPriorityScore> parse_cli_score_int(std::string_view const raw) {
+  std::string const trimmed = base::trim_ascii_whitespace(std::string(raw));
+  if (trimmed.empty()) {
+    return std::nullopt;
+  }
+  int value = 0;
+  auto const [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), value);
+  if (ec != std::errc{} || ptr != trimmed.data() + trimmed.size()) {
+    return std::nullopt;
+  }
+  return LedgerPriorityScore::from_int(value);
+}
+
+bool looks_like_integer_token(std::string_view token) {
+  if (token.empty()) {
+    return false;
+  }
+  if (token.front() == '-' || token.front() == '+') {
+    token.remove_prefix(1U);
+  }
+  if (token.empty()) {
+    return false;
+  }
+  return std::ranges::all_of(token, [](char const c) { return c >= '0' && c <= '9'; });
+}
+
+struct CliScoreSpecInput {
+  std::string_view spec;
+  std::string_view fallback_scorer;
+};
+
+struct ParsedCliScoreSpec {
+  std::optional<LedgerPriorityScoreIpcEntry> entry = std::nullopt;
+  std::string error;
+};
+
+ParsedCliScoreSpec parse_cli_score_spec(CliScoreSpecInput const input) {
+  std::size_t const eq_pos = input.spec.find('=');
+  std::string_view raw_scorer = input.fallback_scorer;
+  std::string_view raw_score = input.spec;
+  if (eq_pos != std::string_view::npos) {
+    raw_scorer = input.spec.substr(0U, eq_pos);
+    raw_score = input.spec.substr(eq_pos + 1U);
+  }
+  std::optional<std::string> const normalized_scorer = normalize_ledger_priority_scorer(raw_scorer);
+  if (!normalized_scorer.has_value()) {
+    return {.entry = std::nullopt, .error = "invalid priority scorer: " + std::string(raw_scorer)};
+  }
+  std::optional<LedgerPriorityScore> const parsed_score = parse_cli_score_int(raw_score);
+  if (!parsed_score.has_value()) {
+    return {
+        .entry = std::nullopt,
+        .error =
+            "invalid priority score '" + std::string(raw_score) + "' (expected integer 0..100)",
+    };
+  }
+  return {
+      .entry =
+          LedgerPriorityScoreIpcEntry{.scorer = *normalized_scorer, .score = parsed_score->value()},
+      .error = {},
+  };
+}
+
+int wire_status_sort_rank(std::string_view const status) noexcept {
+  if (status == "in_progress") {
+    return 0;
+  }
+  if (status == "open") {
+    return 1;
+  }
+  if (status == "done") {
+    return 2;
+  }
+  if (status == "archived") {
+    return 3;
+  }
+  return 4;
+}
+
+LedgerPrioritySummary wire_priority_summary(ledger_wire::LedgerItemWire const& item) noexcept {
+  LedgerPrioritySummary summary;
+  for (ledger_wire::LedgerPriorityScoreWire const& entry : item.priority_scores()) {
+    if (entry.score() >= LedgerPriorityScore::MIN_VALUE &&
+        entry.score() <= LedgerPriorityScore::MAX_VALUE) {
+      summary.sum += static_cast<std::uint64_t>(entry.score());
+      ++summary.count;
+    }
+  }
+  return summary;
+}
+
+std::optional<int> wire_scorer_score(ledger_wire::LedgerItemWire const& item,
+                                     std::string_view const scorer) noexcept {
+  for (ledger_wire::LedgerPriorityScoreWire const& entry : item.priority_scores()) {
+    if (entry.scorer() == scorer) {
+      return entry.score();
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> sort_snapshot_wire_items(ledger_wire::LedgerSnapshotEvent& snap,
+                                                    std::string_view const sort_mode) {
+  if (sort_mode.empty() || sort_mode == "priority" || sort_mode == "avg" ||
+      sort_mode == "average") {
+    return std::nullopt;
+  }
+  std::vector<ledger_wire::LedgerItemWire> items;
+  items.reserve(static_cast<std::size_t>(snap.items_size()));
+  for (ledger_wire::LedgerItemWire const& item : snap.items()) {
+    items.push_back(item);
+  }
+  if (sort_mode == "recent") {
+    std::ranges::stable_sort(
+        items, [](ledger_wire::LedgerItemWire const& lhs, ledger_wire::LedgerItemWire const& rhs) {
+          int const lhs_rank = wire_status_sort_rank(lhs.status());
+          int const rhs_rank = wire_status_sort_rank(rhs.status());
+          if (lhs_rank != rhs_rank) {
+            return lhs_rank < rhs_rank;
+          }
+          if (lhs.updated_at_ms() != rhs.updated_at_ms()) {
+            return lhs.updated_at_ms() > rhs.updated_at_ms();
+          }
+          return lhs.id() > rhs.id();
+        });
+  } else {
+    std::optional<std::string> const target_scorer = normalize_ledger_priority_scorer(sort_mode);
+    if (!target_scorer.has_value()) {
+      return "invalid sort mode: " + std::string(sort_mode);
+    }
+    std::ranges::stable_sort(
+        items, [&](ledger_wire::LedgerItemWire const& lhs, ledger_wire::LedgerItemWire const& rhs) {
+          int const lhs_rank = wire_status_sort_rank(lhs.status());
+          int const rhs_rank = wire_status_sort_rank(rhs.status());
+          if (lhs_rank != rhs_rank) {
+            return lhs_rank < rhs_rank;
+          }
+          std::optional<int> const lhs_specific = wire_scorer_score(lhs, *target_scorer);
+          std::optional<int> const rhs_specific = wire_scorer_score(rhs, *target_scorer);
+          if (lhs_specific.has_value() != rhs_specific.has_value()) {
+            return lhs_specific.has_value();
+          }
+          if (lhs_specific.has_value() && *lhs_specific != *rhs_specific) {
+            return *lhs_specific > *rhs_specific;
+          }
+          LedgerPrioritySummary const lhs_avg = wire_priority_summary(lhs);
+          LedgerPrioritySummary const rhs_avg = wire_priority_summary(rhs);
+          if (lhs_avg.has_score() != rhs_avg.has_score()) {
+            return lhs_avg.has_score();
+          }
+          if (lhs_avg.has_score()) {
+            std::uint64_t const lhs_w = lhs_avg.sum * static_cast<std::uint64_t>(rhs_avg.count);
+            std::uint64_t const rhs_w = rhs_avg.sum * static_cast<std::uint64_t>(lhs_avg.count);
+            if (lhs_w != rhs_w) {
+              return lhs_w > rhs_w;
+            }
+          }
+          if (lhs.updated_at_ms() != rhs.updated_at_ms()) {
+            return lhs.updated_at_ms() > rhs.updated_at_ms();
+          }
+          return lhs.id() > rhs.id();
+        });
+  }
+  snap.clear_items();
+  for (ledger_wire::LedgerItemWire& item : items) {
+    *snap.add_items() = std::move(item);
+  }
+  return std::nullopt;
+}
+
 std::uint32_t read_env_spawn_depth() {
   char const* const raw = std::getenv("MOE_SPAWN_DEPTH");
   if (!env_non_empty(raw)) {
@@ -274,13 +463,18 @@ void print_ledger_usage(std::ostream& out) {
   out << "usage:\n"
          "  moe ledger add --title <text> [--details <text> | --details-file <path>]\n"
          "                 [--repo <path> | --global] [--branch <name>] [--tag <tag>]...\n"
-         "                 [--by <author>] [--json]\n"
-         "  moe ledger list [--status open|in_progress|done|archived|all] [--repo <path>] "
-         "[--json]\n"
+         "                 [--by <author>] [--score <0-100|scorer=0-100>]...\n"
+         "                 [--model <name> | --scorer <name> | --human] [--json]\n"
+         "  moe ledger list [--status open|in_progress|done|archived|all] [--repo <path>]\n"
+         "                  [--sort priority|recent|human|<model>] [--json]\n"
          "  moe ledger show <id> [--json]\n"
+         "  moe ledger score <id> (<0-100> | --clear) [--model <name> | --scorer <name> |\n"
+         "                         --human] [--json]\n"
          "  moe ledger update <id> [--title <text>] [--details <text> | --details-file <path>]\n"
          "                         [--repo <path> | --global] [--branch <name>]\n"
-         "                         [--tag <tag>]... [--status <status>] [--json]\n"
+         "                         [--tag <tag>]... [--status <status>]\n"
+         "                         [--score <0-100|scorer=0-100>]... [--clear-score <scorer>]...\n"
+         "                         [--model <name> | --scorer <name> | --human] [--json]\n"
          "  moe ledger done <id> [--json]\n"
          "  moe ledger archive <id> [--json]\n"
          "  moe ledger reopen <id> [--json]\n"
@@ -314,7 +508,12 @@ void print_moe_usage(std::ostream& out) {
 }
 
 void print_ledger_item_human(ledger_wire::LedgerItemWire const& item, bool const verbose) {
-  std::cout << item.id() << " [" << item.status_label() << "] " << item.title();
+  LedgerPrioritySummary const priority = wire_priority_summary(item);
+  std::cout << item.id() << " [" << item.status_label() << "]";
+  if (priority.has_score()) {
+    std::cout << " [P:" << format_ledger_priority_score(priority) << "]";
+  }
+  std::cout << " " << item.title();
   if (!item.created_by().empty()) {
     std::cout << " (by " << item.created_by() << ")";
   }
@@ -324,6 +523,16 @@ void print_ledger_item_human(ledger_wire::LedgerItemWire const& item, bool const
   std::cout << '\n';
   if (!verbose) {
     return;
+  }
+  if (priority.has_score()) {
+    std::cout << "  priority: " << format_ledger_priority_score(priority) << " (";
+    for (int i = 0; i < item.priority_scores_size(); ++i) {
+      if (i > 0) {
+        std::cout << ", ";
+      }
+      std::cout << item.priority_scores(i).scorer() << ": " << item.priority_scores(i).score();
+    }
+    std::cout << ")\n";
   }
   if (!item.repository_root().empty()) {
     std::cout << "  repo: " << item.repository_root() << '\n';
@@ -366,6 +575,73 @@ bool parse_snapshot_wire(std::string_view const json, ledger_wire::LedgerSnapsho
   return google::protobuf::json::JsonStringToMessage(json, &out, options).ok();
 }
 
+int execute_ledger_update_cli(std::string_view const subcmd, LedgerUpdateIpcRequest const& req,
+                              bool const json_output) {
+  if (std::optional<IpcJsonResult> const ipc = send_ledger_update_ipc(req); ipc.has_value()) {
+    if (!ipc->ok) {
+      std::cerr << "moe ledger " << subcmd << ": " << ipc->error << '\n';
+      return 1;
+    }
+    if (json_output) {
+      std::cout << ipc->json << '\n';
+    } else {
+      ledger_wire::LedgerItemWire wire;
+      if (parse_item_wire(ipc->json, wire)) {
+        print_ledger_item_human(wire, false);
+      } else {
+        std::cout << ipc->json << '\n';
+      }
+    }
+    return 0;
+  }
+
+  LedgerManager manager = LedgerManager::load_or_recover(LedgerStore::default_directory());
+  LedgerUpdateRequest update_req{
+      .id = LedgerItemId(req.item_id),
+      .title = req.title,
+      .details = req.details,
+      .repository_root = req.repository_root,
+      .suggested_branch = req.suggested_branch,
+      .tags = req.tags,
+      .set_priority_scores = {},
+      .clear_priority_scores = req.clear_priority_scores,
+  };
+  update_req.set_priority_scores.reserve(req.set_priority_scores.size());
+  for (LedgerPriorityScoreIpcEntry const& entry : req.set_priority_scores) {
+    std::optional<LedgerPriorityScore> const parsed_score =
+        LedgerPriorityScore::from_int(entry.score);
+    if (!parsed_score.has_value()) {
+      std::cerr << "moe ledger " << subcmd << ": priority score must be an integer from 0 to 100\n";
+      return 2;
+    }
+    update_req.set_priority_scores.push_back(
+        LedgerPriorityScoreEntry{.scorer = entry.scorer, .score = *parsed_score});
+  }
+  if (req.status.has_value()) {
+    std::optional<LedgerItemStatus> const parsed = parse_ledger_item_status(*req.status);
+    if (!parsed.has_value()) {
+      std::cerr << "moe ledger: invalid status: " << *req.status << '\n';
+      return 2;
+    }
+    update_req.status = parsed;
+  }
+  LedgerMutationResult const updated = manager.update(update_req, current_ledger_timestamp_ms());
+  if (!updated.ok || !updated.item.has_value()) {
+    std::cerr << "moe ledger " << subcmd << ": " << updated.error.value_or("failed") << '\n';
+    return 1;
+  }
+  std::string const json = serialize_ledger_item_json(*updated.item).value_or("{}");
+  if (json_output) {
+    std::cout << json << '\n';
+  } else {
+    ledger_wire::LedgerItemWire wire;
+    if (parse_item_wire(json, wire)) {
+      print_ledger_item_human(wire, false);
+    }
+  }
+  return 0;
+}
+
 int run_ledger_subcommands(std::span<std::string_view const> const args) {
   if (args.empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
     print_ledger_usage(std::cout);
@@ -389,6 +665,9 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
     bool global_scope = false;
     bool json_output = false;
     bool repo_explicit = false;
+    bool by_explicit = false;
+    std::optional<std::string> explicit_scorer;
+    std::vector<std::string> raw_scores;
     std::vector<std::string> positional;
     for (std::size_t i = 0U; i < rest.size(); ++i) {
       std::string_view const arg = rest[i];
@@ -446,6 +725,21 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
           return 2;
         }
         req.created_by = std::string(*val);
+        by_explicit = true;
+      } else if (arg == "--score") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        raw_scores.emplace_back(*val);
+      } else if (arg == "--model" || arg == "--scorer") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        explicit_scorer = std::string(*val);
+      } else if (arg == "--human") {
+        explicit_scorer = std::string(LEDGER_HUMAN_SCORER);
       } else if (arg == "--json") {
         json_output = true;
       } else if (arg == "--help" || arg == "-h") {
@@ -476,6 +770,28 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
     if (req.created_by.empty()) {
       req.created_by = detect_default_author();
     }
+    if (!raw_scores.empty()) {
+      std::string fallback_scorer;
+      if (explicit_scorer.has_value()) {
+        fallback_scorer = *explicit_scorer;
+      } else if (char const* const model_env = std::getenv("MOE_AGENT_MODEL");
+                 env_non_empty(model_env)) {
+        fallback_scorer = model_env;
+      } else if (by_explicit) {
+        fallback_scorer = req.created_by;
+      } else {
+        fallback_scorer = detect_default_scorer();
+      }
+      for (std::string const& spec : raw_scores) {
+        ParsedCliScoreSpec const parsed = parse_cli_score_spec(
+            CliScoreSpecInput{.spec = spec, .fallback_scorer = fallback_scorer});
+        if (!parsed.entry.has_value()) {
+          std::cerr << "moe ledger add: " << parsed.error << '\n';
+          return 2;
+        }
+        req.priority_scores.push_back(*parsed.entry);
+      }
+    }
 
     if (std::optional<IpcJsonResult> const ipc = send_ledger_add_ipc(req); ipc.has_value()) {
       if (!ipc->ok) {
@@ -496,6 +812,18 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
     }
 
     LedgerManager manager = LedgerManager::load_or_recover(LedgerStore::default_directory());
+    std::vector<LedgerPriorityScoreEntry> score_entries;
+    score_entries.reserve(req.priority_scores.size());
+    for (LedgerPriorityScoreIpcEntry const& entry : req.priority_scores) {
+      std::optional<LedgerPriorityScore> const parsed_score =
+          LedgerPriorityScore::from_int(entry.score);
+      if (!parsed_score.has_value()) {
+        std::cerr << "moe ledger add: priority score must be an integer from 0 to 100\n";
+        return 2;
+      }
+      score_entries.push_back(
+          LedgerPriorityScoreEntry{.scorer = entry.scorer, .score = *parsed_score});
+    }
     LedgerMutationResult const added = manager.add(
         LedgerAddRequest{
             .title = req.title,
@@ -504,6 +832,7 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
             .suggested_branch = req.suggested_branch,
             .tags = req.tags,
             .created_by = req.created_by,
+            .priority_scores = std::move(score_entries),
         },
         current_ledger_timestamp_ms());
     if (!added.ok || !added.item.has_value()) {
@@ -524,6 +853,7 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
 
   if (subcmd == "list" || subcmd == "ls") {
     LedgerListIpcRequest req;
+    std::string sort_mode = "priority";
     bool json_output = false;
     for (std::size_t i = 0U; i < rest.size(); ++i) {
       std::string_view const arg = rest[i];
@@ -544,6 +874,12 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
         if (!detected.empty()) {
           req.repository_root = detected;
         }
+      } else if (arg == "--sort") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        sort_mode = std::string(*val);
       } else if (arg == "--json") {
         json_output = true;
       } else if (arg == "--help" || arg == "-h") {
@@ -553,6 +889,11 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
         std::cerr << "moe ledger list: unknown flag: " << arg << '\n';
         return 2;
       }
+    }
+    if (sort_mode != "priority" && sort_mode != "avg" && sort_mode != "average" &&
+        sort_mode != "recent" && !normalize_ledger_priority_scorer(sort_mode).has_value()) {
+      std::cerr << "moe ledger list: invalid sort mode: " << sort_mode << '\n';
+      return 2;
     }
 
     std::string snapshot_json;
@@ -581,12 +922,29 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
                           .value_or("{}");
     }
 
+    ledger_wire::LedgerSnapshotEvent snap;
+    bool const parsed_snap = parse_snapshot_wire(snapshot_json, snap);
+    if (parsed_snap) {
+      if (std::optional<std::string> const sort_error = sort_snapshot_wire_items(snap, sort_mode);
+          sort_error.has_value()) {
+        std::cerr << "moe ledger list: " << *sort_error << '\n';
+        return 2;
+      }
+    }
     if (json_output) {
+      if (parsed_snap && sort_mode != "priority" && sort_mode != "avg" && sort_mode != "average") {
+        std::string sorted_json;
+        google::protobuf::json::PrintOptions opts;
+        opts.always_print_fields_with_no_presence = true;
+        if (google::protobuf::json::MessageToJsonString(snap, &sorted_json, opts).ok()) {
+          std::cout << sorted_json << '\n';
+          return 0;
+        }
+      }
       std::cout << snapshot_json << '\n';
       return 0;
     }
-    ledger_wire::LedgerSnapshotEvent snap;
-    if (!parse_snapshot_wire(snapshot_json, snap)) {
+    if (!parsed_snap) {
       std::cout << snapshot_json << '\n';
       return 0;
     }
@@ -652,11 +1010,86 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
     return 1;
   }
 
+  if (subcmd == "score") {
+    LedgerUpdateIpcRequest req;
+    bool json_output = false;
+    bool clear_score = false;
+    std::optional<std::string> raw_score;
+    std::optional<std::string> explicit_scorer;
+    for (std::size_t i = 0U; i < rest.size(); ++i) {
+      std::string_view const arg = rest[i];
+      if (arg == "--model" || arg == "--scorer") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        explicit_scorer = std::string(*val);
+      } else if (arg == "--human") {
+        explicit_scorer = std::string(LEDGER_HUMAN_SCORER);
+      } else if (arg == "--score") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        raw_score = std::string(*val);
+      } else if (arg == "--clear") {
+        clear_score = true;
+      } else if (arg == "--json") {
+        json_output = true;
+      } else if (arg == "--help" || arg == "-h") {
+        print_ledger_usage(std::cout);
+        return 0;
+      } else if (!arg.starts_with('-') && req.item_id.empty()) {
+        req.item_id = std::string(arg);
+      } else if ((!arg.starts_with('-') || looks_like_integer_token(arg)) &&
+                 !raw_score.has_value()) {
+        raw_score = std::string(arg);
+      } else {
+        std::cerr << "moe ledger score: unexpected argument: " << arg << '\n';
+        return 2;
+      }
+    }
+    if (req.item_id.empty()) {
+      std::cerr << "moe ledger score: item id is required\n";
+      return 2;
+    }
+    if (clear_score && raw_score.has_value()) {
+      std::cerr << "moe ledger score: cannot combine --clear with a score value\n";
+      return 2;
+    }
+    if (!clear_score && !raw_score.has_value()) {
+      std::cerr << "moe ledger score: score (0-100) or --clear is required\n";
+      return 2;
+    }
+    std::string const fallback_scorer =
+        explicit_scorer.has_value() ? *explicit_scorer : detect_default_scorer();
+    if (clear_score) {
+      std::optional<std::string> const normalized =
+          normalize_ledger_priority_scorer(fallback_scorer);
+      if (!normalized.has_value()) {
+        std::cerr << "moe ledger score: invalid priority scorer: " << fallback_scorer << '\n';
+        return 2;
+      }
+      req.clear_priority_scores.push_back(*normalized);
+    } else {
+      ParsedCliScoreSpec const parsed = parse_cli_score_spec(
+          CliScoreSpecInput{.spec = *raw_score, .fallback_scorer = fallback_scorer});
+      if (!parsed.entry.has_value()) {
+        std::cerr << "moe ledger score: " << parsed.error << '\n';
+        return 2;
+      }
+      req.set_priority_scores.push_back(*parsed.entry);
+    }
+    return execute_ledger_update_cli(subcmd, req, json_output);
+  }
+
   if (subcmd == "done" || subcmd == "archive" || subcmd == "reopen" || subcmd == "update") {
     LedgerUpdateIpcRequest req;
     bool json_output = false;
     std::vector<std::string> tags;
     bool tags_set = false;
+    std::optional<std::string> explicit_scorer;
+    std::vector<std::string> raw_scores;
     if (subcmd == "done") {
       req.status = "done";
     } else if (subcmd == "archive") {
@@ -716,6 +1149,31 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
           return 2;
         }
         req.status = std::string(*val);
+      } else if (arg == "--score") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        raw_scores.emplace_back(*val);
+      } else if (arg == "--clear-score") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        std::optional<std::string> const normalized = normalize_ledger_priority_scorer(*val);
+        if (!normalized.has_value()) {
+          std::cerr << "moe ledger " << subcmd << ": invalid priority scorer: " << *val << '\n';
+          return 2;
+        }
+        req.clear_priority_scores.push_back(*normalized);
+      } else if (arg == "--model" || arg == "--scorer") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        explicit_scorer = std::string(*val);
+      } else if (arg == "--human") {
+        explicit_scorer = std::string(LEDGER_HUMAN_SCORER);
       } else if (arg == "--json") {
         json_output = true;
       } else if (arg == "--help" || arg == "-h") {
@@ -735,57 +1193,20 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
       std::cerr << "moe ledger " << subcmd << ": item id is required\n";
       return 2;
     }
-
-    if (std::optional<IpcJsonResult> const ipc = send_ledger_update_ipc(req); ipc.has_value()) {
-      if (!ipc->ok) {
-        std::cerr << "moe ledger " << subcmd << ": " << ipc->error << '\n';
-        return 1;
-      }
-      if (json_output) {
-        std::cout << ipc->json << '\n';
-      } else {
-        ledger_wire::LedgerItemWire wire;
-        if (parse_item_wire(ipc->json, wire)) {
-          print_ledger_item_human(wire, false);
-        } else {
-          std::cout << ipc->json << '\n';
+    if (!raw_scores.empty()) {
+      std::string const fallback_scorer =
+          explicit_scorer.has_value() ? *explicit_scorer : detect_default_scorer();
+      for (std::string const& spec : raw_scores) {
+        ParsedCliScoreSpec const parsed = parse_cli_score_spec(
+            CliScoreSpecInput{.spec = spec, .fallback_scorer = fallback_scorer});
+        if (!parsed.entry.has_value()) {
+          std::cerr << "moe ledger " << subcmd << ": " << parsed.error << '\n';
+          return 2;
         }
-      }
-      return 0;
-    }
-
-    LedgerManager manager = LedgerManager::load_or_recover(LedgerStore::default_directory());
-    LedgerUpdateRequest update_req{
-        .id = LedgerItemId(req.item_id),
-        .title = req.title,
-        .details = req.details,
-        .repository_root = req.repository_root,
-        .suggested_branch = req.suggested_branch,
-        .tags = req.tags,
-    };
-    if (req.status.has_value()) {
-      std::optional<LedgerItemStatus> const parsed = parse_ledger_item_status(*req.status);
-      if (!parsed.has_value()) {
-        std::cerr << "moe ledger: invalid status: " << *req.status << '\n';
-        return 2;
-      }
-      update_req.status = parsed;
-    }
-    LedgerMutationResult const updated = manager.update(update_req, current_ledger_timestamp_ms());
-    if (!updated.ok || !updated.item.has_value()) {
-      std::cerr << "moe ledger " << subcmd << ": " << updated.error.value_or("failed") << '\n';
-      return 1;
-    }
-    std::string const json = serialize_ledger_item_json(*updated.item).value_or("{}");
-    if (json_output) {
-      std::cout << json << '\n';
-    } else {
-      ledger_wire::LedgerItemWire wire;
-      if (parse_item_wire(json, wire)) {
-        print_ledger_item_human(wire, false);
+        req.set_priority_scores.push_back(*parsed.entry);
       }
     }
-    return 0;
+    return execute_ledger_update_cli(subcmd, req, json_output);
   }
 
   if (subcmd == "delete" || subcmd == "rm") {

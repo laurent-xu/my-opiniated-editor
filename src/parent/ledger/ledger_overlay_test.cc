@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,14 @@
 
 namespace moe::parent {
 namespace {
+
+LedgerPriorityScore must_score(int const value) {
+  std::optional<LedgerPriorityScore> const parsed = LedgerPriorityScore::from_int(value);
+  if (!parsed.has_value()) {
+    throw std::invalid_argument("unexpected invalid test priority score");
+  }
+  return *parsed;
+}
 
 std::filesystem::path fake_fzf_path() {
   return test_support::runfile_path("test/fixtures/fake_fzf");
@@ -52,6 +61,7 @@ TEST(LedgerOverlayTest, FiltersViewsNavigatesSelectsAndRendersPreview) {
           .suggested_branch = "feat/first-idea",
           .tags = {"ui"},
           .created_by = "Agy",
+          .priority_scores = {},
       },
       1000);
   LedgerMutationResult const second = manager.add(
@@ -62,6 +72,7 @@ TEST(LedgerOverlayTest, FiltersViewsNavigatesSelectsAndRendersPreview) {
           .suggested_branch = {},
           .tags = {},
           .created_by = "Codex",
+          .priority_scores = {},
       },
       2000);
   LedgerMutationResult const done = manager.add(
@@ -72,6 +83,7 @@ TEST(LedgerOverlayTest, FiltersViewsNavigatesSelectsAndRendersPreview) {
           .suggested_branch = {},
           .tags = {},
           .created_by = "user",
+          .priority_scores = {},
       },
       3000);
   if (!first.ok || !first.item.has_value() || !second.ok || !second.item.has_value() || !done.ok ||
@@ -127,6 +139,71 @@ TEST(LedgerOverlayTest, FiltersViewsNavigatesSelectsAndRendersPreview) {
   EXPECT_NE(preview.find("Detailed notes for first idea"), std::string::npos);
   EXPECT_NE(preview.find("feat/first-idea"), std::string::npos);
   EXPECT_NE(preview.find("#ui"), std::string::npos);
+}
+
+TEST(LedgerOverlayTest, OrdersByPriorityScoreAndRendersScoresInRowsAndPreview) {
+  std::filesystem::path const dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "ledger_overlay_priority" / "store";
+  std::filesystem::remove_all(dir);
+  LedgerManager manager = LedgerManager::load_or_recover(dir);
+
+  LedgerMutationResult const low = manager.add(
+      LedgerAddRequest{
+          .title = "Lower priority idea",
+          .details = {},
+          .repository_root = {},
+          .suggested_branch = {},
+          .tags = {},
+          .created_by = "user",
+          .priority_scores = {LedgerPriorityScoreEntry{.scorer = "human", .score = must_score(40)}},
+      },
+      2000);
+  LedgerMutationResult const high = manager.add(
+      LedgerAddRequest{
+          .title = "Higher priority idea",
+          .details = "Should sort first despite older timestamp",
+          .repository_root = {},
+          .suggested_branch = {},
+          .tags = {},
+          .created_by = "user",
+          .priority_scores =
+              {
+                  LedgerPriorityScoreEntry{.scorer = "human", .score = must_score(80)},
+                  LedgerPriorityScoreEntry{.scorer = "gpt-5.4", .score = must_score(75)},
+              },
+      },
+      1000);
+  LedgerMutationResult const unscored = manager.add(
+      LedgerAddRequest{
+          .title = "Unscored newest idea",
+          .details = {},
+          .repository_root = {},
+          .suggested_branch = {},
+          .tags = {},
+          .created_by = "user",
+          .priority_scores = {},
+      },
+      3000);
+  ASSERT_TRUE(low.ok && high.ok && unscored.ok);
+  if (!low.item.has_value() || !high.item.has_value() || !unscored.item.has_value()) {
+    FAIL() << "expected seeded items";
+    return;
+  }
+
+  std::vector<LedgerPickerRow> const rows =
+      build_ledger_picker_rows(manager, LedgerPickerView::ACTIVE);
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0].id, high.item->id);
+  EXPECT_EQ(rows[1].id, low.item->id);
+  EXPECT_EQ(rows[2].id, unscored.item->id);
+  EXPECT_NE(rows[0].display_line.find("[P:77.5]"), std::string::npos);
+  EXPECT_NE(rows[1].display_line.find("[P:40]"), std::string::npos);
+  EXPECT_EQ(rows[2].display_line.find("[P:"), std::string::npos);
+
+  testing::internal::CaptureStdout();
+  EXPECT_EQ(run_ledger_preview_command(dir, high.item->id.value()), 0);
+  std::string const preview = testing::internal::GetCapturedStdout();
+  EXPECT_NE(preview.find("Priority: 77.5 (human: 80, gpt-5.4: 75)"), std::string::npos);
 }
 
 }  // namespace

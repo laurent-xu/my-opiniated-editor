@@ -66,6 +66,13 @@ struct BrowserAgentActionPayload {
   std::string nickname;
 };
 
+struct BrowserLedgerPriorityScorePayload {
+  std::string scorer;
+  int score = 0;
+
+  [[nodiscard]] bool operator==(BrowserLedgerPriorityScorePayload const&) const = default;
+};
+
 struct BrowserLedgerActionPayload {
   std::string action;
   std::string item_id;
@@ -83,6 +90,10 @@ struct BrowserLedgerActionPayload {
   std::string branch;
   std::string initial_prompt;
   bool focus = true;
+  std::string scorer;
+  std::optional<int> score = std::nullopt;
+  std::vector<BrowserLedgerPriorityScorePayload> priority_scores;
+  std::vector<std::string> clear_priority_scores;
 };
 
 std::optional<BrowserClipboardActionPayload> parse_browser_clipboard_action(

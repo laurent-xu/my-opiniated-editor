@@ -1419,6 +1419,8 @@ body {
 #ledger-form textarea,
 #ledger-form select,
 #ledger-search-input,
+#ledger-sort-select,
+.ledger-inline-score-input,
 #ledger-dispatch-dialog input,
 #ledger-dispatch-dialog select,
 #ledger-dispatch-dialog textarea {
@@ -1438,11 +1440,18 @@ body {
 #ledger-form textarea:focus,
 #ledger-form select:focus,
 #ledger-search-input:focus,
+#ledger-sort-select:focus,
+.ledger-inline-score-input:focus,
 #ledger-dispatch-dialog input:focus,
 #ledger-dispatch-dialog select:focus,
 #ledger-dispatch-dialog textarea:focus {
   border-color: #5ea38c;
   outline: none;
+}
+
+#ledger-sort-select {
+  font-size: 11px;
+  padding: 3px 6px;
 }
 
 #ledger-form-actions {
@@ -1634,6 +1643,95 @@ body {
   color: #84b4c4;
   font-size: 10px;
   padding: 1px 4px;
+}
+
+.ledger-priority-badge {
+  background: #172d28;
+  border: 1px solid #3c7063;
+  border-radius: 3px;
+  color: #9ce0cb;
+  cursor: pointer;
+  flex: 0 0 auto;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+
+.ledger-priority-badge.ledger-priority-high {
+  background: #332714;
+  border-color: #8a6428;
+  color: #f6cf7f;
+}
+
+.ledger-priority-badge.ledger-priority-low {
+  background: #1d2224;
+  border-color: #333c3f;
+  color: #95a4a8;
+}
+
+.ledger-card-scores {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ledger-score-chip {
+  align-items: center;
+  background: #171e22;
+  border: 1px solid #2b3840;
+  border-radius: 3px;
+  color: #b4c8d4;
+  display: inline-flex;
+  font-size: 10px;
+  gap: 4px;
+  padding: 1px 5px;
+}
+
+.ledger-score-chip.ledger-score-chip-human {
+  background: #1a2a27;
+  border-color: #3f6d61;
+  color: #b5e6d7;
+}
+
+.ledger-score-clear-btn {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.7;
+  padding: 0 1px;
+}
+
+.ledger-score-clear-btn:hover {
+  opacity: 1;
+}
+
+.ledger-inline-score-form {
+  align-items: center;
+  background: #101516;
+  border: 1px solid #2b3834;
+  border-radius: 3px;
+  display: flex;
+  gap: 4px;
+  padding: 4px 6px;
+}
+
+.ledger-inline-score-label {
+  color: #9fb2ab;
+  flex: 0 0 auto;
+  font-size: 11px;
+}
+
+.ledger-inline-score-input {
+  flex: 1 1 64px;
+  font-size: 11px !important;
+  max-width: 88px;
+  padding: 2px 5px !important;
 }
 
 .ledger-card-link {

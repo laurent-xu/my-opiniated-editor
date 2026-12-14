@@ -418,14 +418,26 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
               .suggested_branch = msg.has_branch() ? msg.branch() : std::string{},
               .tags = {},
               .created_by = msg.source(),
+              .priority_scores = {},
           };
           req.tags.reserve(static_cast<std::size_t>(msg.tags_size()));
           for (std::string const& tag : msg.tags()) {
             req.tags.push_back(tag);
           }
+          req.priority_scores.reserve(static_cast<std::size_t>(msg.priority_scores_size()));
+          for (ipc_wire::IpcPriorityScore const& entry : msg.priority_scores()) {
+            req.priority_scores.push_back(LedgerPriorityScoreIpcEntry{
+                .scorer = entry.scorer(),
+                .score = entry.score(),
+            });
+          }
           result = callbacks.on_ledger_add(req);
         } else if (op == "ledger_update" && callbacks.on_ledger_update) {
-          LedgerUpdateIpcRequest req{.item_id = msg.item_id()};
+          LedgerUpdateIpcRequest req{
+              .item_id = msg.item_id(),
+              .set_priority_scores = {},
+              .clear_priority_scores = {},
+          };
           if (msg.has_title()) {
             req.title = msg.title();
           }
@@ -448,6 +460,17 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
           }
           if (msg.has_status()) {
             req.status = msg.status();
+          }
+          req.set_priority_scores.reserve(static_cast<std::size_t>(msg.priority_scores_size()));
+          for (ipc_wire::IpcPriorityScore const& entry : msg.priority_scores()) {
+            req.set_priority_scores.push_back(LedgerPriorityScoreIpcEntry{
+                .scorer = entry.scorer(),
+                .score = entry.score(),
+            });
+          }
+          req.clear_priority_scores.reserve(static_cast<std::size_t>(msg.clear_scorers_size()));
+          for (std::string const& scorer : msg.clear_scorers()) {
+            req.clear_priority_scores.push_back(scorer);
           }
           result = callbacks.on_ledger_update(req);
         } else if (op == "ledger_delete" && callbacks.on_ledger_delete) {

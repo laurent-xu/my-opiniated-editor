@@ -132,10 +132,25 @@ std::optional<BrowserLedgerActionPayload> parse_browser_ledger_action(
       .branch = proto.branch(),
       .initial_prompt = proto.initial_prompt(),
       .focus = proto.focus(),
+      .scorer = proto.scorer(),
+      .score = proto.has_score() ? std::optional<int>(proto.score()) : std::nullopt,
+      .priority_scores = {},
+      .clear_priority_scores = {},
   };
   action.tags.reserve(static_cast<std::size_t>(proto.tags_size()));
   for (std::string const& tag : proto.tags()) {
     action.tags.push_back(tag);
+  }
+  action.priority_scores.reserve(static_cast<std::size_t>(proto.priority_scores_size()));
+  for (ledger_wire::LedgerPriorityScoreWire const& entry : proto.priority_scores()) {
+    action.priority_scores.push_back(BrowserLedgerPriorityScorePayload{
+        .scorer = entry.scorer(),
+        .score = entry.score(),
+    });
+  }
+  action.clear_priority_scores.reserve(static_cast<std::size_t>(proto.clear_scorers_size()));
+  for (std::string const& scorer : proto.clear_scorers()) {
+    action.clear_priority_scores.push_back(scorer);
   }
   return action;
 }

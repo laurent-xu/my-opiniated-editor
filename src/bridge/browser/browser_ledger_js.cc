@@ -29,11 +29,13 @@ std::string browser_ledger_js() {
     const ledgerFormRepo = document.getElementById("ledger-form-repo");
     const ledgerFormBranch = document.getElementById("ledger-form-branch");
     const ledgerFormTags = document.getElementById("ledger-form-tags");
+    const ledgerFormScore = document.getElementById("ledger-form-score");
     const ledgerFormCancel = document.getElementById("ledger-form-cancel");
     const ledgerFormSubmit = document.getElementById("ledger-form-submit");
     const ledgerStatusTabs = document.getElementById("ledger-status-tabs");
     const ledgerSearchInput = document.getElementById("ledger-search-input");
     const ledgerRepoScopeButton = document.getElementById("ledger-repo-scope");
+    const ledgerSortSelect = document.getElementById("ledger-sort-select");
     const ledgerList = document.getElementById("ledger-list");
 
     const dispatchDialog = document.getElementById("ledger-dispatch-dialog");
@@ -59,7 +61,10 @@ std::string browser_ledger_js() {
     let statusFilter = "open";
     let repoScopeCurrent = false;
     let searchQuery = "";
+    let sortMode = "priority";
     let editingItemId = null;
+    let editingHadHumanScore = false;
+    let scoringItemId = null;
     let highlightedItemId = null;
     let pendingDispatchItemId = null;
     let dispatchState = {
@@ -173,16 +178,127 @@ std::string browser_ledger_js() {
       }
     }
 
+    function parseOptionalScoreInput(raw) {
+      const trimmed = String(raw ?? "").trim();
+      if (!trimmed) {
+        return { empty: true, valid: true, value: null };
+      }
+      if (!/^\d+$/.test(trimmed)) {
+        return { empty: false, valid: false, value: null };
+      }
+      const parsed = Number.parseInt(trimmed, 10);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) {
+        return { empty: false, valid: false, value: null };
+      }
+      return { empty: false, valid: true, value: parsed };
+    }
+
+    function itemScoresList(item) {
+      return Array.isArray(item?.priorityScores) ? item.priorityScores : [];
+    }
+
+    function findScorerScore(item, scorer) {
+      for (const entry of itemScoresList(item)) {
+        if (entry && entry.scorer === scorer && typeof entry.score === "number") {
+          return entry.score;
+        }
+      }
+      return null;
+    }
+
+    function summarizePriority(item) {
+      const entries = itemScoresList(item);
+      let sum = 0;
+      let count = 0;
+      for (const entry of entries) {
+        if (entry && typeof entry.score === "number" && entry.score >= 0 && entry.score <= 100) {
+          sum += entry.score;
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        const tenths = Math.floor((sum * 10 + Math.floor(count / 2)) / count);
+        const whole = Math.floor(tenths / 10);
+        const frac = tenths % 10;
+        return {
+          hasScore: true,
+          value: sum / count,
+          label: frac === 0 ? String(whole) : `${whole}.${frac}`,
+          count,
+        };
+      }
+      if (typeof item?.priorityScore === "number" && Number.isFinite(item.priorityScore)) {
+        const rounded = Math.round(item.priorityScore * 10) / 10;
+        return {
+          hasScore: true,
+          value: item.priorityScore,
+          label: String(rounded),
+          count: 1,
+        };
+      }
+      return { hasScore: false, value: null, label: "", count: 0 };
+    }
+
+    function scorerDisplayName(scorer) {
+      return scorer === "human" ? "Human" : String(scorer || "");
+    }
+
+    function statusSortRank(status) {
+      if (status === "in_progress") return 0;
+      if (status === "open") return 1;
+      if (status === "done") return 2;
+      if (status === "archived") return 3;
+      return 4;
+    }
+
+    function syncSortOptions() {
+      if (!ledgerSortSelect) {
+        return;
+      }
+      const modelSet = new Set();
+      for (const item of items) {
+        for (const entry of itemScoresList(item)) {
+          if (entry && entry.scorer && entry.scorer !== "human") {
+            modelSet.add(entry.scorer);
+          }
+        }
+      }
+      const models = Array.from(modelSet).sort((a, b) => a.localeCompare(b));
+      const options = [
+        { value: "priority", label: "Sort: Priority (Avg)" },
+        { value: "human", label: "Sort: Human" },
+        ...models.map((model) => ({ value: `scorer:${model}`, label: `Sort: ${model}` })),
+        { value: "recent", label: "Sort: Recent" },
+      ];
+      ledgerSortSelect.replaceChildren();
+      for (const opt of options) {
+        const el = document.createElement("option");
+        el.value = opt.value;
+        el.textContent = opt.label;
+        ledgerSortSelect.append(el);
+      }
+      if (!options.some((opt) => opt.value === sortMode)) {
+        sortMode = "priority";
+      }
+      ledgerSortSelect.value = sortMode;
+    }
+
     function openForm(item = null) {
       if (!ledgerForm) {
         return;
       }
       editingItemId = item ? item.id : null;
+      const humanScore = item ? findScorerScore(item, "human") : null;
+      editingHadHumanScore = humanScore !== null;
       ledgerForm.hidden = false;
       ledgerFormTitle.value = item ? (item.title || "") : "";
       ledgerFormDetails.value = item ? (item.details || "") : "";
       ledgerFormBranch.value = item ? (item.suggestedBranch || "") : "";
       ledgerFormTags.value = item && Array.isArray(item.tags) ? item.tags.join(", ") : "";
+      if (ledgerFormScore) {
+        ledgerFormScore.value = humanScore !== null ? String(humanScore) : "";
+        ledgerFormScore.setCustomValidity("");
+      }
       const defaultRepo = item ? (item.repositoryRoot || "") : activeTrayRepoRoot();
       populateRepoSelect(ledgerFormRepo, true, defaultRepo);
       ledgerFormSubmit.textContent = item ? `Update ${item.id}` : "Save Idea";
@@ -195,11 +311,16 @@ std::string browser_ledger_js() {
         return;
       }
       editingItemId = null;
+      editingHadHumanScore = false;
       ledgerForm.hidden = true;
       ledgerFormTitle.value = "";
       ledgerFormDetails.value = "";
       ledgerFormBranch.value = "";
       ledgerFormTags.value = "";
+      if (ledgerFormScore) {
+        ledgerFormScore.value = "";
+        ledgerFormScore.setCustomValidity("");
+      }
       ledgerAddToggleButton.textContent = "+ Idea";
     }
 
@@ -309,7 +430,7 @@ std::string browser_ledger_js() {
     function filteredItems() {
       const query = searchQuery.trim().toLowerCase();
       const activeRepo = repoScopeCurrent ? activeTrayRepoRoot() : "";
-      return items.filter((item) => {
+      const filtered = items.filter((item) => {
         if (statusFilter !== "all" && item.status !== statusFilter) {
           return false;
         }
@@ -320,6 +441,9 @@ std::string browser_ledger_js() {
           return true;
         }
         const tagsText = Array.isArray(item.tags) ? item.tags.join(" ") : "";
+        const scoresText = itemScoresList(item)
+          .map((entry) => `${entry.scorer} ${entry.score}`)
+          .join(" ");
         const haystack = [
           item.id,
           item.title,
@@ -329,9 +453,48 @@ std::string browser_ledger_js() {
           item.repositoryRoot ? repoDisplayName(item.repositoryRoot) : "",
           item.suggestedBranch,
           tagsText,
+          scoresText,
         ].join(" ").toLowerCase();
         return haystack.includes(query);
       });
+      if (sortMode === "priority") {
+        return filtered;
+      }
+      const sorted = filtered.slice();
+      sorted.sort((lhs, rhs) => {
+        const rankDiff = statusSortRank(lhs.status) - statusSortRank(rhs.status);
+        if (rankDiff !== 0) {
+          return rankDiff;
+        }
+        if (sortMode !== "recent") {
+          const targetScorer = sortMode === "human"
+            ? "human"
+            : sortMode.slice("scorer:".length);
+          const lhsSpecific = findScorerScore(lhs, targetScorer);
+          const rhsSpecific = findScorerScore(rhs, targetScorer);
+          if ((lhsSpecific !== null) !== (rhsSpecific !== null)) {
+            return lhsSpecific !== null ? -1 : 1;
+          }
+          if (lhsSpecific !== null && lhsSpecific !== rhsSpecific) {
+            return rhsSpecific - lhsSpecific;
+          }
+          const lhsAvg = summarizePriority(lhs);
+          const rhsAvg = summarizePriority(rhs);
+          if (lhsAvg.hasScore !== rhsAvg.hasScore) {
+            return lhsAvg.hasScore ? -1 : 1;
+          }
+          if (lhsAvg.hasScore && lhsAvg.value !== rhsAvg.value) {
+            return rhsAvg.value - lhsAvg.value;
+          }
+        }
+        const lhsUpdated = Number(lhs.updatedAtMs || 0);
+        const rhsUpdated = Number(rhs.updatedAtMs || 0);
+        if (lhsUpdated !== rhsUpdated) {
+          return rhsUpdated - lhsUpdated;
+        }
+        return String(rhs.id || "").localeCompare(String(lhs.id || ""));
+      });
+      return sorted;
     }
 
     function renderList() {
@@ -402,6 +565,42 @@ std::string browser_ledger_js() {
         }
 
         top.append(badges);
+
+        const priority = summarizePriority(item);
+        const scoreEntries = itemScoresList(item);
+        const humanScore = findScorerScore(item, "human");
+        if (priority.hasScore) {
+          const priorityBadge = document.createElement("button");
+          priorityBadge.type = "button";
+          let tierClass = "ledger-priority-mid";
+          if (priority.value >= 75) {
+            tierClass = "ledger-priority-high";
+          } else if (priority.value < 40) {
+            tierClass = "ledger-priority-low";
+          }
+          priorityBadge.className = `ledger-priority-badge ${tierClass}`;
+          priorityBadge.textContent = `P ${priority.label}`;
+          const breakdown = scoreEntries
+            .map((entry) => `${scorerDisplayName(entry.scorer)}: ${entry.score}`)
+            .join(", ");
+          priorityBadge.title = breakdown
+            ? `Priority ${priority.label} (${breakdown}) - click to edit your score`
+            : `Priority ${priority.label}`;
+          priorityBadge.addEventListener("click", (event) => {
+            event.stopPropagation();
+            scoringItemId = scoringItemId === item.id ? null : item.id;
+            renderList();
+            if (scoringItemId === item.id) {
+              const input = ledgerList.querySelector(
+                `[data-ledger-id="${CSS.escape(item.id)}"] .ledger-inline-score-input`
+              );
+              input?.focus();
+              input?.select();
+            }
+          });
+          top.append(priorityBadge);
+        }
+
         card.append(top);
 
         const title = document.createElement("div");
@@ -426,6 +625,120 @@ std::string browser_ledger_js() {
             tagsRow.append(tagEl);
           }
           card.append(tagsRow);
+        }
+
+        if (scoreEntries.length > 0) {
+          const scoresRow = document.createElement("div");
+          scoresRow.className = "ledger-card-scores";
+          for (const entry of scoreEntries) {
+            const chip = document.createElement("span");
+            chip.className = entry.scorer === "human"
+              ? "ledger-score-chip ledger-score-chip-human"
+              : "ledger-score-chip";
+            const label = document.createElement("span");
+            label.textContent = `${scorerDisplayName(entry.scorer)}: ${entry.score}`;
+            chip.append(label);
+
+            const clearBtn = document.createElement("button");
+            clearBtn.type = "button";
+            clearBtn.className = "ledger-score-clear-btn";
+            clearBtn.textContent = "\u00d7";
+            clearBtn.title = `Remove ${scorerDisplayName(entry.scorer)} score`;
+            clearBtn.setAttribute("aria-label", `Remove ${scorerDisplayName(entry.scorer)} score`);
+            clearBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              sendLedgerAction({
+                action: "clearScore",
+                itemId: item.id,
+                scorer: entry.scorer,
+              });
+            });
+            chip.append(clearBtn);
+            scoresRow.append(chip);
+          }
+          card.append(scoresRow);
+        }
+
+        if (scoringItemId === item.id) {
+          const scoreForm = document.createElement("form");
+          scoreForm.className = "ledger-inline-score-form";
+          const scoreLabel = document.createElement("span");
+          scoreLabel.className = "ledger-inline-score-label";
+          scoreLabel.textContent = "Human:";
+          scoreForm.append(scoreLabel);
+
+          const scoreInput = document.createElement("input");
+          scoreInput.type = "number";
+          scoreInput.min = "0";
+          scoreInput.max = "100";
+          scoreInput.step = "1";
+          scoreInput.className = "ledger-inline-score-input";
+          scoreInput.placeholder = "0-100";
+          scoreInput.value = humanScore !== null ? String(humanScore) : "";
+          scoreInput.setAttribute("aria-label", `Human priority score for ${item.id}`);
+          scoreInput.addEventListener("input", () => {
+            scoreInput.setCustomValidity("");
+          });
+          scoreForm.append(scoreInput);
+
+          const saveBtn = document.createElement("button");
+          saveBtn.type = "submit";
+          saveBtn.className = "ledger-action-btn ledger-action-primary";
+          saveBtn.textContent = "Save";
+          scoreForm.append(saveBtn);
+
+          if (humanScore !== null) {
+            const clearBtn = document.createElement("button");
+            clearBtn.type = "button";
+            clearBtn.className = "ledger-action-btn";
+            clearBtn.textContent = "Clear";
+            clearBtn.addEventListener("click", (event) => {
+              event.stopPropagation();
+              scoringItemId = null;
+              sendLedgerAction({ action: "clearScore", itemId: item.id, scorer: "human" });
+            });
+            scoreForm.append(clearBtn);
+          }
+
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "ledger-action-btn";
+          cancelBtn.textContent = "Cancel";
+          cancelBtn.addEventListener("click", (event) => {
+            event.stopPropagation();
+            scoringItemId = null;
+            renderList();
+          });
+          scoreForm.append(cancelBtn);
+
+          scoreForm.addEventListener("submit", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const parsed = parseOptionalScoreInput(scoreInput.value);
+            if (parsed.empty) {
+              if (humanScore !== null) {
+                scoringItemId = null;
+                sendLedgerAction({ action: "clearScore", itemId: item.id, scorer: "human" });
+              } else {
+                scoringItemId = null;
+                renderList();
+              }
+              return;
+            }
+            if (!parsed.valid) {
+              scoreInput.setCustomValidity("Enter a whole number from 0 to 100");
+              scoreInput.reportValidity();
+              return;
+            }
+            scoringItemId = null;
+            sendLedgerAction({
+              action: "setScore",
+              itemId: item.id,
+              scorer: "human",
+              score: parsed.value,
+            });
+          });
+          card.append(scoreForm);
         }
 
         if (item.linkedTrayKey || item.linkedSessionId) {
@@ -478,6 +791,24 @@ std::string browser_ledger_js() {
           openDispatchDialog(item);
         });
         actions.append(sendBtn);
+
+        const scoreBtn = document.createElement("button");
+        scoreBtn.type = "button";
+        scoreBtn.className = "ledger-action-btn";
+        scoreBtn.textContent = "Score";
+        scoreBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          scoringItemId = scoringItemId === item.id ? null : item.id;
+          renderList();
+          if (scoringItemId === item.id) {
+            const input = ledgerList.querySelector(
+              `[data-ledger-id="${CSS.escape(item.id)}"] .ledger-inline-score-input`
+            );
+            input?.focus();
+            input?.select();
+          }
+        });
+        actions.append(scoreBtn);
 
         const editBtn = document.createElement("button");
         editBtn.type = "button";
@@ -625,6 +956,13 @@ std::string browser_ledger_js() {
           ledgerFormTitle.focus();
           return;
         }
+        const parsedScore = parseOptionalScoreInput(ledgerFormScore ? ledgerFormScore.value : "");
+        if (!parsedScore.valid) {
+          ledgerFormScore?.setCustomValidity("Enter a whole number from 0 to 100");
+          ledgerFormScore?.reportValidity();
+          ledgerFormScore?.focus();
+          return;
+        }
         const payload = {
           action: editingItemId ? "update" : "add",
           title,
@@ -634,11 +972,21 @@ std::string browser_ledger_js() {
           tags: parseTagsInput(ledgerFormTags.value),
           createdBy: "user",
         };
+        if (!parsedScore.empty) {
+          payload.priorityScores = [{ scorer: "human", score: parsedScore.value }];
+        } else if (editingItemId && editingHadHumanScore) {
+          payload.clearScorers = ["human"];
+        }
         if (editingItemId) {
           payload.itemId = editingItemId;
         }
         sendLedgerAction(payload);
         closeForm();
+      });
+    }
+    if (ledgerFormScore) {
+      ledgerFormScore.addEventListener("input", () => {
+        ledgerFormScore.setCustomValidity("");
       });
     }
     if (ledgerStatusTabs) {
@@ -661,12 +1009,21 @@ std::string browser_ledger_js() {
         renderList();
       });
     }
+    if (ledgerSortSelect) {
+      ledgerSortSelect.addEventListener("change", () => {
+        sortMode = ledgerSortSelect.value || "priority";
+        renderList();
+      });
+    }
     if (ledgerSidePane) {
       ledgerSidePane.addEventListener("keydown", (event) => {
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
-          if (ledgerForm && !ledgerForm.hidden) {
+          if (scoringItemId !== null) {
+            scoringItemId = null;
+            renderList();
+          } else if (ledgerForm && !ledgerForm.hidden) {
             closeForm();
           } else {
             focusActiveTerminal();
@@ -741,6 +1098,7 @@ std::string browser_ledger_js() {
         return;
       }
       items = Array.isArray(detail.items) ? detail.items : [];
+      syncSortOptions();
       renderList();
       if (pendingDispatchItemId) {
         const target = items.find((item) => item.id === pendingDispatchItemId);

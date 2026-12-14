@@ -54,6 +54,13 @@ struct LedgerListIpcRequest {
   std::optional<std::string> repository_root = std::nullopt;
 };
 
+struct LedgerPriorityScoreIpcEntry {
+  std::string scorer;
+  int score = 0;
+
+  [[nodiscard]] bool operator==(LedgerPriorityScoreIpcEntry const&) const = default;
+};
+
 struct LedgerAddIpcRequest {
   std::string title;
   std::string details;
@@ -61,6 +68,7 @@ struct LedgerAddIpcRequest {
   std::string suggested_branch;
   std::vector<std::string> tags;
   std::string created_by;
+  std::vector<LedgerPriorityScoreIpcEntry> priority_scores;
 };
 
 struct LedgerUpdateIpcRequest {
@@ -71,6 +79,8 @@ struct LedgerUpdateIpcRequest {
   std::optional<std::string> suggested_branch = std::nullopt;
   std::optional<std::vector<std::string>> tags = std::nullopt;
   std::optional<std::string> status = std::nullopt;
+  std::vector<LedgerPriorityScoreIpcEntry> set_priority_scores;
+  std::vector<std::string> clear_priority_scores;
 };
 
 struct SpawnAgentIpcRequest {

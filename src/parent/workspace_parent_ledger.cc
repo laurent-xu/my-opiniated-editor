@@ -244,6 +244,50 @@ std::string serialize_spawn_result_json(TrayAgentSpawnResult const& result) {
   return out;
 }
 
+struct ParsedPriorityScoreEntries {
+  std::vector<LedgerPriorityScoreEntry> entries;
+  std::optional<std::string> error = std::nullopt;
+};
+
+template <typename RawEntry>
+ParsedPriorityScoreEntries parse_raw_priority_scores(
+    std::vector<RawEntry> const& raw_entries, std::optional<int> const single_score = std::nullopt,
+    std::string_view const single_scorer = {}) {
+  ParsedPriorityScoreEntries parsed;
+  parsed.entries.reserve(raw_entries.size() + (single_score.has_value() ? 1U : 0U));
+  for (RawEntry const& entry : raw_entries) {
+    std::optional<LedgerPriorityScore> const score = LedgerPriorityScore::from_int(entry.score);
+    if (!score.has_value()) {
+      parsed.error = "Priority score must be an integer from 0 to 100";
+      return parsed;
+    }
+    std::string_view const scorer_name =
+        entry.scorer.empty() ? LEDGER_HUMAN_SCORER : std::string_view(entry.scorer);
+    std::optional<std::string> const normalized = normalize_ledger_priority_scorer(scorer_name);
+    if (!normalized.has_value()) {
+      parsed.error = "Priority scorer name must not be empty or contain invalid characters";
+      return parsed;
+    }
+    parsed.entries.push_back(LedgerPriorityScoreEntry{.scorer = *normalized, .score = *score});
+  }
+  if (single_score.has_value()) {
+    std::optional<LedgerPriorityScore> const score = LedgerPriorityScore::from_int(*single_score);
+    if (!score.has_value()) {
+      parsed.error = "Priority score must be an integer from 0 to 100";
+      return parsed;
+    }
+    std::string_view const scorer_name =
+        single_scorer.empty() ? LEDGER_HUMAN_SCORER : single_scorer;
+    std::optional<std::string> const normalized = normalize_ledger_priority_scorer(scorer_name);
+    if (!normalized.has_value()) {
+      parsed.error = "Priority scorer name must not be empty or contain invalid characters";
+      return parsed;
+    }
+    parsed.entries.push_back(LedgerPriorityScoreEntry{.scorer = *normalized, .score = *score});
+  }
+  return parsed;
+}
+
 }  // namespace
 
 std::string ledger_preview_command(WorkspaceServices const& services) {
@@ -773,55 +817,133 @@ bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& d
     send_snapshot = true;
     publish = true;
   } else if (kind == "add") {
-    LedgerMutationResult const added = ledger.add(
-        LedgerAddRequest{
-            .title = action.title,
-            .details = action.details,
-            .repository_root = action.repository_root,
-            .suggested_branch = action.suggested_branch,
-            .tags = action.tags,
-            .created_by = action.created_by.empty() ? "user" : action.created_by,
-        },
-        now_ms);
-    if (added.ok && added.item.has_value()) {
-      ledger.set_notice("Added " + added.item->id.value());
-      send_snapshot = true;
-      if (services.ledger.overlay != nullptr) {
-        reload_ledger_overlay_if_open(services, added.item->id);
-        redraw = true;
-        sources_invalidated = true;
+    ParsedPriorityScoreEntries parsed_scores =
+        parse_raw_priority_scores(action.priority_scores, action.score, action.scorer);
+    if (parsed_scores.error.has_value()) {
+      ledger.set_notice(*parsed_scores.error);
+      publish = true;
+    } else {
+      LedgerMutationResult const added = ledger.add(
+          LedgerAddRequest{
+              .title = action.title,
+              .details = action.details,
+              .repository_root = action.repository_root,
+              .suggested_branch = action.suggested_branch,
+              .tags = action.tags,
+              .created_by = action.created_by.empty() ? "user" : action.created_by,
+              .priority_scores = std::move(parsed_scores.entries),
+          },
+          now_ms);
+      if (added.ok && added.item.has_value()) {
+        ledger.set_notice("Added " + added.item->id.value());
+        send_snapshot = true;
+        if (services.ledger.overlay != nullptr) {
+          reload_ledger_overlay_if_open(services, added.item->id);
+          redraw = true;
+          sources_invalidated = true;
+        }
+      } else if (added.error.has_value()) {
+        ledger.set_notice(*added.error);
       }
-    } else if (added.error.has_value()) {
-      ledger.set_notice(*added.error);
+      publish = true;
     }
-    publish = true;
   } else if (kind == "update") {
-    LedgerUpdateRequest update_req{.id = LedgerItemId(action.item_id)};
-    if (!action.title.empty()) {
-      update_req.title = action.title;
-    }
-    update_req.details = action.details;
-    update_req.repository_root = action.repository_root;
-    update_req.suggested_branch = action.suggested_branch;
-    update_req.tags = action.tags;
-    if (!action.status.empty()) {
-      if (std::optional<LedgerItemStatus> const parsed_status =
-              parse_ledger_item_status(action.status);
-          parsed_status.has_value()) {
-        update_req.status = parsed_status;
+    ParsedPriorityScoreEntries parsed_scores =
+        parse_raw_priority_scores(action.priority_scores, action.score, action.scorer);
+    if (parsed_scores.error.has_value()) {
+      ledger.set_notice(*parsed_scores.error);
+      publish = true;
+    } else {
+      LedgerUpdateRequest update_req{
+          .id = LedgerItemId(action.item_id),
+          .set_priority_scores = {},
+          .clear_priority_scores = {},
+      };
+      if (!action.title.empty()) {
+        update_req.title = action.title;
       }
-    }
-    LedgerMutationResult const updated = ledger.update(update_req, now_ms);
-    if (updated.ok && updated.item.has_value()) {
-      ledger.set_notice("Updated " + updated.item->id.value());
-      send_snapshot = true;
-      if (services.ledger.overlay != nullptr) {
-        reload_ledger_overlay_if_open(services, updated.item->id);
-        redraw = true;
-        sources_invalidated = true;
+      update_req.details = action.details;
+      update_req.repository_root = action.repository_root;
+      update_req.suggested_branch = action.suggested_branch;
+      update_req.tags = action.tags;
+      if (!action.status.empty()) {
+        if (std::optional<LedgerItemStatus> const parsed_status =
+                parse_ledger_item_status(action.status);
+            parsed_status.has_value()) {
+          update_req.status = parsed_status;
+        }
       }
-    } else if (updated.error.has_value()) {
-      ledger.set_notice(*updated.error);
+      update_req.set_priority_scores = std::move(parsed_scores.entries);
+      update_req.clear_priority_scores = action.clear_priority_scores;
+      LedgerMutationResult const updated = ledger.update(update_req, now_ms);
+      if (updated.ok && updated.item.has_value()) {
+        ledger.set_notice("Updated " + updated.item->id.value());
+        send_snapshot = true;
+        if (services.ledger.overlay != nullptr) {
+          reload_ledger_overlay_if_open(services, updated.item->id);
+          redraw = true;
+          sources_invalidated = true;
+        }
+      } else if (updated.error.has_value()) {
+        ledger.set_notice(*updated.error);
+      }
+      publish = true;
+    }
+  } else if (kind == "setScore") {
+    if (!action.score.has_value()) {
+      ledger.set_notice("Priority score must be an integer from 0 to 100");
+      publish = true;
+    } else {
+      std::optional<LedgerPriorityScore> const parsed_score =
+          LedgerPriorityScore::from_int(*action.score);
+      std::string_view const raw_scorer =
+          action.scorer.empty() ? LEDGER_HUMAN_SCORER : std::string_view(action.scorer);
+      std::optional<std::string> const normalized_scorer =
+          normalize_ledger_priority_scorer(raw_scorer);
+      if (!parsed_score.has_value()) {
+        ledger.set_notice("Priority score must be an integer from 0 to 100");
+      } else if (!normalized_scorer.has_value()) {
+        ledger.set_notice("Priority scorer name must not be empty or contain invalid characters");
+      } else {
+        LedgerMutationResult const updated = ledger.set_priority_score(
+            LedgerItemId(action.item_id), *normalized_scorer, *parsed_score, now_ms);
+        if (updated.ok && updated.item.has_value()) {
+          ledger.set_notice("Scored " + updated.item->id.value() + " (" + *normalized_scorer +
+                            ": " + std::to_string(parsed_score->value()) + ")");
+          send_snapshot = true;
+          if (services.ledger.overlay != nullptr) {
+            reload_ledger_overlay_if_open(services, updated.item->id);
+            redraw = true;
+            sources_invalidated = true;
+          }
+        } else if (updated.error.has_value()) {
+          ledger.set_notice(*updated.error);
+        }
+      }
+      publish = true;
+    }
+  } else if (kind == "clearScore") {
+    std::string_view const raw_scorer =
+        action.scorer.empty() ? LEDGER_HUMAN_SCORER : std::string_view(action.scorer);
+    std::optional<std::string> const normalized_scorer =
+        normalize_ledger_priority_scorer(raw_scorer);
+    if (!normalized_scorer.has_value()) {
+      ledger.set_notice("Priority scorer name must not be empty or contain invalid characters");
+    } else {
+      LedgerMutationResult const updated =
+          ledger.clear_priority_score(LedgerItemId(action.item_id), *normalized_scorer, now_ms);
+      if (updated.ok && updated.item.has_value()) {
+        ledger.set_notice("Cleared " + *normalized_scorer + " score on " +
+                          updated.item->id.value());
+        send_snapshot = true;
+        if (services.ledger.overlay != nullptr) {
+          reload_ledger_overlay_if_open(services, updated.item->id);
+          redraw = true;
+          sources_invalidated = true;
+        }
+      } else if (updated.error.has_value()) {
+        ledger.set_notice(*updated.error);
+      }
     }
     publish = true;
   } else if (kind == "setStatus") {
@@ -980,6 +1102,10 @@ IpcJsonResult handle_ledger_add_ipc(WorkspaceServices& services, LedgerAddIpcReq
       repo = mapped->string();
     }
   }
+  ParsedPriorityScoreEntries parsed_scores = parse_raw_priority_scores(request.priority_scores);
+  if (parsed_scores.error.has_value()) {
+    return {.ok = false, .json = {}, .error = *parsed_scores.error};
+  }
   LedgerMutationResult const added = services.ledger.manager.add(
       LedgerAddRequest{
           .title = request.title,
@@ -988,6 +1114,7 @@ IpcJsonResult handle_ledger_add_ipc(WorkspaceServices& services, LedgerAddIpcReq
           .suggested_branch = request.suggested_branch,
           .tags = request.tags,
           .created_by = request.created_by,
+          .priority_scores = std::move(parsed_scores.entries),
       },
       current_ledger_timestamp_ms());
   if (!added.ok || !added.item.has_value()) {
@@ -1004,7 +1131,11 @@ IpcJsonResult handle_ledger_add_ipc(WorkspaceServices& services, LedgerAddIpcReq
 IpcJsonResult handle_ledger_update_ipc(WorkspaceServices& services,
                                        LedgerUpdateIpcRequest const& request,
                                        ParentChannels const channels) {
-  LedgerUpdateRequest update_req{.id = LedgerItemId(request.item_id)};
+  LedgerUpdateRequest update_req{
+      .id = LedgerItemId(request.item_id),
+      .set_priority_scores = {},
+      .clear_priority_scores = {},
+  };
   update_req.title = request.title;
   update_req.details = request.details;
   if (request.repository_root.has_value()) {
@@ -1020,6 +1151,12 @@ IpcJsonResult handle_ledger_update_ipc(WorkspaceServices& services,
   }
   update_req.suggested_branch = request.suggested_branch;
   update_req.tags = request.tags;
+  ParsedPriorityScoreEntries parsed_scores = parse_raw_priority_scores(request.set_priority_scores);
+  if (parsed_scores.error.has_value()) {
+    return {.ok = false, .json = {}, .error = *parsed_scores.error};
+  }
+  update_req.set_priority_scores = std::move(parsed_scores.entries);
+  update_req.clear_priority_scores = request.clear_priority_scores;
   if (request.status.has_value()) {
     std::optional<LedgerItemStatus> const parsed = parse_ledger_item_status(*request.status);
     if (!parsed.has_value()) {

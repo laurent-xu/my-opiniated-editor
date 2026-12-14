@@ -285,6 +285,11 @@ std::optional<IpcJsonResult> send_ledger_add_ipc(LedgerAddIpcRequest const& requ
   for (std::string const& tag : request.tags) {
     req.add_tags(tag);
   }
+  for (LedgerPriorityScoreIpcEntry const& entry : request.priority_scores) {
+    ipc_wire::IpcPriorityScore* const wire = req.add_priority_scores();
+    wire->set_scorer(entry.scorer);
+    wire->set_score(entry.score);
+  }
   req.set_source(request.created_by);
   return send_json_rpc(req, 5);
 }
@@ -314,6 +319,14 @@ std::optional<IpcJsonResult> send_ledger_update_ipc(LedgerUpdateIpcRequest const
   }
   if (request.status.has_value()) {
     req.set_status(*request.status);
+  }
+  for (LedgerPriorityScoreIpcEntry const& entry : request.set_priority_scores) {
+    ipc_wire::IpcPriorityScore* const wire = req.add_priority_scores();
+    wire->set_scorer(entry.scorer);
+    wire->set_score(entry.score);
+  }
+  for (std::string const& scorer : request.clear_priority_scores) {
+    req.add_clear_scorers(scorer);
   }
   return send_json_rpc(req, 5);
 }

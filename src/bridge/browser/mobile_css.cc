@@ -765,6 +765,10 @@ button:disabled {
 .pill-shell { background: #1e2d38; color: #93c5fd; }
 .pill-provenance { background: #182b25; color: #86efac; border: 1px solid #2b4c40; }
 .pill-ledger { background: #1e293b; color: #93c5fd; border: 1px solid #334e70; }
+.pill-priority { background: #172d28; color: #9ce0cb; border: 1px solid #3c7063; font-weight: 700; }
+.pill-priority-high { background: #332714; color: #f6cf7f; border: 1px solid #8a6428; }
+.pill-priority-low { background: #1d2224; color: #95a4a8; border: 1px solid #333c3f; }
+.pill-score-human { background: #1a2a27; color: #b5e6d7; border: 1px solid #3f6d61; }
 
 .sheet-tabs {
   flex: 0 0 auto;
@@ -817,6 +821,24 @@ button:disabled {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+.ledger-card-scores {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ledger-mobile-score-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.ledger-mobile-score-input {
+  width: 96px;
+  padding: 6px 8px;
 }
 
 .progress-banner {

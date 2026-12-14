@@ -8,6 +8,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -124,6 +125,33 @@ int status_sort_rank(LedgerItemStatus const status) noexcept {
   return 4;
 }
 
+std::optional<std::string> apply_priority_score_mutations(
+    std::map<std::string, LedgerPriorityScore>& scores,
+    std::vector<LedgerPriorityScoreEntry> const& set_entries,
+    std::vector<std::string> const& clear_scorers) {
+  std::map<std::string, LedgerPriorityScore> next = scores;
+  for (std::string const& raw_scorer : clear_scorers) {
+    std::optional<std::string> const normalized = normalize_ledger_priority_scorer(raw_scorer);
+    if (!normalized.has_value()) {
+      return "Priority scorer name must not be empty or contain invalid characters";
+    }
+    next.erase(*normalized);
+  }
+  for (LedgerPriorityScoreEntry const& entry : set_entries) {
+    std::optional<std::string> const normalized = normalize_ledger_priority_scorer(entry.scorer);
+    if (!normalized.has_value()) {
+      return "Priority scorer name must not be empty or contain invalid characters";
+    }
+    if (!next.contains(*normalized) && next.size() >= MAX_LEDGER_PRIORITY_SCORES) {
+      return "Ledger item exceeds maximum of " + std::to_string(MAX_LEDGER_PRIORITY_SCORES) +
+             " priority scores";
+    }
+    next.insert_or_assign(*normalized, entry.score);
+  }
+  scores = std::move(next);
+  return std::nullopt;
+}
+
 void fill_wire_item(ledger_wire::LedgerItemWire* const out, LedgerItem const& item) {
   out->set_id(item.id.value());
   out->set_title(item.title);
@@ -158,6 +186,16 @@ void fill_wire_item(ledger_wire::LedgerItemWire* const out, LedgerItem const& it
     out->set_linked_discussion_id(*item.linked_discussion_id);
   }
   out->set_dispatch_prompt(build_ledger_dispatch_prompt(item));
+  for (LedgerPriorityScoreEntry const& entry :
+       ordered_ledger_priority_scores(item.priority_scores)) {
+    ledger_wire::LedgerPriorityScoreWire* const score_wire = out->add_priority_scores();
+    score_wire->set_scorer(entry.scorer);
+    score_wire->set_score(entry.score.value());
+  }
+  if (LedgerPrioritySummary const summary = summarize_ledger_priority(item.priority_scores);
+      summary.has_score()) {
+    out->set_priority_score(summary.average());
+  }
 }
 
 }  // namespace
@@ -291,6 +329,20 @@ void LedgerManager::sort_items() {
     if (lhs_rank != rhs_rank) {
       return lhs_rank < rhs_rank;
     }
+    LedgerPrioritySummary const lhs_priority = summarize_ledger_priority(lhs.priority_scores);
+    LedgerPrioritySummary const rhs_priority = summarize_ledger_priority(rhs.priority_scores);
+    if (lhs_priority.has_score() != rhs_priority.has_score()) {
+      return lhs_priority.has_score();
+    }
+    if (lhs_priority.has_score()) {
+      std::uint64_t const lhs_weighted =
+          lhs_priority.sum * static_cast<std::uint64_t>(rhs_priority.count);
+      std::uint64_t const rhs_weighted =
+          rhs_priority.sum * static_cast<std::uint64_t>(lhs_priority.count);
+      if (lhs_weighted != rhs_weighted) {
+        return lhs_weighted > rhs_weighted;
+      }
+    }
     if (lhs.updated_at_ms != rhs.updated_at_ms) {
       return lhs.updated_at_ms > rhs.updated_at_ms;
     }
@@ -329,6 +381,12 @@ LedgerMutationResult LedgerManager::add(LedgerAddRequest const& request,
   if (details.size() > MAX_DETAILS_BYTES) {
     return {.ok = false, .item = std::nullopt, .error = "Ledger item details exceed 64 KiB limit"};
   }
+  std::map<std::string, LedgerPriorityScore> priority_scores;
+  if (std::optional<std::string> const score_error =
+          apply_priority_score_mutations(priority_scores, request.priority_scores, {});
+      score_error.has_value()) {
+    return {.ok = false, .item = std::nullopt, .error = score_error};
+  }
 
   LedgerStore::ScopedLock const lock = ledger_store.lock_exclusive();
   reload_locked();
@@ -355,6 +413,7 @@ LedgerMutationResult LedgerManager::add(LedgerAddRequest const& request,
       .linked_tray_key = std::nullopt,
       .linked_session_id = std::nullopt,
       .linked_discussion_id = std::nullopt,
+      .priority_scores = std::move(priority_scores),
   };
   snapshot.items.push_back(item);
   persist_locked();
@@ -379,13 +438,27 @@ LedgerMutationResult LedgerManager::update(LedgerUpdateRequest const& request,
     return {.ok = false, .item = std::nullopt, .error = "Ledger item not found"};
   }
 
+  std::optional<std::string> validated_title;
   if (request.title.has_value()) {
     std::string title = normalize_single_line(*request.title);
     if (title.empty()) {
       return {.ok = false, .item = std::nullopt, .error = "Ledger item title must not be empty"};
     }
     truncate_utf8_in_place(title, MAX_TITLE_BYTES);
-    it->title = std::move(title);
+    validated_title = std::move(title);
+  }
+
+  std::map<std::string, LedgerPriorityScore> next_scores = it->priority_scores;
+  if (!request.set_priority_scores.empty() || !request.clear_priority_scores.empty()) {
+    if (std::optional<std::string> const score_error = apply_priority_score_mutations(
+            next_scores, request.set_priority_scores, request.clear_priority_scores);
+        score_error.has_value()) {
+      return {.ok = false, .item = std::nullopt, .error = score_error};
+    }
+  }
+
+  if (validated_title.has_value()) {
+    it->title = std::move(*validated_title);
   }
   if (request.details.has_value()) {
     it->details = base::trim_ascii_whitespace(*request.details);
@@ -402,6 +475,9 @@ LedgerMutationResult LedgerManager::update(LedgerUpdateRequest const& request,
   if (request.status.has_value()) {
     it->status = *request.status;
   }
+  if (!request.set_priority_scores.empty() || !request.clear_priority_scores.empty()) {
+    it->priority_scores = std::move(next_scores);
+  }
   it->updated_at_ms = now_ms;
   LedgerItem updated = *it;
   persist_locked();
@@ -411,7 +487,40 @@ LedgerMutationResult LedgerManager::update(LedgerUpdateRequest const& request,
 LedgerMutationResult LedgerManager::set_status(LedgerItemId const& id,
                                                LedgerItemStatus const status,
                                                std::int64_t const now_ms) {
-  return update(LedgerUpdateRequest{.id = id, .status = status}, now_ms);
+  return update(
+      LedgerUpdateRequest{
+          .id = id,
+          .status = status,
+          .set_priority_scores = {},
+          .clear_priority_scores = {},
+      },
+      now_ms);
+}
+
+LedgerMutationResult LedgerManager::set_priority_score(LedgerItemId const& id,
+                                                       std::string_view const scorer,
+                                                       LedgerPriorityScore const score,
+                                                       std::int64_t const now_ms) {
+  return update(
+      LedgerUpdateRequest{
+          .id = id,
+          .set_priority_scores = {LedgerPriorityScoreEntry{.scorer = std::string(scorer),
+                                                           .score = score}},
+          .clear_priority_scores = {},
+      },
+      now_ms);
+}
+
+LedgerMutationResult LedgerManager::clear_priority_score(LedgerItemId const& id,
+                                                         std::string_view const scorer,
+                                                         std::int64_t const now_ms) {
+  return update(
+      LedgerUpdateRequest{
+          .id = id,
+          .set_priority_scores = {},
+          .clear_priority_scores = {std::string(scorer)},
+      },
+      now_ms);
 }
 
 LedgerMutationResult LedgerManager::record_dispatch(LedgerDispatchRecord const& dispatch,

@@ -2,10 +2,15 @@ syntax = "proto3";
 
 package moe.parent.ledger_wire;
 
+message LedgerPriorityScoreWire {
+  string scorer = 1;
+  int32 score = 2;
+}
+
 message BrowserLedgerAction {
-  // "toggle", "open", "close", "refresh", "add", "update", "setStatus", "delete",
-  // "dispatch", "jump", "togglePicker", "pickerToggleDone", "pickerArchive",
-  // "pickerJump", "pickerQuickDispatch"
+  // "toggle", "open", "close", "refresh", "add", "update", "setStatus",
+  // "setScore", "clearScore", "delete", "dispatch", "jump", "togglePicker",
+  // "pickerToggleDone", "pickerArchive", "pickerJump", "pickerQuickDispatch"
   string action = 1;
   string item_id = 2;
   string title = 3;
@@ -22,6 +27,10 @@ message BrowserLedgerAction {
   string branch = 14;
   string initial_prompt = 15;
   bool focus = 16;
+  string scorer = 17;
+  optional int32 score = 18;
+  repeated LedgerPriorityScoreWire priority_scores = 19;
+  repeated string clear_scorers = 20;
 }
 
 message LedgerItemWire {
@@ -44,6 +53,8 @@ message LedgerItemWire {
   string linked_session_id = 17;
   string linked_discussion_id = 18;
   string dispatch_prompt = 19;
+  repeated LedgerPriorityScoreWire priority_scores = 20;
+  optional double priority_score = 21;
 }
 
 message LedgerCountsWire {

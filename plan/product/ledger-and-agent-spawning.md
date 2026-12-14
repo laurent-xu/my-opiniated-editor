@@ -30,6 +30,15 @@ Two workflows build on the same parent-owned engine:
 - **Scoped Filtering**: Items carry an optional canonical `repository_root`
   (auto-detected from the caller's cwd when using the CLI, or selectable in the
   UI) and can be filtered globally (`All Repos`) or per repository.
+- **Optional Priority Scores (0-100, Per Model + Human)**: Each item can record
+  at most one integer priority score (`0` to `100`) per scorer: `"human"` (with
+  `"user"` normalized to `"human"`) plus any model identifier (case-normalized,
+  for example `gpt-5.4`, `claude-opus-4-6`, `gemini-2.5-pro`). Within each
+  status group (`In Progress`, `Open`, `Done`, `Archived`), items sort by the
+  average of their recorded priority scores descending (`NULLS LAST`), with
+  unscored items falling back to `updated_at_ms` descending. Both the desktop
+  side pane and `moe ledger list --sort` also allow sorting by a specific
+  scorer (`human` or any model) or `recent`.
 
 ## Unified Tray + Agent Spawning (`execute_tray_agent_spawn`)
 
@@ -69,10 +78,11 @@ addition to interactive `moe()` shell functions in `pane_init.sh` and
 `pane_init.fish`), so both interactive shells and non-interactive agent tool
 calls (`sh -c`, `bash -c`, `zsh -c`) can invoke `moe` directly:
 
-- `moe ledger add "<title>" [--details <text> | --details-file <path>] [--repo <path> | --global] [--branch <name>] [--tag <tag>]... [--by <author>] [--json]`
-- `moe ledger list [--status open|in_progress|done|archived|all] [--repo <path>] [--json]`
+- `moe ledger add "<title>" [--details <text> | --details-file <path>] [--repo <path> | --global] [--branch <name>] [--tag <tag>]... [--by <author>] [--score <0-100|scorer=0-100>]... [--model <name> | --scorer <name> | --human] [--json]`
+- `moe ledger list [--status open|in_progress|done|archived|all] [--repo <path>] [--sort priority|recent|human|<model>] [--json]`
 - `moe ledger show <id> [--json]`
-- `moe ledger update <id> ...`
+- `moe ledger score <id> (<0-100> | --clear) [--model <name> | --scorer <name> | --human] [--json]`
+- `moe ledger update <id> ... [--score <0-100|scorer=0-100>]... [--clear-score <scorer>]...`
 - `moe ledger done|archive|reopen|delete <id> [--json]`
 - `moe trays [--json]`
 - `moe spawn [--branch <name> [--repo <path>] | --tray <key-or-path>] [--provider codex|agy|claude|zsh] [--mode agent|discussion] [--prompt <text> | --prompt-file <path> | --prompt-stdin] [--ledger-id <id>] [--focus] [--json]`

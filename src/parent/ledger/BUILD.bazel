@@ -51,6 +51,7 @@ cc_test(
     tags = ["unit"],
     deps = [
         ":ledger_store",
+        ":ledger_store_cc_proto",
         "//src/parent/test/support:test_paths",
         "@googletest//:gtest_main",
     ],

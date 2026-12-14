@@ -86,6 +86,31 @@ TEST(WorkspaceParentWireTest, ParsesBrowserActionsAndIgnoresUnknownFields) {
   EXPECT_EQ(ledger->tags, (std::vector<std::string>{"ui", "cli"}));
   EXPECT_TRUE(ledger->focus);
 
+  std::optional<BrowserLedgerActionPayload> const set_score = parse_browser_ledger_action(
+      R"({"action":"setScore","itemId":"ldg-3","scorer":"human","score":0})");
+  if (!set_score.has_value()) {
+    FAIL() << "expected setScore ledger action to parse";
+    return;
+  }
+  EXPECT_EQ(set_score->action, "setScore");
+  EXPECT_EQ(set_score->item_id, "ldg-3");
+  EXPECT_EQ(set_score->scorer, "human");
+  EXPECT_EQ(set_score->score, std::optional<int>(0));
+
+  std::optional<BrowserLedgerActionPayload> const update_scores = parse_browser_ledger_action(
+      R"({"action":"update","itemId":"ldg-3","priorityScores":[{"scorer":"human","score":85},{"scorer":"gpt-5.4","score":70}],"clearScorers":["claude-opus-4-6"]})");
+  if (!update_scores.has_value()) {
+    FAIL() << "expected update ledger scores action to parse";
+    return;
+  }
+  EXPECT_FALSE(update_scores->score.has_value());
+  ASSERT_EQ(update_scores->priority_scores.size(), 2U);
+  EXPECT_EQ(update_scores->priority_scores[0],
+            (BrowserLedgerPriorityScorePayload{.scorer = "human", .score = 85}));
+  EXPECT_EQ(update_scores->priority_scores[1],
+            (BrowserLedgerPriorityScorePayload{.scorer = "gpt-5.4", .score = 70}));
+  EXPECT_EQ(update_scores->clear_priority_scores, (std::vector<std::string>{"claude-opus-4-6"}));
+
   EXPECT_FALSE(parse_browser_clipboard_action("{invalid").has_value());
   EXPECT_FALSE(parse_browser_file_search_action("{invalid").has_value());
   EXPECT_FALSE(parse_browser_agent_action("{invalid").has_value());

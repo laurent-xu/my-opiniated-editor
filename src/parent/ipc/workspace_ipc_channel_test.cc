@@ -364,18 +364,41 @@ TEST(WorkspaceIpcChannelTest, HandlesLedgerAndSpawnAgentRpcs) {
   };
 
   bool add_done = false;
+  std::vector<LedgerPriorityScoreIpcEntry> added_scores;
   callbacks.on_ledger_add = [&](LedgerAddIpcRequest const& req) {
     added_title = req.title;
+    added_scores = req.priority_scores;
     add_done = true;
     return IpcJsonResult{.ok = true, .json = R"({"id":"ldg-1"})", .error = {}};
   };
   ipc_wire::IpcEnvelope const add_reply = send_and_read(
-      R"({"op":"ledger_add","reqId":1,"title":"Idea A","details":"Body","source":"agy"})"
+      R"({"op":"ledger_add","reqId":1,"title":"Idea A","details":"Body","source":"agy","priorityScores":[{"scorer":"human","score":0},{"scorer":"gpt-5.4","score":88}]})"
       "\n",
       add_done);
   EXPECT_TRUE(add_reply.ok());
   EXPECT_EQ(added_title, "Idea A");
+  ASSERT_EQ(added_scores.size(), 2U);
+  EXPECT_EQ(added_scores[0], (LedgerPriorityScoreIpcEntry{.scorer = "human", .score = 0}));
+  EXPECT_EQ(added_scores[1], (LedgerPriorityScoreIpcEntry{.scorer = "gpt-5.4", .score = 88}));
   EXPECT_EQ(add_reply.text(), R"({"id":"ldg-1"})");
+
+  bool update_done = false;
+  LedgerUpdateIpcRequest captured_update;
+  callbacks.on_ledger_update = [&](LedgerUpdateIpcRequest const& req) {
+    captured_update = req;
+    update_done = true;
+    return IpcJsonResult{.ok = true, .json = R"({"id":"ldg-1"})", .error = {}};
+  };
+  ipc_wire::IpcEnvelope const update_reply = send_and_read(
+      R"({"op":"ledger_update","reqId":3,"itemId":"ldg-1","priorityScores":[{"scorer":"claude-opus-4-6","score":92}],"clearScorers":["human"]})"
+      "\n",
+      update_done);
+  EXPECT_TRUE(update_reply.ok());
+  EXPECT_EQ(captured_update.item_id, "ldg-1");
+  ASSERT_EQ(captured_update.set_priority_scores.size(), 1U);
+  EXPECT_EQ(captured_update.set_priority_scores[0],
+            (LedgerPriorityScoreIpcEntry{.scorer = "claude-opus-4-6", .score = 92}));
+  EXPECT_EQ(captured_update.clear_priority_scores, (std::vector<std::string>{"human"}));
 
   ipc_wire::IpcEnvelope const spawn_reply = send_and_read(
       R"({"op":"spawn_agent","reqId":2,"repositoryRoot":"/repo","branch":"feat/x","provider":"codex","prompt":"Do X","itemId":"ldg-1","source":"antigravity","trayKey":"worktree:/repo/master","paneId":3,"spawnDepth":0})"

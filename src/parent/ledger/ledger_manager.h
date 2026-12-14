@@ -31,6 +31,13 @@ class LedgerManager {
                                             std::int64_t now_ms);
   [[nodiscard]] LedgerMutationResult set_status(LedgerItemId const& id, LedgerItemStatus status,
                                                 std::int64_t now_ms);
+  [[nodiscard]] LedgerMutationResult set_priority_score(LedgerItemId const& id,
+                                                        std::string_view scorer,
+                                                        LedgerPriorityScore score,
+                                                        std::int64_t now_ms);
+  [[nodiscard]] LedgerMutationResult clear_priority_score(LedgerItemId const& id,
+                                                          std::string_view scorer,
+                                                          std::int64_t now_ms);
   [[nodiscard]] LedgerMutationResult record_dispatch(LedgerDispatchRecord const& dispatch,
                                                      std::int64_t now_ms);
   [[nodiscard]] bool remove(LedgerItemId const& id);
