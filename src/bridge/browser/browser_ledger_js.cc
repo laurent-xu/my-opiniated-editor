@@ -741,11 +741,13 @@ std::string browser_ledger_js() {
           card.append(scoreForm);
         }
 
-        if (item.linkedTrayKey || item.linkedSessionId) {
+        if (item.linkedTrayKey || item.linkedSessionId || item.linkedDiscussionId) {
           const linkRow = document.createElement("div");
           linkRow.className = "ledger-card-link";
           const linkParts = [];
-          if (item.dispatchedProvider) {
+          if (item.linkedDiscussionId) {
+            linkParts.push(`Discuss ${item.linkedDiscussionId}`);
+          } else if (item.dispatchedProvider) {
             linkParts.push(item.dispatchedProvider);
           }
           if (item.linkedTrayKey) {

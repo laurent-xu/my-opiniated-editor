@@ -123,6 +123,7 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     FILE_SEARCH_ACTION: "E",
     USER_ACTIVITY: "F",
     LEDGER_ACTION: "G",
+    DISCUSSION_ACTION: "H",
   });"""
     expected_bridge_to_browser_discriminators = """\
   const BridgeToBrowserDiscriminator = Object.freeze({
@@ -267,6 +268,15 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('id="ledger-open-picker"', html)
     test_case.assertIn('id="ledger-toggle"', html)
     test_case.assertIn('<dialog id="ledger-dispatch-dialog"', html)
+    test_case.assertIn('id="discussion-panel"', html)
+    test_case.assertIn('id="agent-launch-discussion"', html)
+    test_case.assertIn('<dialog id="discussion-create-dialog"', html)
+    test_case.assertIn('<dialog id="discussion-handoff-dialog"', html)
+    test_case.assertIn("createDiscussionController", client_js)
+    test_case.assertIn('detail.event === "openDiscussion"', client_js)
+    test_case.assertIn('detail.event === "discussionDetail"', client_js)
+    test_case.assertIn('detail.event === "discussionTranscriptPage"', client_js)
+    test_case.assertIn("sendDiscussionAction", client_js)
     test_case.assertIn("<kbd>Esc+F</kbd>", html)
     test_case.assertIn("<kbd>Esc+B</kbd>", html)
     test_case.assertIn("<kbd>Esc+Shift+B</kbd>", html)
@@ -514,6 +524,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("#pane-selection-toolbar", css)
     test_case.assertIn("#pane-selection-copy-btn", css)
     test_case.assertIn("#pane-context-menu", css)
+    test_case.assertIn("#discussion-panel", css)
+    test_case.assertIn(".disc-consensus-controversial", css)
+    test_case.assertIn(".disc-consensus-pending", css)
+    test_case.assertIn(".disc-consensus-agreed", css)
     test_case.assertIn("background: rgba(5, 8, 7, 0.45)", css)
     test_case.assertIn(".pane-hierarchy-active::before", css)
     test_case.assertIn('content: "\\2194"', css)
@@ -554,6 +568,10 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('id="mobile-tray-mode-picker"', mobile_html)
     test_case.assertIn('id="mobile-new-tray-fields"', mobile_html)
     test_case.assertIn('data-provider="zsh"', mobile_html)
+    test_case.assertIn('data-provider="discussion"', mobile_html)
+    test_case.assertIn('id="mobile-discussion-view"', mobile_html)
+    test_case.assertIn('id="mobile-discussion-workspace"', mobile_html)
+    test_case.assertIn('id="mobile-handoff-sheet"', mobile_html)
     test_case.assertIn('id="mobile-notify-sheet"', mobile_html)
     test_case.assertIn('id="mobile-scroll-bottom-btn"', mobile_html)
     test_case.assertIn('id="mobile-selection-handles"', mobile_html)
@@ -606,6 +624,14 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('CLIPBOARD_ACTION: "D"', mobile_js)
     test_case.assertIn('USER_ACTIVITY: "F"', mobile_js)
     test_case.assertIn('LEDGER_ACTION: "G"', mobile_js)
+    test_case.assertIn('DISCUSSION_ACTION: "H"', mobile_js)
+    test_case.assertIn('uiEvent.event === "openDiscussion"', mobile_js)
+    test_case.assertIn('uiEvent.event === "discussionDetail"', mobile_js)
+    test_case.assertIn('uiEvent.event === "discussionTranscriptPage"', mobile_js)
+    test_case.assertIn("function renderMobileDiscussionView()", mobile_js)
+    test_case.assertIn(".mobile-discussion-view", mobile_css)
+    test_case.assertIn(".m-disc-point.consensus-controversial", mobile_css)
+    test_case.assertIn(".m-disc-point.consensus-agreed", mobile_css)
     test_case.assertIn('uiEvent.event === "ledgerSnapshot"', mobile_js)
     test_case.assertIn("function renderLedgerTab()", mobile_js)
     test_case.assertIn("pill-priority", mobile_js)

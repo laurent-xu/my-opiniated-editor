@@ -21,6 +21,8 @@ std::string mobile_js() {
          protocol::browser_to_bridge_discriminator::USER_ACTIVITY + R"JS(",
     LEDGER_ACTION: ")JS" +
          protocol::browser_to_bridge_discriminator::LEDGER_ACTION + R"JS(",
+    DISCUSSION_ACTION: ")JS" +
+         protocol::browser_to_bridge_discriminator::DISCUSSION_ACTION + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     PARENT_STATUS: ")JS" +
@@ -55,6 +57,11 @@ std::string mobile_js() {
   const noticeBarEl = document.getElementById("mobile-notice-bar");
   const stageEl = document.getElementById("mobile-stage");
   const terminalSlotEl = document.getElementById("mobile-terminal-slot");
+  const discussionViewEl = document.getElementById("mobile-discussion-view");
+  const discussionBarEl = document.getElementById("mobile-discussion-bar");
+  const discussionBannerEl = document.getElementById("mobile-discussion-banner");
+  const discussionBodyEl = document.getElementById("mobile-discussion-body");
+  const discussionChipsEl = document.getElementById("mobile-discussion-chips");
   const selectionHandlesEl = document.getElementById("mobile-selection-handles");
   const selectionStartHandleEl = document.getElementById("mobile-selection-handle-start");
   const selectionEndHandleEl = document.getElementById("mobile-selection-handle-end");
@@ -85,6 +92,7 @@ std::string mobile_js() {
   const queueNewBtn = document.getElementById("mobile-queue-new-btn");
   const queueCloseBtn = document.getElementById("mobile-queue-close-btn");
   const archiveConfirmEl = document.getElementById("mobile-archive-confirm");
+  const archiveConfirmTextEl = document.getElementById("mobile-archive-confirm-text");
   const archiveYesBtn = document.getElementById("mobile-archive-yes");
   const archiveNoBtn = document.getElementById("mobile-archive-no");
   const trayProgressEl = document.getElementById("mobile-tray-progress");
@@ -125,6 +133,11 @@ std::string mobile_js() {
   const newLedgerTextEl = document.getElementById("mobile-new-ledger-text");
   const newLedgerClearBtn = document.getElementById("mobile-new-ledger-clear");
   const providerPickerEl = document.getElementById("mobile-provider-picker");
+  const discussionFieldsEl = document.getElementById("mobile-discussion-fields");
+  const discussionWorkspaceInput = document.getElementById("mobile-discussion-workspace");
+  const discussionWorkspaceHintEl = document.getElementById("mobile-discussion-workspace-hint");
+  const discussionParticipantsEl = document.getElementById("mobile-discussion-participants");
+  const trayFieldGroupEl = document.getElementById("mobile-tray-field-group");
   const trayModePickerEl = document.getElementById("mobile-tray-mode-picker");
   const existingTrayFieldsEl = document.getElementById("mobile-existing-tray-fields");
   const newTrayFieldsEl = document.getElementById("mobile-new-tray-fields");
@@ -137,6 +150,14 @@ std::string mobile_js() {
   const initialPromptLabelEl = document.getElementById("mobile-initial-prompt-label");
   const initialPromptInput = document.getElementById("mobile-initial-prompt");
   const launchBtn = document.getElementById("mobile-launch-btn");
+
+  const handoffSheet = document.getElementById("mobile-handoff-sheet");
+  const handoffCloseBtn = document.getElementById("mobile-handoff-close-btn");
+  const handoffTopicEl = document.getElementById("mobile-handoff-topic");
+  const handoffWorkspaceEl = document.getElementById("mobile-handoff-workspace");
+  const handoffProvidersEl = document.getElementById("mobile-handoff-providers");
+  const handoffPromptInput = document.getElementById("mobile-handoff-prompt");
+  const handoffSubmitBtn = document.getElementById("mobile-handoff-submit-btn");
 
   const notifySheet = document.getElementById("mobile-notify-sheet");
   const notifyCloseBtn = document.getElementById("mobile-notify-close-btn");
@@ -159,6 +180,23 @@ std::string mobile_js() {
   let latestStatus = null;
   let hostResources = { cpuPercent: null, memoryPercent: null };
   let selectedSessionId = null;
+  let selectedDiscussionId = null;
+  let activeDiscussionDetail = null;
+  let discussionTranscriptExpanded = false;
+  let discussionTranscriptLoading = false;
+  let discussionTranscriptState = {
+    discussionId: null,
+    totalTurns: 0,
+    nextIndex: 0,
+    hasMore: false,
+    turns: [],
+  };
+  let pendingDiscussionScrollTurn = null;
+  let highlightedDiscussionTurn = null;
+  const selectedDiscussionDecisions = new Map();
+  const lastAckedDiscussionRev = new Map();
+  let selectedDiscussionParticipants = "antigravity,codex";
+  let mobileHandoffProvider = "";
   let selectedPaneRef = null;
   let queueSheetTab = "agents";
   let pendingDeepLinkSessionId = new URLSearchParams(window.location.search).get("session") || null;
@@ -258,6 +296,15 @@ std::string mobile_js() {
       return;
     }
     socket.send(encoder.encode(`${BrowserToBridgeDiscriminator.LEDGER_ACTION}${JSON.stringify(payload)}`));
+  }
+
+  function sendDiscussionAction(payload) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    socket.send(
+      encoder.encode(`${BrowserToBridgeDiscriminator.DISCUSSION_ACTION}${JSON.stringify(payload)}`),
+    );
   }
 
   const USER_ACTIVITY_THROTTLE_MS = 5000;
@@ -634,7 +681,14 @@ std::string mobile_js() {
     if (!sessionId) {
       return null;
     }
-    return sessionsList().find((s) => s.id === sessionId) || null;
+    return sessionsList().find((s) => s.kind !== "discussion" && s.id === sessionId) || null;
+  }
+
+  function findDiscussion(discussionId) {
+    if (!discussionId) {
+      return null;
+    }
+    return sessionsList().find((s) => s.kind === "discussion" && s.id === discussionId) || null;
   }
 
   function findPane(trayKey, paneId) {
@@ -674,7 +728,8 @@ std::string mobile_js() {
   }
 
   function anySheetOpen() {
-    return !queueSheet.hidden || !newSheet.hidden || !notifySheet.hidden;
+    return !queueSheet.hidden || !newSheet.hidden || !notifySheet.hidden ||
+      (handoffSheet ? !handoffSheet.hidden : false);
   }
 
   function syncVisibilityHeartbeat(active) {
@@ -798,7 +853,522 @@ std::string mobile_js() {
     }, delayMs);
   }
 
+  function maybeMarkMobileDiscussionSeen() {
+    if (!selectedDiscussionId || !activeDiscussionDetail ||
+        activeDiscussionDetail.id !== selectedDiscussionId) {
+      return;
+    }
+    if (document.visibilityState !== "visible" || !windowFocused || anySheetOpen()) {
+      return;
+    }
+    if (activeDiscussionDetail.state !== "unread") {
+      return;
+    }
+    const rev = Number(activeDiscussionDetail.summaryRevision || 0);
+    if (!Number.isFinite(rev) || rev <= 0) {
+      return;
+    }
+    const lastAcked = Number(lastAckedDiscussionRev.get(activeDiscussionDetail.id) || 0);
+    if (rev <= lastAcked) {
+      return;
+    }
+    lastAckedDiscussionRev.set(activeDiscussionDetail.id, rev);
+    sendDiscussionAction({
+      action: "markSeen",
+      discussionId: activeDiscussionDetail.id,
+      summaryRevision: rev,
+    });
+  }
+
+  function renderMobileDiscussionChips() {
+    if (!discussionChipsEl) {
+      return;
+    }
+    discussionChipsEl.replaceChildren();
+    if (!selectedDiscussionId || selectedDiscussionDecisions.size === 0) {
+      discussionChipsEl.hidden = true;
+      return;
+    }
+    discussionChipsEl.hidden = false;
+    for (const [decId, chosen] of selectedDiscussionDecisions.entries()) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "m-disc-opt-btn active";
+      btn.textContent = chosen ? `${decId}: ${chosen} \u00d7` : `${decId} \u00d7`;
+      btn.addEventListener("click", () => {
+        selectedDiscussionDecisions.delete(decId);
+        renderMobileDiscussionChips();
+        renderMobileDiscussionView();
+      });
+      discussionChipsEl.append(btn);
+    }
+  }
+
+  function requestMobileTranscriptPage(fromIndex) {
+    if (!selectedDiscussionId || discussionTranscriptLoading) {
+      return;
+    }
+    discussionTranscriptLoading = true;
+    renderMobileDiscussionView();
+    sendDiscussionAction({
+      action: "loadTranscript",
+      discussionId: selectedDiscussionId,
+      fromIndex,
+      maxTurns: 10,
+    });
+  }
+
+  function jumpToMobileTurn(turnNumber) {
+    if (!selectedDiscussionId || !Number.isInteger(turnNumber) || turnNumber <= 0) {
+      return;
+    }
+    discussionTranscriptExpanded = true;
+    pendingDiscussionScrollTurn = turnNumber;
+    highlightedDiscussionTurn = turnNumber;
+    const loaded = discussionTranscriptState.discussionId === selectedDiscussionId &&
+      discussionTranscriptState.turns.some((t) => Number(t.turnNumber) === turnNumber);
+    if (loaded) {
+      renderMobileDiscussionView();
+      requestAnimationFrame(() => {
+        const el = discussionBodyEl?.querySelector(`[data-turn-number="${turnNumber}"]`);
+        el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+      return;
+    }
+    const nextIdx = discussionTranscriptState.discussionId === selectedDiscussionId
+      ? discussionTranscriptState.nextIndex
+      : 0;
+    requestMobileTranscriptPage(nextIdx);
+  }
+
+  function renderMobileHandoffProviders(detail) {
+    if (!handoffProvidersEl) {
+      return;
+    }
+    handoffProvidersEl.replaceChildren();
+    const participants = Array.isArray(detail.participants) ? detail.participants : [];
+    for (const p of participants) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "seg-btn";
+      if (p.wire === mobileHandoffProvider) {
+        btn.classList.add("active");
+      }
+      btn.textContent = p.label || p.wire;
+      btn.addEventListener("click", () => {
+        mobileHandoffProvider = p.wire;
+        renderMobileHandoffProviders(detail);
+      });
+      handoffProvidersEl.append(btn);
+    }
+  }
+
+  function openMobileHandoffSheet(detail) {
+    if (!handoffSheet || !detail) {
+      return;
+    }
+    const participants = Array.isArray(detail.participants) ? detail.participants : [];
+    mobileHandoffProvider = detail.boundImplementerProvider ||
+      (participants.length > 0 ? participants[participants.length - 1].wire : "codex");
+    if (handoffTopicEl) {
+      handoffTopicEl.textContent = detail.topic || detail.id;
+    }
+    if (handoffWorkspaceEl) {
+      handoffWorkspaceEl.textContent =
+        `Frozen workspace: ${detail.workspacePath} (${detail.isGitRepository ? "Git" : "Non-Git"})`;
+    }
+    renderMobileHandoffProviders(detail);
+    if (handoffPromptInput) {
+      handoffPromptInput.value = detail.approvedHandoffPrompt || detail.handoffPromptPreview || "";
+    }
+    queueSheet.hidden = true;
+    newSheet.hidden = true;
+    notifySheet.hidden = true;
+    handoffSheet.hidden = false;
+    reportVisibility();
+  }
+
+  function renderMobileDiscussionView() {
+    if (!discussionViewEl || !discussionBarEl || !discussionBannerEl || !discussionBodyEl) {
+      return;
+    }
+    discussionBarEl.replaceChildren();
+    discussionBodyEl.replaceChildren();
+    const detail = activeDiscussionDetail && activeDiscussionDetail.id === selectedDiscussionId
+      ? activeDiscussionDetail
+      : null;
+    if (!detail) {
+      discussionBannerEl.hidden = true;
+      const loading = document.createElement("p");
+      loading.className = "notify-status";
+      loading.textContent = selectedDiscussionId
+        ? `Loading discussion ${selectedDiscussionId}...`
+        : "No discussion selected.";
+      discussionBodyEl.append(loading);
+      return;
+    }
+
+    const addBarBtn = (label, onClick, cls = "btn-secondary btn-sm") => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = cls;
+      b.textContent = label;
+      b.addEventListener("click", onClick);
+      discussionBarEl.append(b);
+    };
+    if (detail.paused) {
+      addBarBtn("Resume", () => {
+        sendDiscussionAction({ action: "resume", discussionId: detail.id });
+      }, "btn-primary btn-sm");
+    } else if (detail.burstInProgress || detail.state === "working") {
+      addBarBtn("Pause", () => {
+        sendDiscussionAction({ action: "pause", discussionId: detail.id });
+      });
+    }
+    if (detail.state === "working") {
+      addBarBtn("Cancel", () => {
+        sendDiscussionAction({ action: "cancel", discussionId: detail.id });
+      }, "btn-danger-ghost btn-sm");
+    }
+    if (detail.state === "action" ||
+        detail.resolutionStatus === "interrupted" ||
+        detail.resolutionStatus === "operationalFailure") {
+      addBarBtn("Retry", () => {
+        sendDiscussionAction({ action: "retry", discussionId: detail.id });
+      });
+    }
+    if (detail.state !== "archived") {
+      addBarBtn("Hand off", () => openMobileHandoffSheet(detail), "btn-primary btn-sm");
+      addBarBtn("Archive", () => {
+        sendDiscussionAction({ action: "archive", discussionId: detail.id });
+      }, "btn-ghost btn-sm");
+    } else {
+      addBarBtn("Reopen", () => {
+        sendDiscussionAction({ action: "reopen", discussionId: detail.id });
+      }, "btn-primary btn-sm");
+    }
+    if (detail.boundImplementerSessionId && findSession(detail.boundImplementerSessionId)) {
+      addBarBtn(
+        `Jump ${detail.boundImplementerProviderLabel || "Impl"}`,
+        () => selectSession(detail.boundImplementerSessionId, true),
+        "btn-secondary btn-sm",
+      );
+    }
+
+    const bannerParts = [];
+    let bannerCls = "mobile-discussion-banner";
+    if (detail.state === "working" && detail.activeTurnProviderLabel) {
+      bannerParts.push(`Running: ${detail.activeTurnProviderLabel} (${detail.activeTurnRole || "turn"})...`);
+    }
+    if (detail.paused) {
+      bannerParts.push("Paused");
+      bannerCls += " banner-warn";
+    }
+    if (detail.needsActionReason) {
+      bannerParts.push(detail.needsActionReason);
+      bannerCls += " banner-alert";
+    }
+    if (detail.statusDetail) {
+      bannerParts.push(detail.statusDetail);
+    }
+    if (bannerParts.length > 0) {
+      discussionBannerEl.className = bannerCls;
+      discussionBannerEl.textContent = bannerParts.join(" \u00b7 ");
+      discussionBannerEl.hidden = false;
+    } else {
+      discussionBannerEl.hidden = true;
+    }
+
+    // 1. Brief card
+    const briefCard = document.createElement("div");
+    briefCard.className = "m-disc-card";
+    const metaBadges = document.createElement("div");
+    metaBadges.className = "queue-card-badges";
+    const resPill = document.createElement("span");
+    const resClass = detail.resolutionStatus === "verified"
+      ? "pill pill-agreed"
+      : ((detail.resolutionStatus === "recommendationWithDissent" ||
+          detail.resolutionStatus === "operationalFailure")
+          ? "pill pill-controversial"
+          : "pill pill-pending");
+    resPill.className = resClass;
+    resPill.textContent = detail.resolutionLabel || detail.resolutionStatus || "Active";
+    metaBadges.append(resPill);
+    const wsPill = document.createElement("span");
+    wsPill.className = "pill pill-shell";
+    wsPill.textContent = `${detail.isGitRepository ? "Git" : "Non-Git"} \u00b7 T${detail.turnCount || 0}`;
+    metaBadges.append(wsPill);
+    briefCard.append(metaBadges);
+
+    const wsPath = document.createElement("div");
+    wsPath.className = "queue-card-sub";
+    wsPath.textContent = detail.workspacePath || "";
+    briefCard.append(wsPath);
+
+    const hBrief = document.createElement("h3");
+    hBrief.className = "m-disc-heading";
+    hBrief.textContent = "Executive Brief";
+    const pBrief = document.createElement("div");
+    pBrief.className = "m-disc-brief";
+    pBrief.textContent = detail.currentBrief ||
+      (detail.state === "working" ? "First proposal is being generated..." : "No brief yet.");
+    briefCard.append(hBrief, pBrief);
+    discussionBodyEl.append(briefCard);
+
+    // 2. Decision points & stances (Red Controversial -> Neutral Pending -> Green Agreed)
+    const points = Array.isArray(detail.points) ? detail.points : [];
+    const ptsCard = document.createElement("div");
+    ptsCard.className = "m-disc-card";
+    const hPts = document.createElement("h3");
+    hPts.className = "m-disc-heading";
+    hPts.textContent = `Decision Points (${points.length})`;
+    ptsCard.append(hPts);
+    if (points.length === 0) {
+      const none = document.createElement("div");
+      none.className = "queue-card-sub";
+      none.textContent = "No structured decision points yet.";
+      ptsCard.append(none);
+    } else {
+      for (const pt of points) {
+        const c = pt.consensus || "pending";
+        const box = document.createElement("div");
+        box.className = `m-disc-point consensus-${c}`;
+        const top = document.createElement("div");
+        top.className = "queue-card-badges";
+        const badge = document.createElement("span");
+        badge.className = `pill pill-${c}`;
+        badge.textContent = pt.consensusLabel || c;
+        const title = document.createElement("strong");
+        title.textContent = `${pt.title || pt.pointId} (${pt.pointId})`;
+        top.append(badge, title);
+        box.append(top);
+        if (pt.recommendation) {
+          const rec = document.createElement("div");
+          rec.className = "queue-card-prompt";
+          rec.textContent = `Rec: ${pt.recommendation}`;
+          box.append(rec);
+        }
+        for (const st of (Array.isArray(pt.stances) ? pt.stances : [])) {
+          const row = document.createElement("div");
+          row.className = "m-disc-stance";
+          const stPill = document.createElement("span");
+          stPill.className = st.stance === "dissent" ? "pill pill-controversial" : "pill pill-agreed";
+          stPill.textContent = `${st.providerLabel || st.provider}: ${st.stanceLabel || st.stance}`;
+          const rat = document.createElement("span");
+          rat.textContent = st.rationale || "";
+          row.append(stPill, rat);
+          box.append(row);
+        }
+        if (Array.isArray(pt.pendingProviders) && pt.pendingProviders.length > 0) {
+          const pend = document.createElement("div");
+          pend.className = "queue-card-sub";
+          pend.textContent = `Pending: ${pt.pendingProviders.map((p) => p.label || p.wire).join(", ")}`;
+          box.append(pend);
+        }
+        ptsCard.append(box);
+      }
+    }
+    discussionBodyEl.append(ptsCard);
+
+    // 3. Batched User Decisions
+    const decisions = Array.isArray(detail.batchedUserDecisions) ? detail.batchedUserDecisions : [];
+    if (decisions.length > 0) {
+      const decCard = document.createElement("div");
+      decCard.className = "m-disc-card";
+      const hDec = document.createElement("h3");
+      hDec.className = "m-disc-heading";
+      hDec.textContent = `User Decisions (${decisions.length})`;
+      decCard.append(hDec);
+      for (const dec of decisions) {
+        const q = document.createElement("div");
+        q.className = "queue-card-meta";
+        q.textContent = `${dec.id}: ${dec.question}`;
+        decCard.append(q);
+        const opts = document.createElement("div");
+        opts.className = "m-disc-options";
+        for (const opt of (Array.isArray(dec.options) ? dec.options : [])) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "m-disc-opt-btn";
+          if (selectedDiscussionDecisions.get(dec.id) === opt) {
+            btn.classList.add("active");
+          }
+          btn.textContent = opt;
+          btn.addEventListener("click", () => {
+            if (selectedDiscussionDecisions.get(dec.id) === opt) {
+              selectedDiscussionDecisions.delete(dec.id);
+            } else {
+              selectedDiscussionDecisions.set(dec.id, opt);
+              if (!composeInput.value.includes(dec.id)) {
+                const pre = composeInput.value.trim() ? `${composeInput.value.trim()}\n` : "";
+                composeInput.value = `${pre}${dec.id}: ${opt}`;
+              }
+            }
+            renderMobileDiscussionChips();
+            renderMobileDiscussionView();
+          });
+          opts.append(btn);
+        }
+        decCard.append(opts);
+      }
+      discussionBodyEl.append(decCard);
+    }
+
+    // 4. Curated Trail
+    const trail = Array.isArray(detail.curatedTrail) ? detail.curatedTrail : [];
+    if (trail.length > 0) {
+      const trailCard = document.createElement("div");
+      trailCard.className = "m-disc-card";
+      const hTrail = document.createElement("h3");
+      hTrail.className = "m-disc-heading";
+      hTrail.textContent = `Curated Trail (${trail.length})`;
+      trailCard.append(hTrail);
+      for (const item of trail) {
+        const line = document.createElement("div");
+        line.className = "queue-card-meta";
+        line.textContent = `${item.title} (${item.attribution || ""})`;
+        const sum = document.createElement("div");
+        sum.className = "queue-card-sub";
+        sum.textContent = item.summary || "";
+        trailCard.append(line, sum);
+        if (Array.isArray(item.sourceTurns) && item.sourceTurns.length > 0) {
+          const links = document.createElement("div");
+          links.className = "m-disc-options";
+          for (const tn of item.sourceTurns) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "m-disc-opt-btn";
+            btn.textContent = `Turn ${tn}`;
+            btn.addEventListener("click", () => jumpToMobileTurn(Number(tn)));
+            links.append(btn);
+          }
+          trailCard.append(links);
+        }
+      }
+      discussionBodyEl.append(trailCard);
+    }
+
+    // 5. Collapsed On-Demand Transcript
+    const totalTurns = Number(detail.turnCount || 0);
+    const transCard = document.createElement("div");
+    transCard.className = "m-disc-card";
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "btn-secondary btn-sm";
+    toggleBtn.textContent = discussionTranscriptExpanded
+      ? `Hide Full Transcript (${totalTurns} turns)`
+      : `Show Full Transcript (${totalTurns} turns)`;
+    toggleBtn.addEventListener("click", () => {
+      discussionTranscriptExpanded = !discussionTranscriptExpanded;
+      if (discussionTranscriptExpanded &&
+          (discussionTranscriptState.discussionId !== detail.id ||
+           discussionTranscriptState.turns.length === 0) &&
+          totalTurns > 0) {
+        requestMobileTranscriptPage(0);
+        return;
+      }
+      renderMobileDiscussionView();
+    });
+    transCard.append(toggleBtn);
+    if (discussionTranscriptExpanded) {
+      const turns = discussionTranscriptState.discussionId === detail.id
+        ? discussionTranscriptState.turns
+        : [];
+      for (const t of turns) {
+        const tc = document.createElement("div");
+        tc.className = "m-disc-turn-card";
+        tc.dataset.turnNumber = String(t.turnNumber);
+        if (highlightedDiscussionTurn === Number(t.turnNumber)) {
+          tc.classList.add("highlighted");
+        }
+        const th = document.createElement("div");
+        th.className = "queue-card-meta";
+        th.textContent = `T${t.turnNumber} \u00b7 ${t.providerLabel || t.provider} (${t.role}) \u00b7 ${t.verdict}`;
+        const tp = document.createElement("div");
+        tp.className = "m-disc-brief";
+        tp.textContent = t.prose || "";
+        tc.append(th, tp);
+        transCard.append(tc);
+      }
+      if (discussionTranscriptState.hasMore) {
+        const more = document.createElement("button");
+        more.type = "button";
+        more.className = "btn-secondary btn-sm";
+        more.disabled = discussionTranscriptLoading;
+        more.textContent = discussionTranscriptLoading ? "Loading..." : "Load more turns";
+        more.addEventListener("click", () => requestMobileTranscriptPage(discussionTranscriptState.nextIndex));
+        transCard.append(more);
+      }
+    }
+    discussionBodyEl.append(transCard);
+  }
+
+  function selectDiscussion(discussionId, openServer = true) {
+    const changed = selectedDiscussionId !== discussionId;
+    selectedDiscussionId = discussionId;
+    selectedSessionId = null;
+    selectedPaneRef = null;
+    if (changed) {
+      activeDiscussionDetail = null;
+      discussionTranscriptExpanded = false;
+      discussionTranscriptLoading = false;
+      pendingDiscussionScrollTurn = null;
+      highlightedDiscussionTurn = null;
+      selectedDiscussionDecisions.clear();
+      discussionTranscriptState = {
+        discussionId,
+        totalTurns: 0,
+        nextIndex: 0,
+        hasMore: false,
+        turns: [],
+      };
+    }
+    queueSheet.hidden = true;
+    newSheet.hidden = true;
+    notifySheet.hidden = true;
+    if (handoffSheet) {
+      handoffSheet.hidden = true;
+    }
+    if (openServer && discussionId) {
+      sendDiscussionAction({ action: "open", discussionId });
+    }
+    if (discussionId) {
+      sendDiscussionAction({ action: "refreshDetail", discussionId });
+    }
+    renderHeader();
+    mountSelectedPane();
+    renderMobileDiscussionChips();
+    maybeMarkMobileDiscussionSeen();
+  }
+
   function mountSelectedPane() {
+    if (selectedDiscussionId !== null) {
+      for (const record of paneTerminals.values()) {
+        if (terminalSlotEl.contains(record.element)) {
+          paneStagingEl.append(record.element);
+        }
+      }
+      activeMountedKey = null;
+      clearMobileSelection(true);
+      emptyStageEl.hidden = true;
+      updateScrollBottomButton(null);
+      if (keybarEl) {
+        keybarEl.hidden = true;
+      }
+      if (discussionViewEl) {
+        discussionViewEl.hidden = false;
+        renderMobileDiscussionView();
+      }
+      reportVisibility();
+      maybeMarkMobileDiscussionSeen();
+      return;
+    }
+    if (discussionViewEl) {
+      discussionViewEl.hidden = true;
+    }
+    if (keybarEl) {
+      keybarEl.hidden = false;
+    }
     const target = activePaneTarget();
     syncComposeInputAttributes(target);
     applyKeyboardMode(desiredRawModeForTarget(target), { focus: false });
@@ -841,6 +1411,10 @@ std::string mobile_js() {
   }
 
   function selectSession(sessionId, focusParent = true) {
+    selectedDiscussionId = null;
+    activeDiscussionDetail = null;
+    selectedDiscussionDecisions.clear();
+    renderMobileDiscussionChips();
     selectedSessionId = sessionId;
     const session = findSession(sessionId);
     selectedPaneRef = session
@@ -849,6 +1423,9 @@ std::string mobile_js() {
     queueSheet.hidden = true;
     newSheet.hidden = true;
     notifySheet.hidden = true;
+    if (handoffSheet) {
+      handoffSheet.hidden = true;
+    }
     if (focusParent && sessionId) {
       sendAgentAction({ action: "focus", sessionId });
     }
@@ -869,11 +1446,18 @@ std::string mobile_js() {
       selectSession(pane.agentSessionId, focusParent);
       return;
     }
+    selectedDiscussionId = null;
+    activeDiscussionDetail = null;
+    selectedDiscussionDecisions.clear();
+    renderMobileDiscussionChips();
     selectedSessionId = null;
     selectedPaneRef = { trayKey, paneId: String(paneId) };
     queueSheet.hidden = true;
     newSheet.hidden = true;
     notifySheet.hidden = true;
+    if (handoffSheet) {
+      handoffSheet.hidden = true;
+    }
     if (focusParent && trayKey && paneId) {
       sendAgentAction({ action: "focusPane", trayKey, panes: [Number(paneId)] });
     }
@@ -960,7 +1544,25 @@ std::string mobile_js() {
 
     const target = activePaneTarget();
     if (fitBtn) {
-      fitBtn.disabled = !target;
+      fitBtn.disabled = !target || selectedDiscussionId !== null;
+    }
+    if (selectedDiscussionId !== null) {
+      const discRow = findDiscussion(selectedDiscussionId);
+      const topic = activeDiscussionDetail?.topic || discRow?.topic || selectedDiscussionId;
+      activeTitleEl.textContent = `Discuss \u00b7 ${topic}`;
+      const subParts = [
+        activeDiscussionDetail?.stateLabel || discRow?.stateLabel || "Discussion",
+      ];
+      const resLabel = activeDiscussionDetail?.resolutionLabel || discRow?.resolutionLabel;
+      if (resLabel) {
+        subParts.push(resLabel);
+      }
+      if (connectionState !== "connected") {
+        subParts.push(connectionState);
+      }
+      activeSubEl.textContent = subParts.join(" \u00b7 ");
+      composeInput.placeholder = "Nudge discussion...";
+      return;
     }
     const session = target?.session || null;
     if (session) {
@@ -1713,7 +2315,17 @@ std::string mobile_js() {
       const actions = document.createElement("div");
       actions.className = "queue-card-actions";
 
-      if (item.linkedSessionId && findSession(item.linkedSessionId)) {
+      if (item.linkedDiscussionId) {
+        const jumpBtn = document.createElement("button");
+        jumpBtn.type = "button";
+        jumpBtn.className = "btn-secondary btn-sm";
+        jumpBtn.textContent = "Discuss";
+        jumpBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          selectDiscussion(item.linkedDiscussionId, true);
+        });
+        actions.append(jumpBtn);
+      } else if (item.linkedSessionId && findSession(item.linkedSessionId)) {
         const jumpBtn = document.createElement("button");
         jumpBtn.type = "button";
         jumpBtn.className = "btn-secondary btn-sm";
@@ -1844,18 +2456,122 @@ std::string mobile_js() {
 
     queueSummaryEl.textContent =
       `${counts.agents} active \u00b7 ${counts.action} action \u00b7 ${counts.unread} unread \u00b7 ${counts.working} working`;
-    archiveConfirmEl.hidden = !latestStatus?.agentQueue?.pendingArchiveSessionId;
+    const pendingDiscArch = Boolean(latestStatus?.agentQueue?.pendingArchiveDiscussionId);
+    const pendingAgentArch = Boolean(latestStatus?.agentQueue?.pendingArchiveSessionId);
+    archiveConfirmEl.hidden = !(pendingDiscArch || pendingAgentArch);
+    if (archiveConfirmTextEl) {
+      archiveConfirmTextEl.textContent = pendingDiscArch
+        ? "Stop working discussion and archive?"
+        : "Stop working agent and archive?";
+    }
 
     queueListEl.replaceChildren();
     if (sessions.length === 0) {
       const empty = document.createElement("p");
       empty.className = "notify-status";
-      empty.textContent = "No active agent sessions yet. Switch to All Panes to view desktop panes, or tap + New to start Codex, Claude, Agy, or Zsh.";
+      empty.textContent = "No active agents or discussions yet. Switch to Panes to view desktop panes, or tap + New to start a discussion or agent.";
       queueListEl.append(empty);
       return;
     }
 
     for (const session of sessions) {
+      if (session.kind === "discussion") {
+        const card = document.createElement("div");
+        card.className = `queue-card state-${session.state}`;
+        if (session.id === selectedDiscussionId) {
+          card.classList.add("selected");
+        }
+        card.setAttribute("role", "listitem");
+
+        const top = document.createElement("div");
+        top.className = "queue-card-top";
+        const badges = document.createElement("div");
+        badges.className = "queue-card-badges";
+
+        const statePill = document.createElement("span");
+        statePill.className = `pill pill-${session.state}`;
+        statePill.textContent = session.stateLabel || session.state;
+        badges.append(statePill);
+
+        if (session.priorityRank) {
+          const pri = document.createElement("span");
+          pri.className = "pill pill-priority";
+          pri.textContent = `P${session.priorityRank}`;
+          badges.append(pri);
+        }
+
+        const kindPill = document.createElement("span");
+        kindPill.className = "pill pill-desktop";
+        const parts = Array.isArray(session.participantLabels) && session.participantLabels.length > 0
+          ? session.participantLabels.join(" + ")
+          : "Discuss";
+        kindPill.textContent = `Discuss \u00b7 ${parts}`;
+        badges.append(kindPill);
+
+        if (session.resolutionLabel) {
+          const resPill = document.createElement("span");
+          const tone = session.resolutionStatus === "verified"
+            ? "pill-agreed"
+            : ((session.resolutionStatus === "recommendationWithDissent" ||
+                session.resolutionStatus === "operationalFailure")
+                ? "pill-controversial"
+                : "pill-pending");
+          resPill.className = `pill ${tone}`;
+          resPill.textContent = session.resolutionLabel;
+          badges.append(resPill);
+        }
+
+        if (session.ledgerItemId) {
+          const ledgerPill = document.createElement("span");
+          ledgerPill.className = "pill pill-ledger";
+          ledgerPill.textContent = session.ledgerItemId;
+          badges.append(ledgerPill);
+        }
+
+        const age = document.createElement("span");
+        age.className = "queue-card-age";
+        age.textContent = session.age || "";
+        top.append(badges, age);
+        card.append(top);
+
+        const meta = document.createElement("div");
+        meta.className = "queue-card-meta";
+        meta.textContent = session.topic || session.id;
+        card.append(meta);
+
+        const sub = document.createElement("div");
+        sub.className = "queue-card-sub";
+        sub.textContent =
+          `${session.workspacePath || session.trayLabel} \u00b7 ${session.isGitRepository ? "Git" : "Non-Git"} \u00b7 T${session.turnCount || 0}`;
+        card.append(sub);
+
+        if (session.reason) {
+          const reason = document.createElement("div");
+          reason.className = "queue-card-reason";
+          reason.textContent = session.reason;
+          card.append(reason);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "queue-card-actions";
+        const archiveBtn = document.createElement("button");
+        archiveBtn.type = "button";
+        archiveBtn.className = "btn-ghost btn-sm";
+        archiveBtn.textContent = "Archive";
+        archiveBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          sendDiscussionAction({ action: "archive", discussionId: session.id });
+        });
+        actions.append(archiveBtn);
+        card.append(actions);
+
+        card.addEventListener("click", () => {
+          selectDiscussion(session.id, true);
+        });
+        queueListEl.append(card);
+        continue;
+      }
+
       const card = document.createElement("div");
       card.className = `queue-card state-${session.state}`;
       if (session.id === selectedSessionId) {
@@ -2090,28 +2806,42 @@ std::string mobile_js() {
     }
     wasTrayOpRunning = trayOpRunning;
 
+    if (selectedDiscussionId !== null) {
+      const discRow = findDiscussion(selectedDiscussionId);
+      if (discRow && activeDiscussionDetail && activeDiscussionDetail.id === selectedDiscussionId &&
+          (Number(discRow.summaryRevision || 0) !== Number(activeDiscussionDetail.summaryRevision || 0) ||
+           Number(discRow.turnCount || 0) !== Number(activeDiscussionDetail.turnCount || 0) ||
+           discRow.state !== activeDiscussionDetail.state)) {
+        sendDiscussionAction({ action: "refreshDetail", discussionId: selectedDiscussionId });
+      }
+    }
+
     if (selectedSessionId && !findSession(selectedSessionId)) {
       selectedSessionId = null;
     }
     if (selectedPaneRef && !findPane(selectedPaneRef.trayKey, selectedPaneRef.paneId)) {
       selectedPaneRef = null;
     }
-    if (!selectedSessionId && selectedPaneRef) {
+    if (!selectedSessionId && !selectedDiscussionId && selectedPaneRef) {
       const pane = findPane(selectedPaneRef.trayKey, selectedPaneRef.paneId);
       if (pane && pane.agentSessionId && findSession(pane.agentSessionId)) {
         selectedSessionId = pane.agentSessionId;
       }
     }
 
-    if (!selectedSessionId && !selectedPaneRef && queueSheet.hidden && newSheet.hidden) {
-      if (sessions.length > 0) {
+    if (!selectedSessionId && !selectedDiscussionId && !selectedPaneRef &&
+        queueSheet.hidden && newSheet.hidden) {
+      const agentSessions = sessions.filter((s) => s.kind !== "discussion");
+      if (agentSessions.length > 0) {
         // Auto-select the top-priority session if the user opened /m directly with active agents.
-        const focused = sessions.find(
+        const focused = agentSessions.find(
           (s) => s.trayKey === status.trayKey && String(s.paneId) === String(status.paneView?.focusedPane),
         );
-        const chosen = focused || sessions[0];
+        const chosen = focused || agentSessions[0];
         selectedSessionId = chosen.id;
         selectedPaneRef = { trayKey: chosen.trayKey, paneId: String(chosen.paneId) };
+      } else if (sessions.length > 0 && sessions[0].kind === "discussion") {
+        selectDiscussion(sessions[0].id, false);
       } else if (panes.length > 0) {
         const focusedPane = panes.find((p) => p.focused) || panes[0];
         selectedPaneRef = { trayKey: focusedPane.trayKey, paneId: String(focusedPane.paneId) };
@@ -2185,6 +2915,9 @@ std::string mobile_js() {
       reportVisibility(true);
       flushPendingUserActivity();
       sendLedgerAction({ action: "refresh" });
+      if (selectedDiscussionId !== null) {
+        sendDiscussionAction({ action: "refreshDetail", discussionId: selectedDiscussionId });
+      }
     });
 
     ws.addEventListener("message", (event) => {
@@ -2212,6 +2945,80 @@ std::string mobile_js() {
             ledgerItems = Array.isArray(uiEvent.items) ? uiEvent.items : [];
             if (!queueSheet.hidden && queueSheetTab === "ledger") {
               renderQueue();
+            }
+          } else if (uiEvent && uiEvent.event === "openDiscussion" && uiEvent.discussionId) {
+            selectDiscussion(uiEvent.discussionId, false);
+          } else if (uiEvent && uiEvent.event === "discussionDetail" && uiEvent.discussion) {
+            const next = uiEvent.discussion;
+            if (selectedDiscussionId === next.id) {
+              const prevTurns = activeDiscussionDetail
+                ? Number(activeDiscussionDetail.turnCount || 0)
+                : 0;
+              activeDiscussionDetail = next;
+              const openDecIds = new Set(
+                (Array.isArray(next.batchedUserDecisions) ? next.batchedUserDecisions : [])
+                  .map((d) => d.id),
+              );
+              for (const id of Array.from(selectedDiscussionDecisions.keys())) {
+                if (!openDecIds.has(id)) {
+                  selectedDiscussionDecisions.delete(id);
+                }
+              }
+              if (discussionTranscriptExpanded && Number(next.turnCount || 0) > prevTurns &&
+                  discussionTranscriptState.discussionId === next.id &&
+                  !discussionTranscriptLoading) {
+                requestMobileTranscriptPage(discussionTranscriptState.nextIndex);
+              }
+              renderHeader();
+              renderMobileDiscussionView();
+              renderMobileDiscussionChips();
+              maybeMarkMobileDiscussionSeen();
+            }
+          } else if (uiEvent && uiEvent.event === "discussionTranscriptPage" &&
+                     uiEvent.discussionId) {
+            if (selectedDiscussionId === uiEvent.discussionId) {
+              discussionTranscriptLoading = false;
+              const incoming = Array.isArray(uiEvent.turns) ? uiEvent.turns : [];
+              if (discussionTranscriptState.discussionId !== uiEvent.discussionId ||
+                  Number(uiEvent.fromIndex || 0) === 0) {
+                discussionTranscriptState = {
+                  discussionId: uiEvent.discussionId,
+                  totalTurns: Number(uiEvent.totalTurns || 0),
+                  nextIndex: Number(uiEvent.nextIndex || incoming.length),
+                  hasMore: Boolean(uiEvent.hasMore),
+                  turns: incoming.slice(),
+                };
+              } else {
+                const seen = new Set(discussionTranscriptState.turns.map((t) => Number(t.turnNumber)));
+                for (const t of incoming) {
+                  if (!seen.has(Number(t.turnNumber))) {
+                    discussionTranscriptState.turns.push(t);
+                  }
+                }
+                discussionTranscriptState.totalTurns =
+                  Number(uiEvent.totalTurns || discussionTranscriptState.turns.length);
+                discussionTranscriptState.nextIndex =
+                  Number(uiEvent.nextIndex || discussionTranscriptState.turns.length);
+                discussionTranscriptState.hasMore = Boolean(uiEvent.hasMore);
+              }
+              renderMobileDiscussionView();
+              if (pendingDiscussionScrollTurn !== null) {
+                const found = discussionTranscriptState.turns.some(
+                  (t) => Number(t.turnNumber) === pendingDiscussionScrollTurn,
+                );
+                if (found) {
+                  const targetTurn = pendingDiscussionScrollTurn;
+                  pendingDiscussionScrollTurn = null;
+                  requestAnimationFrame(() => {
+                    const el = discussionBodyEl?.querySelector(`[data-turn-number="${targetTurn}"]`);
+                    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+                  });
+                } else if (discussionTranscriptState.hasMore) {
+                  requestMobileTranscriptPage(discussionTranscriptState.nextIndex);
+                } else {
+                  pendingDiscussionScrollTurn = null;
+                }
+              }
             }
           }
         } catch (_) {}
@@ -2255,6 +3062,24 @@ std::string mobile_js() {
 
   function submitComposeInput() {
     const text = composeInput.value;
+    if (selectedDiscussionId !== null) {
+      const trimmed = text.trim();
+      const answeredDecisionIds = Array.from(selectedDiscussionDecisions.keys());
+      if (!trimmed && answeredDecisionIds.length === 0) {
+        return;
+      }
+      sendDiscussionAction({
+        action: "nudge",
+        discussionId: selectedDiscussionId,
+        message: trimmed || `Answered decisions: ${answeredDecisionIds.join(", ")}`,
+        answeredDecisionIds,
+      });
+      composeInput.value = "";
+      selectedDiscussionDecisions.clear();
+      renderMobileDiscussionChips();
+      autoSizeComposeInput();
+      return;
+    }
     const target = activePaneTarget();
     if (!target) {
       showNotice("Select an agent first");
@@ -3363,9 +4188,15 @@ std::string mobile_js() {
     clearMobileSelection(true);
     queueSheet.hidden = true;
     notifySheet.hidden = true;
+    if (handoffSheet) {
+      handoffSheet.hidden = true;
+    }
     newSheet.hidden = false;
     if (!selectedTrayKey && latestStatus?.trayKey) {
       selectedTrayKey = latestStatus.trayKey;
+    }
+    if (discussionWorkspaceInput) {
+      discussionWorkspaceInput.value = latestStatus?.agentQueue?.activeWorkspacePath || "";
     }
     renderTrayList();
     syncNewTrayModeUi();
@@ -3481,11 +4312,51 @@ std::string mobile_js() {
   }
 
   archiveYesBtn.addEventListener("click", () => {
-    sendAgentAction({ action: "confirmArchive", confirmed: true });
+    if (latestStatus?.agentQueue?.pendingArchiveDiscussionId) {
+      sendDiscussionAction({ action: "confirmArchive", confirmed: true });
+    } else {
+      sendAgentAction({ action: "confirmArchive", confirmed: true });
+    }
   });
   archiveNoBtn.addEventListener("click", () => {
-    sendAgentAction({ action: "confirmArchive", confirmed: false });
+    if (latestStatus?.agentQueue?.pendingArchiveDiscussionId) {
+      sendDiscussionAction({ action: "confirmArchive", confirmed: false });
+    } else {
+      sendAgentAction({ action: "confirmArchive", confirmed: false });
+    }
   });
+  if (handoffCloseBtn) {
+    handoffCloseBtn.addEventListener("click", () => {
+      handoffSheet.hidden = true;
+      reportVisibility();
+      maybeMarkMobileDiscussionSeen();
+    });
+  }
+  if (handoffSubmitBtn) {
+    handoffSubmitBtn.addEventListener("click", () => {
+      if (!activeDiscussionDetail) {
+        return;
+      }
+      pendingShellLaunch = null;
+      pendingLaunchBaselineIds = new Set(
+        sessionsList().filter((s) => s.kind !== "discussion").map((s) => s.id),
+      );
+      pendingLaunchProvider = mobileHandoffProvider;
+      sendDiscussionAction({
+        action: "handoff",
+        discussionId: activeDiscussionDetail.id,
+        provider: mobileHandoffProvider,
+        prompt: handoffPromptInput ? handoffPromptInput.value : "",
+      });
+      handoffSheet.hidden = true;
+      selectedDiscussionId = null;
+      activeDiscussionDetail = null;
+      showNotice(`Handing off to ${mobileHandoffProvider}...`);
+      renderHeader();
+      mountSelectedPane();
+      reportVisibility();
+    });
+  }
 
   trayConfirmYesBtn.addEventListener("click", () => {
     if (!pendingTrayConfirm) {
@@ -3576,10 +4447,36 @@ std::string mobile_js() {
   }
 
   function syncNewSheetLabels() {
+    const isDiscussion = selectedProvider === "discussion";
     const isShell = selectedProvider === "zsh";
     const isNewTray = newSheetTrayMode === "new";
     const op = activeTrayOperation();
     const running = Boolean(op && op.state === "running");
+    const hasLinkedLedger = Boolean(pendingDispatchLedgerItem);
+    if (discussionFieldsEl) {
+      discussionFieldsEl.hidden = !isDiscussion || hasLinkedLedger;
+    }
+    if (trayFieldGroupEl) {
+      trayFieldGroupEl.hidden = isDiscussion && !hasLinkedLedger;
+    }
+    if (isDiscussion && discussionWorkspaceHintEl && discussionWorkspaceInput) {
+      const q = latestStatus?.agentQueue;
+      if (q && q.activeWorkspacePath && discussionWorkspaceInput.value.trim() === q.activeWorkspacePath) {
+        discussionWorkspaceHintEl.textContent = q.activeWorkspaceIsGit
+          ? "Detected Git repository (frozen for all turns and handoff)."
+          : "Detected non-Git directory (frozen for all turns and handoff).";
+      } else {
+        discussionWorkspaceHintEl.textContent =
+          "Absolute project directory (Git repo or non-Git folder). Frozen for all turns and handoff.";
+      }
+    }
+    if (isDiscussion) {
+      initialPromptLabelEl.textContent = "Discussion topic";
+      initialPromptInput.placeholder = "What should Agy + Codex debate and design?";
+      launchBtn.textContent = "Start Discussion";
+      launchBtn.disabled = hasLinkedLedger && isNewTray && (repositoriesList().length === 0 || running);
+      return;
+    }
     initialPromptLabelEl.textContent = isShell
       ? "Initial command (optional)"
       : "Initial prompt (optional)";
@@ -3593,6 +4490,20 @@ std::string mobile_js() {
       launchBtn.textContent = isShell ? "Start Zsh Pane" : "Start Agent";
       launchBtn.disabled = false;
     }
+  }
+
+  if (discussionParticipantsEl) {
+    for (const seg of discussionParticipantsEl.querySelectorAll("button[data-participants]")) {
+      seg.addEventListener("click", () => {
+        selectedDiscussionParticipants = seg.dataset.participants || "antigravity,codex";
+        for (const other of discussionParticipantsEl.querySelectorAll("button[data-participants]")) {
+          other.classList.toggle("active", other === seg);
+        }
+      });
+    }
+  }
+  if (discussionWorkspaceInput) {
+    discussionWorkspaceInput.addEventListener("input", syncNewSheetLabels);
   }
 
   for (const seg of providerPickerEl.querySelectorAll("button[data-provider]")) {
@@ -3626,6 +4537,59 @@ std::string mobile_js() {
   launchBtn.addEventListener("click", () => {
     const initialPrompt = initialPromptInput.value.trim();
     const linkedLedgerId = pendingDispatchLedgerItem ? pendingDispatchLedgerItem.id : "";
+    if (selectedProvider === "discussion") {
+      if (!initialPrompt) {
+        showNotice("Enter a discussion topic");
+        initialPromptInput.focus();
+        return;
+      }
+      if (linkedLedgerId) {
+        if (newSheetTrayMode === "new") {
+          const repositoryRoot = (newTrayRepoSelect.value || "").trim();
+          const branch = (newTrayBranchInput.value || "").trim();
+          if (!repositoryRoot || !branch) {
+            showNotice("Select a repository and branch");
+            return;
+          }
+          sendLedgerAction({
+            action: "dispatch",
+            itemId: linkedLedgerId,
+            dispatchMode: "discussion",
+            trayMode: "new",
+            repositoryRoot,
+            branch,
+            initialPrompt,
+            focus: true,
+          });
+        } else {
+          const targetTrayKey = selectedTrayKey || latestStatus?.trayKey || "anonymous:1";
+          sendLedgerAction({
+            action: "dispatch",
+            itemId: linkedLedgerId,
+            dispatchMode: "discussion",
+            trayMode: "existing",
+            targetTrayKey,
+            initialPrompt,
+            focus: true,
+          });
+        }
+        pendingDispatchLedgerItem = null;
+        syncNewLedgerBanner();
+      } else {
+        const workspacePath = (discussionWorkspaceInput?.value || "").trim();
+        sendDiscussionAction({
+          action: "create",
+          topic: initialPrompt,
+          workspacePath,
+          participants: selectedDiscussionParticipants.split(",").filter(Boolean),
+        });
+      }
+      initialPromptInput.value = "";
+      newSheet.hidden = true;
+      showNotice("Starting multi-provider discussion...");
+      reportVisibility();
+      return;
+    }
     if (newSheetTrayMode === "new") {
       const repositoryRoot = (newTrayRepoSelect.value || "").trim();
       const branch = (newTrayBranchInput.value || "").trim();
@@ -3946,6 +4910,7 @@ std::string mobile_js() {
       connectSocket();
       claimActivePaneSize();
       scheduleFit(120);
+      maybeMarkMobileDiscussionSeen();
     } else {
       clearKeybarPress();
     }
@@ -3956,6 +4921,7 @@ std::string mobile_js() {
     windowFocused = true;
     connectSocket();
     claimActivePaneSize();
+    maybeMarkMobileDiscussionSeen();
     reportVisibility(true);
   });
   window.addEventListener("blur", () => {

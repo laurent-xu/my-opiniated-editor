@@ -63,6 +63,11 @@ std::string mobile_html() {
 
       <main id="mobile-stage">
         <div id="mobile-terminal-slot" aria-label="Agent terminal"></div>
+        <section id="mobile-discussion-view" class="mobile-discussion-view" aria-label="Multi-provider discussion" hidden>
+          <div id="mobile-discussion-bar" class="mobile-discussion-bar"></div>
+          <div id="mobile-discussion-banner" class="mobile-discussion-banner" hidden></div>
+          <div id="mobile-discussion-body" class="mobile-discussion-body"></div>
+        </section>
         <div id="mobile-selection-handles" aria-hidden="true" hidden>
           <div id="mobile-selection-handle-start" class="mobile-sel-handle mobile-sel-handle-start" data-handle="start"></div>
           <div id="mobile-selection-handle-end" class="mobile-sel-handle mobile-sel-handle-end" data-handle="end"></div>
@@ -102,6 +107,7 @@ std::string mobile_html() {
           <button type="button" id="mobile-kbd-mode-btn" class="key-btn key-toggle" aria-pressed="false" title="Toggle direct terminal typing">Raw</button>
         </div>
 
+        <div id="mobile-discussion-chips" class="mobile-discussion-chips" hidden></div>
         <form id="mobile-compose-form" autocomplete="off">
           <textarea id="mobile-compose-input" rows="1" placeholder="Message agent..." enterkeyhint="send"></textarea>
           <button id="mobile-compose-send" type="submit" class="send-btn" aria-label="Send message">Send</button>
@@ -128,7 +134,7 @@ std::string mobile_html() {
           <button id="mobile-tab-ledger" type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="ledger">Ledger</button>
         </div>
         <div id="mobile-archive-confirm" class="confirm-banner" hidden>
-          <span>Stop working agent and archive?</span>
+          <span id="mobile-archive-confirm-text">Stop working agent and archive?</span>
           <div class="confirm-actions">
             <button id="mobile-archive-yes" type="button" class="btn-danger btn-sm">Stop &amp; Archive</button>
             <button id="mobile-archive-no" type="button" class="btn-ghost btn-sm">Cancel</button>
@@ -227,14 +233,27 @@ std::string mobile_html() {
           </div>
           <div class="field-group">
             <label class="field-label">Type</label>
-            <div id="mobile-provider-picker" class="segmented" role="radiogroup" aria-label="Session type">
+            <div id="mobile-provider-picker" class="segmented segmented-5" role="radiogroup" aria-label="Session type">
               <button type="button" class="seg-btn active" data-provider="codex">Codex</button>
               <button type="button" class="seg-btn" data-provider="claude">Claude</button>
               <button type="button" class="seg-btn" data-provider="antigravity">Agy</button>
               <button type="button" class="seg-btn" data-provider="zsh">Zsh</button>
+              <button type="button" class="seg-btn" data-provider="discussion">Discuss</button>
             </div>
           </div>
-          <div class="field-group">
+          <div id="mobile-discussion-fields" class="field-group" hidden>
+            <label class="field-label" for="mobile-discussion-workspace">Workspace Directory</label>
+            <input id="mobile-discussion-workspace" type="text" class="text-input" placeholder="/absolute/path/to/project" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+            <p id="mobile-discussion-workspace-hint" class="sheet-sub"></p>
+            <label class="field-label">Participants</label>
+            <div id="mobile-discussion-participants" class="segmented segmented-2" role="radiogroup" aria-label="Discussion participants">
+              <button type="button" class="seg-btn active" data-participants="antigravity,codex">Agy + Codex</button>
+              <button type="button" class="seg-btn" data-participants="codex,antigravity">Codex + Agy</button>
+              <button type="button" class="seg-btn" data-participants="antigravity,claude">Agy + Claude</button>
+              <button type="button" class="seg-btn" data-participants="codex,claude">Codex + Claude</button>
+            </div>
+          </div>
+          <div id="mobile-tray-field-group" class="field-group">
             <label class="field-label">Tray / Worktree</label>
             <div id="mobile-tray-mode-picker" class="segmented segmented-2" role="radiogroup" aria-label="Tray selection mode">
               <button type="button" class="seg-btn active" data-tray-mode="existing">Existing Tray</button>
@@ -258,6 +277,29 @@ std::string mobile_html() {
             <textarea id="mobile-initial-prompt" rows="3" class="text-input" placeholder="Optional first instruction..."></textarea>
           </div>
           <button id="mobile-launch-btn" type="button" class="btn-primary btn-block">Start Agent</button>
+        </div>
+      </section>
+
+      <section id="mobile-handoff-sheet" class="sheet" aria-label="Hand off discussion" hidden>
+        <div class="sheet-header">
+          <div>
+            <h2>Hand Off to Implementer</h2>
+            <p id="mobile-handoff-topic" class="sheet-sub"></p>
+          </div>
+          <button id="mobile-handoff-close-btn" type="button" class="btn-ghost btn-sm">Close</button>
+        </div>
+        <div class="sheet-body new-agent-body">
+          <p id="mobile-handoff-workspace" class="notify-help"></p>
+          <div class="field-group">
+            <label class="field-label">Implementer</label>
+            <div id="mobile-handoff-providers" class="segmented segmented-2" role="radiogroup" aria-label="Implementer provider"></div>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="mobile-handoff-prompt">Editable Handoff Prompt</label>
+            <textarea id="mobile-handoff-prompt" rows="8" class="text-input"></textarea>
+            <p class="sheet-sub">Edits customize the implementer prompt without modifying the agreed brief.</p>
+          </div>
+          <button id="mobile-handoff-submit-btn" type="button" class="btn-primary btn-block">Launch Implementer</button>
         </div>
       </section>
 

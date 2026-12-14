@@ -123,6 +123,28 @@ std::string browser_html() {
         <div id="surface">
           <div id="pane-root" aria-label="workspace panes"></div>
           <div id="pane-staging" aria-hidden="true"></div>
+          <section id="discussion-panel" aria-label="Multi-provider discussion" aria-hidden="true" hidden>
+            <header id="discussion-header">
+              <div id="discussion-header-main">
+                <h2 id="discussion-header-topic">Discussion</h2>
+                <div id="discussion-header-meta"></div>
+              </div>
+              <div id="discussion-header-actions"></div>
+            </header>
+            <div id="discussion-status-banner" role="status" aria-live="polite" hidden></div>
+            <div id="discussion-body"></div>
+            <footer id="discussion-composer">
+              <div id="discussion-composer-chips" hidden></div>
+              <form id="discussion-composer-form" autocomplete="off">
+                <textarea id="discussion-nudge-input" rows="2" spellcheck="true"
+                  placeholder="Nudge Agy + Codex, answer decisions, or steer direction..."></textarea>
+                <div id="discussion-composer-right">
+                  <button id="discussion-nudge-send" type="submit">Send Nudge</button>
+                  <span id="discussion-composer-hint">Enter send &middot; Shift+Enter newline</span>
+                </div>
+              </form>
+            </footer>
+          </section>
           <div id="worktree-overlay-background" aria-hidden="true"></div>
           <div id="terminal" aria-label="workspace terminal"></div>
         </div>
@@ -137,10 +159,11 @@ std::string browser_html() {
               <button id="agent-close-side-pane" type="button" title="Close Agent Queue (Hold Esc + Q)">&times;</button>
             </div>
           </header>
-          <div id="agent-side-launch-bar" aria-label="Start agent in focused pane">
+          <div id="agent-side-launch-bar" aria-label="Start agent or discussion">
             <button type="button" class="agent-launch-button" data-provider="codex" title="Hold Esc + O">Codex</button>
             <button type="button" class="agent-launch-button" data-provider="claude" title="Hold Esc + L">Claude</button>
             <button type="button" class="agent-launch-button" data-provider="antigravity" title="Hold Esc + G">Agy</button>
+            <button id="agent-launch-discussion" type="button" class="agent-launch-discussion-btn" title="Start multi-provider discussion (Agy + Codex)">+ Discuss</button>
           </div>
           <div id="agent-side-notice" role="status" aria-live="polite" hidden></div>
           <div id="agent-archive-confirm" role="alertdialog" aria-label="Confirm archiving working agent" hidden>
@@ -314,7 +337,7 @@ std::string browser_html() {
               <button type="button" class="ledger-mode-pill" data-mode="discussion">Multi-Agent Discussion</button>
             </div>
           </header>
-          <div id="ledger-dispatch-discussion-note" hidden>Multi-Provider Discussions activates automatically when the multi-agent engine merges into this build.</div>
+          <div id="ledger-dispatch-discussion-note" hidden>Starts an Agy + Codex multi-provider discussion in the selected tray workspace (Git or Non-Git).</div>
           <div class="ledger-dispatch-section" id="ledger-dispatch-provider-section">
             <span class="ledger-dispatch-label">Provider</span>
             <div id="ledger-dispatch-providers" role="radiogroup" aria-label="Agent provider">
@@ -347,6 +370,56 @@ std::string browser_html() {
             <div id="ledger-dispatch-actions">
               <button id="ledger-dispatch-cancel" type="button">Cancel</button>
               <button id="ledger-dispatch-launch" type="button">Create Tray &amp; Launch</button>
+            </div>
+          </footer>
+        </dialog>
+        <dialog id="discussion-create-dialog" aria-label="Start multi-provider discussion">
+          <header class="disc-dialog-header">
+            <h2>New Multi-Provider Discussion</h2>
+          </header>
+          <div class="disc-dialog-field">
+            <label class="disc-dialog-label" for="discussion-create-topic">Topic / Goal</label>
+            <textarea id="discussion-create-topic" rows="4" spellcheck="true"
+              placeholder="What should the agents design, critique, and converge on?"></textarea>
+          </div>
+          <div class="disc-dialog-field">
+            <label class="disc-dialog-label" for="discussion-create-workspace">Workspace Directory</label>
+            <input id="discussion-create-workspace" type="text" spellcheck="false" autocomplete="off"
+              placeholder="/absolute/path/to/project">
+            <span id="discussion-create-workspace-hint" class="disc-dialog-hint"></span>
+          </div>
+          <div class="disc-dialog-field">
+            <span class="disc-dialog-label">Participants</span>
+            <div id="discussion-create-participants" role="radiogroup" aria-label="Discussion participants"></div>
+          </div>
+          <footer class="disc-dialog-footer">
+            <span class="disc-dialog-hint"><kbd>Ctrl+Enter</kbd> start &middot; <kbd>Esc</kbd> cancel</span>
+            <div class="disc-dialog-actions">
+              <button id="discussion-create-cancel" type="button">Cancel</button>
+              <button id="discussion-create-submit" type="button" class="disc-action-primary">Start Discussion</button>
+            </div>
+          </footer>
+        </dialog>
+        <dialog id="discussion-handoff-dialog" aria-label="Hand off discussion to implementer">
+          <header class="disc-dialog-header">
+            <h2>Hand Off to Implementer</h2>
+            <span id="discussion-handoff-topic" class="disc-dialog-sub"></span>
+          </header>
+          <div id="discussion-handoff-workspace" class="disc-dialog-banner"></div>
+          <div class="disc-dialog-field">
+            <span class="disc-dialog-label">Implementer (Discussion Participant)</span>
+            <div id="discussion-handoff-providers" role="radiogroup" aria-label="Implementer provider"></div>
+          </div>
+          <div class="disc-dialog-field">
+            <label class="disc-dialog-label" for="discussion-handoff-prompt">Editable Handoff Prompt Preview</label>
+            <textarea id="discussion-handoff-prompt" rows="12" spellcheck="true"></textarea>
+            <span class="disc-dialog-hint">Edits customize the implementer prompt without modifying the agreed brief.</span>
+          </div>
+          <footer class="disc-dialog-footer">
+            <span class="disc-dialog-hint"><kbd>Ctrl+Enter</kbd> launch &middot; <kbd>Esc</kbd> cancel</span>
+            <div class="disc-dialog-actions">
+              <button id="discussion-handoff-cancel" type="button">Cancel</button>
+              <button id="discussion-handoff-submit" type="button" class="disc-action-primary">Launch Implementer</button>
             </div>
           </footer>
         </dialog>

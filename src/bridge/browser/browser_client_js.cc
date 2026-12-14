@@ -26,8 +26,10 @@ std::string browser_client_js() {
   const agentQueueListElement = document.getElementById("agent-queue-list");
   const agentSideNoticeElement = document.getElementById("agent-side-notice");
   const agentArchiveConfirmElement = document.getElementById("agent-archive-confirm");
+  const agentArchiveConfirmTextElement = document.getElementById("agent-archive-confirm-text");
   const agentArchiveConfirmYesButton = document.getElementById("agent-archive-confirm-yes");
   const agentArchiveConfirmNoButton = document.getElementById("agent-archive-confirm-no");
+  const agentLaunchDiscussionButton = document.getElementById("agent-launch-discussion");
   const agentOpenPickerButton = document.getElementById("agent-open-picker");
   const agentCloseSidePaneButton = document.getElementById("agent-close-side-pane");
   const agentQueueToggleButton = document.getElementById("agent-queue-toggle");
@@ -120,6 +122,7 @@ std::string browser_client_js() {
   const knownPaneSizes = new Map();
 )JS" + browser_text_selection_js() +
          browser_mouse_selection_js() + browser_side_panels_js() + browser_ledger_js() +
+         browser_discussion_js() +
          R"JS(
   function focusedPaneRecord() {
     if (activePaneView === null) {
@@ -141,7 +144,8 @@ std::string browser_client_js() {
     getFocusedPaneRecord: focusedPaneRecord,
     canInteractWithPanes: () =>
       activeOverlay === "none" && paneMode === "none" &&
-      !agentQueue?.pendingArchiveSessionId && activePaneView !== null,
+      !agentQueue?.pendingArchiveSessionId && !agentQueue?.pendingArchiveDiscussionId &&
+      !discussionPanel.isOpen() && activePaneView !== null,
     paneTextSelection,
     sendClipboardAction: (payload) => sendClipboardAction(payload),
     sendPaneFocus: (record) => {
@@ -167,6 +171,7 @@ std::string browser_client_js() {
     CLIPBOARD_ACTION: "clipboardAction",
     FILE_SEARCH_ACTION: "fileSearchAction",
     LEDGER_ACTION: "ledgerAction",
+    DISCUSSION_ACTION: "discussionAction",
     ENTER_TEXT_SELECTION: "enterTextSelection",
     SCROLL_PANE: "scrollPane",
     TERMINAL_INPUT: "terminalInput",
@@ -204,6 +209,8 @@ std::string browser_client_js() {
          protocol::browser_to_bridge_discriminator::USER_ACTIVITY + R"JS(",
     LEDGER_ACTION: ")JS" +
          protocol::browser_to_bridge_discriminator::LEDGER_ACTION + R"JS(",
+    DISCUSSION_ACTION: ")JS" +
+         protocol::browser_to_bridge_discriminator::DISCUSSION_ACTION + R"JS(",
   });
   const BridgeToBrowserDiscriminator = Object.freeze({
     TERMINAL_OUTPUT: ")JS" +
@@ -258,6 +265,8 @@ std::string browser_client_js() {
       parts.push(paneTextSelection.statusText());
     } else if (agentQueue?.pendingArchiveSessionId) {
       parts.push("Archive working agent? Y confirm; N or Esc cancel");
+    } else if (agentQueue?.pendingArchiveDiscussionId) {
+      parts.push("Archive working discussion? Y confirm; N or Esc cancel");
     } else if (activeOverlay === "clipboardPicker") {
       parts.push(
         "Clipboard",
@@ -353,7 +362,15 @@ std::string browser_client_js() {
     } else {
       agentSideNoticeElement.hidden = true;
     }
-    agentArchiveConfirmElement.hidden = !agentQueue?.pendingArchiveSessionId;
+    const hasPendingArchive = Boolean(
+      agentQueue?.pendingArchiveSessionId || agentQueue?.pendingArchiveDiscussionId,
+    );
+    agentArchiveConfirmElement.hidden = !hasPendingArchive;
+    if (agentArchiveConfirmTextElement) {
+      agentArchiveConfirmTextElement.textContent = agentQueue?.pendingArchiveDiscussionId
+        ? "Stop working discussion and archive?"
+        : "Stop working agent and archive?";
+    }
 
     const sessions = agentQueue?.sessions || [];
     agentQueueListElement.replaceChildren();
@@ -361,10 +378,186 @@ std::string browser_client_js() {
       const empty = document.createElement("div");
       empty.className = "agent-queue-empty";
       empty.textContent =
-        "No active agents. Hold Esc + O (Codex), A (Claude), or G (Agy) to launch in the focused pane.";
+        "No active agents or discussions. Click + Discuss or hold Esc + O (Codex), L (Claude), or G (Agy).";
       agentQueueListElement.append(empty);
     } else {
       for (const session of sessions) {
+        if (session.kind === "discussion") {
+          const row = document.createElement("div");
+          row.className = `agent-queue-row agent-queue-discussion agent-state-${session.state}`;
+          row.setAttribute("role", "listitem");
+          row.dataset.discussionId = session.id;
+          if (discussionPanel.openDiscussionId() === session.id) {
+            row.classList.add("agent-row-focused");
+          }
+          row.addEventListener("click", () => {
+            sendDiscussionAction({ action: "open", discussionId: session.id });
+          });
+
+          const top = document.createElement("div");
+          top.className = "agent-row-top";
+          const badges = document.createElement("div");
+          badges.className = "agent-row-badges";
+
+          if (Number.isInteger(session.priorityRank)) {
+            const priorityBadge = document.createElement("span");
+            priorityBadge.className = "agent-priority-badge";
+            priorityBadge.textContent = `P${session.priorityRank}`;
+            badges.append(priorityBadge);
+          }
+
+          const stateBadge = document.createElement("span");
+          stateBadge.className = "agent-state-badge";
+          stateBadge.textContent = session.stateLabel;
+          badges.append(stateBadge);
+
+          const kindBadge = document.createElement("span");
+          kindBadge.className = "agent-provider-badge agent-discussion-badge";
+          const participantsText = Array.isArray(session.participantLabels) &&
+              session.participantLabels.length > 0
+            ? session.participantLabels.join(" + ")
+            : "Discuss";
+          kindBadge.textContent = `Discuss \u00b7 ${participantsText}`;
+          badges.append(kindBadge);
+
+          const age = document.createElement("span");
+          age.className = "agent-row-age";
+          age.textContent = session.age;
+          top.append(badges, age);
+          row.append(top);
+
+          const resRow = document.createElement("div");
+          resRow.className = "agent-row-badges";
+          if (session.resolutionLabel) {
+            const resBadge = document.createElement("span");
+            const resTone = session.resolutionStatus === "verified"
+              ? "disc-res-verified"
+              : ((session.resolutionStatus === "recommendationWithDissent" ||
+                  session.resolutionStatus === "operationalFailure")
+                  ? "disc-res-controversial"
+                  : ((session.resolutionStatus === "unverifiedPending" ||
+                      session.resolutionStatus === "needsUserDecision" ||
+                      session.resolutionStatus === "interrupted")
+                      ? "disc-res-pending"
+                      : "disc-res-working"));
+            resBadge.className = `disc-pill ${resTone}`;
+            resBadge.textContent = session.resolutionLabel;
+            resRow.append(resBadge);
+          }
+          if (Number(session.openDecisionCount || 0) > 0) {
+            const decBadge = document.createElement("span");
+            decBadge.className = "disc-pill disc-res-pending";
+            const n = Number(session.openDecisionCount);
+            decBadge.textContent = `${n} decision${n === 1 ? "" : "s"}`;
+            resRow.append(decBadge);
+          }
+          if (resRow.childElementCount > 0) {
+            row.append(resRow);
+          }
+
+          if (session.reason) {
+            const reason = document.createElement("div");
+            reason.className = "agent-row-reason";
+            reason.textContent = session.reason;
+            row.append(reason);
+          }
+
+          if (session.topic) {
+            const topic = document.createElement("div");
+            topic.className = "agent-row-prompt";
+            topic.textContent = session.topic;
+            topic.title = session.topic;
+            row.append(topic);
+          }
+
+          if (session.ledgerItemId || session.boundImplementerSessionId) {
+            const provRow = document.createElement("div");
+            provRow.className = "agent-row-provenance";
+            if (session.ledgerItemId) {
+              const ledgerBtn = document.createElement("button");
+              ledgerBtn.type = "button";
+              ledgerBtn.className = "agent-provenance-ledger";
+              ledgerBtn.textContent = `Ledger ${session.ledgerItemId}`;
+              ledgerBtn.addEventListener("click", (event) => {
+                event.stopPropagation();
+                ledgerPanel.revealItem(session.ledgerItemId);
+              });
+              provRow.append(ledgerBtn);
+            }
+            if (session.boundImplementerSessionId) {
+              const implBtn = document.createElement("button");
+              implBtn.type = "button";
+              implBtn.className = "agent-provenance-ledger";
+              implBtn.textContent = `Impl ${session.boundImplementerProvider || ""}`.trim();
+              implBtn.title = `Focus implementer ${session.boundImplementerSessionId}`;
+              implBtn.addEventListener("click", (event) => {
+                event.stopPropagation();
+                armPendingDesktopClaim();
+                sendAgentAction({ action: "focus", sessionId: session.boundImplementerSessionId });
+                focusActiveTerminal();
+              });
+              provRow.append(implBtn);
+            }
+            row.append(provRow);
+          }
+
+          const meta = document.createElement("div");
+          meta.className = "agent-row-meta";
+          const location = document.createElement("span");
+          location.className = "agent-row-location";
+          const wsParts = String(session.workspacePath || "").split("/").filter(Boolean);
+          const wsShort = wsParts.length > 0 ? wsParts[wsParts.length - 1] : session.trayLabel;
+          location.textContent =
+            `${wsShort} \u00b7 ${session.isGitRepository ? "Git" : "Non-Git"} \u00b7 T${session.turnCount || 0}`;
+          location.title = session.workspacePath || session.trayLabel;
+
+          const actions = document.createElement("div");
+          actions.className = "agent-row-actions";
+          const makeDiscBtn = (label, title, payload) => {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "agent-row-action";
+            button.textContent = label;
+            button.title = title;
+            button.addEventListener("click", (event) => {
+              event.stopPropagation();
+              sendDiscussionAction(payload);
+            });
+            return button;
+          };
+          actions.append(
+            makeDiscBtn(
+              Number.isInteger(session.priorityRank) ? "★" : "☆",
+              "Toggle priority",
+              { action: "togglePriority", discussionId: session.id },
+            ),
+          );
+          if (Number.isInteger(session.priorityRank)) {
+            actions.append(
+              makeDiscBtn("↑", "Move priority up", {
+                action: "movePriority",
+                direction: "up",
+                discussionId: session.id,
+              }),
+              makeDiscBtn("↓", "Move priority down", {
+                action: "movePriority",
+                direction: "down",
+                discussionId: session.id,
+              }),
+            );
+          }
+          actions.append(
+            makeDiscBtn("×", "Archive discussion", {
+              action: "archive",
+              discussionId: session.id,
+            }),
+          );
+          meta.append(location, actions);
+          row.append(meta);
+          agentQueueListElement.append(row);
+          continue;
+        }
+
         const row = document.createElement("div");
         row.className = `agent-queue-row agent-state-${session.state}`;
         row.setAttribute("role", "listitem");
@@ -1325,6 +1518,7 @@ std::string browser_client_js() {
       requestAnimationFrame(() => paneTextSelection.render());
     }
     renderWorktreeOverlayBackground();
+    discussionPanel.applyAgentQueueStatus(agentQueue);
     renderAgentSidePane();
     renderStatus();
     reportRenderedPaneVisibility();
@@ -1375,6 +1569,10 @@ std::string browser_client_js() {
 
   function sendLedgerAction(payload) {
     sendCommand(BrowserToBridgeDiscriminator.LEDGER_ACTION, JSON.stringify(payload));
+  }
+
+  function sendDiscussionAction(payload) {
+    sendCommand(BrowserToBridgeDiscriminator.DISCUSSION_ACTION, JSON.stringify(payload));
   }
 
   const USER_ACTIVITY_THROTTLE_MS = 5000;
@@ -1517,12 +1715,27 @@ std::string browser_client_js() {
     focusActiveTerminal,
   });
 
+  const discussionPanel = createDiscussionController({
+    getActiveOverlay: () => activeOverlay,
+    getAgentQueue: () => agentQueue,
+    sendDiscussionAction,
+    sendAgentAction,
+    revealLedgerItem: (itemId) => ledgerPanel.revealItem(itemId),
+    armPendingDesktopClaim,
+    focusActiveTerminal,
+    onPanelStateChange: () => {
+      renderAgentSidePane();
+      renderStatus();
+    },
+  });
+
   function focusInFileSearchPane() {
     return sidePanels.focusInFileSearchPane();
   }
 
   function shouldAutoFocusTerminal() {
-    if (sidePanels.isComposerOpen() || ledgerPanel.isDialogOpen() || shortcutReference.open) {
+    if (sidePanels.isComposerOpen() || ledgerPanel.isDialogOpen() ||
+        discussionPanel.isDialogOpen() || discussionPanel.isOpen() || shortcutReference.open) {
       return false;
     }
     if (activeOverlay !== "none") {
@@ -1532,7 +1745,8 @@ std::string browser_client_js() {
   }
 
   function terminalShouldReceiveKey() {
-    if (shortcutReference.open || sidePanels.isComposerOpen() || ledgerPanel.isDialogOpen()) {
+    if (shortcutReference.open || sidePanels.isComposerOpen() || ledgerPanel.isDialogOpen() ||
+        discussionPanel.isDialogOpen()) {
       return false;
     }
     const activeElement = document.activeElement;
@@ -1570,13 +1784,26 @@ std::string browser_client_js() {
     focusActiveTerminal();
   });
   agentArchiveConfirmYesButton.addEventListener("click", () => {
-    sendAgentAction({ action: "confirmArchive", confirmed: true });
+    if (agentQueue?.pendingArchiveDiscussionId) {
+      sendDiscussionAction({ action: "confirmArchive", confirmed: true });
+    } else {
+      sendAgentAction({ action: "confirmArchive", confirmed: true });
+    }
     focusActiveTerminal();
   });
   agentArchiveConfirmNoButton.addEventListener("click", () => {
-    sendAgentAction({ action: "confirmArchive", confirmed: false });
+    if (agentQueue?.pendingArchiveDiscussionId) {
+      sendDiscussionAction({ action: "confirmArchive", confirmed: false });
+    } else {
+      sendAgentAction({ action: "confirmArchive", confirmed: false });
+    }
     focusActiveTerminal();
   });
+  if (agentLaunchDiscussionButton) {
+    agentLaunchDiscussionButton.addEventListener("click", () => {
+      discussionPanel.openCreateDialog();
+    });
+  }
   for (const button of document.querySelectorAll(".agent-launch-button")) {
     button.addEventListener("click", () => {
       sendAgentAction({ action: "launch", provider: button.dataset.provider });
@@ -2118,12 +2345,15 @@ std::string browser_client_js() {
       paneTextSelection.handleKey(event);
       return { type: KeyActionType.CONSUME };
     }
-    if (agentQueue?.pendingArchiveSessionId && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    if ((agentQueue?.pendingArchiveSessionId || agentQueue?.pendingArchiveDiscussionId) &&
+        !event.altKey && !event.ctrlKey && !event.metaKey) {
       if (!event.repeat) {
         const decision = trayActionConfirmationFromKey(event);
         if (decision !== null) {
           return {
-            type: KeyActionType.AGENT_ACTION,
+            type: agentQueue?.pendingArchiveDiscussionId
+              ? KeyActionType.DISCUSSION_ACTION
+              : KeyActionType.AGENT_ACTION,
             payload: { action: "confirmArchive", confirmed: decision === "y" },
           };
         }
@@ -2247,6 +2477,8 @@ std::string browser_client_js() {
         armPendingDesktopClaim();
       }
       sendLedgerAction(action.payload);
+    } else if (action.type === KeyActionType.DISCUSSION_ACTION) {
+      sendDiscussionAction(action.payload);
     } else if (action.type === KeyActionType.ENTER_TEXT_SELECTION) {
       claimPaneSize(focusedPaneRecord());
       paneMouseSelection.hideOverlays();
@@ -2298,7 +2530,7 @@ std::string browser_client_js() {
         return dispatchKeyAction(event, action);
       }
     }
-    if (focusInFileSearchPane()) {
+    if (focusInFileSearchPane() || discussionPanel.isOpen()) {
       return false;
     }
     return dispatchKeyAction(event, classifyTerminalKey(event));
@@ -2313,7 +2545,7 @@ std::string browser_client_js() {
   document.addEventListener("copy", (event) => {
     paneMouseSelection.handleNativeCopyEvent(
       event,
-      terminalShouldReceiveKey() && !focusInFileSearchPane(),
+      terminalShouldReceiveKey() && !focusInFileSearchPane() && !discussionPanel.isOpen(),
     );
   }, true);
 
@@ -2339,6 +2571,8 @@ std::string browser_client_js() {
       if (!escapeUsed) {
         if (focusInFileSearchPane()) {
           focusActiveTerminal();
+        } else if (discussionPanel.isOpen()) {
+          discussionPanel.handleEscapeKey();
         } else if (terminalShouldReceiveKey()) {
           if (activeOverlay === "none" && paneTextSelection.isActive()) {
             if (!paneTextSelection.cancelSearch()) {
@@ -2395,6 +2629,7 @@ std::string browser_client_js() {
     fitAndSendSize();
     reportRenderedPaneVisibility(true);
     flushPendingUserActivity();
+    discussionPanel.onSocketOpen();
     terminal.focus();
   });
 

@@ -1,0 +1,1283 @@
+#include "src/bridge/browser/browser_assets.h"
+
+namespace moe::bridge {
+
+std::string browser_discussion_js() {
+  return R"JS(
+  function createDiscussionController({
+    getActiveOverlay,
+    getAgentQueue,
+    sendDiscussionAction,
+    sendAgentAction,
+    revealLedgerItem,
+    armPendingDesktopClaim,
+    focusActiveTerminal,
+    onPanelStateChange,
+  }) {
+    const panelEl = document.getElementById("discussion-panel");
+    const headerTopicEl = document.getElementById("discussion-header-topic");
+    const headerMetaEl = document.getElementById("discussion-header-meta");
+    const headerActionsEl = document.getElementById("discussion-header-actions");
+    const bannerEl = document.getElementById("discussion-status-banner");
+    const bodyEl = document.getElementById("discussion-body");
+    const composerChipsEl = document.getElementById("discussion-composer-chips");
+    const composerForm = document.getElementById("discussion-composer-form");
+    const nudgeInput = document.getElementById("discussion-nudge-input");
+    const nudgeSendBtn = document.getElementById("discussion-nudge-send");
+
+    const createDialog = document.getElementById("discussion-create-dialog");
+    const createTopicInput = document.getElementById("discussion-create-topic");
+    const createWorkspaceInput = document.getElementById("discussion-create-workspace");
+    const createWorkspaceHint = document.getElementById("discussion-create-workspace-hint");
+    const createParticipantsEl = document.getElementById("discussion-create-participants");
+    const createCancelBtn = document.getElementById("discussion-create-cancel");
+    const createSubmitBtn = document.getElementById("discussion-create-submit");
+
+    const handoffDialog = document.getElementById("discussion-handoff-dialog");
+    const handoffTopicEl = document.getElementById("discussion-handoff-topic");
+    const handoffWorkspaceEl = document.getElementById("discussion-handoff-workspace");
+    const handoffProvidersEl = document.getElementById("discussion-handoff-providers");
+    const handoffPromptInput = document.getElementById("discussion-handoff-prompt");
+    const handoffCancelBtn = document.getElementById("discussion-handoff-cancel");
+    const handoffSubmitBtn = document.getElementById("discussion-handoff-submit");
+
+    const PARTICIPANT_PRESETS = [
+      { key: "antigravity,codex", label: "Agy + Codex", list: ["antigravity", "codex"] },
+      { key: "codex,antigravity", label: "Codex + Agy", list: ["codex", "antigravity"] },
+      { key: "antigravity,claude", label: "Agy + Claude", list: ["antigravity", "claude"] },
+      { key: "codex,claude", label: "Codex + Claude", list: ["codex", "claude"] },
+    ];
+
+    let openId = null;
+    let activeDetail = null;
+    let selectedParticipantKey = PARTICIPANT_PRESETS[0].key;
+    let handoffSelectedProvider = "";
+    let transcriptExpanded = false;
+    let transcriptLoading = false;
+    let transcriptState = {
+      discussionId: null,
+      totalTurns: 0,
+      nextIndex: 0,
+      hasMore: false,
+      turns: [],
+    };
+    let pendingScrollTurnNumber = null;
+    let highlightedTurnNumber = null;
+    const selectedDecisions = new Map();
+    const lastAckedRevisionById = new Map();
+
+    function isDialogOpen() {
+      return Boolean((createDialog && createDialog.open) || (handoffDialog && handoffDialog.open));
+    }
+
+    function isOpen() {
+      return openId !== null && getActiveOverlay() === "none";
+    }
+
+    function openDiscussionId() {
+      return openId;
+    }
+
+    function focusInPanel() {
+      const active = document.activeElement;
+      return active !== null && panelEl !== null && !panelEl.hidden && panelEl.contains(active);
+    }
+
+    function resetTranscript(discussionId) {
+      transcriptExpanded = false;
+      transcriptLoading = false;
+      pendingScrollTurnNumber = null;
+      highlightedTurnNumber = null;
+      transcriptState = {
+        discussionId: discussionId || null,
+        totalTurns: 0,
+        nextIndex: 0,
+        hasMore: false,
+        turns: [],
+      };
+    }
+
+    function syncPanelVisibility() {
+      if (!panelEl) {
+        return;
+      }
+      const visible = openId !== null && getActiveOverlay() === "none";
+      const wasHidden = panelEl.hidden;
+      panelEl.hidden = !visible;
+      panelEl.setAttribute("aria-hidden", String(!visible));
+      if (wasHidden !== panelEl.hidden && typeof onPanelStateChange === "function") {
+        onPanelStateChange(visible);
+      }
+      if (visible) {
+        maybeMarkSeen();
+      }
+    }
+
+    function maybeMarkSeen() {
+      if (!activeDetail || !openId || activeDetail.id !== openId) {
+        return;
+      }
+      if (getActiveOverlay() !== "none" || !panelEl || panelEl.hidden) {
+        return;
+      }
+      if (document.visibilityState !== "visible" || !document.hasFocus()) {
+        return;
+      }
+      if (activeDetail.state !== "unread") {
+        return;
+      }
+      const rev = Number(activeDetail.summaryRevision || 0);
+      if (!Number.isFinite(rev) || rev <= 0) {
+        return;
+      }
+      const lastAcked = Number(lastAckedRevisionById.get(activeDetail.id) || 0);
+      if (rev <= lastAcked) {
+        return;
+      }
+      lastAckedRevisionById.set(activeDetail.id, rev);
+      sendDiscussionAction({
+        action: "markSeen",
+        discussionId: activeDetail.id,
+        summaryRevision: rev,
+      });
+    }
+
+    function requestTranscriptPage(fromIndex) {
+      if (!openId || transcriptLoading) {
+        return;
+      }
+      transcriptLoading = true;
+      renderBody();
+      sendDiscussionAction({
+        action: "loadTranscript",
+        discussionId: openId,
+        fromIndex,
+        maxTurns: 10,
+      });
+    }
+
+    function jumpToTurn(turnNumber) {
+      if (!openId || !Number.isInteger(turnNumber) || turnNumber <= 0) {
+        return;
+      }
+      transcriptExpanded = true;
+      pendingScrollTurnNumber = turnNumber;
+      highlightedTurnNumber = turnNumber;
+      const loaded = transcriptState.discussionId === openId &&
+        transcriptState.turns.some((t) => Number(t.turnNumber) === turnNumber);
+      if (loaded) {
+        renderBody();
+        scrollToTurnElement(turnNumber);
+        return;
+      }
+      const fromIndex = transcriptState.discussionId === openId ? transcriptState.nextIndex : 0;
+      requestTranscriptPage(fromIndex);
+    }
+
+    function scrollToTurnElement(turnNumber) {
+      if (!bodyEl) {
+        return;
+      }
+      requestAnimationFrame(() => {
+        const el = bodyEl.querySelector(`[data-turn-number="${turnNumber}"]`);
+        if (el) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      });
+    }
+
+    function resolutionBadgeClass(status) {
+      if (status === "verified") {
+        return "disc-res-verified";
+      }
+      if (status === "recommendationWithDissent" || status === "operationalFailure") {
+        return "disc-res-controversial";
+      }
+      if (status === "unverifiedPending" || status === "needsUserDecision" || status === "interrupted") {
+        return "disc-res-pending";
+      }
+      return "disc-res-working";
+    }
+
+    function renderComposerChips() {
+      if (!composerChipsEl) {
+        return;
+      }
+      composerChipsEl.replaceChildren();
+      if (selectedDecisions.size === 0) {
+        composerChipsEl.hidden = true;
+        return;
+      }
+      composerChipsEl.hidden = false;
+      const label = document.createElement("span");
+      label.className = "disc-composer-chips-label";
+      label.textContent = "Answering:";
+      composerChipsEl.append(label);
+      for (const [decId, chosen] of selectedDecisions.entries()) {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "disc-decision-chip";
+        chip.textContent = chosen ? `${decId}: ${chosen} \u00d7` : `${decId} \u00d7`;
+        chip.title = "Click to remove decision answer";
+        chip.addEventListener("click", () => {
+          selectedDecisions.delete(decId);
+          renderComposerChips();
+          renderBody();
+        });
+        composerChipsEl.append(chip);
+      }
+    }
+
+    function renderHeader() {
+      if (!headerTopicEl || !headerMetaEl || !headerActionsEl) {
+        return;
+      }
+      headerMetaEl.replaceChildren();
+      headerActionsEl.replaceChildren();
+      if (!activeDetail) {
+        headerTopicEl.textContent = openId ? `Loading ${openId}...` : "Discussion";
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "disc-action-btn";
+        closeBtn.textContent = "\u00d7";
+        closeBtn.title = "Close discussion (Esc)";
+        closeBtn.addEventListener("click", closePanel);
+        headerActionsEl.append(closeBtn);
+        return;
+      }
+
+      headerTopicEl.textContent = activeDetail.topic || activeDetail.id;
+
+      const makePill = (text, extraClass = "") => {
+        const span = document.createElement("span");
+        span.className = extraClass ? `disc-pill ${extraClass}` : "disc-pill";
+        span.textContent = text;
+        return span;
+      };
+
+      headerMetaEl.append(
+        makePill(activeDetail.stateLabel || activeDetail.state, `disc-state-${activeDetail.state}`),
+      );
+      if (activeDetail.resolutionLabel) {
+        headerMetaEl.append(
+          makePill(
+            activeDetail.resolutionLabel,
+            resolutionBadgeClass(activeDetail.resolutionStatus),
+          ),
+        );
+      }
+      if (Number.isInteger(activeDetail.priorityRank) && activeDetail.priorityRank > 0) {
+        headerMetaEl.append(makePill(`P${activeDetail.priorityRank}`, "disc-pill-priority"));
+      }
+      const participants = Array.isArray(activeDetail.participants)
+        ? activeDetail.participants.map((p) => p.label || p.wire).join(" + ")
+        : "";
+      if (participants) {
+        headerMetaEl.append(makePill(participants));
+      }
+      headerMetaEl.append(
+        makePill(
+          `Burst ${activeDetail.burstNumber || 1} \u00b7 ${activeDetail.turnCount || 0} turns`,
+        ),
+      );
+      if (activeDetail.workspacePath) {
+        const ws = makePill(
+          `${activeDetail.workspacePath} (${activeDetail.isGitRepository ? "Git" : "Non-Git"})`,
+          "disc-pill-workspace",
+        );
+        ws.title = activeDetail.workspacePath;
+        headerMetaEl.append(ws);
+      }
+      if (activeDetail.ledgerItemId) {
+        const ledgerBtn = document.createElement("button");
+        ledgerBtn.type = "button";
+        ledgerBtn.className = "disc-link-pill";
+        ledgerBtn.textContent = `Ledger ${activeDetail.ledgerItemId}`;
+        ledgerBtn.addEventListener("click", () => revealLedgerItem(activeDetail.ledgerItemId));
+        headerMetaEl.append(ledgerBtn);
+      }
+      if (activeDetail.boundImplementerSessionId) {
+        const implBtn = document.createElement("button");
+        implBtn.type = "button";
+        implBtn.className = "disc-link-pill disc-link-impl";
+        const provLabel = activeDetail.boundImplementerProviderLabel ||
+          activeDetail.boundImplementerProvider || "Implementer";
+        implBtn.textContent = `Jump to ${provLabel} (${activeDetail.boundImplementerSessionId})`;
+        implBtn.addEventListener("click", () => {
+          armPendingDesktopClaim();
+          sendDiscussionAction({ action: "close", discussionId: activeDetail.id });
+          sendAgentAction({ action: "focus", sessionId: activeDetail.boundImplementerSessionId });
+          openId = null;
+          syncPanelVisibility();
+          focusActiveTerminal();
+        });
+        headerMetaEl.append(implBtn);
+      }
+
+      const addBtn = (label, title, onClick, extraClass = "") => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = extraClass ? `disc-action-btn ${extraClass}` : "disc-action-btn";
+        btn.textContent = label;
+        btn.title = title;
+        btn.addEventListener("click", onClick);
+        headerActionsEl.append(btn);
+      };
+
+      if (activeDetail.paused) {
+        addBtn("Resume", "Resume discussion burst", () => {
+          sendDiscussionAction({ action: "resume", discussionId: activeDetail.id });
+        }, "disc-action-primary");
+      } else if (activeDetail.burstInProgress || activeDetail.state === "working") {
+        addBtn("Pause", "Pause after current turn", () => {
+          sendDiscussionAction({ action: "pause", discussionId: activeDetail.id });
+        });
+      }
+      if (activeDetail.state === "working") {
+        addBtn("Cancel", "Cancel running turn", () => {
+          sendDiscussionAction({ action: "cancel", discussionId: activeDetail.id });
+        }, "disc-action-danger");
+      }
+      if (activeDetail.state === "action" ||
+          activeDetail.resolutionStatus === "interrupted" ||
+          activeDetail.resolutionStatus === "operationalFailure") {
+        addBtn("Retry", "Retry failed or interrupted turn", () => {
+          sendDiscussionAction({ action: "retry", discussionId: activeDetail.id });
+        });
+      }
+      if (activeDetail.state !== "archived") {
+        addBtn("Hand off", "Preview and edit prompt, then launch implementer", () => {
+          openHandoffDialog(activeDetail);
+        }, "disc-action-primary");
+        addBtn("Archive", "Archive discussion", () => {
+          sendDiscussionAction({ action: "archive", discussionId: activeDetail.id });
+        });
+      } else {
+        addBtn("Reopen", "Reopen archived discussion", () => {
+          sendDiscussionAction({ action: "reopen", discussionId: activeDetail.id });
+        }, "disc-action-primary");
+      }
+      addBtn("\u00d7", "Close discussion panel (Esc)", closePanel);
+    }
+
+    function renderBanner() {
+      if (!bannerEl) {
+        return;
+      }
+      bannerEl.replaceChildren();
+      if (!activeDetail) {
+        bannerEl.hidden = true;
+        return;
+      }
+      const messages = [];
+      let tone = "info";
+      if (activeDetail.state === "working" && activeDetail.activeTurnProviderLabel) {
+        const role = activeDetail.activeTurnRole ? ` (${activeDetail.activeTurnRole})` : "";
+        messages.push(`Running turn: ${activeDetail.activeTurnProviderLabel}${role}...`);
+        tone = "working";
+      }
+      if (activeDetail.paused) {
+        messages.push("Paused — click Resume or send a nudge to continue.");
+        tone = "warn";
+      }
+      if (activeDetail.needsActionReason) {
+        messages.push(activeDetail.needsActionReason);
+        tone = "alert";
+      }
+      if (activeDetail.statusDetail) {
+        messages.push(activeDetail.statusDetail);
+      }
+      const hasDiag = Boolean(activeDetail.lastFailureDiagnostics);
+      if (messages.length === 0 && !hasDiag) {
+        bannerEl.hidden = true;
+        return;
+      }
+      bannerEl.hidden = false;
+      bannerEl.className = `disc-banner disc-banner-${tone}`;
+      if (messages.length > 0) {
+        const line = document.createElement("div");
+        line.className = "disc-banner-text";
+        line.textContent = messages.join(" \u00b7 ");
+        bannerEl.append(line);
+      }
+      if (hasDiag) {
+        const details = document.createElement("details");
+        details.className = "disc-diag-details";
+        const summary = document.createElement("summary");
+        summary.textContent = "Diagnostics";
+        const pre = document.createElement("pre");
+        pre.textContent = activeDetail.lastFailureDiagnostics;
+        details.append(summary, pre);
+        bannerEl.append(details);
+      }
+    }
+
+    function renderBody() {
+      if (!bodyEl) {
+        return;
+      }
+      bodyEl.replaceChildren();
+      if (!activeDetail) {
+        const empty = document.createElement("div");
+        empty.className = "disc-empty";
+        empty.textContent = "Loading discussion summary...";
+        bodyEl.append(empty);
+        return;
+      }
+
+      // 1. Executive Brief
+      const briefCard = document.createElement("section");
+      briefCard.className = "disc-section";
+      briefCard.setAttribute("aria-label", "Executive brief");
+      const briefHeading = document.createElement("h3");
+      briefHeading.className = "disc-section-title";
+      briefHeading.textContent = "Executive Brief";
+      briefCard.append(briefHeading);
+
+      const briefText = document.createElement("div");
+      briefText.className = "disc-brief-body";
+      briefText.textContent = activeDetail.currentBrief ||
+        (activeDetail.state === "working"
+          ? "First proposal is being generated..."
+          : "No brief produced yet.");
+      briefCard.append(briefText);
+
+      const assumptions = Array.isArray(activeDetail.workingAssumptions)
+        ? activeDetail.workingAssumptions
+        : [];
+      if (assumptions.length > 0) {
+        const sub = document.createElement("div");
+        sub.className = "disc-subhead";
+        sub.textContent = "Working Assumptions";
+        const ul = document.createElement("ul");
+        ul.className = "disc-list";
+        for (const item of assumptions) {
+          const li = document.createElement("li");
+          li.textContent = item;
+          ul.append(li);
+        }
+        briefCard.append(sub, ul);
+      }
+
+      const refs = Array.isArray(activeDetail.currentRefs) ? activeDetail.currentRefs : [];
+      if (refs.length > 0) {
+        const sub = document.createElement("div");
+        sub.className = "disc-subhead";
+        sub.textContent = "Key References";
+        const refRow = document.createElement("div");
+        refRow.className = "disc-ref-chips";
+        for (const ref of refs) {
+          const chip = document.createElement("code");
+          chip.className = "disc-ref-chip";
+          chip.textContent = ref;
+          refRow.append(chip);
+        }
+        briefCard.append(sub, refRow);
+      }
+      bodyEl.append(briefCard);
+
+      // 2. Decision Points & Per-Point Stances (Controversial Red -> Pending Neutral -> Agreed Green)
+      const points = Array.isArray(activeDetail.points) ? activeDetail.points : [];
+      const pointsSection = document.createElement("section");
+      pointsSection.className = "disc-section";
+      pointsSection.setAttribute("aria-label", "Decision points and stances");
+      const pointsTitle = document.createElement("h3");
+      pointsTitle.className = "disc-section-title";
+      pointsTitle.textContent = `Decision Points (${points.length})`;
+      pointsSection.append(pointsTitle);
+
+      if (points.length === 0) {
+        const none = document.createElement("div");
+        none.className = "disc-muted";
+        none.textContent = activeDetail.state === "working"
+          ? "Waiting for structured decision points and stances..."
+          : "No structured decision points recorded yet.";
+        pointsSection.append(none);
+      } else {
+        const grid = document.createElement("div");
+        grid.className = "disc-points-list";
+        for (const pt of points) {
+          const consensus = pt.consensus || "pending";
+          const card = document.createElement("article");
+          card.className = `disc-point disc-consensus-${consensus}`;
+
+          const top = document.createElement("div");
+          top.className = "disc-point-top";
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "disc-point-title-wrap";
+          const consensusBadge = document.createElement("span");
+          consensusBadge.className = `disc-consensus-badge disc-consensus-badge-${consensus}`;
+          consensusBadge.textContent = pt.consensusLabel || consensus;
+          titleWrap.append(consensusBadge);
+
+          const titleEl = document.createElement("span");
+          titleEl.className = "disc-point-title";
+          titleEl.textContent = pt.title || pt.pointId;
+          titleWrap.append(titleEl);
+
+          const metaRight = document.createElement("span");
+          metaRight.className = "disc-point-id";
+          metaRight.textContent = `${pt.pointId} r${pt.revision || 1}`;
+          top.append(titleWrap, metaRight);
+          card.append(top);
+
+          if (pt.outsideSignedOffBrief || pt.raisedByLabel) {
+            const flags = document.createElement("div");
+            flags.className = "disc-point-flags";
+            if (pt.raisedByLabel) {
+              const raised = document.createElement("span");
+              raised.className = "disc-mini-badge";
+              raised.textContent = `Raised by ${pt.raisedByLabel}`;
+              flags.append(raised);
+            }
+            if (pt.outsideSignedOffBrief) {
+              const outside = document.createElement("span");
+              outside.className = "disc-mini-badge disc-mini-warn";
+              outside.textContent = "Outside signed-off brief";
+              flags.append(outside);
+            }
+            card.append(flags);
+          }
+
+          if (pt.recommendation) {
+            const rec = document.createElement("div");
+            rec.className = "disc-point-rec";
+            rec.textContent = `Recommendation: ${pt.recommendation}`;
+            card.append(rec);
+          }
+
+          const stances = Array.isArray(pt.stances) ? pt.stances : [];
+          if (stances.length > 0) {
+            const stanceList = document.createElement("div");
+            stanceList.className = "disc-stances-list";
+            for (const st of stances) {
+              const row = document.createElement("div");
+              row.className = `disc-stance-row disc-stance-${st.stance || "support"}`;
+              const prov = document.createElement("span");
+              prov.className = "disc-stance-provider";
+              prov.textContent = st.providerLabel || st.provider;
+              const badge = document.createElement("span");
+              badge.className = `disc-stance-badge disc-stance-badge-${st.stance || "support"}`;
+              badge.textContent = st.stanceLabel || st.stance;
+              const rationale = document.createElement("span");
+              rationale.className = "disc-stance-rationale";
+              rationale.textContent = st.rationale || "";
+              row.append(prov, badge, rationale);
+
+              if (Number.isInteger(st.turnNumber) && st.turnNumber > 0) {
+                const turnBtn = document.createElement("button");
+                turnBtn.type = "button";
+                turnBtn.className = "disc-turn-link";
+                turnBtn.textContent = `T${st.turnNumber}`;
+                turnBtn.title = `Open Turn ${st.turnNumber} in transcript`;
+                turnBtn.addEventListener("click", () => jumpToTurn(st.turnNumber));
+                row.append(turnBtn);
+              }
+              stanceList.append(row);
+
+              if (st.alternative) {
+                const alt = document.createElement("div");
+                alt.className = "disc-stance-alt";
+                alt.textContent = `Alternative: ${st.alternative}`;
+                stanceList.append(alt);
+              }
+            }
+            card.append(stanceList);
+          }
+
+          const pendingProviders = Array.isArray(pt.pendingProviders) ? pt.pendingProviders : [];
+          if (pendingProviders.length > 0) {
+            const pend = document.createElement("div");
+            pend.className = "disc-pending-line";
+            pend.textContent = `Pending stance from: ${pendingProviders.map((p) => p.label || p.wire).join(", ")}`;
+            card.append(pend);
+          }
+          grid.append(card);
+        }
+        pointsSection.append(grid);
+      }
+      bodyEl.append(pointsSection);
+
+      // 3. Batched User Decisions
+      const decisions = Array.isArray(activeDetail.batchedUserDecisions)
+        ? activeDetail.batchedUserDecisions
+        : [];
+      if (decisions.length > 0) {
+        const decSection = document.createElement("section");
+        decSection.className = "disc-section";
+        decSection.setAttribute("aria-label", "Batched user decisions");
+        const decTitle = document.createElement("h3");
+        decTitle.className = "disc-section-title";
+        decTitle.textContent = `Batched User Decisions (${decisions.length})`;
+        decSection.append(decTitle);
+
+        for (const dec of decisions) {
+          const card = document.createElement("div");
+          card.className = "disc-decision-card";
+          if (selectedDecisions.has(dec.id)) {
+            card.classList.add("selected");
+          }
+
+          const head = document.createElement("div");
+          head.className = "disc-decision-head";
+          const idTag = document.createElement("span");
+          idTag.className = "disc-mini-badge";
+          idTag.textContent = dec.id;
+          const q = document.createElement("span");
+          q.className = "disc-decision-q";
+          q.textContent = dec.question;
+          head.append(idTag, q);
+          card.append(head);
+
+          if (dec.recommendation) {
+            const rec = document.createElement("div");
+            rec.className = "disc-muted";
+            rec.textContent = `Recommended: ${dec.recommendation}`;
+            card.append(rec);
+          }
+
+          const optRow = document.createElement("div");
+          optRow.className = "disc-decision-options";
+          const options = Array.isArray(dec.options) ? dec.options : [];
+          for (const opt of options) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "disc-option-pill";
+            if (selectedDecisions.get(dec.id) === opt) {
+              btn.classList.add("active");
+            }
+            btn.textContent = opt;
+            btn.addEventListener("click", () => {
+              if (selectedDecisions.get(dec.id) === opt) {
+                selectedDecisions.delete(dec.id);
+              } else {
+                selectedDecisions.set(dec.id, opt);
+                if (nudgeInput && !nudgeInput.value.includes(dec.id)) {
+                  const prefix = nudgeInput.value.trim() ? `${nudgeInput.value.trim()}\n` : "";
+                  nudgeInput.value = `${prefix}${dec.id}: ${opt}`;
+                }
+              }
+              renderComposerChips();
+              renderBody();
+            });
+            optRow.append(btn);
+          }
+          const customBtn = document.createElement("button");
+          customBtn.type = "button";
+          customBtn.className = "disc-option-pill";
+          if (selectedDecisions.has(dec.id) && !selectedDecisions.get(dec.id)) {
+            customBtn.classList.add("active");
+          }
+          customBtn.textContent = selectedDecisions.has(dec.id) ? "Marked answered" : "Answer in nudge";
+          customBtn.addEventListener("click", () => {
+            if (selectedDecisions.has(dec.id)) {
+              selectedDecisions.delete(dec.id);
+            } else {
+              selectedDecisions.set(dec.id, "");
+              nudgeInput?.focus();
+            }
+            renderComposerChips();
+            renderBody();
+          });
+          optRow.append(customBtn);
+          card.append(optRow);
+          decSection.append(card);
+        }
+        bodyEl.append(decSection);
+      }
+
+      // 4. Curated Trail
+      const trail = Array.isArray(activeDetail.curatedTrail) ? activeDetail.curatedTrail : [];
+      if (trail.length > 0) {
+        const trailSection = document.createElement("section");
+        trailSection.className = "disc-section";
+        trailSection.setAttribute("aria-label", "Curated decision trail");
+        const trailTitle = document.createElement("h3");
+        trailTitle.className = "disc-section-title";
+        trailTitle.textContent = `Curated Trail (${trail.length})`;
+        trailSection.append(trailTitle);
+
+        for (const item of trail) {
+          const card = document.createElement("div");
+          card.className = "disc-trail-card";
+          const top = document.createElement("div");
+          top.className = "disc-trail-top";
+          const title = document.createElement("span");
+          title.className = "disc-trail-title";
+          title.textContent = item.title;
+          const attr = document.createElement("span");
+          attr.className = "disc-trail-attr";
+          attr.textContent = item.attribution || "";
+          top.append(title, attr);
+          card.append(top);
+
+          if (item.summary) {
+            const sum = document.createElement("div");
+            sum.className = "disc-trail-summary";
+            sum.textContent = item.summary;
+            card.append(sum);
+          }
+
+          const sourceTurns = Array.isArray(item.sourceTurns) ? item.sourceTurns : [];
+          if (sourceTurns.length > 0) {
+            const links = document.createElement("div");
+            links.className = "disc-trail-links";
+            for (const tn of sourceTurns) {
+              const turnNum = Number(tn);
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.className = "disc-turn-link";
+              btn.textContent = `Turn ${turnNum}`;
+              btn.addEventListener("click", () => jumpToTurn(turnNum));
+              links.append(btn);
+            }
+            card.append(links);
+          }
+          trailSection.append(card);
+        }
+        bodyEl.append(trailSection);
+      }
+
+      // 5. Recent User Nudges
+      const nudges = Array.isArray(activeDetail.nudges) ? activeDetail.nudges : [];
+      if (nudges.length > 0) {
+        const nudgeSection = document.createElement("section");
+        nudgeSection.className = "disc-section";
+        const nudgeTitle = document.createElement("h3");
+        nudgeTitle.className = "disc-section-title";
+        nudgeTitle.textContent = `User Nudges (${nudges.length})`;
+        nudgeSection.append(nudgeTitle);
+        for (const n of nudges) {
+          const row = document.createElement("div");
+          row.className = "disc-nudge-item";
+          const meta = document.createElement("div");
+          meta.className = "disc-nudge-meta";
+          const ids = Array.isArray(n.answeredDecisionIds) && n.answeredDecisionIds.length > 0
+            ? ` \u00b7 answered ${n.answeredDecisionIds.join(", ")}`
+            : "";
+          meta.textContent = `Nudge #${n.sequence}${n.addressed ? " (addressed)" : " (pending)"}${ids}`;
+          const msg = document.createElement("div");
+          msg.className = "disc-nudge-msg";
+          msg.textContent = n.message;
+          row.append(meta, msg);
+          nudgeSection.append(row);
+        }
+        bodyEl.append(nudgeSection);
+      }
+
+      // 6. Collapsed On-Demand Paginated Full Transcript
+      const totalTurns = Number(activeDetail.turnCount || 0);
+      const transSection = document.createElement("section");
+      transSection.className = "disc-section disc-transcript-section";
+      const transHeader = document.createElement("div");
+      transHeader.className = "disc-transcript-header";
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.id = "discussion-transcript-toggle";
+      toggleBtn.className = "disc-action-btn";
+      toggleBtn.textContent = transcriptExpanded
+        ? `Hide Full Transcript (${totalTurns} turns)`
+        : `Show Full Transcript (${totalTurns} turns)`;
+      toggleBtn.addEventListener("click", () => {
+        transcriptExpanded = !transcriptExpanded;
+        if (transcriptExpanded &&
+            (transcriptState.discussionId !== activeDetail.id ||
+             transcriptState.turns.length === 0) &&
+            totalTurns > 0) {
+          requestTranscriptPage(0);
+          return;
+        }
+        renderBody();
+      });
+      transHeader.append(toggleBtn);
+      transSection.append(transHeader);
+
+      if (transcriptExpanded) {
+        const turns = transcriptState.discussionId === activeDetail.id ? transcriptState.turns : [];
+        if (turns.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "disc-muted";
+          empty.textContent = transcriptLoading
+            ? "Loading transcript..."
+            : (totalTurns === 0 ? "No turns recorded yet." : "No turns loaded yet.");
+          transSection.append(empty);
+        } else {
+          const list = document.createElement("div");
+          list.className = "disc-transcript-list";
+          for (const turn of turns) {
+            const card = document.createElement("article");
+            card.className = "disc-turn-card";
+            card.dataset.turnNumber = String(turn.turnNumber);
+            if (highlightedTurnNumber === Number(turn.turnNumber)) {
+              card.classList.add("disc-turn-highlighted");
+            }
+            const head = document.createElement("div");
+            head.className = "disc-turn-head";
+            head.textContent =
+              `Turn ${turn.turnNumber} \u00b7 Burst ${turn.burstNumber} \u00b7 ${turn.providerLabel || turn.provider} (${turn.role}) \u00b7 ${turn.verdict}`;
+            card.append(head);
+
+            const prose = document.createElement("div");
+            prose.className = "disc-turn-prose";
+            prose.textContent = turn.prose || "";
+            card.append(prose);
+
+            if (turn.proseTruncated) {
+              const trunc = document.createElement("div");
+              trunc.className = "disc-muted";
+              trunc.textContent = "(turn prose truncated at storage bound)";
+              card.append(trunc);
+            }
+            if (turn.disputedDecision) {
+              const d = document.createElement("div");
+              d.className = "disc-turn-extra";
+              d.textContent = `Disputed: ${turn.disputedDecision}`;
+              card.append(d);
+            }
+            if (turn.evidence) {
+              const e = document.createElement("div");
+              e.className = "disc-turn-extra";
+              e.textContent = `Evidence: ${turn.evidence}`;
+              card.append(e);
+            }
+            if (turn.resolutionCondition) {
+              const r = document.createElement("div");
+              r.className = "disc-turn-extra";
+              r.textContent = `Resolution condition: ${turn.resolutionCondition}`;
+              card.append(r);
+            }
+            if (turn.stderrDiagnostics) {
+              const diag = document.createElement("details");
+              diag.className = "disc-diag-details";
+              const sum = document.createElement("summary");
+              sum.textContent = turn.toolDenialDetected ? "Diagnostics (tool denial)" : "Diagnostics";
+              const pre = document.createElement("pre");
+              pre.textContent = turn.stderrDiagnostics;
+              diag.append(sum, pre);
+              card.append(diag);
+            }
+            list.append(card);
+          }
+          transSection.append(list);
+          if (transcriptState.hasMore) {
+            const moreBtn = document.createElement("button");
+            moreBtn.type = "button";
+            moreBtn.className = "disc-action-btn";
+            moreBtn.disabled = transcriptLoading;
+            moreBtn.textContent = transcriptLoading
+              ? "Loading..."
+              : `Load more turns (${turns.length}/${transcriptState.totalTurns})`;
+            moreBtn.addEventListener("click", () => requestTranscriptPage(transcriptState.nextIndex));
+            transSection.append(moreBtn);
+          }
+        }
+      }
+      bodyEl.append(transSection);
+    }
+
+    function renderAll() {
+      syncPanelVisibility();
+      renderHeader();
+      renderBanner();
+      renderBody();
+      renderComposerChips();
+    }
+
+    function openDiscussion(discussionId) {
+      if (!discussionId) {
+        return;
+      }
+      const changed = openId !== discussionId;
+      openId = discussionId;
+      if (changed) {
+        activeDetail = null;
+        selectedDecisions.clear();
+        resetTranscript(discussionId);
+      }
+      renderAll();
+      sendDiscussionAction({ action: "refreshDetail", discussionId });
+    }
+
+    function closePanel() {
+      const prev = openId;
+      openId = null;
+      syncPanelVisibility();
+      if (prev) {
+        sendDiscussionAction({ action: "close", discussionId: prev });
+      }
+      focusActiveTerminal();
+    }
+
+    function submitNudge() {
+      if (!openId || !nudgeInput) {
+        return;
+      }
+      const message = nudgeInput.value.trim();
+      const answeredDecisionIds = Array.from(selectedDecisions.keys());
+      if (!message && answeredDecisionIds.length === 0) {
+        return;
+      }
+      sendDiscussionAction({
+        action: "nudge",
+        discussionId: openId,
+        message: message || `Answered decisions: ${answeredDecisionIds.join(", ")}`,
+        answeredDecisionIds,
+      });
+      nudgeInput.value = "";
+      selectedDecisions.clear();
+      renderComposerChips();
+    }
+
+    function renderParticipantButtons() {
+      if (!createParticipantsEl) {
+        return;
+      }
+      createParticipantsEl.replaceChildren();
+      for (const preset of PARTICIPANT_PRESETS) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "disc-preset-pill";
+        if (preset.key === selectedParticipantKey) {
+          btn.classList.add("active");
+        }
+        btn.textContent = preset.label;
+        btn.addEventListener("click", () => {
+          selectedParticipantKey = preset.key;
+          renderParticipantButtons();
+        });
+        createParticipantsEl.append(btn);
+      }
+    }
+
+    function updateCreateWorkspaceHint() {
+      if (!createWorkspaceHint || !createWorkspaceInput) {
+        return;
+      }
+      const q = getAgentQueue();
+      const val = createWorkspaceInput.value.trim();
+      if (q && q.activeWorkspacePath && val === q.activeWorkspacePath) {
+        createWorkspaceHint.textContent = q.activeWorkspaceIsGit
+          ? "Detected Git repository (frozen for all turns and handoff)."
+          : "Detected non-Git directory (frozen for all turns and handoff).";
+      } else {
+        createWorkspaceHint.textContent =
+          "Absolute project directory (Git repo or non-Git folder). Frozen for all turns and handoff.";
+      }
+    }
+
+    function openCreateDialog() {
+      if (!createDialog) {
+        return;
+      }
+      const q = getAgentQueue();
+      if (createTopicInput) {
+        createTopicInput.value = "";
+      }
+      if (createWorkspaceInput) {
+        createWorkspaceInput.value = (q && typeof q.activeWorkspacePath === "string")
+          ? q.activeWorkspacePath
+          : "";
+      }
+      selectedParticipantKey = PARTICIPANT_PRESETS[0].key;
+      renderParticipantButtons();
+      updateCreateWorkspaceHint();
+      if (!createDialog.open) {
+        createDialog.showModal();
+      }
+      createTopicInput?.focus();
+    }
+
+    function submitCreateDialog() {
+      if (!createDialog || !createDialog.open) {
+        return;
+      }
+      const topic = (createTopicInput?.value || "").trim();
+      const workspacePath = (createWorkspaceInput?.value || "").trim();
+      if (!topic) {
+        createTopicInput?.focus();
+        return;
+      }
+      const preset = PARTICIPANT_PRESETS.find((p) => p.key === selectedParticipantKey) ||
+        PARTICIPANT_PRESETS[0];
+      sendDiscussionAction({
+        action: "create",
+        topic,
+        workspacePath,
+        participants: preset.list,
+      });
+      createDialog.close();
+    }
+
+    function renderHandoffProviders(detail) {
+      if (!handoffProvidersEl) {
+        return;
+      }
+      handoffProvidersEl.replaceChildren();
+      const participants = Array.isArray(detail.participants) ? detail.participants : [];
+      for (const p of participants) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "disc-preset-pill";
+        if (p.wire === handoffSelectedProvider) {
+          btn.classList.add("active");
+        }
+        btn.textContent = p.label || p.wire;
+        btn.addEventListener("click", () => {
+          handoffSelectedProvider = p.wire;
+          renderHandoffProviders(detail);
+        });
+        handoffProvidersEl.append(btn);
+      }
+    }
+
+    function openHandoffDialog(detail) {
+      if (!handoffDialog || !detail) {
+        return;
+      }
+      const participants = Array.isArray(detail.participants) ? detail.participants : [];
+      handoffSelectedProvider = detail.boundImplementerProvider ||
+        (participants.length > 0 ? participants[participants.length - 1].wire : "codex");
+      if (handoffTopicEl) {
+        handoffTopicEl.textContent = detail.topic || detail.id;
+      }
+      if (handoffWorkspaceEl) {
+        handoffWorkspaceEl.textContent =
+          `Frozen workspace: ${detail.workspacePath} (${detail.isGitRepository ? "Git" : "Non-Git"})`;
+      }
+      renderHandoffProviders(detail);
+      if (handoffPromptInput) {
+        handoffPromptInput.value = detail.approvedHandoffPrompt || detail.handoffPromptPreview || "";
+      }
+      if (!handoffDialog.open) {
+        handoffDialog.showModal();
+      }
+      handoffPromptInput?.focus();
+    }
+
+    function submitHandoffDialog() {
+      if (!handoffDialog || !handoffDialog.open || !activeDetail) {
+        return;
+      }
+      armPendingDesktopClaim();
+      sendDiscussionAction({
+        action: "handoff",
+        discussionId: activeDetail.id,
+        provider: handoffSelectedProvider,
+        prompt: handoffPromptInput ? handoffPromptInput.value : "",
+      });
+      handoffDialog.close();
+      openId = null;
+      syncPanelVisibility();
+      focusActiveTerminal();
+    }
+
+    if (composerForm) {
+      composerForm.addEventListener("submit", (event) => {
+        event.preventDefault();
+        submitNudge();
+      });
+    }
+    if (nudgeInput) {
+      nudgeInput.addEventListener("keydown", (event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+          event.preventDefault();
+          submitNudge();
+          return;
+        }
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+          event.preventDefault();
+          submitNudge();
+        }
+      });
+    }
+    if (nudgeSendBtn) {
+      nudgeSendBtn.addEventListener("click", (event) => {
+        event.preventDefault();
+        submitNudge();
+      });
+    }
+
+    if (createWorkspaceInput) {
+      createWorkspaceInput.addEventListener("input", updateCreateWorkspaceHint);
+    }
+    if (createCancelBtn) {
+      createCancelBtn.addEventListener("click", () => createDialog?.close());
+    }
+    if (createSubmitBtn) {
+      createSubmitBtn.addEventListener("click", submitCreateDialog);
+    }
+    if (createDialog) {
+      createDialog.addEventListener("keydown", (event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+          event.preventDefault();
+          submitCreateDialog();
+        }
+      });
+      createDialog.addEventListener("close", () => {
+        if (!isOpen()) {
+          focusActiveTerminal();
+        }
+      });
+    }
+
+    if (handoffCancelBtn) {
+      handoffCancelBtn.addEventListener("click", () => handoffDialog?.close());
+    }
+    if (handoffSubmitBtn) {
+      handoffSubmitBtn.addEventListener("click", submitHandoffDialog);
+    }
+    if (handoffDialog) {
+      handoffDialog.addEventListener("keydown", (event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+          event.preventDefault();
+          submitHandoffDialog();
+        }
+      });
+    }
+
+    function handleEscapeKey() {
+      if (isDialogOpen() || !isOpen()) {
+        return false;
+      }
+      if (document.activeElement === nudgeInput) {
+        nudgeInput.blur();
+        return true;
+      }
+      closePanel();
+      return true;
+    }
+
+    window.addEventListener("moe-ui-event", (event) => {
+      const detail = event.detail;
+      if (!detail || typeof detail !== "object") {
+        return;
+      }
+      if (detail.event === "openDiscussion" && detail.discussionId) {
+        openDiscussion(detail.discussionId);
+        return;
+      }
+      if (detail.event === "discussionDetail" && detail.discussion) {
+        const next = detail.discussion;
+        if (openId !== next.id) {
+          return;
+        }
+        const prevTurns = activeDetail ? Number(activeDetail.turnCount || 0) : 0;
+        activeDetail = next;
+        // Prune any selected decision IDs that are no longer open.
+        const openDecIds = new Set(
+          (Array.isArray(next.batchedUserDecisions) ? next.batchedUserDecisions : [])
+            .map((d) => d.id),
+        );
+        for (const id of Array.from(selectedDecisions.keys())) {
+          if (!openDecIds.has(id)) {
+            selectedDecisions.delete(id);
+          }
+        }
+        if (transcriptExpanded && Number(next.turnCount || 0) > prevTurns &&
+            transcriptState.discussionId === next.id && !transcriptLoading) {
+          requestTranscriptPage(transcriptState.nextIndex);
+        }
+        renderAll();
+        return;
+      }
+      if (detail.event === "discussionTranscriptPage" && detail.discussionId) {
+        if (detail.discussionId !== openId) {
+          return;
+        }
+        transcriptLoading = false;
+        const incoming = Array.isArray(detail.turns) ? detail.turns : [];
+        if (transcriptState.discussionId !== detail.discussionId || Number(detail.fromIndex || 0) === 0) {
+          transcriptState = {
+            discussionId: detail.discussionId,
+            totalTurns: Number(detail.totalTurns || 0),
+            nextIndex: Number(detail.nextIndex || incoming.length),
+            hasMore: Boolean(detail.hasMore),
+            turns: incoming.slice(),
+          };
+        } else {
+          const seen = new Set(transcriptState.turns.map((t) => Number(t.turnNumber)));
+          for (const t of incoming) {
+            if (!seen.has(Number(t.turnNumber))) {
+              transcriptState.turns.push(t);
+            }
+          }
+          transcriptState.totalTurns = Number(detail.totalTurns || transcriptState.turns.length);
+          transcriptState.nextIndex = Number(detail.nextIndex || transcriptState.turns.length);
+          transcriptState.hasMore = Boolean(detail.hasMore);
+        }
+        renderBody();
+        if (pendingScrollTurnNumber !== null) {
+          const found = transcriptState.turns.some(
+            (t) => Number(t.turnNumber) === pendingScrollTurnNumber,
+          );
+          if (found) {
+            const targetTurn = pendingScrollTurnNumber;
+            pendingScrollTurnNumber = null;
+            scrollToTurnElement(targetTurn);
+          } else if (transcriptState.hasMore) {
+            requestTranscriptPage(transcriptState.nextIndex);
+          } else {
+            pendingScrollTurnNumber = null;
+          }
+        }
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        maybeMarkSeen();
+      }
+    });
+    window.addEventListener("focus", maybeMarkSeen);
+
+    function applyAgentQueueStatus(queue) {
+      const serverOpenId = typeof queue?.openDiscussionId === "string" &&
+          queue.openDiscussionId.length > 0
+        ? queue.openDiscussionId
+        : null;
+      if (serverOpenId !== null && serverOpenId !== openId) {
+        openDiscussion(serverOpenId);
+        return;
+      }
+      if (serverOpenId === null && openId !== null) {
+        openId = null;
+        activeDetail = null;
+        syncPanelVisibility();
+        return;
+      }
+      if (openId !== null && Array.isArray(queue?.sessions)) {
+        const row = queue.sessions.find((s) => s.kind === "discussion" && s.id === openId);
+        if (row && activeDetail &&
+            (Number(row.summaryRevision || 0) !== Number(activeDetail.summaryRevision || 0) ||
+             Number(row.turnCount || 0) !== Number(activeDetail.turnCount || 0) ||
+             row.state !== activeDetail.state)) {
+          sendDiscussionAction({ action: "refreshDetail", discussionId: openId });
+        }
+      }
+      syncPanelVisibility();
+    }
+
+    function onSocketOpen() {
+      if (openId !== null) {
+        sendDiscussionAction({ action: "refreshDetail", discussionId: openId });
+      }
+    }
+
+    return {
+      isOpen,
+      isDialogOpen,
+      focusInPanel,
+      openDiscussionId,
+      openCreateDialog,
+      openDiscussion,
+      closePanel,
+      handleEscapeKey,
+      applyAgentQueueStatus,
+      onSocketOpen,
+      syncPanelVisibility,
+    };
+  }
+)JS";
+}
+
+}  // namespace moe::bridge

@@ -11,6 +11,7 @@ namespace moe::bridge {
 [[nodiscard]] std::string browser_mouse_selection_js();
 [[nodiscard]] std::string browser_side_panels_js();
 [[nodiscard]] std::string browser_ledger_js();
+[[nodiscard]] std::string browser_discussion_js();
 
 [[nodiscard]] std::string mobile_html();
 [[nodiscard]] std::string mobile_css();

@@ -3,6 +3,7 @@ cc_library(
     srcs = [
         "browser_client_js.cc",
         "browser_css.cc",
+        "browser_discussion_js.cc",
         "browser_html.cc",
         "browser_ledger_js.cc",
         "browser_mouse_selection_js.cc",
