@@ -1104,6 +1104,13 @@ int run_workspace_parent() {
   };
   refresh_known_worktrees_if_changed(services);
   static_cast<void>(sync_agent_session_tray_labels(agent, services));
+  // R5-M3: Even if the agent registry was corrupted and recovered from scratch, never allocate an
+  // agent ID that aliases a surviving discussion's historical bound implementer session ID.
+  for (Discussion const* const discussion : services.discussion.manager.all_discussions()) {
+    if (discussion != nullptr && discussion->bound_implementer_session_id.has_value()) {
+      agent.runtime.record_historical_session_id_floor(*discussion->bound_implementer_session_id);
+    }
+  }
   static_cast<void>(services.host_resources.sample());
   ClipboardContext& clipboard = services.clipboard;
   auto last_clipboard_poll_at = std::chrono::steady_clock::now();

@@ -1204,6 +1204,32 @@ TEST(DiscussionManagerTest, NoisyGitProbeAndGrandchildAreBoundedAndReaped) {
       EXPECT_TRUE(exited) << "grandchild pid " << grandchild_pid << " must be reaped by SIGKILL";
     }
   }
+
+  // R5-M2: Verify AsyncGitWorktreeProbe::poll_step() terminates and reaps non-blockingly (each
+  // poll_step call returns immediately without synchronous 200ms sleep loops!).
+  ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", noisy_git.c_str(), 1), 0);
+  AsyncGitWorktreeProbe nonblock_probe =
+      AsyncGitWorktreeProbe::start(fake_repo, true, std::chrono::milliseconds(80));
+  std::optional<bool> final_result;
+  auto max_step_duration = std::chrono::milliseconds(0);
+  auto const loop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!final_result.has_value() && std::chrono::steady_clock::now() < loop_deadline) {
+    auto const step_start = std::chrono::steady_clock::now();
+    final_result = nonblock_probe.poll_step(step_start, /*shutdown_requested=*/false);
+    auto const step_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - step_start);
+    max_step_duration = std::max(max_step_duration, step_elapsed);
+    if (!final_result.has_value()) {
+      ::poll(nullptr, 0, 5);
+    }
+  }
+  if (saved_env.has_value()) {
+    ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", saved_env->c_str(), 1), 0);
+  } else {
+    ASSERT_EQ(::unsetenv("MOE_DISCUSSION_GIT_EXECUTABLE"), 0);
+  }
+  EXPECT_FALSE(require_value(final_result));
+  EXPECT_LT(max_step_duration.count(), 100);
 }
 
 }  // namespace

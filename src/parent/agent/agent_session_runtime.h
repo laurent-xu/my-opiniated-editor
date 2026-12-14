@@ -164,6 +164,7 @@ class AgentSessionRuntime {
   [[nodiscard]] std::optional<std::string> const& status_notice() const noexcept { return notice; }
   void set_status_notice(std::string text);
   void clear_status_notice() noexcept;
+  void record_historical_session_id_floor(AgentSessionId const& id);
 
  private:
   AgentSessionRuntime(AgentSessionRegistryStore store_value, AgentSessionRegistry registry_value,

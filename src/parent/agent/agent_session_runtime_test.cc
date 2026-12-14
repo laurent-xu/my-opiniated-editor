@@ -681,5 +681,43 @@ TEST(AgentSessionRuntimeTest, SessionIdsAreMonotonicAcrossUnidentifiedExitAndRes
   }
 }
 
+TEST(AgentSessionRuntimeTest, CorruptRegistryRecoveryHonorsHistoricalSessionIdFloor) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-recovery-floor";
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+  {
+    std::ofstream corrupt(store_path, std::ios::binary | std::ios::trunc);
+    corrupt << "corrupt-protobuf-payload";
+  }
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent");
+
+  // R5-M3: Recovering from an unreadable registry starts empty, then applying historical
+  // discussion implementer bindings raises the allocation floor so agent-1..agent-41 are never
+  // aliased even after recovery and subsequent restarts!
+  {
+    AgentSessionRuntime recovered = AgentSessionRuntime::load_or_recover(
+        store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+    recovered.record_historical_session_id_floor(AgentSessionId("agent-41"));
+    AgentSessionId const next_id = require_session_id(
+        recovered
+            .prepare_launch(AgentProvider::CODEX, location("anonymous:1", 1, temp_dir), true,
+                            *channel, AgentSessionTimestamp(1100))
+            .session_id);
+    EXPECT_EQ(next_id, AgentSessionId("agent-42"));
+  }
+  {
+    AgentSessionRuntime reloaded =
+        AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(2000));
+    AgentSessionId const next_id = require_session_id(
+        reloaded
+            .prepare_launch(AgentProvider::CODEX, location("anonymous:1", 1, temp_dir), true,
+                            *channel, AgentSessionTimestamp(2100))
+            .session_id);
+    EXPECT_EQ(next_id, AgentSessionId("agent-43"));
+  }
+}
+
 }  // namespace
 }  // namespace moe::parent

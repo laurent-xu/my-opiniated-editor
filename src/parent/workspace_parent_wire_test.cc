@@ -397,7 +397,7 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
       FAIL() << "expected bounded transcript page JSON";
       return;
     }
-    EXPECT_LE(bounded_page->size(), static_cast<std::size_t>(60U) * 1024U);
+    EXPECT_LE(bounded_page->size(), static_cast<std::size_t>(48U) * 1024U);
     discussion_wire::DiscussionTranscriptPageEvent wire_page;
     absl::Status const parse_status =
         google::protobuf::json::JsonStringToMessage(*bounded_page, &wire_page);
@@ -418,6 +418,29 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   EXPECT_GT(page_count, 1U);
   EXPECT_TRUE(saw_diagnostics_truncated);
   EXPECT_EQ(reassembled_angles, std::string(20000U, '<'));
+
+  // R5-M1: Truncating an earlier optional field (brief) followed by a short later field (evidence)
+  // MUST NOT reset diagnostics_truncated back to false!
+  DiscussionTurn mixed_turn;
+  mixed_turn.turn_number = 3U;
+  mixed_turn.burst_number = 1U;
+  mixed_turn.provider = AgentProvider::CODEX;
+  mixed_turn.role = DiscussionTurnRole::REVIEWER;
+  mixed_turn.verdict = DiscussionTurnVerdict::PUSHBACK;
+  mixed_turn.prose = "Short prose";
+  mixed_turn.brief = std::string(12000U, 'B');
+  mixed_turn.evidence = "short-evidence";
+  mixed_turn.stderr_diagnostics.clear();
+  disc.turns.push_back(std::move(mixed_turn));
+  DiscussionTranscriptPage const mixed_page =
+      slice_discussion_transcript(disc, DiscussionTranscriptPageRequest{
+                                            .from_index = 2U,
+                                            .max_turns = 1U,
+                                            .max_bytes = static_cast<std::size_t>(48U) * 1024U,
+                                        });
+  ASSERT_EQ(mixed_page.turns.size(), 1U);
+  EXPECT_TRUE(mixed_page.turns[0].diagnostics_truncated);
+  EXPECT_FALSE(mixed_page.turns[0].stderr_truncated);
 
   // R4-H6 + R4-M2: Shared-prefix decision options middle-elide distinguishing suffixes with
   // optionsTruncated=true, decisionsTruncated/totalBatchedUserDecisions reflect omitted decisions,

@@ -106,6 +106,7 @@ cc_library(
         "//src/base:file_descriptor",
         "//src/base:owned_file_descriptor",
         "//src/base:private_temp_file",
+        "//src/base:sha256",
     ],
 )
 

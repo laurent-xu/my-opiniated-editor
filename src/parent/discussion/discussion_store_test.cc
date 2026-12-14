@@ -420,5 +420,127 @@ TEST(DiscussionStoreTest, RejectsCorruptAndSemanticallyInvalidPersistedRecords) 
   EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
 }
 
+TEST(DiscussionStoreTest, MigratesOversizedLegacyIdentifiersWithoutQuarantiningStore) {
+  std::filesystem::path const dir = unique_temp_dir("legacy_oversized_ids");
+  std::filesystem::path const store_file = dir / "discussions.pb";
+
+  // R5-H7: Construct a previous-format store containing a >128-byte provider-generated point ID
+  // alongside an ordinary discussion. Loading MUST migrate the legacy ID deterministically rather
+  // than throwing DiscussionStoreCorruptError and quarantining unrelated discussions!
+  std::string const legacy_point_id = "point_" + std::string(160U, 'x');
+  discussion_persistence::DiscussionStoreRecord rec;
+  rec.set_format_version(DiscussionStore::FORMAT_VERSION);
+
+  auto* const legacy = rec.add_discussions();
+  legacy->set_id("disc-legacy");
+  legacy->set_topic("Legacy oversized point ID");
+  legacy->set_workspace_path("/tmp/legacy-project");
+  legacy->add_participants(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  legacy->add_participants(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  legacy->set_state(discussion_persistence::DISCUSSION_STATE_SEEN_IDLE);
+  legacy->set_resolution_status(discussion_persistence::DISCUSSION_RESOLUTION_STATUS_VERIFIED);
+  legacy->set_burst_number(1U);
+  legacy->set_next_attempt_id(3U);
+  legacy->set_brief_revision(1U);
+  legacy->set_summary_revision(2U);
+  legacy->set_current_brief("Legacy brief");
+  auto* const pt = legacy->add_current_points();
+  pt->set_id(legacy_point_id);
+  pt->set_revision(1U);
+  pt->set_title("Legacy decision");
+  pt->set_recommendation("Keep");
+  auto* const st1 = legacy->add_current_stances();
+  st1->set_point_id(legacy_point_id);
+  st1->set_revision(1U);
+  st1->set_brief_revision(1U);
+  st1->set_provider(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  st1->set_stance(discussion_persistence::DISCUSSION_POINT_STANCE_KIND_SUPPORT);
+  st1->set_rationale("Agy agrees");
+  st1->set_turn_number(1U);
+  auto* const st2 = legacy->add_current_stances();
+  st2->set_point_id(legacy_point_id);
+  st2->set_revision(1U);
+  st2->set_brief_revision(1U);
+  st2->set_provider(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  st2->set_stance(discussion_persistence::DISCUSSION_POINT_STANCE_KIND_SUPPORT);
+  st2->set_rationale("Codex agrees");
+  st2->set_turn_number(2U);
+  auto* const turn = legacy->add_turns();
+  turn->set_turn_number(1U);
+  turn->set_burst_number(1U);
+  turn->set_provider(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  turn->set_role(discussion_persistence::DISCUSSION_TURN_ROLE_PROPOSER);
+  turn->set_verdict(discussion_persistence::DISCUSSION_TURN_VERDICT_PROPOSAL);
+  turn->set_brief_revision(1U);
+  auto* const turn_pt = turn->add_points();
+  turn_pt->set_id(legacy_point_id);
+  turn_pt->set_revision(1U);
+  turn_pt->set_title("Legacy decision");
+  turn_pt->set_recommendation("Keep");
+  auto* const turn_st = turn->add_point_stances();
+  turn_st->set_point_id(legacy_point_id);
+  turn_st->set_revision(1U);
+  turn_st->set_brief_revision(1U);
+  turn_st->set_provider(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  turn_st->set_stance(discussion_persistence::DISCUSSION_POINT_STANCE_KIND_SUPPORT);
+  turn_st->set_rationale("Agy agrees");
+  turn_st->set_turn_number(1U);
+  auto* const turn2 = legacy->add_turns();
+  turn2->set_turn_number(2U);
+  turn2->set_burst_number(1U);
+  turn2->set_provider(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  turn2->set_role(discussion_persistence::DISCUSSION_TURN_ROLE_REVIEWER);
+  turn2->set_verdict(discussion_persistence::DISCUSSION_TURN_VERDICT_AGREED);
+  turn2->set_brief_revision(1U);
+  auto* const turn2_st = turn2->add_point_stances();
+  turn2_st->set_point_id(legacy_point_id);
+  turn2_st->set_revision(1U);
+  turn2_st->set_brief_revision(1U);
+  turn2_st->set_provider(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  turn2_st->set_stance(discussion_persistence::DISCUSSION_POINT_STANCE_KIND_SUPPORT);
+  turn2_st->set_rationale("Codex agrees");
+  turn2_st->set_turn_number(2U);
+
+  auto* const ordinary = rec.add_discussions();
+  ordinary->set_id("disc-ordinary");
+  ordinary->set_topic("Ordinary companion discussion");
+  ordinary->set_workspace_path("/tmp/ordinary-project");
+  ordinary->add_participants(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  ordinary->add_participants(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  ordinary->set_state(discussion_persistence::DISCUSSION_STATE_SEEN_IDLE);
+  ordinary->set_resolution_status(
+      discussion_persistence::DISCUSSION_RESOLUTION_STATUS_UNVERIFIED_PENDING);
+  ordinary->set_burst_number(1U);
+  ordinary->set_next_attempt_id(1U);
+
+  std::string bytes;
+  ASSERT_TRUE(rec.SerializeToString(&bytes));
+  {
+    std::ofstream file(store_file, std::ios::binary | std::ios::trunc);
+    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  }
+
+  DiscussionStore const store(store_file);
+  std::vector<Discussion> const loaded = store.load();
+  ASSERT_EQ(loaded.size(), 2U);
+  EXPECT_EQ(loaded[0].id, DiscussionId("disc-legacy"));
+  EXPECT_EQ(loaded[1].id, DiscussionId("disc-ordinary"));
+  ASSERT_EQ(loaded[0].current_points.size(), 1U);
+  ASSERT_EQ(loaded[0].current_stances.size(), 2U);
+  EXPECT_LE(loaded[0].current_points[0].id.value().size(), 128U);
+  EXPECT_EQ(loaded[0].current_stances[0].point_id, loaded[0].current_points[0].id);
+  EXPECT_EQ(loaded[0].current_stances[1].point_id, loaded[0].current_points[0].id);
+  ASSERT_EQ(loaded[0].turns.size(), 2U);
+  ASSERT_EQ(loaded[0].turns[0].points.size(), 1U);
+  EXPECT_EQ(loaded[0].turns[0].points[0].id, loaded[0].current_points[0].id);
+  ASSERT_EQ(loaded[0].turns[1].point_stances.size(), 1U);
+  EXPECT_EQ(loaded[0].turns[1].point_stances[0].point_id, loaded[0].current_points[0].id);
+
+  // Round-trip save & reload stays identical!
+  store.save(loaded);
+  std::vector<Discussion> const reloaded = store.load();
+  EXPECT_EQ(reloaded, loaded);
+}
+
 }  // namespace
 }  // namespace moe::parent

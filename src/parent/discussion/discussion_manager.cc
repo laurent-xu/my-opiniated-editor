@@ -130,7 +130,6 @@ std::string slice_utf8_for_json_budget(std::string_view const input, std::size_t
 std::string truncate_utf8_prefix(std::string_view const input, std::size_t const max_json_bytes,
                                  bool& truncated) {
   if (estimate_json_string_bytes(input) <= max_json_bytes) {
-    truncated = false;
     return std::string(input);
   }
   truncated = true;
@@ -348,13 +347,16 @@ AsyncGitWorktreeProbe::AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noex
     : child_pid(other.child_pid),
       stdout_fd(std::move(other.stdout_fd)),
       deadline(other.deadline),
+      reap_deadline(other.reap_deadline),
       structural_fallback_result(other.structural_fallback_result),
       pipe_eof(other.pipe_eof),
+      terminating(other.terminating),
       bytes_drained(other.bytes_drained),
       output(std::move(other.output)),
       completed_result(other.completed_result) {
   other.child_pid = base::ProcessId(-1);
   other.pipe_eof = true;
+  other.terminating = false;
 }
 
 AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& other) noexcept {
@@ -363,13 +365,16 @@ AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& 
     child_pid = other.child_pid;
     stdout_fd = std::move(other.stdout_fd);
     deadline = other.deadline;
+    reap_deadline = other.reap_deadline;
     structural_fallback_result = other.structural_fallback_result;
     pipe_eof = other.pipe_eof;
+    terminating = other.terminating;
     bytes_drained = other.bytes_drained;
     output = std::move(other.output);
     completed_result = other.completed_result;
     other.child_pid = base::ProcessId(-1);
     other.pipe_eof = true;
+    other.terminating = false;
   }
   return *this;
 }
@@ -442,20 +447,46 @@ AsyncGitWorktreeProbe AsyncGitWorktreeProbe::start(std::filesystem::path const& 
 }
 
 std::optional<base::FileDescriptor> AsyncGitWorktreeProbe::poll_descriptor() const noexcept {
-  if (completed_result.has_value() || pipe_eof || !stdout_fd.valid()) {
+  if (completed_result.has_value() || terminating || pipe_eof || !stdout_fd.valid()) {
     return std::nullopt;
   }
   return stdout_fd.get();
 }
 
+void AsyncGitWorktreeProbe::begin_termination(
+    std::chrono::steady_clock::time_point const now) noexcept {
+  stdout_fd.reset();
+  pipe_eof = true;
+  if (child_pid.value() <= 0) {
+    terminating = false;
+    completed_result = false;
+    return;
+  }
+  pid_t const pid = child_pid.value();
+  if (!terminating) {
+    terminating = true;
+    reap_deadline = now + std::chrono::milliseconds(500);
+    // Kill the entire probe process group immediately (non-blocking) so grandchildren holding
+    // inherited fds or spinning in the background are terminated cleanly without sleeping.
+    static_cast<void>(::kill(-pid, SIGKILL));
+  }
+  int ignored_status = 0;
+  pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
+  if (w == pid || (w < 0 && errno != EINTR)) {
+    child_pid = base::ProcessId(-1);
+    terminating = false;
+    completed_result = false;
+  }
+}
+
 void AsyncGitWorktreeProbe::terminate_and_reap(bool const bounded_grace) noexcept {
   stdout_fd.reset();
   pipe_eof = true;
+  terminating = false;
   if (child_pid.value() <= 0) {
     return;
   }
   pid_t const pid = child_pid.value();
-  child_pid = base::ProcessId(-1);
   int ignored_status = 0;
   bool reaped = false;
 
@@ -475,14 +506,18 @@ void AsyncGitWorktreeProbe::terminate_and_reap(bool const bounded_grace) noexcep
   // grandchildren holding inherited fds or spinning in the background are deterministically reaped.
   static_cast<void>(::kill(-pid, SIGKILL));
   if (!reaped) {
-    auto const reap_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-    while (std::chrono::steady_clock::now() < reap_deadline) {
+    auto const reap_limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (std::chrono::steady_clock::now() < reap_limit) {
       pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
       if (w == pid || (w < 0 && errno != EINTR)) {
+        reaped = true;
         break;
       }
       ::poll(nullptr, 0, 5);
     }
+  }
+  if (reaped) {
+    child_pid = base::ProcessId(-1);
   }
 }
 
@@ -499,12 +534,32 @@ std::optional<bool> AsyncGitWorktreeProbe::poll_step(
     return completed_result;
   }
   if (child_pid.value() <= 0) {
-    completed_result = structural_fallback_result;
+    completed_result = terminating ? false : structural_fallback_result;
     return completed_result;
   }
+  if (terminating) {
+    begin_termination(now);
+    if (completed_result.has_value()) {
+      return completed_result;
+    }
+    if (shutdown_requested || now >= reap_deadline) {
+      static_cast<void>(::kill(-child_pid.value(), SIGKILL));
+      int ignored_status = 0;
+      pid_t const w = ::waitpid(child_pid.value(), &ignored_status, WNOHANG);
+      if (w == child_pid.value() || (w < 0 && errno != EINTR)) {
+        child_pid = base::ProcessId(-1);
+      }
+      terminating = false;
+      completed_result = false;
+      return completed_result;
+    }
+    return std::nullopt;
+  }
   if (shutdown_requested || now >= deadline) {
-    terminate_and_reap(/*bounded_grace=*/false);
-    completed_result = false;
+    begin_termination(now);
+    if (shutdown_requested && !completed_result.has_value()) {
+      completed_result = false;
+    }
     return completed_result;
   }
   if (!pipe_eof && stdout_fd.valid()) {
@@ -512,8 +567,7 @@ std::optional<bool> AsyncGitWorktreeProbe::poll_step(
     std::size_t step_read = 0U;
     while (step_read < MAX_GIT_PROBE_STEP_BYTES) {
       if (std::chrono::steady_clock::now() >= deadline) {
-        terminate_and_reap(/*bounded_grace=*/false);
-        completed_result = false;
+        begin_termination(std::chrono::steady_clock::now());
         return completed_result;
       }
       ssize_t const count = ::read(stdout_fd.get().value(), buffer.data(), buffer.size());
@@ -526,8 +580,7 @@ std::optional<bool> AsyncGitWorktreeProbe::poll_step(
           output.append(buffer.data(), take);
         }
         if (bytes_drained > MAX_GIT_PROBE_STDOUT_BYTES) {
-          terminate_and_reap(/*bounded_grace=*/false);
-          completed_result = false;
+          begin_termination(now);
           return completed_result;
         }
         continue;

@@ -77,13 +77,16 @@ class AsyncGitWorktreeProbe {
   void cancel() noexcept;
 
  private:
+  void begin_termination(std::chrono::steady_clock::time_point now) noexcept;
   void terminate_and_reap(bool bounded_grace) noexcept;
 
   base::ProcessId child_pid{-1};
   base::OwnedFileDescriptor stdout_fd;
   std::chrono::steady_clock::time_point deadline;
+  std::chrono::steady_clock::time_point reap_deadline;
   bool structural_fallback_result = false;
   bool pipe_eof = false;
+  bool terminating = false;
   std::size_t bytes_drained = 0U;
   std::string output;
   std::optional<bool> completed_result;

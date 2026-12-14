@@ -805,4 +805,30 @@ std::size_t AgentSessionRuntime::update_tray_labels(
   return updated;
 }
 
+void AgentSessionRuntime::record_historical_session_id_floor(AgentSessionId const& id) {
+  constexpr std::string_view PREFIX = "agent-";
+  std::string_view const raw = id.value();
+  if (!raw.starts_with(PREFIX)) {
+    return;
+  }
+  std::string_view const suffix = raw.substr(PREFIX.size());
+  std::uint64_t parsed = 0U;
+  auto const [ptr, ec] = std::from_chars(suffix.data(), suffix.data() + suffix.size(), parsed);
+  if (ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
+    return;
+  }
+  std::uint64_t const floor_next = parsed + 1U;
+  if (floor_next <= next_session_sequence) {
+    return;
+  }
+  next_session_sequence = floor_next;
+  registry.advance_next_session_sequence(next_session_sequence);
+  try {
+    persist();
+  } catch (std::exception const& error) {
+    std::cerr << "workspace_parent: failed to persist session sequence floor: " << error.what()
+              << '\n';
+  }
+}
+
 }  // namespace moe::parent

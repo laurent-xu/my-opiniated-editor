@@ -24,6 +24,7 @@
 #include "src/base/file_descriptor.h"
 #include "src/base/owned_file_descriptor.h"
 #include "src/base/private_temp_file.h"
+#include "src/base/sha256.h"
 #include "src/parent/discussion/discussion_reducer.h"
 #include "src/parent/discussion/discussion_store.pb.h"
 
@@ -328,10 +329,40 @@ void write_point_proto(DiscussionDecisionPoint const& point,
   out->set_outside_signed_off_brief(point.outside_signed_off_brief);
 }
 
+// R5-H7: Deterministically migrate previously valid >128-byte identifiers on store load instead
+// of quarantining an entire historical store, while still rejecting empty/control-char IDs.
+std::string normalize_persisted_identifier(std::string_view const raw, char const* const label) {
+  if (raw.empty()) {
+    throw std::invalid_argument(std::string(label) + " must be non-empty");
+  }
+  for (char const ch : raw) {
+    auto const byte = static_cast<unsigned char>(ch);
+    if (byte < 0x20U || byte == 0x7fU) {
+      throw std::invalid_argument(std::string(label) + " must not contain control characters");
+    }
+  }
+  constexpr std::size_t MAX_ID_LEN = 128U;
+  if (raw.size() <= MAX_ID_LEN) {
+    return std::string(raw);
+  }
+  constexpr std::size_t HASH_SUFFIX_LEN = 16U;
+  std::size_t prefix_len = MAX_ID_LEN - HASH_SUFFIX_LEN - 1U;
+  while (prefix_len > 0U && (static_cast<unsigned char>(raw[prefix_len]) & 0xC0U) == 0x80U) {
+    --prefix_len;
+  }
+  std::string const digest = base::sha256_hex(raw);
+  std::string migrated;
+  migrated.reserve(prefix_len + 1U + HASH_SUFFIX_LEN);
+  migrated.append(raw.substr(0U, prefix_len));
+  migrated.push_back('_');
+  migrated.append(digest.data(), HASH_SUFFIX_LEN);
+  return migrated;
+}
+
 DiscussionDecisionPoint read_point_proto(
     discussion_persistence::DiscussionDecisionPointRecord const& record) {
   return DiscussionDecisionPoint{
-      .id = DecisionPointId(record.id()),
+      .id = DecisionPointId(normalize_persisted_identifier(record.id(), "decision point id")),
       .revision = record.revision(),
       .title = record.title(),
       .recommendation = record.recommendation(),
@@ -357,7 +388,8 @@ void write_stance_proto(DiscussionPointStance const& stance,
 DiscussionPointStance read_stance_proto(
     discussion_persistence::DiscussionPointStanceRecord const& record) {
   return DiscussionPointStance{
-      .point_id = DecisionPointId(record.point_id()),
+      .point_id =
+          DecisionPointId(normalize_persisted_identifier(record.point_id(), "decision point id")),
       .revision = record.revision(),
       .brief_revision = record.brief_revision(),
       .provider = from_proto(record.provider()),
@@ -409,7 +441,8 @@ void write_user_decision_proto(DiscussionUserDecision const& decision,
 DiscussionUserDecision read_user_decision_proto(
     discussion_persistence::DiscussionUserDecisionRecord const& record) {
   DiscussionUserDecision decision{
-      .id = record.id(),
+      .id = record.id().empty() ? std::string{}
+                                : normalize_persisted_identifier(record.id(), "user decision id"),
       .question = record.question(),
       .options = {},
       .recommendation = record.recommendation(),
@@ -555,7 +588,7 @@ std::vector<Discussion> DiscussionStore::load() const {
   try {
     for (discussion_persistence::DiscussionRecord const& entry : record.discussions()) {
       Discussion discussion{
-          .id = DiscussionId(entry.id()),
+          .id = DiscussionId(normalize_persisted_identifier(entry.id(), "discussion id")),
           .topic = entry.topic(),
           .location =
               DiscussionLocation{
@@ -642,7 +675,10 @@ std::vector<Discussion> DiscussionStore::load() const {
             .addressed = nd.addressed(),
         };
         for (std::string const& answered_id : nd.answered_decision_ids()) {
-          nudge.answered_decision_ids.push_back(answered_id);
+          nudge.answered_decision_ids.push_back(
+              answered_id.empty()
+                  ? std::string{}
+                  : normalize_persisted_identifier(answered_id, "answered decision id"));
         }
         discussion.nudges.push_back(std::move(nudge));
       }

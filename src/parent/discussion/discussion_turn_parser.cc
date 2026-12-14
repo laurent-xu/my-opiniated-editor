@@ -738,20 +738,43 @@ ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const pro
     }
   }
 
+  constexpr std::size_t MAX_DEFERRED_USER_DECISIONS_PER_TURN = 32U;
+  constexpr std::size_t MAX_OPTIONS_PER_USER_DECISION = 16U;
+  constexpr std::size_t MAX_USER_DECISION_QUESTION_BYTES = 2048U;
+  constexpr std::size_t MAX_USER_DECISION_OPTION_BYTES = 2048U;
+  if (std::cmp_greater(wire.deferred_user_decisions_size(), MAX_DEFERRED_USER_DECISIONS_PER_TURN)) {
+    return {.error = "deferred_user_decisions exceeds maximum of 32 items per turn"};
+  }
   for (discussion_wire::DiscussionUserDecisionWire const& item : wire.deferred_user_decisions()) {
     std::optional<std::string> question = non_empty_trimmed(item.question());
     if (!question.has_value()) {
       return {.error = "deferred_user_decisions item requires a non-empty question"};
     }
+    if (question->size() > MAX_USER_DECISION_QUESTION_BYTES) {
+      return {.error = "deferred_user_decisions question exceeds 2048 bytes"};
+    }
     DiscussionUserDecision decision;
     decision.id = trim_sv(item.id());
+    if (!decision.id.empty() && !is_valid_discussion_identifier(decision.id)) {
+      return {.error =
+                  "deferred_user_decisions id must be <= 128 bytes with no control characters"};
+    }
     decision.question = std::move(*question);
     for (std::string const& opt : item.options()) {
       if (std::optional<std::string> trimmed = non_empty_trimmed(opt); trimmed.has_value()) {
+        if (decision.options.size() >= MAX_OPTIONS_PER_USER_DECISION) {
+          return {.error = "deferred_user_decisions item exceeds maximum of 16 options"};
+        }
+        if (trimmed->size() > MAX_USER_DECISION_OPTION_BYTES) {
+          return {.error = "deferred_user_decisions option exceeds 2048 bytes"};
+        }
         decision.options.push_back(std::move(*trimmed));
       }
     }
     decision.recommendation = trim_sv(item.recommendation());
+    if (decision.recommendation.size() > MAX_USER_DECISION_OPTION_BYTES) {
+      return {.error = "deferred_user_decisions recommendation exceeds 2048 bytes"};
+    }
     payload.deferred_user_decisions.push_back(std::move(decision));
   }
 
