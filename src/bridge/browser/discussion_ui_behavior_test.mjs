@@ -3586,7 +3586,7 @@ async function testDesktopAndMobileRound4Hardening() {
       const noticeEl = env.document.getElementById("discussion-composer-notice");
       const chipsEl = env.document.getElementById("discussion-composer-chips");
 
-      // Open disc-1 with compacted options & truncated decisions list (R4-H6).
+      // Open disc-1 with compacted options & truncated decisions list (R4-H6 + R8-H3).
       controller.openDiscussion("disc-1");
       env.window.dispatchEvent(
         new FakeCustomEvent("moe-ui-event", {
@@ -3602,6 +3602,7 @@ async function testDesktopAndMobileRound4Hardening() {
                   id: "u1",
                   question: "Pick storage strategy?",
                   options: [elidedOptA, elidedOptB],
+                  optionsElided: true,
                   optionsTruncated: true,
                   recommendation: elidedOptA,
                 },
@@ -3611,76 +3612,12 @@ async function testDesktopAndMobileRound4Hardening() {
         }),
       );
 
-      // Select 2nd option (index 1) + type draft -> submit nudge -> immediately switch to disc-2!
-      findButtonByText(bodyEl, elidedOptB).click();
-      nudgeInput.value = "Retryable desktop nudge";
-      nudgeInput.dispatchEvent(new FakeEvent("input"));
-      sentDiscussion.length = 0;
-      nudgeSendBtn.click();
-      const dNudge1 = sentDiscussion.find((a) => a.action === "nudge");
-      assert.ok(dNudge1 && dNudge1.requestId);
-      assertJsonEqual(dNudge1, {
-        action: "nudge",
-        discussionId: "disc-1",
-        message: "Retryable desktop nudge",
-        answeredDecisionIds: ["u1"],
-        selectedOptions: [{ decisionId: "u1", optionIndex: 1 }],
-        requestId: dNudge1.requestId,
-      });
-
-      // Switch to disc-2 BEFORE server replies -> disc-2 composer is clean (no leaked draft/chips/notice).
-      controller.openDiscussion("disc-2");
-      assert.equal(nudgeInput.value, "");
-      assert.equal(chipsEl.hidden, true);
-      assert.equal(noticeEl.hidden, true);
-
-      // Server rejects disc-1's nudge while user is viewing disc-2!
-      env.window.dispatchEvent(
-        new FakeCustomEvent("moe-ui-event", {
-          detail: {
-            event: "discussionNudgeResult",
-            requestId: dNudge1.requestId,
-            discussionId: "disc-1",
-            ok: false,
-            error: "Desktop persist failed for disc-1",
-          },
-        }),
-      );
-      // Notice must NOT appear on disc-2!
-      assert.equal(noticeEl.hidden, true, "disc-1 error must not bleed onto disc-2");
-
-      // Switch back to disc-1 -> draft, u1 decision chip, AND error notice MUST ALL restore!
-      controller.openDiscussion("disc-1");
-      assert.equal(nudgeInput.value, "Retryable desktop nudge", "disc-1 draft must restore");
-      assert.equal(chipsEl.hidden, false, "disc-1 decision chip must survive switch and rejection");
-      assert.ok(chipsEl.textContent.includes("u1"));
-      assert.equal(noticeEl.hidden, false, "disc-1 rejection notice must restore on return");
-      assert.ok(noticeEl.textContent.includes("Desktop persist failed for disc-1"));
-
-      // Deliver compacted detail again (with decisionsTruncated: true) -> u1 stays selected.
-      env.window.dispatchEvent(
-        new FakeCustomEvent("moe-ui-event", {
-          detail: {
-            event: "discussionDetail",
-            discussion: makeDetail({
-              id: "disc-1",
-              summaryRevision: 4,
-              decisionsTruncated: true,
-              totalBatchedUserDecisions: 2,
-              batchedUserDecisions: [
-                {
-                  id: "u1",
-                  question: "Pick storage strategy?",
-                  options: [elidedOptA, elidedOptB],
-                  optionsTruncated: true,
-                  recommendation: elidedOptA,
-                },
-              ],
-            }),
-          },
-        }),
-      );
-      assert.equal(chipsEl.hidden, false);
+      // R8-H3: Elided preview options MUST be disabled until "Load full decisions" loads full text!
+      const elidedBtnB = findButtonByText(bodyEl, elidedOptB);
+      assert.ok(elidedBtnB, "compacted preview should still render elided option label");
+      assert.equal(elidedBtnB.disabled, true, "R8-H3 desktop: elided preview option must be disabled");
+      elidedBtnB.click();
+      assert.equal(chipsEl.hidden, true, "R8-H3 desktop: clicking disabled elided option must not select it");
 
       // R4-H6: Click "Load full decisions" -> correlated loadDecisions -> full options replace elided text!
       sentDiscussion.length = 0;
@@ -3740,7 +3677,81 @@ async function testDesktopAndMobileRound4Hardening() {
       );
       assert.ok(bodyEl.textContent.includes(fullOptB), "full untruncated option text must render after loadDecisions");
       assert.ok(bodyEl.textContent.includes("Retention window?"), "omitted decision u2 must appear after loadDecisions");
-      assert.ok(chipsEl.textContent.includes(fullOptB), "selected option chip label must refresh to full text");
+
+      // Select 2nd full option (index 1) + type draft -> submit nudge -> immediately switch to disc-2!
+      const fullBtnB = findButtonByText(bodyEl, fullOptB);
+      assert.ok(fullBtnB && !fullBtnB.disabled, "full option button must be enabled after loadDecisions");
+      fullBtnB.click();
+      assert.ok(chipsEl.textContent.includes(fullOptB), "selected option chip label must show full text");
+      nudgeInput.value = "Retryable desktop nudge";
+      nudgeInput.dispatchEvent(new FakeEvent("input"));
+      sentDiscussion.length = 0;
+      nudgeSendBtn.click();
+      const dNudge1 = sentDiscussion.find((a) => a.action === "nudge");
+      assert.ok(dNudge1 && dNudge1.requestId);
+      assertJsonEqual(dNudge1, {
+        action: "nudge",
+        discussionId: "disc-1",
+        message: "Retryable desktop nudge",
+        answeredDecisionIds: ["u1"],
+        selectedOptions: [{ decisionId: "u1", optionIndex: 1 }],
+        requestId: dNudge1.requestId,
+      });
+
+      // Switch to disc-2 BEFORE server replies -> disc-2 composer is clean (no leaked draft/chips/notice).
+      controller.openDiscussion("disc-2");
+      assert.equal(nudgeInput.value, "");
+      assert.equal(chipsEl.hidden, true);
+      assert.equal(noticeEl.hidden, true);
+
+      // Server rejects disc-1's nudge while user is viewing disc-2!
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionNudgeResult",
+            requestId: dNudge1.requestId,
+            discussionId: "disc-1",
+            ok: false,
+            error: "Desktop persist failed for disc-1",
+          },
+        }),
+      );
+      // Notice must NOT appear on disc-2!
+      assert.equal(noticeEl.hidden, true, "disc-1 error must not bleed onto disc-2");
+
+      // Switch back to disc-1 -> draft, u1 decision chip, AND error notice MUST ALL restore!
+      controller.openDiscussion("disc-1");
+      assert.equal(nudgeInput.value, "Retryable desktop nudge", "disc-1 draft must restore");
+      assert.equal(chipsEl.hidden, false, "disc-1 decision chip must survive switch and rejection");
+      assert.ok(chipsEl.textContent.includes("u1"));
+      assert.equal(noticeEl.hidden, false, "disc-1 rejection notice must restore on return");
+      assert.ok(noticeEl.textContent.includes("Desktop persist failed for disc-1"));
+
+      // Deliver compacted detail again (with decisionsTruncated: true) -> u1 stays selected.
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-1",
+              summaryRevision: 4,
+              decisionsTruncated: true,
+              totalBatchedUserDecisions: 2,
+              batchedUserDecisions: [
+                {
+                  id: "u1",
+                  question: "Pick storage strategy?",
+                  options: [elidedOptA, elidedOptB],
+                  optionsElided: true,
+                  optionsTruncated: true,
+                  recommendation: elidedOptA,
+                },
+              ],
+            }),
+          },
+        }),
+      );
+      assert.equal(chipsEl.hidden, false);
 
       // Decision-only nudge on disc-1 -> switch to disc-2 -> ok=true clears u1 selection on disc-1!
       nudgeInput.value = "";
@@ -3907,7 +3918,54 @@ async function testDesktopAndMobileRound4Hardening() {
       const discBanner = env.document.getElementById("mobile-discussion-banner");
       const chipsEl = env.document.getElementById("mobile-discussion-chips");
 
-      findButtonByText(discBody, elidedOptB).click();
+      // R8-H3 on mobile: Elided preview options MUST be disabled until "Load full decisions" loads full text!
+      const mElidedBtnB = findButtonByText(discBody, elidedOptB);
+      assert.ok(mElidedBtnB && mElidedBtnB.disabled, "R8-H3 mobile: elided preview option must be disabled");
+      mElidedBtnB.click();
+      assert.equal(chipsEl.hidden, true, "R8-H3 mobile: clicking disabled elided option must not select it");
+
+      // R4-H6 on mobile: Load full decisions replaces elided options with full untruncated text.
+      ws.sent.length = 0;
+      const mLoadFullBtn = findButtonByText(discBody, "Load full decisions");
+      assert.ok(mLoadFullBtn, "mobile compacted decisions must expose Load full decisions button");
+      mLoadFullBtn.click();
+      const mLoadDecReq = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions",
+      );
+      assert.ok(mLoadDecReq && mLoadDecReq.json.requestId);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "disc-1",
+          requestId: mLoadDecReq.json.requestId,
+          fromIndex: 0,
+          totalDecisions: 2,
+          nextIndex: 2,
+          hasMore: false,
+          decisions: [
+            {
+              id: "u1",
+              question: "Pick storage strategy?",
+              options: [fullOptA, fullOptB],
+              optionsTruncated: false,
+              recommendation: fullOptA,
+            },
+            {
+              id: "u2",
+              question: "Retention window?",
+              options: ["7 days", "30 days"],
+              optionsTruncated: false,
+            },
+          ],
+        }),
+      );
+      assert.ok(discBody.textContent.includes(fullOptB));
+      assert.ok(discBody.textContent.includes("Retention window?"));
+
+      const mFullBtnB = findButtonByText(discBody, fullOptB);
+      assert.ok(mFullBtnB && !mFullBtnB.disabled, "mobile full option button must be enabled after loadDecisions");
+      mFullBtnB.click();
       composeInput.value = "Retryable mobile nudge";
       composeInput.dispatchEvent(new FakeEvent("input"));
       ws.sent.length = 0;
@@ -3958,6 +4016,7 @@ async function testDesktopAndMobileRound4Hardening() {
                 id: "u1",
                 question: "Pick storage strategy?",
                 options: [elidedOptA, elidedOptB],
+                optionsElided: true,
                 optionsTruncated: true,
                 recommendation: elidedOptA,
               },
@@ -3966,45 +4025,6 @@ async function testDesktopAndMobileRound4Hardening() {
         }),
       );
       assert.ok(discBanner.textContent.includes("Mobile persist failed for disc-1"), "mobile banner must show preserved rejection");
-
-      // R4-H6 on mobile: Load full decisions replaces elided options with full untruncated text.
-      ws.sent.length = 0;
-      const mLoadFullBtn = findButtonByText(discBody, "Load full decisions");
-      assert.ok(mLoadFullBtn, "mobile compacted decisions must expose Load full decisions button");
-      mLoadFullBtn.click();
-      const mLoadDecReq = env.decodedFrames(ws).find(
-        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions",
-      );
-      assert.ok(mLoadDecReq && mLoadDecReq.json.requestId);
-      ws.simulateFrame(
-        BRIDGE_UI_EVENT,
-        JSON.stringify({
-          event: "discussionDecisionsPage",
-          discussionId: "disc-1",
-          requestId: mLoadDecReq.json.requestId,
-          fromIndex: 0,
-          totalDecisions: 2,
-          nextIndex: 2,
-          hasMore: false,
-          decisions: [
-            {
-              id: "u1",
-              question: "Pick storage strategy?",
-              options: [fullOptA, fullOptB],
-              optionsTruncated: false,
-              recommendation: fullOptA,
-            },
-            {
-              id: "u2",
-              question: "Retention window?",
-              options: ["7 days", "30 days"],
-              optionsTruncated: false,
-            },
-          ],
-        }),
-      );
-      assert.ok(discBody.textContent.includes(fullOptB));
-      assert.ok(discBody.textContent.includes("Retention window?"));
 
       // Section 6: Mobile reconnect across initially truncated status -> reconciles on first full status!
       const prevSockCount = env.sockets.length;
@@ -6391,6 +6411,587 @@ async function testDesktopAndMobileRound7Hardening() {
   }
 }
 
+async function testDesktopAndMobileRound8Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+  // ---------------------------------------------------------------------------
+  // 1. Desktop (browser_client_js + browser_discussion_js):
+  //    - R8-M1: Authoritative close (openDiscussionId: "") during sessionsTruncated: true closes
+  //      panel, while omitted openDiscussionId during sessionsTruncated: true preserves panel!
+  //    - R8-H3: 32 compacted decisions with visually identical middle-elided preview options MUST
+  //      disable all 64 option buttons; textTruncated: true MUST also disable "Answer in nudge";
+  //      loading full decisions enables selection with exact immutable optionToken!
+  //    - R8-H4: Oversized 122,881-byte (and multibyte > 120 KiB) handoff prompt rejected client-side!
+  // ---------------------------------------------------------------------------
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      assert.ok(ws, "R8 desktop: expected WebSocket connection");
+      ws.simulateOpen();
+      const panelEl = env.document.getElementById("discussion-panel");
+      const bodyEl = env.document.getElementById("discussion-body");
+      const chipsEl = env.document.getElementById("discussion-composer-chips");
+      const nudgeInput = env.document.getElementById("discussion-nudge-input");
+      const nudgeSendBtn = env.document.getElementById("discussion-nudge-send");
+
+      // Open disc-r8 via authoritative status.
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            openDiscussionId: "disc-r8",
+            sessions: [
+              { kind: "discussion", id: "disc-r8", topic: "R8 desktop", state: "needs_action", stateLabel: "Action", summaryRevision: 2 },
+            ],
+          },
+        }),
+      );
+      assert.equal(panelEl.hidden, false, "R8-M1 desktop: panel must open for openDiscussionId disc-r8");
+
+      // R8-M1 Case A: Incomplete partial truncated queue OMITTING openDiscussionId MUST preserve panel!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            sessionsTruncated: true,
+            sessions: [],
+          },
+        }),
+      );
+      assert.equal(panelEl.hidden, false, "R8-M1 desktop: omitted openDiscussionId with sessionsTruncated must keep panel open");
+
+      // R8-M1 Case B: Authoritative close WITH explicit openDiscussionId: "" during sessionsTruncated: true MUST close panel!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            sessionsTruncated: true,
+            openDiscussionId: "",
+            sessions: [],
+          },
+        }),
+      );
+      assert.equal(panelEl.hidden, true, "R8-M1 desktop: explicit openDiscussionId:'' with sessionsTruncated must authoritatively close panel");
+
+      // Reopen disc-r8 for R8-H3 and R8-H4 checks.
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            openDiscussionId: "disc-r8",
+            sessions: [
+              { kind: "discussion", id: "disc-r8", topic: "R8 desktop", state: "needs_action", stateLabel: "Action", summaryRevision: 2 },
+            ],
+          },
+        }),
+      );
+      assert.equal(panelEl.hidden, false);
+
+      const identicalPreview = `${"P".repeat(58)} ... ${"S".repeat(58)}`;
+      const thirtyTwoElided = [];
+      for (let i = 0; i < 32; ++i) {
+        thirtyTwoElided.push({
+          id: `u${i}`,
+          question: i === 0 ? "Truncated question preview..." : `Decision ${i}`,
+          textTruncated: i === 0,
+          options: [identicalPreview, identicalPreview],
+          optionTokens: [`tok${i}a000000000000`, `tok${i}b000000000000`],
+          optionsElided: true,
+          optionsTruncated: true,
+          recommendation: identicalPreview,
+        });
+      }
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-r8",
+            summaryRevision: 2,
+            decisionsTruncated: true,
+            totalBatchedUserDecisions: 32,
+            batchedUserDecisions: thirtyTwoElided,
+          }),
+        }),
+      );
+
+      // R8-H3: ALL 64 indistinguishable elided option buttons MUST be disabled!
+      const allElidedOptBtns = bodyEl.querySelectorAll("button").filter((b) => b.textContent === identicalPreview);
+      assert.equal(allElidedOptBtns.length, 64, "R8-H3 desktop: expected 64 rendered preview option buttons");
+      assert.equal(
+        allElidedOptBtns.filter((b) => !b.disabled).length,
+        0,
+        "R8-H3 desktop: ZERO middle-elided preview option buttons may be enabled",
+      );
+      allElidedOptBtns[1].click();
+      assert.equal(chipsEl.hidden, true, "R8-H3 desktop: clicking disabled elided preview option must not select u0");
+
+      // R8-H3: "Answer in nudge" MUST also be disabled on textTruncated u0!
+      const customBtns = bodyEl.querySelectorAll("button").filter((b) => b.textContent === "Answer in nudge");
+      assert.equal(customBtns.length, 32);
+      assert.equal(customBtns[0].disabled, true, "R8-H3 desktop: Answer in nudge must be disabled when textTruncated is true");
+      customBtns[0].click();
+      assert.equal(chipsEl.hidden, true, "R8-H3 desktop: clicking disabled Answer in nudge must not select u0");
+
+      // Click "Load full decisions" -> deliver complete u0 -> option 1 becomes enabled & emits exact optionToken!
+      ws.sent.length = 0;
+      const loadFullBtn = findButtonByText(bodyEl, "Load full decisions");
+      assert.ok(loadFullBtn);
+      loadFullBtn.click();
+      const loadReq = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions",
+      );
+      assert.ok(loadReq && loadReq.json.requestId);
+      const fullOpt0 = `${"P".repeat(60)}ALPHA_CHOICE${"S".repeat(60)}`;
+      const fullOpt1 = `${"P".repeat(60)}BETA_CHOICE${"S".repeat(60)}`;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "disc-r8",
+          requestId: loadReq.json.requestId,
+          fromIndex: 0,
+          totalDecisions: 32,
+          nextIndex: 1,
+          hasMore: true,
+          decisions: [
+            {
+              id: "u0",
+              question: "Complete untruncated question for u0",
+              textTruncated: false,
+              options: [fullOpt0, fullOpt1],
+              optionTokens: ["tok0a000000000000", "tok0b000000000000"],
+              optionsTruncated: false,
+              recommendation: fullOpt0,
+            },
+          ],
+        }),
+      );
+      const enabledFullBtn1 = findButtonByText(bodyEl, fullOpt1);
+      assert.ok(enabledFullBtn1 && !enabledFullBtn1.disabled, "R8-H3 desktop: full loaded option 1 must be enabled");
+      enabledFullBtn1.click();
+      nudgeInput.value = "Choose full BETA_CHOICE";
+      nudgeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      nudgeSendBtn.click();
+      const dNudge = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
+      );
+      assert.ok(dNudge);
+      assertJsonEqual(dNudge.json.selectedOptions, [
+        { decisionId: "u0", optionIndex: 1, optionToken: "tok0b000000000000" },
+      ]);
+
+      // R8-H4: Oversized 122,881-byte handoff prompt MUST be rejected client-side on Desktop!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-r8",
+            summaryRevision: 3,
+            state: "unread_finished",
+            resolutionStatus: "verified",
+            handoffEligible: true,
+            currentBrief: "Ready brief",
+            handoffPromptPreview: "Short preview",
+          }),
+        }),
+      );
+      const handoffBtn = findButtonByText(env.document.getElementById("discussion-header-actions"), "Hand off");
+      assert.ok(handoffBtn && !handoffBtn.disabled);
+      handoffBtn.click();
+      const handoffPrompt = env.document.getElementById("discussion-handoff-prompt");
+      const handoffSubmit = env.document.getElementById("discussion-handoff-submit");
+      const handoffError = env.document.getElementById("discussion-handoff-error");
+      handoffPrompt.value = "x".repeat(122881);
+      ws.sent.length = 0;
+      handoffSubmit.click();
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff").length,
+        0,
+        "R8-H4 desktop: 122,881-byte handoff prompt must emit ZERO handoff actions",
+      );
+      assert.ok(
+        handoffError.textContent.includes("120 KiB") && handoffError.textContent.includes("122880"),
+        `R8-H4 desktop: expected clear 120 KiB byte-limit error, got: ${handoffError.textContent}`,
+      );
+      // Multibyte UTF-8 prompt (40,961 3-byte chars = 122,883 bytes > 122,880) MUST also be rejected!
+      handoffPrompt.value = "\u2603".repeat(40961);
+      ws.sent.length = 0;
+      handoffSubmit.click();
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff").length,
+        0,
+        "R8-H4 desktop: multibyte UTF-8 prompt > 120 KiB must emit ZERO handoff actions",
+      );
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Mobile (mobile_js):
+  //    - R8-H1 Variant 1: Selected shell disappears while saved agent draft exists -> ZERO restore/submit!
+  //    - R8-H1 Variant 2: Selected shell disappears while different saved shell draft exists -> ZERO restore/submit!
+  //    - R8-H1 Variant 3: Selected discussion disappears while saved agent draft exists -> ZERO restore/submit!
+  //    - R8-H3: 32 indistinguishable elided preview options disabled + textTruncated disables Answer in nudge!
+  //    - R8-H4: 122,881-byte handoff prompt rejected client-side!
+  //    - R8-M2: Broadcast openDiscussion disc-2 -> openDiscussion disc-1 invalidates handoff auto-follow!
+  // ---------------------------------------------------------------------------
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      const ws = env.sockets[0];
+      assert.ok(ws, "R8 mobile: expected WebSocket connection");
+      ws.simulateOpen();
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const queueBtn = env.document.getElementById("mobile-queue-btn");
+      const queueList = env.document.getElementById("mobile-queue-list");
+      const queueTabs = env.document.getElementById("mobile-queue-tabs");
+      const discBody = env.document.getElementById("mobile-discussion-body");
+      const chipsEl = env.document.getElementById("mobile-discussion-chips");
+      const noticeBar = env.document.getElementById("mobile-notice-bar");
+      const enterBtn = env.document.getElementById("mobile-keybar").querySelector('button[data-key="enter"]');
+
+      let nextPointerId = 100;
+      const tapKeybar = (btn) => {
+        const pid = nextPointerId++;
+        btn.dispatchEvent(new FakeEvent("pointerdown", {
+          bubbles: true, cancelable: true, isPrimary: true, pointerId: pid, pointerType: "touch", clientX: 10, clientY: 10,
+        }));
+        env.window.dispatchEvent(new FakeEvent("pointerup", {
+          bubbles: true, cancelable: true, isPrimary: true, pointerId: pid, pointerType: "touch", clientX: 10, clientY: 10,
+        }));
+      };
+      const clickQueueTab = (tabName) => {
+        const btn = queueTabs.querySelectorAll("button").find((b) => b.dataset.tab === tabName);
+        assert.ok(btn, `R8 mobile: expected queue tab ${tabName}`);
+        btn.click();
+      };
+      const countDangerousWrites = () => env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_PANE_INPUT ||
+          (f.kind === BROWSER_AGENT_ACTION && (f.json?.action === "injectPrompt" || f.json?.action === "sendInput")),
+      ).length;
+
+      // R8-H1 Variant 1: Select agent a1 on pane 3 -> save "agent secret" -> select shell pane 2
+      // -> type "shell draft" -> status removes pane 2 while a1 remains -> press Send & Enter -> ZERO writes!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "3" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: false, activeTray: true },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: false, activeTray: true },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: true, activeTray: true, agentSessionId: "a1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "disc-1", topic: "D1", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+              { kind: "discussion", id: "disc-2", topic: "D2", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+            ],
+          },
+        }),
+      );
+      // Save draft on a1 (initially selected).
+      composeInput.value = "agent secret";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Switch to shell pane 1 and save "shell1 secret" too (for Variant 2!).
+      queueBtn.click();
+      clickQueueTab("panes");
+      const pane1Card = queueList.children.find((el) => el.textContent.toLowerCase().includes("pane 1"));
+      assert.ok(pane1Card, "R8-H1 mobile: expected pane 1 card in Panes tab");
+      pane1Card.click();
+      composeInput.value = "shell1 secret";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Switch to shell pane 2 and type "shell2 draft".
+      queueBtn.click();
+      clickQueueTab("panes");
+      const pane2Card = queueList.children.find((el) => el.textContent.toLowerCase().includes("pane 2"));
+      assert.ok(pane2Card, "R8-H1 mobile: expected pane 2 card in Panes tab");
+      pane2Card.click();
+      composeInput.value = "shell2 draft";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Variant 1: pane 2 disappears while agent a1 (and pane 1) remain!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "3" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: false, activeTray: true },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: true, activeTray: true, agentSessionId: "a1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "disc-1", topic: "D1", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+              { kind: "discussion", id: "disc-2", topic: "D2", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+            ],
+          },
+        }),
+      );
+      assert.equal(composeInput.value, "", "R8-H1 Variant 1: disappearing shell must clear composer and NOT restore agent secret");
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      tapKeybar(enterBtn);
+      assert.equal(countDangerousWrites(), 0, "R8-H1 Variant 1: Send/Enter after shell disappearance must emit ZERO writes");
+
+      // Variant 2: Two ordinary shells only — re-add pane 2, select pane 2, drop pane 2 while pane 1 remains!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: false, activeTray: true },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true },
+          ],
+          agentQueue: { openDiscussionId: "", sessions: [] },
+        }),
+      );
+      queueBtn.click();
+      clickQueueTab("panes");
+      queueList.children.find((el) => el.textContent.toLowerCase().includes("pane 2")).click();
+      composeInput.value = "shell2 draft again";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "1" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true },
+          ],
+          agentQueue: { openDiscussionId: "", sessions: [] },
+        }),
+      );
+      assert.equal(composeInput.value, "", "R8-H1 Variant 2: disappearing shell must NOT restore shell1 secret");
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      tapKeybar(enterBtn);
+      assert.equal(countDangerousWrites(), 0, "R8-H1 Variant 2: Send/Enter after shell disappearance must emit ZERO PANE_INPUT");
+
+      // Variant 3: Selected discussion disappears while agent a1 (with saved draft "agent secret") remains!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "3" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: true, activeTray: true, agentSessionId: "a1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "disc-1", topic: "D1", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+              { kind: "discussion", id: "disc-2", topic: "D2", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+            ],
+          },
+        }),
+      );
+      queueBtn.click();
+      clickQueueTab("agents");
+      const disc1Card = queueList.children.find((el) => el.textContent.includes("D1"));
+      assert.ok(disc1Card, "R8-H1 Variant 3: expected D1 card in Agents tab");
+      disc1Card.click();
+      composeInput.value = "disc draft";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Remove disc-1 from authoritative status while a1 remains!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "3" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: true, activeTray: true, agentSessionId: "a1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "disc-2", topic: "D2", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+            ],
+          },
+        }),
+      );
+      assert.equal(composeInput.value, "", "R8-H1 Variant 3: disappearing discussion must NOT restore agent secret");
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(countDangerousWrites(), 0, "R8-H1 Variant 3: Send after discussion disappearance must emit ZERO injectPrompt/PANE_INPUT");
+
+      // R8-H3 Mobile: 32 indistinguishable middle-elided preview options disabled + textTruncated disables Answer in nudge!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "3" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: true, activeTray: true, agentSessionId: "a1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "disc-1", topic: "D1", state: "unread_finished", stateLabel: "Unread", summaryRevision: 2 },
+              { kind: "discussion", id: "disc-2", topic: "D2", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+            ],
+          },
+        }),
+      );
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      const identicalMobilePreview = `${"M".repeat(58)} ... ${"Z".repeat(58)}`;
+      const mobileElided = [];
+      for (let i = 0; i < 32; ++i) {
+        mobileElided.push({
+          id: `mu${i}`,
+          question: i === 0 ? "Truncated mobile question..." : `Mobile decision ${i}`,
+          textTruncated: i === 0,
+          options: [identicalMobilePreview, identicalMobilePreview],
+          optionTokens: [`mtok${i}a00000000000`, `mtok${i}b00000000000`],
+          optionsElided: true,
+          optionsTruncated: true,
+          recommendation: identicalMobilePreview,
+        });
+      }
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 2,
+            state: "unread_finished",
+            resolutionStatus: "verified",
+            handoffEligible: true,
+            currentBrief: "Mobile ready brief",
+            handoffPromptPreview: "Mobile prompt preview",
+            decisionsTruncated: true,
+            totalBatchedUserDecisions: 32,
+            batchedUserDecisions: mobileElided,
+          }),
+        }),
+      );
+      const mElidedBtns = discBody.querySelectorAll("button").filter((b) => b.textContent === identicalMobilePreview);
+      assert.equal(mElidedBtns.length, 64, "R8-H3 mobile: expected 64 preview option buttons");
+      assert.equal(
+        mElidedBtns.filter((b) => !b.disabled).length,
+        0,
+        "R8-H3 mobile: ZERO middle-elided preview option buttons may be enabled",
+      );
+      const mCustomBtns = discBody.querySelectorAll("button").filter((b) => b.textContent === "Answer in nudge");
+      assert.equal(mCustomBtns[0].disabled, true, "R8-H3 mobile: Answer in nudge must be disabled when textTruncated is true");
+      mElidedBtns[1].click();
+      mCustomBtns[0].click();
+      assert.equal(chipsEl.hidden, true, "R8-H3 mobile: disabled elided/truncated decision buttons must not select");
+
+      // R8-H4 Mobile: 122,881-byte handoff prompt MUST be rejected client-side!
+      const mHandoffBtn = findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off");
+      assert.ok(mHandoffBtn && !mHandoffBtn.disabled);
+      mHandoffBtn.click();
+      const mHandoffPrompt = env.document.getElementById("mobile-handoff-prompt");
+      const mHandoffSubmit = env.document.getElementById("mobile-handoff-submit-btn");
+      mHandoffPrompt.value = "y".repeat(122881);
+      ws.sent.length = 0;
+      mHandoffSubmit.click();
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff").length,
+        0,
+        "R8-H4 mobile: 122,881-byte handoff prompt must emit ZERO handoff actions",
+      );
+      assert.ok(
+        noticeBar.textContent.includes("120 KiB") && noticeBar.textContent.includes("122880"),
+        `R8-H4 mobile: expected 120 KiB byte-limit notice, got: ${noticeBar.textContent}`,
+      );
+
+      // R8-M2 Mobile: Start valid handoff on disc-1 -> broadcast openDiscussion disc-2 -> broadcast
+      // openDiscussion disc-1 -> late discussionHandoffResult(ok=true, sessionId="a1") MUST NOT redirect!
+      mHandoffPrompt.value = "Valid bounded mobile handoff prompt";
+      ws.sent.length = 0;
+      mHandoffSubmit.click();
+      const mHandoffReq = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff",
+      );
+      assert.ok(mHandoffReq && mHandoffReq.json.requestId);
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-2" }));
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          requestId: mHandoffReq.json.requestId,
+          discussionId: "disc-1",
+          ok: true,
+          sessionId: "a1",
+        }),
+      );
+      // Verify mobile STAYED on disc-1 (discussion view still visible, NOT redirected to agent a1)!
+      assert.equal(
+        env.document.getElementById("mobile-discussion-view").hidden,
+        false,
+        "R8-M2 mobile: intervening broadcast navigation away and back must prevent late handoff auto-redirect",
+      );
+      ws.sent.length = 0;
+      composeInput.value = "";
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        countDangerousWrites(),
+        0,
+        "R8-M2 mobile: submitting on disc-1 after ignored late handoff must emit ZERO agent input",
+      );
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -6404,6 +7005,7 @@ async function main() {
   await testDesktopAndMobileRound5Hardening();
   await testDesktopAndMobileRound6Hardening();
   await testDesktopAndMobileRound7Hardening();
+  await testDesktopAndMobileRound8Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

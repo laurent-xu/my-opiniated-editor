@@ -122,12 +122,13 @@ std::string browser_discussion_js() {
       };
     }
 
+    const MAX_HANDOFF_PROMPT_BYTES = 120 * 1024;
     const utf8Encoder = new TextEncoder();
     function utf8ByteLength(value) {
       return utf8Encoder.encode(String(value || "")).length;
     }
 
-    function mergeDecisionOptions(existingDec, incomingDec) {
+    function mergeDecisionOptions(existingDec, incomingDec, fromDecisionsPage = false) {
       const optStart = Number(incomingDec.optionStartIndex || 0);
       const incomingOpts = Array.isArray(incomingDec.options) ? incomingDec.options : [];
       const incomingTokens = Array.isArray(incomingDec.optionTokens) ? incomingDec.optionTokens : [];
@@ -198,7 +199,13 @@ std::string browser_discussion_js() {
       const qIncomplete = qTotalBytes > 0 && (qOffset + utf8ByteLength(incomingDec.question)) < qTotalBytes;
       const rIncomplete = rTotalBytes > 0 && (rOffset + utf8ByteLength(incomingDec.recommendation)) < rTotalBytes;
       const textTruncated = Boolean(incomingDec.textTruncated) || qIncomplete || rIncomplete;
+      const loadedFromDecisionsPage = Boolean(fromDecisionsPage) ||
+        Boolean(existingDec && existingDec.loadedFromDecisionsPage);
+      const optionsElided = fromDecisionsPage
+        ? false
+        : (Boolean(incomingDec.optionsElided) || Boolean(existingDec && existingDec.optionsElided));
       const optsTruncated = Boolean(incomingDec.optionsTruncated) ||
+        optionsElided ||
         partialOpts.size > 0 ||
         mergedOpts.length < effectiveTotal;
       return {
@@ -212,7 +219,9 @@ std::string browser_discussion_js() {
         optionStartIndex: 0,
         totalOptions: effectiveTotal,
         textTruncated,
+        optionsElided,
         optionsTruncated: optsTruncated,
+        loadedFromDecisionsPage,
       };
     }
 
@@ -278,18 +287,23 @@ std::string browser_discussion_js() {
         ? tokens[entry.optionIndex]
         : "";
       const prevToken = typeof entry.optionToken === "string" ? entry.optionToken : "";
+      const matchedElidedPreview = Boolean(matched.optionsElided) ||
+        (Boolean(matched.optionsTruncated) && !matched.loadedFromDecisionsPage);
       if (prevToken || nextToken) {
         if (prevToken !== nextToken) {
           selectedDecisions.delete(id);
           return true;
         }
-      } else if (!entry.wasTruncated && entry.label && entry.label !== opts[entry.optionIndex]) {
+      } else if (!entry.wasTruncated && !matchedElidedPreview && entry.label &&
+                 entry.label !== opts[entry.optionIndex]) {
         selectedDecisions.delete(id);
         return true;
       }
-      entry.label = opts[entry.optionIndex];
-      entry.optionToken = nextToken;
-      entry.wasTruncated = Boolean(matched.optionsTruncated);
+      if (!matchedElidedPreview || !entry.label) {
+        entry.label = opts[entry.optionIndex];
+      }
+      entry.optionToken = nextToken || prevToken;
+      entry.wasTruncated = Boolean(matched.optionsTruncated) && !entry.label;
       return false;
     }
 
@@ -1072,7 +1086,7 @@ std::string browser_discussion_js() {
         : [];
       const totalDecisions = Number(activeDetail.totalBatchedUserDecisions || decisions.length);
       const hasIncompleteDecision = decisions.some(
-        (d) => Boolean(d.optionsTruncated) || Boolean(d.textTruncated),
+        (d) => Boolean(d.optionsElided) || Boolean(d.optionsTruncated) || Boolean(d.textTruncated),
       );
       const decCursor = decisionsPagination.discussionId === activeDetail.id
         ? computeDecisionsCursor(totalDecisions)
@@ -1131,20 +1145,29 @@ std::string browser_discussion_js() {
           const options = Array.isArray(dec.options) ? dec.options : [];
           const optionTokens = Array.isArray(dec.optionTokens) ? dec.optionTokens : [];
           const partialSet = new Set(Array.isArray(dec.partialOptionIndices) ? dec.partialOptionIndices : []);
+          const decisionTextIncomplete = Boolean(dec.textTruncated);
+          const previewOptionsIncomplete = Boolean(dec.optionsElided) ||
+            (Boolean(dec.optionsTruncated) && !dec.loadedFromDecisionsPage);
           for (let optIdx = 0; optIdx < options.length; ++optIdx) {
             const opt = options[optIdx];
             const optToken = typeof optionTokens[optIdx] === "string" ? optionTokens[optIdx] : "";
             const isPartialOption = partialSet.has(optIdx);
+            const optionDisabled = isPartialOption || previewOptionsIncomplete || decisionTextIncomplete;
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "disc-option-pill";
-            btn.disabled = isPartialOption;
+            btn.disabled = optionDisabled;
+            if (optionDisabled) {
+              btn.title = isPartialOption
+                ? "Option text is still loading"
+                : "Load full decisions before selecting an option";
+            }
             if (curSel && curSel.optionIndex === optIdx) {
               btn.classList.add("active");
             }
             btn.textContent = isPartialOption ? `${opt} (loading more text...)` : opt;
             btn.addEventListener("click", () => {
-              if (isPartialOption) {
+              if (optionDisabled) {
                 return;
               }
               const existing = selectedDecisions.get(dec.id);
@@ -1167,11 +1190,19 @@ std::string browser_discussion_js() {
           const customBtn = document.createElement("button");
           customBtn.type = "button";
           customBtn.className = "disc-option-pill";
+          const customDisabled = decisionTextIncomplete && !selectedDecisions.has(dec.id);
+          customBtn.disabled = customDisabled;
+          if (customDisabled) {
+            customBtn.title = "Load full decisions to read the complete question before answering";
+          }
           if (curSel !== null && curSel.optionIndex === null) {
             customBtn.classList.add("active");
           }
           customBtn.textContent = curSel !== null ? "Marked answered" : "Answer in nudge";
           customBtn.addEventListener("click", () => {
+            if (customDisabled) {
+              return;
+            }
             if (selectedDecisions.has(dec.id)) {
               selectedDecisions.delete(dec.id);
             } else {
@@ -1776,6 +1807,14 @@ std::string browser_discussion_js() {
         handoffPromptInput?.focus();
         return;
       }
+      const promptBytes = utf8ByteLength(promptValue);
+      if (promptBytes > MAX_HANDOFF_PROMPT_BYTES) {
+        setHandoffError(
+          `Handoff prompt exceeds the 120 KiB exact direct-delivery limit (${promptBytes} bytes; maximum ${MAX_HANDOFF_PROMPT_BYTES} bytes).`,
+        );
+        handoffPromptInput?.focus();
+        return;
+      }
       if (!promptValue.trim()) {
         setHandoffError("Handoff prompt must not be empty.");
         handoffPromptInput?.focus();
@@ -1998,11 +2037,11 @@ std::string browser_discussion_js() {
           decisionsPagination.totalDecisions = totalDecisions;
           for (let i = 0; i < incomingDecisions.length; ++i) {
             const dec = incomingDecisions[i];
-            if (dec && dec.id && !dec.optionsTruncated && !dec.textTruncated) {
-              const norm = mergeDecisionOptions(null, dec);
+            if (dec && dec.id && !dec.optionsElided && !dec.optionsTruncated && !dec.textTruncated) {
+              const norm = mergeDecisionOptions(null, dec, false);
               decisionsPagination.fullById.set(dec.id, norm);
               decisionsPagination.orderByIndex.set(i, dec.id);
-              if (!norm.optionsTruncated && !norm.textTruncated) {
+              if (!norm.optionsElided && !norm.optionsTruncated && !norm.textTruncated) {
                 decisionsPagination.coveredIndices.add(i);
               }
             }
@@ -2023,12 +2062,12 @@ std::string browser_discussion_js() {
           );
           for (let i = 0; i < incomingDecisions.length; ++i) {
             const dec = incomingDecisions[i];
-            if (dec && dec.id && !dec.optionsTruncated && !dec.textTruncated &&
+            if (dec && dec.id && !dec.optionsElided && !dec.optionsTruncated && !dec.textTruncated &&
                 !decisionsPagination.fullById.has(dec.id)) {
-              const norm = mergeDecisionOptions(null, dec);
+              const norm = mergeDecisionOptions(null, dec, false);
               decisionsPagination.fullById.set(dec.id, norm);
               decisionsPagination.orderByIndex.set(i, dec.id);
-              if (!norm.optionsTruncated && !norm.textTruncated) {
+              if (!norm.optionsElided && !norm.optionsTruncated && !norm.textTruncated) {
                 decisionsPagination.coveredIndices.add(i);
               }
             }
@@ -2113,10 +2152,10 @@ std::string browser_discussion_js() {
             }
             const serverIdx = fromIdx + offset;
             const prevDec = decisionsPagination.fullById.get(dec.id) || null;
-            const merged = mergeDecisionOptions(prevDec, dec);
+            const merged = mergeDecisionOptions(prevDec, dec, true);
             decisionsPagination.fullById.set(dec.id, merged);
             decisionsPagination.orderByIndex.set(serverIdx, dec.id);
-            const decisionComplete = !merged.optionsTruncated && !merged.textTruncated &&
+            const decisionComplete = !merged.optionsElided && !merged.optionsTruncated && !merged.textTruncated &&
               (serverIdx < serverNextIdx ||
                (serverIdx === serverNextIdx && serverNextOptIdx === 0 &&
                 !serverNextField && serverNextByteOffset === 0));
