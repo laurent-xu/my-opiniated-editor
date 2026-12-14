@@ -306,7 +306,21 @@ bool pane_has_pending_launch(AgentContext const& agent, std::string_view const t
   });
 }
 
-void record_completed_agent_ledger_dispatch(WorkspaceServices& services,
+bool pane_owned_by_live_agent_session(AgentSessionRuntime const& runtime, TrayManager const& trays,
+                                      std::string_view const tray_key, PaneId const pane_id,
+                                      AgentSessionId const& expected_id) {
+  if (!trays.has_pane(tray_key, pane_id)) {
+    return false;
+  }
+  AgentSession const* const owner = runtime.find_active_for_pane(tray_key, pane_id);
+  if (owner == nullptr || owner->id != expected_id) {
+    return false;
+  }
+  return owner->state != AgentSessionState::CLOSED && owner->state != AgentSessionState::ARCHIVED &&
+         !is_interrupted_session(*owner);
+}
+
+void record_completed_agent_ledger_dispatch(AgentContext& agent, WorkspaceServices& services,
                                             std::optional<LedgerDispatchMode> const dispatch_mode,
                                             std::optional<std::string> const& ledger_item_id,
                                             AgentProvider const provider,
@@ -317,7 +331,7 @@ void record_completed_agent_ledger_dispatch(WorkspaceServices& services,
       !is_valid_ledger_item_id(*ledger_item_id)) {
     return;
   }
-  static_cast<void>(services.ledger.manager.record_dispatch(
+  LedgerMutationResult const res = services.ledger.manager.record_dispatch(
       LedgerDispatchRecord{
           .id = LedgerItemId(*ledger_item_id),
           .mode = *dispatch_mode,
@@ -325,8 +339,14 @@ void record_completed_agent_ledger_dispatch(WorkspaceServices& services,
           .tray_key = std::string(tray_key),
           .session_id = session_id.value(),
       },
-      current_ledger_timestamp_ms()));
-  send_ledger_snapshot_event(channels.view, services.ledger.manager);
+      current_ledger_timestamp_ms());
+  if (!res.ok) {
+    agent.runtime.set_status_notice(
+        "Agent launched (" + session_id.value() +
+        "), but ledger link save failed: " + res.error.value_or("record_dispatch returned false"));
+  } else {
+    send_ledger_snapshot_event(channels.view, services.ledger.manager);
+  }
 }
 
 struct PreparedPaneLaunchOutcome {
@@ -440,10 +460,12 @@ bool reconcile_closed_or_missing_panes(
   bool changed = false;
   std::vector<std::string> const destroyed = trays.take_destroyed_tray_keys();
   for (std::string const& tray_key : destroyed) {
+    cancel_pending_discussion_creates_for_tray(services, tray_key);
     changed = agent.runtime.archive_tray(tray_key, now) > 0U || changed;
     changed = services.discussion.manager.archive_tray(tray_key, disc_now) > 0U || changed;
   }
   if (extra_removed_tray_key.has_value() && !extra_removed_tray_key->empty()) {
+    cancel_pending_discussion_creates_for_tray(services, *extra_removed_tray_key);
     changed = agent.runtime.archive_tray(*extra_removed_tray_key, now) > 0U || changed;
     changed =
         services.discussion.manager.archive_tray(*extra_removed_tray_key, disc_now) > 0U || changed;
@@ -518,6 +540,55 @@ bool has_pending_handoff_for_discussion(AgentContext const& agent,
   return std::ranges::any_of(agent.pending_launches, [&](PendingAgentLaunch const& pending) {
     return pending.handoff.has_value() && pending.handoff->discussion_id == discussion_id;
   });
+}
+
+void invalidate_pending_handoffs_for_discussion(TrayManager const& trays,
+                                                ParentCommandDispatcher const& dispatcher,
+                                                AgentContext& agent, WorkspaceServices& services,
+                                                DiscussionId const& discussion_id,
+                                                std::string const& reason,
+                                                ParentChannels const channels) {
+  std::size_t index = 0U;
+  while (index < agent.pending_launches.size()) {
+    PendingAgentLaunch& pending = agent.pending_launches[index];
+    if (pending.kind != PendingAgentLaunchKind::DISCUSSION_HANDOFF ||
+        !pending.handoff.has_value() || pending.handoff->discussion_id != discussion_id) {
+      ++index;
+      continue;
+    }
+    if (pending.phase == PendingAgentLaunchPhase::WAITING_FOR_PROMPT) {
+      PendingDiscussionHandoffInfo const handoff = *pending.handoff;
+      agent.pending_launches.erase(agent.pending_launches.begin() +
+                                   static_cast<std::ptrdiff_t>(index));
+      fail_discussion_handoff_launch(trays, dispatcher, agent, services, handoff, reason, channels);
+      continue;
+    }
+    if (pending.phase == PendingAgentLaunchPhase::WAITING_FOR_VERIFIED_LAUNCH &&
+        pending.verified_paths.has_value()) {
+      bool revoked = ::unlink(pending.verified_paths->ticket_file.c_str()) == 0;
+      if (!revoked && errno == ENOENT) {
+        revoked = ::unlink(pending.verified_paths->claimed_file.c_str()) == 0;
+      }
+      if (revoked) {
+        PendingAgentLaunch failed = std::move(pending);
+        agent.pending_launches.erase(agent.pending_launches.begin() +
+                                     static_cast<std::ptrdiff_t>(index));
+        cleanup_verified_launch_files(*failed.verified_paths);
+        if (failed.launched_session_id.has_value()) {
+          rollback_unverified_launch_session(agent, *failed.launched_session_id,
+                                             failed.plan_command);
+          reload_agent_overlay_if_open(agent, services);
+        }
+        fail_discussion_handoff_launch(trays, dispatcher, agent, services, *failed.handoff, reason,
+                                       channels);
+        continue;
+      }
+    }
+    // Already committed/in-flight past Phase 2: mark invalidated so completion never binds a stale
+    // prompt onto a newer or archived revision.
+    pending.handoff->invalidated_reason = reason;
+    ++index;
+  }
 }
 
 void enqueue_pending_shell_command(AgentContext& agent, std::string tray_key, PaneId const pane_id,
@@ -689,6 +760,43 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         continue;
       }
 
+      // NEW_AGENT or DISCUSSION_HANDOFF: revalidate discussion revision before dispatching!
+      if (pending.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+          pending.handoff.has_value()) {
+        PendingDiscussionHandoffInfo const& ho = *pending.handoff;
+        std::optional<std::string> invalid_reason = ho.invalidated_reason;
+        if (!invalid_reason.has_value()) {
+          Discussion const* const disc = services.discussion.manager.find(ho.discussion_id);
+          if (disc == nullptr || disc->state == AgentSessionState::ARCHIVED) {
+            invalid_reason = "Discussion was archived before handoff launched.";
+          } else if (std::optional<std::string> const ineligible =
+                         discussion_handoff_ineligible_reason(*disc);
+                     ineligible.has_value()) {
+            invalid_reason = *ineligible;
+          } else if (ho.approved_summary_revision > 0U &&
+                     disc->summary_revision != ho.approved_summary_revision) {
+            invalid_reason =
+                "Discussion summary changed while implementer pane was preparing; refresh preview.";
+          } else if (!ho.allow_replace_live_implementer &&
+                     disc->bound_implementer_session_id.has_value()) {
+            if (AgentSession const* const bound =
+                    agent.runtime.find(*disc->bound_implementer_session_id);
+                bound != nullptr && bound->state != AgentSessionState::ARCHIVED &&
+                bound->state != AgentSessionState::CLOSED) {
+              invalid_reason =
+                  "Another live implementer is already bound; confirm replacement to retry.";
+            }
+          }
+        }
+        if (invalid_reason.has_value()) {
+          PendingDiscussionHandoffInfo const handoff = ho;
+          erase_current();
+          fail_discussion_handoff_launch(trays, dispatcher, agent, services, handoff,
+                                         *invalid_reason, channels);
+          continue;
+        }
+      }
+
       // NEW_AGENT or DISCUSSION_HANDOFF: dispatch now that shell prompt is ready!
       PreparedPaneLaunchOutcome dispatched = dispatch_agent_on_ready_pane(
           trays, agent, services, pending.tray_key, pending.pane_id, pending.provider,
@@ -729,12 +837,12 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
                                            completed.tray_key, completed.pane_id,
                                            *dispatched.session_id, channels, browser_pane_view);
       } else {
-        record_completed_agent_ledger_dispatch(
-            services, completed.ledger_dispatch_mode, completed.provenance.ledger_item_id,
-            completed.provider, completed.tray_key, *dispatched.session_id, channels);
         if (completed.success_notice.has_value()) {
           agent.runtime.set_status_notice(*completed.success_notice);
         }
+        record_completed_agent_ledger_dispatch(
+            agent, services, completed.ledger_dispatch_mode, completed.provenance.ledger_item_id,
+            completed.provider, completed.tray_key, *dispatched.session_id, channels);
         services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
         reload_agent_overlay_if_open(agent, services);
         any_publish = true;
@@ -750,7 +858,10 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
     }
     std::string const launch_status =
         read_launch_status_file_nonblocking(pending.verified_paths->status_file);
-    if (launch_status == "ok") {
+    std::error_code commit_ec;
+    bool const committed_exists =
+        std::filesystem::exists(pending.verified_paths->committed_file, commit_ec) && !commit_ec;
+    if (launch_status == "ok" && committed_exists) {
       PendingAgentLaunch completed = std::move(pending);
       erase_current();
       cleanup_verified_launch_files(*completed.verified_paths);
@@ -760,12 +871,12 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
             trays, dispatcher, agent, services, *completed.handoff, completed.tray_key,
             completed.pane_id, *completed.launched_session_id, channels, browser_pane_view);
       } else {
-        record_completed_agent_ledger_dispatch(
-            services, completed.ledger_dispatch_mode, completed.provenance.ledger_item_id,
-            completed.provider, completed.tray_key, *completed.launched_session_id, channels);
         if (completed.success_notice.has_value()) {
           agent.runtime.set_status_notice(*completed.success_notice);
         }
+        record_completed_agent_ledger_dispatch(
+            agent, services, completed.ledger_dispatch_mode, completed.provenance.ledger_item_id,
+            completed.provider, completed.tray_key, *completed.launched_session_id, channels);
         services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
         reload_agent_overlay_if_open(agent, services);
         any_publish = true;
@@ -777,9 +888,13 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
       PendingAgentLaunch failed = std::move(pending);
       erase_current();
       std::string const err =
-          format_verified_launch_error(launch_status, failed.verified_paths->directory);
+          launch_status == "ok"
+              ? "Launch reported ok without Phase 2 commit marker; aborted."
+              : format_verified_launch_error(launch_status, failed.verified_paths->directory);
       cleanup_verified_launch_files(*failed.verified_paths);
       rollback_unverified_launch_session(agent, *failed.launched_session_id, failed.plan_command);
+      services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+      reload_agent_overlay_if_open(agent, services);
       if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF && failed.handoff.has_value()) {
         fail_discussion_handoff_launch(trays, dispatcher, agent, services, *failed.handoff, err,
                                        channels);
@@ -809,6 +924,8 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         std::string const err = format_verified_launch_error("", failed.verified_paths->directory);
         cleanup_verified_launch_files(*failed.verified_paths);
         rollback_unverified_launch_session(agent, *failed.launched_session_id, failed.plan_command);
+        services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+        reload_agent_overlay_if_open(agent, services);
         if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
             failed.handoff.has_value()) {
           fail_discussion_handoff_launch(trays, dispatcher, agent, services, *failed.handoff, err,
@@ -820,33 +937,41 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         continue;
       }
       // Helper already won Phase 2 rename(claimed, committed) — wait briefly for its pre-opened
-      // watcher to report final "ok" or "exec_fail:..." rather than rolling back a running agent!
+      // watcher to report final "ok" or "exec_fail:...".
       pending.phase = PendingAgentLaunchPhase::WAITING_FOR_COMMITTED_STATUS;
       pending.deadline = now + std::chrono::milliseconds(2000);
       ++index;
       continue;
     }
 
-    // WAITING_FOR_COMMITTED_STATUS expired without exec_fail: committed_file exists, so retain the
-    // registration with an explicit warning rather than silently dropping a potentially live agent.
-    PendingAgentLaunch committed = std::move(pending);
+    // R5-H2: WAITING_FOR_COMMITTED_STATUS expired without a confirmed "ok" status — NEVER emit a
+    // false-positive successful handoff or bind an unconfirmed implementer! Terminate any leftover
+    // foreground process on the target pane, roll back provisional registration, and fail closed.
+    PendingAgentLaunch unconfirmed = std::move(pending);
     erase_current();
-    cleanup_verified_launch_files(*committed.verified_paths);
-    if (committed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
-        committed.handoff.has_value()) {
-      finalize_discussion_handoff_launch(
-          trays, dispatcher, agent, services, *committed.handoff, committed.tray_key,
-          committed.pane_id, *committed.launched_session_id, channels, browser_pane_view,
-          "implementer launch committed without final status confirmation");
+    cleanup_verified_launch_files(*unconfirmed.verified_paths);
+    if (std::optional<base::ProcessId> const pgid =
+            trays.terminate_pane_foreground(unconfirmed.tray_key, unconfirmed.pane_id);
+        pgid.has_value()) {
+      agent.pending_kills.push_back(PendingProcessKill{
+          .tray_key = unconfirmed.tray_key,
+          .pane_id = unconfirmed.pane_id,
+          .process_group = *pgid,
+          .escalate_at = now + ARCHIVE_STOP_GRACE_PERIOD,
+      });
+    }
+    rollback_unverified_launch_session(agent, *unconfirmed.launched_session_id,
+                                       unconfirmed.plan_command);
+    services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+    reload_agent_overlay_if_open(agent, services);
+    if (unconfirmed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+        unconfirmed.handoff.has_value()) {
+      fail_discussion_handoff_launch(
+          trays, dispatcher, agent, services, *unconfirmed.handoff,
+          "Implementer launch confirmation was not received; handoff aborted.", channels);
     } else {
-      record_completed_agent_ledger_dispatch(
-          services, committed.ledger_dispatch_mode, committed.provenance.ledger_item_id,
-          committed.provider, committed.tray_key, *committed.launched_session_id, channels);
-      agent.runtime.set_status_notice("Agent launch committed without final status confirmation");
-      services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
-      reload_agent_overlay_if_open(agent, services);
+      agent.runtime.set_status_notice("Agent launch confirmation was not received; launch aborted");
       any_publish = true;
-      any_redraw = committed.focus_on_complete || agent.overlay != nullptr;
     }
   }
 
@@ -1098,6 +1223,11 @@ void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent) {
       remaining.push_back(std::move(pending));
       continue;
     }
+    if (pending.expected_agent_session_id.has_value() &&
+        !pane_owned_by_live_agent_session(agent.runtime, trays, pending.tray_key, pending.pane_id,
+                                          *pending.expected_agent_session_id)) {
+      continue;
+    }
     if (trays.write_pane_input(pending.tray_key, pending.pane_id, pending.bytes)) {
       agent.runtime.record_pane_activity(pending.tray_key, pending.pane_id,
                                          current_agent_timestamp());
@@ -1117,6 +1247,11 @@ bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
   remaining.reserve(agent.pending_pane_pastes.size());
   std::vector<std::pair<std::string, PaneId>> busy_panes;
   for (PendingPanePaste& paste : agent.pending_pane_pastes) {
+    if (paste.expected_agent_session_id.has_value() &&
+        !pane_owned_by_live_agent_session(agent.runtime, trays, paste.tray_key, paste.pane_id,
+                                          *paste.expected_agent_session_id)) {
+      continue;
+    }
     std::pair<std::string, PaneId> const key{paste.tray_key, paste.pane_id};
     if (std::ranges::find(busy_panes, key) != busy_panes.end()) {
       paste.last_progress_at = now;
@@ -1152,6 +1287,7 @@ bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
           .pane_id = paste.pane_id,
           .bytes = "\r",
           .send_at = now + std::chrono::milliseconds(60),
+          .expected_agent_session_id = std::move(paste.expected_agent_session_id),
       });
     }
   }
@@ -1160,7 +1296,7 @@ bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
 }
 
 bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, ClipboardContext& clipboard,
-                        PanePasteRequest const request) {
+                        PanePasteRequest const& request) {
   std::optional<std::string> payload =
       trays.build_pane_paste_payload(request.tray_key, request.pane_id, request.text);
   if (!payload.has_value()) {
@@ -1185,6 +1321,7 @@ bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, ClipboardContex
       .offset = 0U,
       .submit_enter_after = request.submit_enter_after,
       .last_progress_at = std::chrono::steady_clock::now(),
+      .expected_agent_session_id = request.expected_agent_session_id,
   });
   static_cast<void>(process_pending_pane_pastes(trays, agent, clipboard));
   return true;
@@ -1437,7 +1574,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         id.has_value() && !action.initial_prompt.empty()) {
       if (AgentSession const* const existing = agent.runtime.find(*id); existing != nullptr) {
         AgentSession const session = *existing;
-        if (trays.has_pane(session.location.tray_key, session.location.pane_id)) {
+        if (pane_owned_by_live_agent_session(agent.runtime, trays, session.location.tray_key,
+                                             session.location.pane_id, session.id)) {
           static_cast<void>(
               trays.focus_tray_pane(session.location.tray_key, session.location.pane_id));
           if (enqueue_pane_paste(trays, agent, clipboard,
@@ -1446,6 +1584,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
                                      .pane_id = session.location.pane_id,
                                      .text = action.initial_prompt,
                                      .submit_enter_after = action.submit,
+                                     .expected_agent_session_id = session.id,
                                  })) {
             agent.runtime.record_pane_activity(session.location.tray_key, session.location.pane_id,
                                                now);
@@ -1458,7 +1597,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
           publish = true;
           redraw = true;
         } else {
-          agent.runtime.set_status_notice("Target agent pane is no longer open");
+          agent.runtime.set_status_notice(
+              "Cannot send prompt: agent session is no longer active on that pane");
           publish = true;
         }
       }
@@ -1582,7 +1722,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
             redraw = launched.redraw || redraw;
             if (launched.launched && launched.session_id.has_value() && dispatch_mode.has_value()) {
               record_completed_agent_ledger_dispatch(
-                  services, dispatch_mode, std::optional<std::string>(action.ledger_item_id),
+                  agent, services, dispatch_mode, std::optional<std::string>(action.ledger_item_id),
                   *provider, launched.tray_key, *launched.session_id, channels);
             }
           }
@@ -1899,7 +2039,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       publish = true;
     } else {
       bool const destroyed = trays.destroy_tray(*tray_id);
-      static_cast<void>(reconcile_closed_or_missing_panes(trays, agent, services));
+      std::string const cleared_key = tray_id->key();
+      static_cast<void>(reconcile_closed_or_missing_panes(trays, agent, services, cleared_key));
       reload_agent_overlay_if_open(agent, services);
       if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
           overlay != nullptr) {
@@ -2169,7 +2310,7 @@ bool poll_pending_tray_provisions(TrayManager& trays, ParentCommandDispatcher& d
             std::move(prompt), channels, provenance, std::nullopt, std::nullopt, dispatch_mode_opt,
             bg_notice, focus_on_complete);
         if (launched.launched && launched.session_id.has_value()) {
-          record_completed_agent_ledger_dispatch(services, dispatch_mode_opt,
+          record_completed_agent_ledger_dispatch(agent, services, dispatch_mode_opt,
                                                  provenance.ledger_item_id, *launch_provider,
                                                  target_tray_key, *launched.session_id, channels);
           if (bg_notice.has_value()) {

@@ -1499,9 +1499,13 @@ bool DiscussionManager::reopen_archived(DiscussionId const& id, DiscussionTimest
 
 bool DiscussionManager::record_handoff(DiscussionId const& id, AgentProvider const provider,
                                        std::string approved_prompt, AgentSessionId session_id,
-                                       DiscussionTimestamp const now) {
+                                       DiscussionTimestamp const now,
+                                       std::uint64_t const expected_summary_revision) {
   Discussion* const discussion = find_mutable(id);
-  if (discussion == nullptr) {
+  if (discussion == nullptr || discussion->state == AgentSessionState::ARCHIVED) {
+    return false;
+  }
+  if (expected_summary_revision > 0U && discussion->summary_revision != expected_summary_revision) {
     return false;
   }
   discussion->bound_implementer_provider = provider;

@@ -108,6 +108,7 @@ struct PendingDiscussionCreate {
   std::vector<AgentProvider> participants;
   std::optional<std::string> ledger_item_id = std::nullopt;
   bool open_in_ui = true;
+  std::optional<DiscussionId> open_discussion_at_request = std::nullopt;
   AsyncGitWorktreeProbe probe;
 };
 
@@ -167,6 +168,7 @@ struct PendingDelayedWrite {
   PaneId pane_id;
   std::string bytes;
   std::chrono::steady_clock::time_point send_at;
+  std::optional<AgentSessionId> expected_agent_session_id = std::nullopt;
 };
 
 struct PendingPanePaste {
@@ -176,6 +178,7 @@ struct PendingPanePaste {
   std::size_t offset = 0U;
   bool submit_enter_after = false;
   std::chrono::steady_clock::time_point last_progress_at;
+  std::optional<AgentSessionId> expected_agent_session_id = std::nullopt;
 };
 
 struct VerifiedLaunchPaths {
@@ -205,7 +208,10 @@ struct PendingDiscussionHandoffInfo {
   std::string request_id;
   AgentProvider provider = AgentProvider::CODEX;
   std::string approved_prompt;
+  std::uint64_t approved_summary_revision = 0U;
+  bool allow_replace_live_implementer = false;
   std::optional<std::string> ledger_item_id = std::nullopt;
+  std::optional<std::string> invalidated_reason = std::nullopt;
 };
 
 struct PendingAgentLaunch {
@@ -286,6 +292,7 @@ struct PanePasteRequest {
   PaneId pane_id;
   std::string_view text;
   bool submit_enter_after = false;
+  std::optional<AgentSessionId> expected_agent_session_id = std::nullopt;
 };
 
 struct AgentLaunchResult {
@@ -450,6 +457,11 @@ void reload_agent_overlay_if_open(
                                                         std::string_view tray_key, PaneId pane_id);
 [[nodiscard]] bool has_pending_handoff_for_discussion(AgentContext const& agent,
                                                       DiscussionId const& discussion_id);
+void invalidate_pending_handoffs_for_discussion(TrayManager const& trays,
+                                                ParentCommandDispatcher const& dispatcher,
+                                                AgentContext& agent, WorkspaceServices& services,
+                                                DiscussionId const& discussion_id,
+                                                std::string const& reason, ParentChannels channels);
 void enqueue_pending_shell_command(AgentContext& agent, std::string tray_key, PaneId pane_id,
                                    std::string shell_input);
 void enqueue_pending_editor_command(AgentContext& agent, std::string tray_key, PaneId pane_id,
@@ -472,7 +484,7 @@ void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent);
 bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
                                  ClipboardContext& clipboard);
 bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, ClipboardContext& clipboard,
-                        PanePasteRequest request);
+                        PanePasteRequest const& request);
 void open_agent_picker_for_quote(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                  AgentContext& agent, WorkspaceServices& services,
                                  QuotedPromptContext quoted, base::TerminalSize size);
@@ -518,6 +530,8 @@ bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher
                                      AgentContext& agent, WorkspaceServices& services,
                                      ParentChannels channels, bool browser_pane_view);
 void cancel_pending_discussion_creates(WorkspaceServices& services);
+void cancel_pending_discussion_creates_for_tray(WorkspaceServices& services,
+                                                std::string_view tray_key);
 void finalize_discussion_handoff_launch(
     TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
     WorkspaceServices& services, PendingDiscussionHandoffInfo const& handoff,

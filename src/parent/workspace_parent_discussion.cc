@@ -3,6 +3,7 @@
 #include <chrono>
 #include <exception>
 #include <filesystem>
+#include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -146,8 +147,9 @@ DiscussionFinalizeCreateResult finalize_discussion_create(
     manager.set_status_notice(err);
     return {.error = err};
   }
+  std::optional<std::string> ledger_warning;
   if (ledger_id.has_value() && is_valid_ledger_item_id(*ledger_id)) {
-    static_cast<void>(services.ledger.manager.record_dispatch(
+    LedgerMutationResult const dispatch_res = services.ledger.manager.record_dispatch(
         LedgerDispatchRecord{
             .id = LedgerItemId(*ledger_id),
             .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
@@ -156,14 +158,22 @@ DiscussionFinalizeCreateResult finalize_discussion_create(
             .session_id = std::nullopt,
             .discussion_id = created.id->value(),
         },
-        current_ledger_timestamp_ms()));
-    send_ledger_snapshot_event(channels.view, services.ledger.manager);
+        current_ledger_timestamp_ms());
+    if (!dispatch_res.ok) {
+      ledger_warning = "Discussion started, but ledger link save failed: " +
+                       dispatch_res.error.value_or("record_dispatch returned false");
+    } else {
+      send_ledger_snapshot_event(channels.view, services.ledger.manager);
+    }
   }
   services.discussion.queue.sync_from_sources(agent.runtime, manager);
   reload_agent_overlay_if_open(agent, services);
   bool opened = false;
   if (open_in_ui) {
     opened = open_discussion_in_ui(trays, dispatcher, agent, services, *created.id, channels);
+  }
+  if (ledger_warning.has_value()) {
+    manager.set_status_notice(*ledger_warning);
   }
   return {
       .id = created.id,
@@ -240,6 +250,12 @@ bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher
   if (changed.empty()) {
     return false;
   }
+  for (DiscussionId const& id : changed) {
+    invalidate_pending_handoffs_for_discussion(
+        trays, dispatcher, agent, services, id,
+        "Discussion updated while implementer was preparing; refresh preview before handing off.",
+        channels);
+  }
   services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
   reload_agent_overlay_if_open(agent, services);
   publish_parent_status(trays, dispatcher, agent, services, channels.status);
@@ -285,10 +301,23 @@ bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher
       any_completed = true;
       continue;
     }
+    // R5-H6: Revalidate non-external tray lifetime before finalizing so tray clearing/removal
+    // during an async Git probe never resurrects a discussion for a destroyed tray.
+    if (!finished.base_location.tray_key.starts_with("external:")) {
+      std::optional<TraySnapshot> const tray_snap =
+          trays.tray_snapshot(finished.base_location.tray_key);
+      if (!tray_snap.has_value()) {
+        any_completed = true;
+        continue;
+      }
+    }
     finished.base_location.is_git_repository = *git_result;
+    bool const should_open =
+        finished.open_in_ui &&
+        services.discussion.manager.open_discussion_id() == finished.open_discussion_at_request;
     DiscussionFinalizeCreateResult const created = finalize_discussion_create(
         trays, dispatcher, agent, services, finished.base_location, std::move(finished.topic),
-        std::move(finished.participants), finished.ledger_item_id, finished.open_in_ui, channels);
+        std::move(finished.participants), finished.ledger_item_id, should_open, channels);
     any_redraw = created.redraw || any_redraw;
     any_completed = true;
   }
@@ -309,6 +338,23 @@ void cancel_pending_discussion_creates(WorkspaceServices& services) {
   services.discussion.pending_creates.clear();
 }
 
+void cancel_pending_discussion_creates_for_tray(WorkspaceServices& services,
+                                                std::string_view const tray_key) {
+  if (tray_key.empty()) {
+    return;
+  }
+  std::size_t index = 0U;
+  while (index < services.discussion.pending_creates.size()) {
+    if (services.discussion.pending_creates[index].base_location.tray_key == tray_key) {
+      services.discussion.pending_creates[index].probe.cancel();
+      services.discussion.pending_creates.erase(services.discussion.pending_creates.begin() +
+                                                static_cast<std::ptrdiff_t>(index));
+      continue;
+    }
+    ++index;
+  }
+}
+
 void fail_discussion_handoff_launch(TrayManager const& trays,
                                     ParentCommandDispatcher const& dispatcher,
                                     AgentContext const& agent, WorkspaceServices& services,
@@ -316,6 +362,7 @@ void fail_discussion_handoff_launch(TrayManager const& trays,
                                     std::string const& error_message,
                                     ParentChannels const channels) {
   services.discussion.manager.set_status_notice(error_message);
+  services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
   send_discussion_handoff_result_event(channels.view,
                                        DiscussionHandoffResultEventInput{
                                            .request_id = handoff.request_id,
@@ -334,15 +381,56 @@ void finalize_discussion_handoff_launch(
     std::optional<std::string> const& extra_warning) {
   DiscussionManager& manager = services.discussion.manager;
   UnifiedQueueCoordinator& queue = services.discussion.queue;
+
+  // R5-H5: Revalidate discussion eligibility and approved summary revision before binding, so a
+  // discussion mutated or archived while the implementer launched can NEVER bind an obsolete
+  // approved prompt onto a newer revision!
+  std::optional<std::string> stale_reason = handoff.invalidated_reason;
+  if (!stale_reason.has_value()) {
+    Discussion const* const current = manager.find(handoff.discussion_id);
+    if (current == nullptr || current->state == AgentSessionState::ARCHIVED) {
+      stale_reason = "Discussion was archived before handoff completed.";
+    } else if (handoff.approved_summary_revision > 0U &&
+               current->summary_revision != handoff.approved_summary_revision) {
+      stale_reason =
+          "Discussion summary changed before handoff completed; refresh preview before handing "
+          "off.";
+    }
+  }
+  if (stale_reason.has_value()) {
+    if (launched_pane_id.has_value()) {
+      if (std::optional<base::ProcessId> const pgid =
+              trays.terminate_pane_foreground(launched_tray_key, *launched_pane_id);
+          pgid.has_value()) {
+        agent.pending_kills.push_back(PendingProcessKill{
+            .tray_key = std::string(launched_tray_key),
+            .pane_id = *launched_pane_id,
+            .process_group = *pgid,
+            .escalate_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500),
+        });
+      }
+    }
+    try {
+      agent.runtime.rollback_launch(session_id);
+    } catch (std::exception const& rollback_err) {
+      std::cerr << "workspace_parent: rollback stale handoff launch failed: " << rollback_err.what()
+                << '\n';
+    }
+    reload_agent_overlay_if_open(agent, services);
+    fail_discussion_handoff_launch(trays, dispatcher, agent, services, handoff, *stale_reason,
+                                   channels);
+    return;
+  }
+
   bool disc_persisted = false;
   std::string warning_detail;
   if (extra_warning.has_value() && !extra_warning->empty()) {
     warning_detail = *extra_warning;
   }
   try {
-    disc_persisted =
-        manager.record_handoff(handoff.discussion_id, handoff.provider, handoff.approved_prompt,
-                               session_id, current_discussion_timestamp());
+    disc_persisted = manager.record_handoff(
+        handoff.discussion_id, handoff.provider, handoff.approved_prompt, session_id,
+        current_discussion_timestamp(), handoff.approved_summary_revision);
     if (!disc_persisted) {
       if (!warning_detail.empty()) {
         warning_detail += "; ";
@@ -388,7 +476,11 @@ void finalize_discussion_handoff_launch(
     }
   }
 
-  if (launched_pane_id.has_value()) {
+  bool const initiating_discussion_still_open =
+      manager.open_discussion_id() == handoff.discussion_id;
+  bool const another_discussion_open =
+      manager.open_discussion_id().has_value() && !initiating_discussion_still_open;
+  if (launched_pane_id.has_value() && !another_discussion_open) {
     static_cast<void>(trays.focus_tray_pane(launched_tray_key, *launched_pane_id));
   }
   if (Discussion const* const updated = manager.find(handoff.discussion_id); updated != nullptr) {
@@ -401,7 +493,9 @@ void finalize_discussion_handoff_launch(
                                            .ok = true,
                                            .session_id = session_id.value(),
                                        });
-  manager.set_open_discussion(std::nullopt);
+  if (initiating_discussion_still_open) {
+    manager.set_open_discussion(std::nullopt);
+  }
   if (disc_persisted && ledger_persisted && warning_detail.empty()) {
     manager.set_status_notice("Handed off to " +
                               std::string(agent_provider_display_name(handoff.provider)) + " (" +
@@ -501,6 +595,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
               .participants = std::move(participants),
               .ledger_item_id = std::move(ledger_id),
               .open_in_ui = true,
+              .open_discussion_at_request = manager.open_discussion_id(),
               .probe = AsyncGitWorktreeProbe::start(validated.location->workspace_path, true),
           });
           manager.set_status_notice("Inspecting workspace...");
@@ -646,6 +741,9 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       }
       if (options_valid) {
         if (manager.nudge(*id, std::move(effective_message), effective_answered_ids, now)) {
+          invalidate_pending_handoffs_for_discussion(
+              trays, dispatcher, agent, services, *id,
+              "Discussion nudged before pending handoff launched; refresh preview.", channels);
           reload_agent_overlay_if_open(agent, services);
           if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
             send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
@@ -674,6 +772,9 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
   } else if (kind == "resume") {
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value() && manager.resume(*id, now)) {
+      invalidate_pending_handoffs_for_discussion(
+          trays, dispatcher, agent, services, *id,
+          "Discussion resumed before pending handoff launched; refresh preview.", channels);
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
         send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
       }
@@ -682,6 +783,9 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
   } else if (kind == "cancel") {
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value() && manager.cancel_active_turn(*id, now)) {
+      invalidate_pending_handoffs_for_discussion(
+          trays, dispatcher, agent, services, *id,
+          "Discussion changed before pending handoff launched; refresh preview.", channels);
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
         send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
       }
@@ -690,6 +794,9 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
   } else if (kind == "retry") {
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value() && manager.retry(*id, now)) {
+      invalidate_pending_handoffs_for_discussion(
+          trays, dispatcher, agent, services, *id,
+          "Discussion retried before pending handoff launched; refresh preview.", channels);
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
         send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
       }
@@ -701,6 +808,9 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       agent.runtime.cancel_archive_confirmation();
       AgentArchiveOutcome const outcome = manager.request_archive(*id, now);
       if (outcome == AgentArchiveOutcome::ARCHIVED) {
+        invalidate_pending_handoffs_for_discussion(
+            trays, dispatcher, agent, services, *id,
+            "Discussion was archived before pending handoff launched.", channels);
         queue.sync_from_sources(agent.runtime, manager);
         reload_agent_overlay_if_open(agent, services);
         redraw = agent.overlay != nullptr;
@@ -722,6 +832,11 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                        .expected_generation = action.confirmation_generation,
                    },
                    now)) {
+      if (action.confirmed) {
+        invalidate_pending_handoffs_for_discussion(
+            trays, dispatcher, agent, services, *expected_id,
+            "Discussion was archived before pending handoff launched.", channels);
+      }
       queue.sync_from_sources(agent.runtime, manager);
       reload_agent_overlay_if_open(agent, services);
       redraw = agent.overlay != nullptr;
@@ -847,6 +962,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                 .request_id = action.request_id,
                 .provider = *chosen,
                 .approved_prompt = approved_prompt,
+                .approved_summary_revision = snapshot.summary_revision,
+                .allow_replace_live_implementer = action.allow_replace_live_implementer,
                 .ledger_item_id = snapshot.ledger_item_id,
             };
             AgentLaunchResult const launched = launch_agent_in_tray(
@@ -948,6 +1065,7 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
         .participants = std::move(participants),
         .ledger_item_id = valid_ledger_id,
         .open_in_ui = request.focus,
+        .open_discussion_at_request = services.discussion.manager.open_discussion_id(),
         .probe = AsyncGitWorktreeProbe::start(validated.location->workspace_path, true),
     });
     services.discussion.manager.set_status_notice("Inspecting workspace...");

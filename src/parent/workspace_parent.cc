@@ -779,11 +779,13 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     static_cast<void>(::write(ready_pipe[1], &ok_code, 1U));
     ::close(ready_pipe[1]);
 
-    int exec_errno = 0;
-    char* const dst = reinterpret_cast<char*>(&exec_errno);
+    constexpr char EXEC_ARMED_BYTE = 'A';
+    constexpr char EXEC_CANCELED_BYTE = 'X';
+    std::array<char, 1U + sizeof(int)> pipe_buf{};
     std::size_t received = 0U;
-    while (received < sizeof(exec_errno)) {
-      ssize_t const n = ::read(exec_pipe[0], dst + received, sizeof(exec_errno) - received);
+    while (received < pipe_buf.size()) {
+      ssize_t const n =
+          ::read(exec_pipe[0], pipe_buf.data() + received, pipe_buf.size() - received);
       if (n > 0) {
         received += static_cast<std::size_t>(n);
         continue;
@@ -797,14 +799,30 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       break;
     }
     ::close(exec_pipe[0]);
-    if (received == sizeof(exec_errno) && exec_errno == ECANCELED) {
+    if (received >= 1U && pipe_buf[0] == EXEC_CANCELED_BYTE) {
       ::close(status_fd);
       static_cast<void>(::unlink(tmp_status_path.c_str()));
       ::_exit(0);
     }
-    std::string const payload = received == 0U
-                                    ? std::string("ok")
-                                    : (std::string("exec_fail:") + std::strerror(exec_errno));
+    if (char const* const watcher_fail = std::getenv("MOE_TEST_VERIFIED_LAUNCH_WATCHER_FAIL_FILE");
+        has_value(watcher_fail) && ::access(watcher_fail, F_OK) == 0) {
+      ::close(status_fd);
+      static_cast<void>(::unlink(tmp_status_path.c_str()));
+      ::_exit(0);
+    }
+    // R5-H2: ONLY exact 1-byte 'A' (written strictly AFTER Phase 2 rename(claimed, committed)
+    // immediately before execvp) followed by O_CLOEXEC EOF proves successful execvp(). Zero bytes
+    // means the helper died before commit, and 'A' + errno means execvp() failed.
+    std::string payload;
+    if (received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE) {
+      payload = "ok";
+    } else if (received == 1U + sizeof(int) && pipe_buf[0] == EXEC_ARMED_BYTE) {
+      int exec_errno = 0;
+      std::memcpy(&exec_errno, pipe_buf.data() + 1U, sizeof(exec_errno));
+      payload = std::string("exec_fail:") + std::strerror(exec_errno);
+    } else {
+      payload = "exec_fail:helper exited before commit";
+    }
     bool const wrote = write_fd_all(status_fd, payload);
     ::close(status_fd);
     if (!wrote || ::rename(tmp_status_path.c_str(), status_path) != 0) {
@@ -824,12 +842,20 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     ready_n = ::read(ready_pipe[0], &watcher_ready, 1U);
   } while (ready_n < 0 && errno == EINTR);
   ::close(ready_pipe[0]);
+  constexpr char EXEC_ARMED_BYTE = 'A';
+  constexpr char EXEC_CANCELED_BYTE = 'X';
   if (ready_n != 1 || watcher_ready != 0U) {
-    int const cancel_err = ECANCELED;
-    static_cast<void>(::write(exec_pipe[1], &cancel_err, sizeof(cancel_err)));
+    static_cast<void>(::write(exec_pipe[1], &EXEC_CANCELED_BYTE, 1U));
     ::close(exec_pipe[1]);
     write_verified_launch_status_atomic(status_path, "exec_fail:watcher initialization failed");
     return 127;
+  }
+
+  // Deterministic test hook: simulates helper dying after watcher readiness BEFORE Phase 2 commit
+  // to prove 0-byte EOF on exec_pipe NEVER produces false-positive "ok".
+  if (char const* const kill_file = std::getenv("MOE_TEST_VERIFIED_LAUNCH_KILL_BEFORE_COMMIT_FILE");
+      has_value(kill_file) && ::access(kill_file, F_OK) == 0) {
+    ::_exit(99);
   }
 
   // Deterministic test hook: allows integration tests to hold execution between Phase 1 (claimed)
@@ -845,8 +871,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   // Phase 2 (atomic commit barrier immediately before execvp): if parent already timed out and
   // unlinked claimed_path, rename() fails with ENOENT and we NEVER call execvp().
   if (::rename(claimed_path, committed_path) != 0) {
-    int const cancel_err = ECANCELED;
-    static_cast<void>(::write(exec_pipe[1], &cancel_err, sizeof(cancel_err)));
+    static_cast<void>(::write(exec_pipe[1], &EXEC_CANCELED_BYTE, 1U));
     ::close(exec_pipe[1]);
     return 125;
   }
@@ -854,6 +879,11 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     static_cast<void>(::unlink(prompt_file_to_unlink->c_str()));
   }
 
+  // Signal watcher strictly AFTER Phase 2 commit that we are entering execvp().
+  if (::write(exec_pipe[1], &EXEC_ARMED_BYTE, 1U) != 1) {
+    ::close(exec_pipe[1]);
+    return 127;
+  }
   ::execvp(exec_argv[0], exec_argv.data());
   int const exec_err = errno;
   static_cast<void>(::write(exec_pipe[1], &exec_err, sizeof(exec_err)));

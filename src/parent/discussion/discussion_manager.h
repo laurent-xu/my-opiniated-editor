@@ -217,7 +217,8 @@ class DiscussionManager {
 
   [[nodiscard]] bool record_handoff(DiscussionId const& id, AgentProvider provider,
                                     std::string approved_prompt, AgentSessionId session_id,
-                                    DiscussionTimestamp now);
+                                    DiscussionTimestamp now,
+                                    std::uint64_t expected_summary_revision = 0U);
 
   void set_open_discussion(std::optional<DiscussionId> id);
   [[nodiscard]] std::optional<DiscussionId> const& open_discussion_id() const noexcept {
