@@ -276,14 +276,39 @@ sleep 30
                 "claude gets priorityRank=1",
             )
 
-            # Archiving Working Antigravity requires confirmation, then succeeds on confirm.
+            # Archiving Working Antigravity requires confirmation, rejects unbound boolean-only
+            # confirmArchive payloads, and succeeds only with matching sessionId + generation.
             client.send_agent_action({"action": "archive", "sessionId": agy_item["id"]})
-            client.read_parent_status_where(
+            pending_status = client.read_parent_status_where(
                 lambda s: s.get("agentQueue", {}).get("pendingArchiveSessionId")
-                == agy_item["id"],
+                == agy_item["id"]
+                and int(
+                    s.get("agentQueue", {}).get("pendingArchiveSessionGeneration", 0)
+                )
+                > 0,
                 "working archive prompts for confirmation",
             )
+            pending_gen = int(
+                pending_status["agentQueue"]["pendingArchiveSessionGeneration"]
+            )
             client.send_agent_action({"action": "confirmArchive", "confirmed": True})
+            rejected_status = client.read_parent_status_where(
+                lambda s: "matching agent target"
+                in (s.get("agentQueue", {}).get("notice") or "").lower(),
+                "boolean-only confirmArchive is rejected by server",
+            )
+            self.assertEqual(
+                rejected_status["agentQueue"].get("pendingArchiveSessionId"),
+                agy_item["id"],
+            )
+            client.send_agent_action(
+                {
+                    "action": "confirmArchive",
+                    "sessionId": agy_item["id"],
+                    "confirmationGeneration": pending_gen,
+                    "confirmed": True,
+                }
+            )
             status = client.read_parent_status_where(
                 lambda s: s.get("agentQueue", {}).get("archivedCount") == 1
                 and s.get("agentQueue", {}).get("pendingArchiveSessionId") is None,
@@ -896,12 +921,26 @@ sleep 30
             # Confirm archive on tray 1's ONLY pane -> keeps pane 1 alive, sends SIGTERM to stop
             # fake-codex so pane 1 returns to a clean shell prompt.
             client.send_agent_action({"action": "archive", "sessionId": codex_id})
-            client.read_parent_status_where(
+            pending_codex = client.read_parent_status_where(
                 lambda s: s.get("agentQueue", {}).get("pendingArchiveSessionId")
-                == codex_id,
+                == codex_id
+                and int(
+                    s.get("agentQueue", {}).get("pendingArchiveSessionGeneration", 0)
+                )
+                > 0,
                 "working archive prompts for confirmation",
             )
-            client.send_agent_action({"action": "confirmArchive", "confirmed": True})
+            codex_gen = int(
+                pending_codex["agentQueue"]["pendingArchiveSessionGeneration"]
+            )
+            client.send_agent_action(
+                {
+                    "action": "confirmArchive",
+                    "sessionId": codex_id,
+                    "confirmationGeneration": codex_gen,
+                    "confirmed": True,
+                }
+            )
             archived = client.read_parent_status_where(
                 lambda s: s.get("agentQueue", {}).get("archivedCount") == 1
                 and s.get("agentQueue", {}).get("counts", {}).get("agents") == 0,

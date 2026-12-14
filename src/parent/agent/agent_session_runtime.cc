@@ -271,6 +271,7 @@ AgentSessionId AgentSessionRuntime::register_cli_launch(AgentProvider const prov
 
 void AgentSessionRuntime::rollback_launch(AgentSessionId const& id) {
   if (registry.discard_unidentified_launch(id)) {
+    clear_pending_archive_if_not_working();
     navigator.invalidate();
     persist();
   }
@@ -475,16 +476,15 @@ AgentArchiveResolution AgentSessionRuntime::resolve_archive_confirmation(
   if (!pending_archive_id.has_value()) {
     return {};
   }
-  if (input.expected_id.has_value() && *input.expected_id != *pending_archive_id) {
+  if (!input.expected_id.has_value() || *input.expected_id != *pending_archive_id) {
     return {.archived = false, .rejected = true, .location_to_interrupt = std::nullopt};
   }
-  if (input.expected_generation.has_value() &&
+  if (!input.expected_generation.has_value() || *input.expected_generation == 0U ||
       *input.expected_generation != pending_archive_generation) {
     return {.archived = false, .rejected = true, .location_to_interrupt = std::nullopt};
   }
   AgentSessionId const target_id = *pending_archive_id;
-  pending_archive_id.reset();
-  pending_archive_generation = 0U;
+  cancel_archive_confirmation();
   if (!input.confirmed) {
     return {};
   }
@@ -502,11 +502,6 @@ AgentArchiveResolution AgentSessionRuntime::resolve_archive_confirmation(
       .archived = true, .rejected = false, .location_to_interrupt = std::move(interrupt_location)};
 }
 
-AgentArchiveResolution AgentSessionRuntime::resolve_archive_confirmation(
-    bool const confirmed, AgentSessionTimestamp const now) {
-  return resolve_archive_confirmation(AgentArchiveConfirmationInput{.confirmed = confirmed}, now);
-}
-
 void AgentSessionRuntime::cancel_archive_confirmation() noexcept {
   pending_archive_id.reset();
   pending_archive_generation = 0U;
@@ -519,7 +514,7 @@ std::size_t AgentSessionRuntime::archive_tray(std::string_view const tray_key,
     if (pending_archive_id.has_value()) {
       AgentSession const* const pending = registry.find(*pending_archive_id);
       if (pending == nullptr || pending->state == AgentSessionState::ARCHIVED) {
-        pending_archive_id.reset();
+        cancel_archive_confirmation();
       }
     }
     navigator.invalidate();
@@ -538,7 +533,7 @@ bool AgentSessionRuntime::reconcile_pane_returned_to_prompt(std::string_view con
   AgentSessionId const session_id = active->id;
   if (!active->provider_session_id.has_value()) {
     if (pending_archive_id == session_id) {
-      pending_archive_id.reset();
+      cancel_archive_confirmation();
     }
     std::string const provider_name(agent_provider_display_name(active->provider));
     if (registry.discard_unidentified_launch(session_id)) {
@@ -560,7 +555,7 @@ bool AgentSessionRuntime::reconcile_pane_returned_to_prompt(std::string_view con
         active->needs_action_reason == AgentNeedsActionReason::STRUCTURED_INPUT));
 
   if (pending_archive_id == session_id) {
-    pending_archive_id.reset();
+    cancel_archive_confirmation();
   }
   bool const changed =
       was_live_turn ? registry.input_required(session_id, AgentNeedsActionReason::INTERRUPTED, now)
@@ -590,7 +585,7 @@ std::size_t AgentSessionRuntime::reconcile_missing_panes(
     }
     if (!session.provider_session_id.has_value()) {
       if (pending_archive_id == session.id) {
-        pending_archive_id.reset();
+        cancel_archive_confirmation();
       }
       if (registry.discard_unidentified_launch(session.id)) {
         ++reconciled;
@@ -607,7 +602,7 @@ std::size_t AgentSessionRuntime::reconcile_missing_panes(
          (session.needs_action_reason == AgentNeedsActionReason::PERMISSION ||
           session.needs_action_reason == AgentNeedsActionReason::STRUCTURED_INPUT));
     if (pending_archive_id == session.id) {
-      pending_archive_id.reset();
+      cancel_archive_confirmation();
     }
     bool const changed = was_live_turn ? registry.input_required(
                                              session.id, AgentNeedsActionReason::INTERRUPTED, now)
@@ -650,7 +645,7 @@ std::size_t AgentSessionRuntime::reconcile_exited_pane_processes(
     }
     if (!session.provider_session_id.has_value()) {
       if (pending_archive_id == session.id) {
-        pending_archive_id.reset();
+        cancel_archive_confirmation();
       }
       std::string const provider_name(agent_provider_display_name(session.provider));
       if (registry.discard_unidentified_launch(session.id)) {
@@ -665,7 +660,7 @@ std::size_t AgentSessionRuntime::reconcile_exited_pane_processes(
          (session.needs_action_reason == AgentNeedsActionReason::PERMISSION ||
           session.needs_action_reason == AgentNeedsActionReason::STRUCTURED_INPUT));
     if (pending_archive_id == session.id) {
-      pending_archive_id.reset();
+      cancel_archive_confirmation();
     }
     bool const changed = was_live_turn ? registry.input_required(
                                              session.id, AgentNeedsActionReason::INTERRUPTED, now)
@@ -691,6 +686,7 @@ std::size_t AgentSessionRuntime::run_periodic_maintenance(AgentSessionTimestamp 
       .detected_at = now,
   });
   if (expired > 0U || stale > 0U) {
+    clear_pending_archive_if_not_working();
     navigator.invalidate();
     persist();
   }

@@ -1409,22 +1409,16 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     }
   } else if (kind == "confirmArchive") {
     if (agent.runtime.pending_archive_confirmation().has_value()) {
-      bool target_valid = true;
-      AgentArchiveConfirmationInput confirm_input{.confirmed = action.confirmed};
-      if (!action.session_id.empty()) {
-        if (!is_valid_agent_identifier(action.session_id)) {
-          target_valid = false;
-        } else {
-          confirm_input.expected_id = AgentSessionId(action.session_id);
-        }
-      }
-      if (action.confirmation_generation > 0U) {
-        confirm_input.expected_generation = action.confirmation_generation;
-      }
-      if (!target_valid) {
-        agent.runtime.set_status_notice("Archive confirmation requires matching agent target.");
+      if (!is_valid_agent_identifier(action.session_id) || action.confirmation_generation == 0U) {
+        agent.runtime.set_status_notice(
+            "Archive confirmation requires matching agent target and generation.");
         publish = true;
       } else {
+        AgentArchiveConfirmationInput const confirm_input{
+            .confirmed = action.confirmed,
+            .expected_id = AgentSessionId(action.session_id),
+            .expected_generation = action.confirmation_generation,
+        };
         AgentArchiveResolution const resolved =
             agent.runtime.resolve_archive_confirmation(confirm_input, now);
         if (resolved.rejected) {

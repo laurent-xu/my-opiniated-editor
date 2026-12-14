@@ -96,13 +96,20 @@ TEST(AgentSessionRuntimeTest, RefusesBusyPaneAndPersistsRestartReconciliation) {
   ASSERT_EQ(picker_rows.size(), 1U);
   EXPECT_NE(picker_rows[0].display_line.find("Fix auth flow"), std::string::npos);
 
-  // Working archive requires confirmation.
+  // Working archive requires confirmation bound to matching session ID and generation.
   EXPECT_EQ(runtime.request_archive(launched_id, AgentSessionTimestamp(1300)),
             AgentArchiveOutcome::NEEDS_CONFIRMATION);
   EXPECT_EQ(runtime.pending_archive_confirmation(), launched_id);
-  AgentArchiveResolution const canceled =
-      runtime.resolve_archive_confirmation(/*confirmed=*/false, AgentSessionTimestamp(1350));
+  ASSERT_TRUE(runtime.pending_archive_confirmation_generation().has_value());
+  AgentArchiveResolution const canceled = runtime.resolve_archive_confirmation(
+      AgentArchiveConfirmationInput{
+          .confirmed = false,
+          .expected_id = launched_id,
+          .expected_generation = runtime.pending_archive_confirmation_generation(),
+      },
+      AgentSessionTimestamp(1350));
   EXPECT_FALSE(canceled.archived);
+  EXPECT_FALSE(canceled.rejected);
 
   // Simulated restart reconciles WORKING -> NEEDS_ACTION(INTERRUPTED).
   AgentSessionRuntime reloaded =
@@ -552,6 +559,21 @@ TEST(AgentSessionRuntimeTest, ArchiveConfirmationEnforcesTargetGenerationAndLife
   EXPECT_EQ(runtime.pending_archive_confirmation(), s1);
   EXPECT_EQ(runtime.pending_archive_confirmation_generation().value_or(0U), gen1);
 
+  // Missing ID or missing/zero generation MUST be rejected without clearing pending confirmation!
+  AgentArchiveResolution const missing_fields = runtime.resolve_archive_confirmation(
+      AgentArchiveConfirmationInput{.confirmed = true}, AgentSessionTimestamp(1215));
+  EXPECT_TRUE(missing_fields.rejected);
+  EXPECT_FALSE(missing_fields.archived);
+  EXPECT_EQ(runtime.pending_archive_confirmation(), s1);
+
+  AgentArchiveResolution const zero_gen = runtime.resolve_archive_confirmation(
+      AgentArchiveConfirmationInput{
+          .confirmed = true, .expected_id = s1, .expected_generation = 0U},
+      AgentSessionTimestamp(1216));
+  EXPECT_TRUE(zero_gen.rejected);
+  EXPECT_FALSE(zero_gen.archived);
+  EXPECT_EQ(runtime.pending_archive_confirmation(), s1);
+
   // Wrong ID or stale generation MUST be rejected without clearing pending confirmation!
   AgentArchiveResolution const bad_id = runtime.resolve_archive_confirmation(
       AgentArchiveConfirmationInput{
@@ -575,6 +597,36 @@ TEST(AgentSessionRuntimeTest, ArchiveConfirmationEnforcesTargetGenerationAndLife
       /*pane_visible=*/false, AgentSessionTimestamp(1240)));
   EXPECT_FALSE(runtime.pending_archive_confirmation().has_value());
   EXPECT_FALSE(runtime.pending_archive_confirmation_generation().has_value());
+
+  // Periodic stale-working maintenance MUST also expire pending archive confirmation immediately,
+  // even if the session subsequently returns to WORKING!
+  ASSERT_TRUE(runtime.handle_program_status(
+      "anonymous:1", pane(1),
+      OscProgramStatusEvent{.state = OscProgramState::WORKING, .app = "codex"},
+      /*pane_visible=*/false, AgentSessionTimestamp(2000)));
+  EXPECT_EQ(runtime.request_archive(s1, AgentSessionTimestamp(2010)),
+            AgentArchiveOutcome::NEEDS_CONFIRMATION);
+  ASSERT_EQ(runtime.pending_archive_confirmation(), s1);
+  ASSERT_TRUE(runtime.pending_archive_confirmation_generation().has_value());
+  std::uint64_t const gen2 = runtime.pending_archive_confirmation_generation().value_or(0U);
+  EXPECT_GT(gen2, gen1);
+
+  AgentSessionTimestamp const stale_time(2000 + AGENT_STALE_WORKING_MS + 1000);
+  EXPECT_GE(runtime.run_periodic_maintenance(stale_time), 1U);
+  EXPECT_FALSE(runtime.pending_archive_confirmation().has_value());
+  EXPECT_FALSE(runtime.pending_archive_confirmation_generation().has_value());
+
+  // Returning to WORKING after stale maintenance MUST NOT revive the expired confirmation!
+  ASSERT_TRUE(runtime.handle_program_status(
+      "anonymous:1", pane(1),
+      OscProgramStatusEvent{.state = OscProgramState::WORKING, .app = "codex"},
+      /*pane_visible=*/false, AgentSessionTimestamp(stale_time.milliseconds_since_epoch() + 100)));
+  EXPECT_FALSE(runtime.pending_archive_confirmation().has_value());
+  AgentArchiveResolution const stale_confirm = runtime.resolve_archive_confirmation(
+      AgentArchiveConfirmationInput{
+          .confirmed = true, .expected_id = s1, .expected_generation = gen2},
+      AgentSessionTimestamp(stale_time.milliseconds_since_epoch() + 200));
+  EXPECT_FALSE(stale_confirm.archived);
 }
 
 TEST(AgentSessionRuntimeTest, SessionIdsAreMonotonicAcrossUnidentifiedExitAndRestart) {

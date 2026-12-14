@@ -118,8 +118,6 @@ class AgentSessionRuntime {
                                                     AgentSessionTimestamp now);
   [[nodiscard]] AgentArchiveResolution resolve_archive_confirmation(
       AgentArchiveConfirmationInput const& input, AgentSessionTimestamp now);
-  [[nodiscard]] AgentArchiveResolution resolve_archive_confirmation(bool confirmed,
-                                                                    AgentSessionTimestamp now);
   void cancel_archive_confirmation() noexcept;
   [[nodiscard]] std::optional<AgentSessionId> const& pending_archive_confirmation() const noexcept {
     return pending_archive_id;
