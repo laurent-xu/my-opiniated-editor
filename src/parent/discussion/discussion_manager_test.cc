@@ -1230,6 +1230,30 @@ TEST(DiscussionManagerTest, NoisyGitProbeAndGrandchildAreBoundedAndReaped) {
   }
   EXPECT_FALSE(require_value(final_result));
   EXPECT_LT(max_step_duration.count(), 100);
+
+  // R6-M1: Explicit cancel() + subsequent nonblocking poll_step() reap MUST NOT block!
+  ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", noisy_git.c_str(), 1), 0);
+  AsyncGitWorktreeProbe cancel_probe =
+      AsyncGitWorktreeProbe::start(fake_repo, true, std::chrono::milliseconds(3000));
+  auto const cancel_start = std::chrono::steady_clock::now();
+  cancel_probe.cancel();
+  auto const cancel_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - cancel_start);
+  std::optional<bool> cancel_reap;
+  auto const cancel_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!cancel_reap.has_value() && std::chrono::steady_clock::now() < cancel_deadline) {
+    cancel_reap = cancel_probe.poll_step(std::chrono::steady_clock::now(), false);
+    if (!cancel_reap.has_value()) {
+      ::poll(nullptr, 0, 5);
+    }
+  }
+  if (saved_env.has_value()) {
+    ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", saved_env->c_str(), 1), 0);
+  } else {
+    ASSERT_EQ(::unsetenv("MOE_DISCUSSION_GIT_EXECUTABLE"), 0);
+  }
+  EXPECT_LT(cancel_elapsed.count(), 100);
+  EXPECT_FALSE(require_value(cancel_reap));
 }
 
 }  // namespace

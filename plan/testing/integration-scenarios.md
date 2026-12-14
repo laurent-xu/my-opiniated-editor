@@ -125,7 +125,7 @@ Assertions:
   cap, and immediate verification invalidation when a user nudge arrives).
 - Batched product decisions trigger `A (Needs action)` only after unblocked
   work completes and close only via user-owned `answered_decision_ids`.
-- Discussion appears in the unified Agent Queue (`Hold Esc + Q`, `Hold Esc + F`,
+- Discussion appears in the unified Agent Queue (`Hold Esc + Q`, `Hold Esc + A`,
   priority, `Hold Esc + J`) via tagged destination without mutating
   `PaneLayout`, tracks seen state via versioned `summary_revision`, refreshes
   thread details on browser reconnect, and survives parent restart

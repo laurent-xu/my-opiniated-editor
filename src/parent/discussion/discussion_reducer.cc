@@ -1155,7 +1155,19 @@ void append_discussion_nudge(Discussion& discussion, std::string message,
   if (trimmed.empty()) {
     throw std::invalid_argument("discussion nudge must not be empty");
   }
-  std::vector<std::string> normalized_answered = normalize_string_list(answered_decision_ids);
+  std::vector<std::string> normalized_answered;
+  for (std::string const& candidate : normalize_string_list(answered_decision_ids)) {
+    if (!is_valid_discussion_identifier(candidate)) {
+      continue;
+    }
+    bool const matches_open = std::ranges::any_of(
+        discussion.batched_user_decisions,
+        [&](DiscussionUserDecision const& existing) { return existing.id == candidate; });
+    if (matches_open &&
+        std::ranges::find(normalized_answered, candidate) == normalized_answered.end()) {
+      normalized_answered.push_back(candidate);
+    }
+  }
   std::uint32_t const next_seq = latest_nudge_sequence(discussion) + 1U;
 
   // Parent-owned answer boundary: close only open decisions raised strictly before this response

@@ -78,7 +78,6 @@ class AsyncGitWorktreeProbe {
 
  private:
   void begin_termination(std::chrono::steady_clock::time_point now) noexcept;
-  void terminate_and_reap(bool bounded_grace) noexcept;
 
   base::ProcessId child_pid{-1};
   base::OwnedFileDescriptor stdout_fd;
@@ -235,8 +234,14 @@ class DiscussionManager {
   }
 
   [[nodiscard]] std::optional<std::string> const& status_notice() const noexcept { return notice; }
+  [[nodiscard]] std::chrono::steady_clock::time_point status_notice_updated_at() const noexcept {
+    return notice_updated_at;
+  }
   void set_status_notice(std::string text);
-  void clear_status_notice() noexcept { notice.reset(); }
+  void clear_status_notice() noexcept {
+    notice.reset();
+    notice_updated_at = {};
+  }
   [[nodiscard]] bool is_persistence_blocked() const noexcept {
     return persistence_blocked_reason.has_value();
   }
@@ -263,6 +268,7 @@ class DiscussionManager {
   std::optional<DiscussionId> open_id;
   std::optional<DiscussionPendingArchive> pending_archive;
   std::optional<std::string> notice;
+  std::chrono::steady_clock::time_point notice_updated_at;
   std::optional<std::string> persistence_blocked_reason;
 };
 

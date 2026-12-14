@@ -179,9 +179,18 @@ AgentQueueStatus build_agent_queue_status(TrayManager const& trays, AgentContext
   AgentSessionTimestamp const now = current_agent_timestamp();
   std::int64_t const now_ms = now.milliseconds_since_epoch();
   std::optional<std::filesystem::path> const active_ws = resolve_tray_workspace_directory(trays);
-  std::optional<std::string> combined_notice = services.discussion.manager.status_notice();
-  if (!combined_notice.has_value()) {
-    combined_notice = agent.runtime.status_notice();
+  std::optional<std::string> const& disc_notice = services.discussion.manager.status_notice();
+  std::optional<std::string> const& agent_notice = agent.runtime.status_notice();
+  std::optional<std::string> combined_notice;
+  if (disc_notice.has_value() && agent_notice.has_value()) {
+    combined_notice = services.discussion.manager.status_notice_updated_at() >
+                              agent.runtime.status_notice_updated_at()
+                          ? disc_notice
+                          : agent_notice;
+  } else if (disc_notice.has_value()) {
+    combined_notice = disc_notice;
+  } else if (agent_notice.has_value()) {
+    combined_notice = agent_notice;
   }
   if (combined_notice.has_value()) {
     combined_notice = truncate_utf8_preview(*combined_notice, MAX_QUEUE_NOTICE_BYTES);

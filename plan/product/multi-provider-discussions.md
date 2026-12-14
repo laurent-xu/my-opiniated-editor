@@ -75,7 +75,7 @@ A **Discussion** is a parent-owned workspace object tied to a tray:
 Discussions appear as rows in the existing Agent Queue (`Hold Esc + Q`),
 footer attention counts (`Agents | Working | Action | Unread`, where a
 discussion and its bound implementer session are counted as separate rows),
-Recent/Archive `fzf` switcher (`Hold Esc + F`), priority list (`P1`, `P2`, ...),
+Recent/Archive `fzf` switcher (`Hold Esc + A`), priority list (`P1`, `P2`, ...),
 mobile queue list, and `Hold Esc + J` quick-jump cycle, using the same A/B/C/D
 state model:
 
@@ -566,7 +566,7 @@ alter MOE's repo-wide roadmap phases in `plan/testing/stage-test-plan.md`.
   `$HOME`) and derive Git capability from that directory.
 - Extend queue projection/navigation (`PaneTarget | DiscussionTarget`) while
   keeping `AgentSessionRegistry` and `DiscussionStore` independent, integrating
-  `Hold Esc + Q`, `Hold Esc + F` (Recent/Archive), priority, `Hold Esc + J`,
+  `Hold Esc + Q`, `Hold Esc + A` (Recent/Archive), priority, `Hold Esc + J`,
   footer attention counts, and mobile queue.
 - Add parent-to-browser discussion state/thread messages and browser-to-parent
   discussion actions (new, open, refresh detail, load transcript on demand,
@@ -658,7 +658,7 @@ git workspaces with zero live provider credentials:
   parent restart reconciliation from `C` to `A (Interrupted)` invalidating
   `attempt_id` with single-turn retry.
 - Tagged queue destination (`PaneTarget | DiscussionTarget`), attention counts,
-  `Hold Esc + F` Recent/Archive, priority, `Hold Esc + J` cycling, versioned
+  `Hold Esc + A` Recent/Archive, priority, `Hold Esc + J` cycling, versioned
   `summary_revision` seen semantics, reconnect thread-detail refresh, and
   explicit anonymous-tray workspace freezing.
 - Handoff editable brief -> `attach_agent_initial_prompt` launch in the frozen

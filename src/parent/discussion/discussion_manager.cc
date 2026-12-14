@@ -379,7 +379,19 @@ AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& 
   return *this;
 }
 
-AsyncGitWorktreeProbe::~AsyncGitWorktreeProbe() { cancel(); }
+AsyncGitWorktreeProbe::~AsyncGitWorktreeProbe() {
+  stdout_fd.reset();
+  pipe_eof = true;
+  if (child_pid.value() > 0) {
+    pid_t const pid = child_pid.value();
+    static_cast<void>(::kill(-pid, SIGKILL));
+    int ignored_status = 0;
+    pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
+    if (w == pid || (w < 0 && errno == ECHILD)) {
+      child_pid = base::ProcessId(-1);
+    }
+  }
+}
 
 AsyncGitWorktreeProbe AsyncGitWorktreeProbe::start(std::filesystem::path const& workspace_path,
                                                    bool const structural_fallback,
@@ -472,60 +484,18 @@ void AsyncGitWorktreeProbe::begin_termination(
   }
   int ignored_status = 0;
   pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
-  if (w == pid || (w < 0 && errno != EINTR)) {
+  if (w == pid || (w < 0 && errno == ECHILD)) {
     child_pid = base::ProcessId(-1);
     terminating = false;
     completed_result = false;
   }
 }
 
-void AsyncGitWorktreeProbe::terminate_and_reap(bool const bounded_grace) noexcept {
-  stdout_fd.reset();
-  pipe_eof = true;
-  terminating = false;
-  if (child_pid.value() <= 0) {
-    return;
-  }
-  pid_t const pid = child_pid.value();
-  int ignored_status = 0;
-  bool reaped = false;
-
-  static_cast<void>(::kill(-pid, SIGTERM));
-  if (bounded_grace) {
-    auto const grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
-    while (std::chrono::steady_clock::now() < grace_deadline) {
-      pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
-      if (w == pid || (w < 0 && errno != EINTR)) {
-        reaped = true;
-        break;
-      }
-      ::poll(nullptr, 0, 5);
-    }
-  }
-  // Always SIGKILL the entire process group (even if direct child exited on SIGTERM) so
-  // grandchildren holding inherited fds or spinning in the background are deterministically reaped.
-  static_cast<void>(::kill(-pid, SIGKILL));
-  if (!reaped) {
-    auto const reap_limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-    while (std::chrono::steady_clock::now() < reap_limit) {
-      pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
-      if (w == pid || (w < 0 && errno != EINTR)) {
-        reaped = true;
-        break;
-      }
-      ::poll(nullptr, 0, 5);
-    }
-  }
-  if (reaped) {
-    child_pid = base::ProcessId(-1);
-  }
-}
-
 void AsyncGitWorktreeProbe::cancel() noexcept {
-  terminate_and_reap(/*bounded_grace=*/false);
-  if (!completed_result.has_value()) {
-    completed_result = false;
-  }
+  // R6-M1: Nonblocking cancellation — signal SIGKILL to the process group and attempt a single
+  // WNOHANG reap without ever sleeping on the parent event loop. Callers continue polling via
+  // poll_step() until the direct child is definitively reaped.
+  begin_termination(std::chrono::steady_clock::now());
 }
 
 std::optional<bool> AsyncGitWorktreeProbe::poll_step(
@@ -542,14 +512,12 @@ std::optional<bool> AsyncGitWorktreeProbe::poll_step(
     if (completed_result.has_value()) {
       return completed_result;
     }
-    if (shutdown_requested || now >= reap_deadline) {
+    if (now >= reap_deadline) {
+      // Re-issue SIGKILL and keep child_pid retained until waitpid definitively reaps it (R6-M1).
       static_cast<void>(::kill(-child_pid.value(), SIGKILL));
-      int ignored_status = 0;
-      pid_t const w = ::waitpid(child_pid.value(), &ignored_status, WNOHANG);
-      if (w == child_pid.value() || (w < 0 && errno != EINTR)) {
-        child_pid = base::ProcessId(-1);
-      }
-      terminating = false;
+      reap_deadline = now + std::chrono::milliseconds(500);
+    }
+    if (shutdown_requested) {
       completed_result = false;
       return completed_result;
     }
@@ -608,10 +576,14 @@ std::optional<bool> AsyncGitWorktreeProbe::poll_step(
   int status = 0;
   pid_t const pid = child_pid.value();
   pid_t const w = ::waitpid(pid, &status, WNOHANG);
-  if (w == 0) {
+  if (w == 0 || (w < 0 && errno == EINTR)) {
     return std::nullopt;
   }
-  child_pid = base::ProcessId(-1);
+  if (w == pid || (w < 0 && errno == ECHILD)) {
+    child_pid = base::ProcessId(-1);
+  } else {
+    return std::nullopt;
+  }
   // Kill any lingering grandchildren in the probe process group after the direct child exits.
   static_cast<void>(::kill(-pid, SIGKILL));
   if (w != pid || !WIFEXITED(status)) {
@@ -1100,7 +1072,7 @@ DiscussionId DiscussionManager::allocate_discussion_id() {
 
 bool DiscussionManager::try_persist(std::string_view const context) {
   if (persistence_blocked_reason.has_value()) {
-    notice = *persistence_blocked_reason;
+    set_status_notice(*persistence_blocked_reason);
     return false;
   }
   try {
@@ -1110,7 +1082,7 @@ bool DiscussionManager::try_persist(std::string_view const context) {
     std::string const message =
         "Failed to save discussions (" + std::string(context) + "): " + error.what();
     std::cerr << "workspace_parent: " << message << "\n";
-    notice = message;
+    set_status_notice(message);
     return false;
   }
 }
@@ -1168,7 +1140,7 @@ bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTi
     if (pending_archive.has_value() && pending_archive->id == discussion.id) {
       pending_archive.reset();
     }
-    notice = start_error;
+    set_status_notice(start_error);
     static_cast<void>(try_persist("worker start failure"));
     return false;
   }
@@ -1291,7 +1263,7 @@ bool DiscussionManager::nudge(DiscussionId const& id, std::string message,
   }
   std::string trimmed = base::trim_ascii_whitespace(std::move(message));
   if (trimmed.empty()) {
-    notice = "Enter a message or select a decision option before sending a nudge.";
+    set_status_notice("Enter a message or select a decision option before sending a nudge.");
     return false;
   }
   Discussion const rollback = *discussion;
@@ -1377,7 +1349,8 @@ AgentArchiveOutcome DiscussionManager::request_archive(DiscussionId const& id,
     if (pending_archive.has_value() && pending_archive->id != id) {
       Discussion const* const existing_pending = find(pending_archive->id);
       if (existing_pending != nullptr && existing_pending->state == AgentSessionState::WORKING) {
-        notice = "Confirm or cancel pending archive of " + pending_archive->id.value() + " first.";
+        set_status_notice("Confirm or cancel pending archive of " + pending_archive->id.value() +
+                          " first.");
         return AgentArchiveOutcome::NEEDS_CONFIRMATION;
       }
     }
@@ -1561,9 +1534,10 @@ std::vector<Discussion const*> DiscussionManager::all_discussions() const {
 
 void DiscussionManager::set_status_notice(std::string text) {
   if (text.empty()) {
-    notice.reset();
+    clear_status_notice();
   } else {
     notice = std::move(text);
+    notice_updated_at = std::chrono::steady_clock::now();
   }
 }
 

@@ -470,6 +470,7 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
     }
 
     std::string const predicted_tray_key = TrayId::worktree(worktree_path).key();
+    std::optional<std::string> ledger_warning;
     if (linked_ledger_id.has_value()) {
       std::string dispatch_provider;
       if (is_discussion_mode) {
@@ -479,22 +480,30 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
       } else if (launch_shell) {
         dispatch_provider = "zsh";
       }
-      static_cast<void>(services.ledger.manager.record_dispatch(
+      LedgerMutationResult const dispatch_res = services.ledger.manager.record_dispatch(
           LedgerDispatchRecord{
               .id = *linked_ledger_id,
               .mode = request.dispatch_mode,
               .provider = std::move(dispatch_provider),
               .tray_key = predicted_tray_key,
           },
-          current_ledger_timestamp_ms()));
-      send_ledger_snapshot_event(channels.view, services.ledger.manager);
+          current_ledger_timestamp_ms());
+      if (!dispatch_res.ok) {
+        ledger_warning = "Worktree provisioning started, but ledger link save failed: " +
+                         dispatch_res.error.value_or("record_dispatch returned false");
+      } else {
+        send_ledger_snapshot_event(channels.view, services.ledger.manager);
+      }
     }
 
-    std::string notice = "Creating worktree " + effective_branch;
-    if (provenance.spawned_by.has_value()) {
-      notice += " (via " + *provenance.spawned_by + ")";
-    }
-    notice += "...";
+    std::string notice = ledger_warning.value_or([&]() {
+      std::string text = "Creating worktree " + effective_branch;
+      if (provenance.spawned_by.has_value()) {
+        text += " (via " + *provenance.spawned_by + ")";
+      }
+      text += "...";
+      return text;
+    }());
     agent.runtime.set_status_notice(std::move(notice));
     return TrayAgentSpawnResult{
         .ok = true,
@@ -605,6 +614,7 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
     }
   }
 
+  std::optional<std::string> ledger_dispatch_warning;
   if (linked_ledger_id.has_value()) {
     std::string dispatch_provider;
     if (launch_provider.has_value()) {
@@ -612,7 +622,7 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
     } else if (launch_shell) {
       dispatch_provider = "zsh";
     }
-    static_cast<void>(services.ledger.manager.record_dispatch(
+    LedgerMutationResult const dispatch_res = services.ledger.manager.record_dispatch(
         LedgerDispatchRecord{
             .id = *linked_ledger_id,
             .mode = request.dispatch_mode,
@@ -621,11 +631,18 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
             .session_id = result.session_id.empty() ? std::nullopt
                                                     : std::optional<std::string>(result.session_id),
         },
-        current_ledger_timestamp_ms()));
-    send_ledger_snapshot_event(channels.view, services.ledger.manager);
+        current_ledger_timestamp_ms());
+    if (!dispatch_res.ok) {
+      ledger_dispatch_warning = "Launched, but ledger link save failed: " +
+                                dispatch_res.error.value_or("record_dispatch returned false");
+      agent.runtime.set_status_notice(*ledger_dispatch_warning);
+      result.error = *ledger_dispatch_warning;
+    } else {
+      send_ledger_snapshot_event(channels.view, services.ledger.manager);
+    }
   }
 
-  if (request.from_agent && launch_provider.has_value()) {
+  if (!ledger_dispatch_warning.has_value() && request.from_agent && launch_provider.has_value()) {
     std::string notice =
         "Spawned " + std::string(agent_provider_display_name(*launch_provider)) + " in ";
     if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(*resolved_tray_key);

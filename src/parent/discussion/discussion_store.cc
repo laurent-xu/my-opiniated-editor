@@ -329,32 +329,59 @@ void write_point_proto(DiscussionDecisionPoint const& point,
   out->set_outside_signed_off_brief(point.outside_signed_off_brief);
 }
 
-// R5-H7: Deterministically migrate previously valid >128-byte identifiers on store load instead
-// of quarantining an entire historical store, while still rejecting empty/control-char IDs.
+// R5-H7 + R6-H6: Deterministically migrate previously valid >128-byte OR control-char-containing
+// historical identifiers on store load instead of quarantining an entire store, while still
+// rejecting empty identifiers.
 std::string normalize_persisted_identifier(std::string_view const raw, char const* const label) {
   if (raw.empty()) {
     throw std::invalid_argument(std::string(label) + " must be non-empty");
   }
+  bool has_control = false;
   for (char const ch : raw) {
     auto const byte = static_cast<unsigned char>(ch);
     if (byte < 0x20U || byte == 0x7fU) {
-      throw std::invalid_argument(std::string(label) + " must not contain control characters");
+      has_control = true;
+      break;
     }
   }
   constexpr std::size_t MAX_ID_LEN = 128U;
-  if (raw.size() <= MAX_ID_LEN) {
+  if (!has_control && raw.size() <= MAX_ID_LEN) {
     return std::string(raw);
   }
   constexpr std::size_t HASH_SUFFIX_LEN = 16U;
-  std::size_t prefix_len = MAX_ID_LEN - HASH_SUFFIX_LEN - 1U;
-  while (prefix_len > 0U && (static_cast<unsigned char>(raw[prefix_len]) & 0xC0U) == 0x80U) {
+  constexpr std::size_t MAX_PREFIX_LEN = MAX_ID_LEN - HASH_SUFFIX_LEN - 1U;
+  std::string sanitized_prefix;
+  sanitized_prefix.reserve(std::min(raw.size(), MAX_PREFIX_LEN));
+  for (char const ch : raw) {
+    auto const byte = static_cast<unsigned char>(ch);
+    if (byte < 0x20U || byte == 0x7fU) {
+      continue;
+    }
+    if (sanitized_prefix.size() >= MAX_PREFIX_LEN) {
+      break;
+    }
+    sanitized_prefix.push_back(ch);
+  }
+  std::size_t prefix_len = sanitized_prefix.size();
+  while (prefix_len > 0U &&
+         (static_cast<unsigned char>(sanitized_prefix[prefix_len - 1U]) & 0xC0U) == 0x80U) {
     --prefix_len;
   }
+  if (prefix_len > 0U &&
+      (static_cast<unsigned char>(sanitized_prefix[prefix_len - 1U]) & 0x80U) != 0U) {
+    // Drop a potentially incomplete UTF-8 lead byte at the cut boundary.
+    --prefix_len;
+  }
+  sanitized_prefix.resize(prefix_len);
   std::string const digest = base::sha256_hex(raw);
   std::string migrated;
-  migrated.reserve(prefix_len + 1U + HASH_SUFFIX_LEN);
-  migrated.append(raw.substr(0U, prefix_len));
-  migrated.push_back('_');
+  migrated.reserve(sanitized_prefix.size() + 1U + HASH_SUFFIX_LEN);
+  migrated.append(sanitized_prefix);
+  if (!migrated.empty()) {
+    migrated.push_back('_');
+  } else {
+    migrated.append("id_");
+  }
   migrated.append(digest.data(), HASH_SUFFIX_LEN);
   return migrated;
 }

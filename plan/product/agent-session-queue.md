@@ -168,11 +168,11 @@ ordinary terminal input is never hijacked and OS/window-manager capture of
 ```text
 Hold Esc + V   create and focus a pane to the right
 Hold Esc + H   create and focus a pane below
-Hold Esc + A   start Claude Code in the focused pane (Anthropic)
+Hold Esc + L   start Claude Code in the focused pane (Anthropic)
 Hold Esc + O   start Codex in the focused pane (OpenAI)
 Hold Esc + G   start Antigravity (agy) in the focused pane (Google)
 Hold Esc + Q   toggle the Agent Queue side pane
-Hold Esc + F   toggle the fzf Recent/Archive agent switcher
+Hold Esc + A   toggle the fzf Recent/Archive agent switcher
 Hold Esc + J   quick-jump to the next active session, working last
 ```
 
@@ -226,7 +226,7 @@ The side pane renders the live active queue in exact parent-computed order:
 
 ### Session Switcher (`fzf` Overlay)
 
-`Hold Esc + F` toggles one `fzf`-backed overlay for fuzzy search and archive
+`Hold Esc + A` toggles one `fzf`-backed overlay for fuzzy search and archive
 management across both agent sessions and discussions. It has two views:
 
 - **Recent**: active sessions and discussions in queue order.

@@ -196,16 +196,16 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
                                                     AgentSessionTimestamp const now,
                                                     std::optional<std::string> initial_prompt,
                                                     AgentLaunchProvenance provenance) {
-  notice.reset();
+  clear_status_notice();
   if (!pane_prompt_ready) {
-    notice = "Pane is busy or shell prompt is not ready";
+    set_status_notice("Pane is busy or shell prompt is not ready");
     return {.session_id = std::nullopt, .command = {}, .error = notice};
   }
   if (AgentSession const* const existing =
           registry.find_active_for_pane(location.tray_key, location.pane_id);
       existing != nullptr && (existing->state == AgentSessionState::WORKING ||
                               existing->state == AgentSessionState::NEEDS_ACTION)) {
-    notice = "Pane already has an active agent session";
+    set_status_notice("Pane already has an active agent session");
     return {.session_id = std::nullopt, .command = {}, .error = notice};
   }
 
@@ -246,7 +246,7 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
     cleanup_prompt_file_from_command(instrumented);
     static_cast<void>(registry.discard_unidentified_launch(session_id));
     navigator.invalidate();
-    notice = std::string("Failed to save agent registry: ") + error.what();
+    set_status_notice(std::string("Failed to save agent registry: ") + error.what());
     return {.session_id = std::nullopt, .command = {}, .error = notice};
   }
   return {.session_id = session_id, .command = std::move(instrumented), .error = std::nullopt};
@@ -383,7 +383,7 @@ void AgentSessionRuntime::record_pane_activity(std::string_view const tray_key,
 
 std::optional<AgentSession> AgentSessionRuntime::quick_jump(std::string_view const current_tray_key,
                                                             PaneId const current_pane_id) {
-  notice.reset();
+  clear_status_notice();
   std::optional<AgentSessionId> current_id;
   if (AgentSession const* const current =
           registry.find_active_for_pane(current_tray_key, current_pane_id);
@@ -392,7 +392,7 @@ std::optional<AgentSession> AgentSessionRuntime::quick_jump(std::string_view con
   }
   std::optional<AgentSessionId> const target_id = navigator.next(registry, current_id);
   if (!target_id.has_value()) {
-    notice = "No other eligible agent session";
+    set_status_notice("No other eligible agent session");
     return std::nullopt;
   }
   AgentSession const* const target = registry.find(*target_id);
@@ -443,7 +443,7 @@ void AgentSessionRuntime::clear_pending_archive_if_not_working() noexcept {
 
 AgentArchiveOutcome AgentSessionRuntime::request_archive(AgentSessionId const& id,
                                                          AgentSessionTimestamp const now) {
-  notice.reset();
+  clear_status_notice();
   AgentSession const* const session = registry.find(id);
   if (session == nullptr || session->state == AgentSessionState::ARCHIVED) {
     return AgentArchiveOutcome::NOT_FOUND;
@@ -451,7 +451,8 @@ AgentArchiveOutcome AgentSessionRuntime::request_archive(AgentSessionId const& i
   if (session->state == AgentSessionState::WORKING) {
     clear_pending_archive_if_not_working();
     if (pending_archive_id.has_value() && *pending_archive_id != id) {
-      notice = "Confirm or cancel pending archive of " + pending_archive_id->value() + " first.";
+      set_status_notice("Confirm or cancel pending archive of " + pending_archive_id->value() +
+                        " first.");
       return AgentArchiveOutcome::NEEDS_CONFIRMATION;
     }
     pending_archive_id = id;
@@ -537,7 +538,7 @@ bool AgentSessionRuntime::reconcile_pane_returned_to_prompt(std::string_view con
     }
     std::string const provider_name(agent_provider_display_name(active->provider));
     if (registry.discard_unidentified_launch(session_id)) {
-      notice = provider_name + " exited before starting a session";
+      set_status_notice(provider_name + " exited before starting a session");
       navigator.invalidate();
       persist();
       return true;
@@ -649,7 +650,7 @@ std::size_t AgentSessionRuntime::reconcile_exited_pane_processes(
       }
       std::string const provider_name(agent_provider_display_name(session.provider));
       if (registry.discard_unidentified_launch(session.id)) {
-        notice = provider_name + " exited before starting a session";
+        set_status_notice(provider_name + " exited before starting a session");
         ++reconciled;
       }
       continue;
@@ -696,10 +697,10 @@ std::size_t AgentSessionRuntime::run_periodic_maintenance(AgentSessionTimestamp 
 AgentResumePlan AgentSessionRuntime::prepare_resume(AgentSessionId const& id,
                                                     AgentSessionLocation const& target_location,
                                                     AgentProviderEventChannel const& channel) {
-  notice.reset();
+  clear_status_notice();
   AgentSession const* const session = registry.find(id);
   if (session == nullptr) {
-    notice = "Agent session not found";
+    set_status_notice("Agent session not found");
     return {.session_id = std::nullopt,
             .preferred_location = std::nullopt,
             .command = {},
@@ -757,7 +758,7 @@ bool AgentSessionRuntime::commit_resume(AgentSessionId const& id,
 void AgentSessionRuntime::mark_resume_failure(AgentSessionId const& id,
                                               AgentResumeFailureReason const reason,
                                               std::string notice_text) {
-  notice = std::move(notice_text);
+  set_status_notice(std::move(notice_text));
   if (registry.mark_resume_failure(id, reason)) {
     persist();
   }
@@ -792,9 +793,19 @@ AgentAttentionCounts AgentSessionRuntime::attention_counts() const {
   return registry.attention_counts();
 }
 
-void AgentSessionRuntime::set_status_notice(std::string text) { notice = std::move(text); }
+void AgentSessionRuntime::set_status_notice(std::string text) {
+  if (text.empty()) {
+    clear_status_notice();
+  } else {
+    notice = std::move(text);
+    notice_updated_at = std::chrono::steady_clock::now();
+  }
+}
 
-void AgentSessionRuntime::clear_status_notice() noexcept { notice.reset(); }
+void AgentSessionRuntime::clear_status_notice() noexcept {
+  notice.reset();
+  notice_updated_at = {};
+}
 
 std::size_t AgentSessionRuntime::update_tray_labels(
     std::function<std::string(std::string_view tray_key)> const& label_for_tray_key) {

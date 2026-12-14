@@ -501,6 +501,32 @@ TEST(DiscussionStoreTest, MigratesOversizedLegacyIdentifiersWithoutQuarantiningS
   turn2_st->set_rationale("Codex agrees");
   turn2_st->set_turn_number(2U);
 
+  // R6-H6: Historical user decision & answered nudge containing an internal newline MUST also
+  // migrate cleanly on load without quarantining the companion discussion!
+  std::string const legacy_ctrl_dec_id = "u1\nlegacy";
+  auto* const legacy_dec_disc = rec.add_discussions();
+  legacy_dec_disc->set_id("disc-legacy-dec");
+  legacy_dec_disc->set_topic("Legacy control-char decision ID");
+  legacy_dec_disc->set_workspace_path("/tmp/legacy-dec-project");
+  legacy_dec_disc->add_participants(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  legacy_dec_disc->add_participants(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  legacy_dec_disc->set_state(discussion_persistence::DISCUSSION_STATE_NEEDS_ACTION);
+  legacy_dec_disc->set_needs_action_reason(
+      discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_BATCHED_USER_DECISION);
+  legacy_dec_disc->set_resolution_status(
+      discussion_persistence::DISCUSSION_RESOLUTION_STATUS_NEEDS_USER_DECISION);
+  legacy_dec_disc->set_burst_number(1U);
+  legacy_dec_disc->set_next_attempt_id(2U);
+  auto* const legacy_dec = legacy_dec_disc->add_batched_user_decisions();
+  legacy_dec->set_id(legacy_ctrl_dec_id);
+  legacy_dec->set_question("Historical control-char decision");
+  legacy_dec->add_options("Keep");
+  auto* const legacy_nudge = legacy_dec_disc->add_nudges();
+  legacy_nudge->set_sequence(1U);
+  legacy_nudge->set_message("Proceed");
+  legacy_nudge->add_answered_decision_ids(legacy_ctrl_dec_id);
+  legacy_nudge->set_addressed(true);
+
   auto* const ordinary = rec.add_discussions();
   ordinary->set_id("disc-ordinary");
   ordinary->set_topic("Ordinary companion discussion");
@@ -522,9 +548,10 @@ TEST(DiscussionStoreTest, MigratesOversizedLegacyIdentifiersWithoutQuarantiningS
 
   DiscussionStore const store(store_file);
   std::vector<Discussion> const loaded = store.load();
-  ASSERT_EQ(loaded.size(), 2U);
+  ASSERT_EQ(loaded.size(), 3U);
   EXPECT_EQ(loaded[0].id, DiscussionId("disc-legacy"));
-  EXPECT_EQ(loaded[1].id, DiscussionId("disc-ordinary"));
+  EXPECT_EQ(loaded[1].id, DiscussionId("disc-legacy-dec"));
+  EXPECT_EQ(loaded[2].id, DiscussionId("disc-ordinary"));
   ASSERT_EQ(loaded[0].current_points.size(), 1U);
   ASSERT_EQ(loaded[0].current_stances.size(), 2U);
   EXPECT_LE(loaded[0].current_points[0].id.value().size(), 128U);
@@ -535,6 +562,11 @@ TEST(DiscussionStoreTest, MigratesOversizedLegacyIdentifiersWithoutQuarantiningS
   EXPECT_EQ(loaded[0].turns[0].points[0].id, loaded[0].current_points[0].id);
   ASSERT_EQ(loaded[0].turns[1].point_stances.size(), 1U);
   EXPECT_EQ(loaded[0].turns[1].point_stances[0].point_id, loaded[0].current_points[0].id);
+  ASSERT_EQ(loaded[1].batched_user_decisions.size(), 1U);
+  EXPECT_TRUE(is_valid_discussion_identifier(loaded[1].batched_user_decisions[0].id));
+  ASSERT_EQ(loaded[1].nudges.size(), 1U);
+  ASSERT_EQ(loaded[1].nudges[0].answered_decision_ids.size(), 1U);
+  EXPECT_EQ(loaded[1].nudges[0].answered_decision_ids[0], loaded[1].batched_user_decisions[0].id);
 
   // Round-trip save & reload stays identical!
   store.save(loaded);

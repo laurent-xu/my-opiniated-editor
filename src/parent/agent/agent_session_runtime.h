@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -162,6 +163,9 @@ class AgentSessionRuntime {
   [[nodiscard]] AgentAttentionCounts attention_counts() const;
 
   [[nodiscard]] std::optional<std::string> const& status_notice() const noexcept { return notice; }
+  [[nodiscard]] std::chrono::steady_clock::time_point status_notice_updated_at() const noexcept {
+    return notice_updated_at;
+  }
   void set_status_notice(std::string text);
   void clear_status_notice() noexcept;
   void record_historical_session_id_floor(AgentSessionId const& id);
@@ -184,6 +188,7 @@ class AgentSessionRuntime {
   std::optional<AgentSessionId> pending_archive_id;
   std::uint64_t pending_archive_generation = 0U;
   std::optional<std::string> notice;
+  std::chrono::steady_clock::time_point notice_updated_at;
 };
 
 }  // namespace moe::parent

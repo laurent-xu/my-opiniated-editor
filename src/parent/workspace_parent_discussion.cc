@@ -695,59 +695,84 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       emit_nudge_error("Invalid discussion ID for nudge.");
     } else {
       std::string effective_message = action.message;
-      std::vector<std::string> effective_answered_ids = action.answered_decision_ids;
+      std::vector<std::string> effective_answered_ids;
+      effective_answered_ids.reserve(action.answered_decision_ids.size());
       bool options_valid = true;
-      if (!action.selected_options.empty()) {
-        Discussion const* const target_disc = manager.find(*id);
-        if (target_disc == nullptr) {
-          emit_nudge_error("Discussion not found.");
-          options_valid = false;
-        } else {
-          std::string resolved_lines;
-          for (BrowserDiscussionSelectedOptionPayload const& sel : action.selected_options) {
-            auto const dec_it = std::ranges::find_if(
-                target_disc->batched_user_decisions,
-                [&](DiscussionUserDecision const& d) { return d.id == sel.decision_id; });
-            if (dec_it == target_disc->batched_user_decisions.end()) {
-              emit_nudge_error("Selected decision '" + sel.decision_id +
-                               "' is no longer open; refresh discussion.");
-              options_valid = false;
-              break;
-            }
-            if (sel.option_index >= dec_it->options.size()) {
-              send_discussion_detail_event(channels.view, *target_disc, queue, agent.runtime);
-              emit_nudge_error("Selected option index for decision '" + sel.decision_id +
-                               "' is invalid.");
-              options_valid = false;
-              break;
-            }
-            // R5-H3: Verify immutable option token against the exact full option text so an
-            // option reorder or revision change NEVER silently submits a different choice!
-            std::string const expected_token =
-                discussion_option_token(dec_it->options[sel.option_index]);
-            if (sel.option_token.empty() || sel.option_token != expected_token) {
-              send_discussion_detail_event(channels.view, *target_disc, queue, agent.runtime);
-              emit_nudge_error("Selected option for decision '" + sel.decision_id +
-                               "' changed; please reselect.");
-              options_valid = false;
-              break;
-            }
-            if (!resolved_lines.empty()) {
-              resolved_lines.push_back('\n');
-            }
-            resolved_lines += "- " + dec_it->id + ": " + dec_it->options[sel.option_index];
-            if (std::ranges::find(effective_answered_ids, dec_it->id) ==
-                effective_answered_ids.end()) {
-              effective_answered_ids.push_back(dec_it->id);
-            }
+      Discussion const* const target_disc = manager.find(*id);
+      if (target_disc == nullptr) {
+        emit_nudge_error("Discussion not found.");
+        options_valid = false;
+      } else {
+        // R6-H6: Validate every browser-supplied answeredDecisionId before persistence so invalid
+        // control characters or stale/non-open decision IDs can NEVER be written to the store!
+        for (std::string const& raw_ans_id : action.answered_decision_ids) {
+          if (!is_valid_discussion_identifier(raw_ans_id)) {
+            emit_nudge_error("Invalid decision ID in answeredDecisionIds.");
+            options_valid = false;
+            break;
           }
-          if (options_valid) {
-            std::string const trimmed_free_text = base::trim_ascii_whitespace(action.message);
-            if (trimmed_free_text.empty()) {
-              effective_message = std::move(resolved_lines);
-            } else {
-              effective_message = resolved_lines + "\n\n" + trimmed_free_text;
-            }
+          bool const is_open = std::ranges::any_of(
+              target_disc->batched_user_decisions,
+              [&](DiscussionUserDecision const& d) { return d.id == raw_ans_id; });
+          if (!is_open) {
+            send_discussion_detail_event(channels.view, *target_disc, queue, agent.runtime);
+            emit_nudge_error("Answered decision '" + raw_ans_id +
+                             "' is no longer open; refresh discussion.");
+            options_valid = false;
+            break;
+          }
+          if (std::ranges::find(effective_answered_ids, raw_ans_id) ==
+              effective_answered_ids.end()) {
+            effective_answered_ids.push_back(raw_ans_id);
+          }
+        }
+      }
+      if (options_valid && !action.selected_options.empty()) {
+        std::string resolved_lines;
+        for (BrowserDiscussionSelectedOptionPayload const& sel : action.selected_options) {
+          auto const dec_it = std::ranges::find_if(
+              target_disc->batched_user_decisions,
+              [&](DiscussionUserDecision const& d) { return d.id == sel.decision_id; });
+          if (dec_it == target_disc->batched_user_decisions.end()) {
+            send_discussion_detail_event(channels.view, *target_disc, queue, agent.runtime);
+            emit_nudge_error("Selected decision '" + sel.decision_id +
+                             "' is no longer open; refresh discussion.");
+            options_valid = false;
+            break;
+          }
+          if (sel.option_index >= dec_it->options.size()) {
+            send_discussion_detail_event(channels.view, *target_disc, queue, agent.runtime);
+            emit_nudge_error("Selected option index for decision '" + sel.decision_id +
+                             "' is invalid.");
+            options_valid = false;
+            break;
+          }
+          // R5-H3: Verify immutable option token against the exact full option text so an
+          // option reorder or revision change NEVER silently submits a different choice!
+          std::string const expected_token =
+              discussion_option_token(dec_it->options[sel.option_index]);
+          if (sel.option_token.empty() || sel.option_token != expected_token) {
+            send_discussion_detail_event(channels.view, *target_disc, queue, agent.runtime);
+            emit_nudge_error("Selected option for decision '" + sel.decision_id +
+                             "' changed; please reselect.");
+            options_valid = false;
+            break;
+          }
+          if (!resolved_lines.empty()) {
+            resolved_lines.push_back('\n');
+          }
+          resolved_lines += "- " + dec_it->id + ": " + dec_it->options[sel.option_index];
+          if (std::ranges::find(effective_answered_ids, dec_it->id) ==
+              effective_answered_ids.end()) {
+            effective_answered_ids.push_back(dec_it->id);
+          }
+        }
+        if (options_valid) {
+          std::string const trimmed_free_text = base::trim_ascii_whitespace(action.message);
+          if (trimmed_free_text.empty()) {
+            effective_message = std::move(resolved_lines);
+          } else {
+            effective_message = resolved_lines + "\n\n" + trimmed_free_text;
           }
         }
       }
