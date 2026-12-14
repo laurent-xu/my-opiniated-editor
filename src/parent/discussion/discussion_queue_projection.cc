@@ -358,7 +358,9 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
     CycleEntry entry{
         .key = key,
         .state = row.state,
+        .state_entered_at_ms = row.state_entered_at_ms,
         .priority_rank = row.priority_rank,
+        .acknowledged_during_cycle = false,
     };
     if (row.state == AgentSessionState::WORKING) {
       working_cycle.push_back(std::move(entry));
@@ -374,18 +376,30 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
     return it == eligible_rows.end() ? nullptr : it->second;
   };
 
-  bool cycle_compatible = !nav_cycle.empty() && nav_cycle.size() == eligible_rows.size();
+  bool cycle_compatible =
+      !nav_cycle_wrapped && !nav_cycle.empty() && nav_cycle.size() == eligible_rows.size();
   if (cycle_compatible) {
-    for (CycleEntry const& recorded : nav_cycle) {
+    for (CycleEntry& recorded : nav_cycle) {
       ProjectedQueueRow const* const live = find_live_row(recorded.key);
       if (live == nullptr || live->priority_rank != recorded.priority_rank) {
         cycle_compatible = false;
         break;
       }
-      bool const state_matches =
-          live->state == recorded.state || (recorded.state == AgentSessionState::UNREAD_FINISHED &&
-                                            live->state == AgentSessionState::SEEN_IDLE);
-      if (!state_matches) {
+      if (recorded.state == AgentSessionState::UNREAD_FINISHED) {
+        if (live->state == AgentSessionState::SEEN_IDLE) {
+          recorded.acknowledged_during_cycle = true;
+          continue;
+        }
+        if (live->state == AgentSessionState::UNREAD_FINISHED &&
+            !recorded.acknowledged_during_cycle &&
+            live->state_entered_at_ms == recorded.state_entered_at_ms) {
+          continue;
+        }
+        cycle_compatible = false;
+        break;
+      }
+      if (live->state != recorded.state ||
+          live->state_entered_at_ms != recorded.state_entered_at_ms) {
         cycle_compatible = false;
         break;
       }
@@ -395,6 +409,7 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
   if (!cycle_compatible) {
     nav_cycle = std::move(desired_cycle);
     nav_next_index = 0U;
+    nav_cycle_wrapped = false;
   }
   if (nav_cycle.empty()) {
     return std::nullopt;
@@ -411,7 +426,12 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
     if (live == nullptr) {
       continue;
     }
-    nav_next_index = (index + 1U) % total;
+    if (index + 1U >= total) {
+      nav_next_index = 0U;
+      nav_cycle_wrapped = true;
+    } else {
+      nav_next_index = index + 1U;
+    }
     return live->target;
   }
   return std::nullopt;
@@ -501,6 +521,7 @@ std::vector<AgentSessionPickerRow> UnifiedQueueCoordinator::build_unified_picker
 void UnifiedQueueCoordinator::invalidate_navigation() noexcept {
   nav_cycle.clear();
   nav_next_index = 0U;
+  nav_cycle_wrapped = false;
 }
 
 }  // namespace moe::parent

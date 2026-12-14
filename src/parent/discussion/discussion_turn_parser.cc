@@ -50,6 +50,61 @@ std::optional<std::string> non_empty_trimmed(std::string_view const raw) {
   return trimmed;
 }
 
+std::string sanitize_utf8_prose(std::string_view const raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (std::size_t idx = 0U; idx < raw.size();) {
+    auto const b0 = static_cast<unsigned char>(raw[idx]);
+    if (b0 < 0x80U) {
+      if (b0 == '\n' || b0 == '\r' || b0 == '\t' || (b0 >= 0x20U && b0 != 0x7fU)) {
+        out.push_back(static_cast<char>(b0));
+      } else {
+        out.push_back('?');
+      }
+      ++idx;
+      continue;
+    }
+    std::size_t seq_len = 0U;
+    bool valid = false;
+    if (b0 >= 0xc2U && b0 <= 0xdfU && idx + 2U <= raw.size()) {
+      auto const b1 = static_cast<unsigned char>(raw[idx + 1U]);
+      valid = (b1 >= 0x80U && b1 <= 0xbfU);
+      seq_len = 2U;
+    } else if (b0 >= 0xe0U && b0 <= 0xefU && idx + 3U <= raw.size()) {
+      auto const b1 = static_cast<unsigned char>(raw[idx + 1U]);
+      auto const b2 = static_cast<unsigned char>(raw[idx + 2U]);
+      bool b1_ok = (b1 >= 0x80U && b1 <= 0xbfU);
+      if (b0 == 0xe0U) {
+        b1_ok = (b1 >= 0xa0U && b1 <= 0xbfU);
+      } else if (b0 == 0xedU) {
+        b1_ok = (b1 >= 0x80U && b1 <= 0x9fU);
+      }
+      valid = b1_ok && (b2 >= 0x80U && b2 <= 0xbfU);
+      seq_len = 3U;
+    } else if (b0 >= 0xf0U && b0 <= 0xf4U && idx + 4U <= raw.size()) {
+      auto const b1 = static_cast<unsigned char>(raw[idx + 1U]);
+      auto const b2 = static_cast<unsigned char>(raw[idx + 2U]);
+      auto const b3 = static_cast<unsigned char>(raw[idx + 3U]);
+      bool b1_ok = (b1 >= 0x80U && b1 <= 0xbfU);
+      if (b0 == 0xf0U) {
+        b1_ok = (b1 >= 0x90U && b1 <= 0xbfU);
+      } else if (b0 == 0xf4U) {
+        b1_ok = (b1 >= 0x80U && b1 <= 0x8fU);
+      }
+      valid = b1_ok && (b2 >= 0x80U && b2 <= 0xbfU) && (b3 >= 0x80U && b3 <= 0xbfU);
+      seq_len = 4U;
+    }
+    if (valid) {
+      out.append(raw.substr(idx, seq_len));
+      idx += seq_len;
+    } else {
+      out.push_back('?');
+      ++idx;
+    }
+  }
+  return out;
+}
+
 template <typename MessageT>
 bool parse_json_message(std::string_view const json, MessageT& out, std::string& error) {
   google::protobuf::json::ParseOptions options;
@@ -653,7 +708,7 @@ ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const pro
   payload.hard_blocked = wire.hard_blocked();
   payload.hard_block_kind = hard_block_kind.value();
   payload.hard_block_reason = non_empty_trimmed(wire.hard_block_reason());
-  payload.prose = std::move(block.prose);
+  payload.prose = trim_sv(sanitize_utf8_prose(block.prose));
   payload.brief = non_empty_trimmed(wire.brief());
   payload.disputed_decision = non_empty_trimmed(wire.disputed_decision());
   payload.evidence = non_empty_trimmed(wire.evidence());

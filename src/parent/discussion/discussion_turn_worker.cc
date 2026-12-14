@@ -70,12 +70,10 @@ void DiscussionTurnWorker::shutdown_and_join() {
   completed.clear();
 }
 
-void DiscussionTurnWorker::start_turn(DiscussionTurnWorkerRequest request) {
+bool DiscussionTurnWorker::start_turn(DiscussionTurnWorkerRequest request) {
   reap_finished_workers();
-  for (WorkerEntry& entry : workers) {
-    if (entry.discussion_id == request.discussion_id && entry.cancel_flag != nullptr) {
-      entry.cancel_flag->store(true);
-    }
+  if (has_in_flight(request.discussion_id)) {
+    return false;
   }
 
   auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
@@ -131,21 +129,23 @@ void DiscussionTurnWorker::start_turn(DiscussionTurnWorkerRequest request) {
         }
 
         if (!cancel_flag->load() && !result.canceled) {
-          {
-            std::scoped_lock const lock(mutex);
-            completed.push_back(DiscussionTurnWorkerCompletion{
-                .discussion_id = req.discussion_id,
-                .plan = req.plan,
-                .result = std::move(result),
-            });
-          }
-          notify_ready();
+          std::scoped_lock const lock(mutex);
+          completed.push_back(DiscussionTurnWorkerCompletion{
+              .discussion_id = req.discussion_id,
+              .plan = req.plan,
+              .result = std::move(result),
+          });
         }
+        // Always mark done and wake the parent event loop, even after cancellation, so
+        // cancelled worker threads are reaped promptly and deferred restarts can proceed
+        // without ever overlapping subprocesses.
         done_flag->store(true);
+        notify_ready();
       }),
   };
 
   workers.push_back(std::move(entry));
+  return true;
 }
 
 void DiscussionTurnWorker::cancel(DiscussionId const& discussion_id) {
@@ -189,8 +189,7 @@ std::vector<DiscussionTurnWorkerCompletion> DiscussionTurnWorker::take_completed
 
 bool DiscussionTurnWorker::has_in_flight(DiscussionId const& discussion_id) const {
   return std::ranges::any_of(workers, [&discussion_id](WorkerEntry const& entry) {
-    return entry.discussion_id == discussion_id && entry.done != nullptr && !entry.done->load() &&
-           entry.cancel_flag != nullptr && !entry.cancel_flag->load();
+    return entry.discussion_id == discussion_id && entry.done != nullptr && !entry.done->load();
   });
 }
 

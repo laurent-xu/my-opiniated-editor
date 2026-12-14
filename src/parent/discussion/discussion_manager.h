@@ -23,6 +23,8 @@ inline constexpr std::size_t DEFAULT_DISCUSSION_TRANSCRIPT_PAGE_TURNS = 10U;
 inline constexpr std::size_t MAX_DISCUSSION_TRANSCRIPT_PAGE_TURNS = 25U;
 inline constexpr std::size_t MAX_DISCUSSION_TRANSCRIPT_PAGE_BYTES = std::size_t{256} * 1024U;
 inline constexpr std::size_t MAX_SINGLE_TRANSCRIPT_TURN_BYTES = std::size_t{64} * 1024U;
+inline constexpr std::int64_t DISCUSSION_IDLE_EXPIRY_MS =
+    std::int64_t{14} * std::int64_t{24} * std::int64_t{60} * std::int64_t{60} * std::int64_t{1000};
 
 [[nodiscard]] DiscussionTimestamp current_discussion_timestamp();
 [[nodiscard]] DiscussionProviderCommandConfig configured_discussion_provider_config();
@@ -44,12 +46,15 @@ struct DiscussionLocationResolution {
 
 struct DiscussionTranscriptPageRequest {
   std::size_t from_index = 0U;
+  std::size_t from_prose_byte_offset = 0U;
   std::size_t max_turns = DEFAULT_DISCUSSION_TRANSCRIPT_PAGE_TURNS;
   std::size_t max_bytes = MAX_DISCUSSION_TRANSCRIPT_PAGE_BYTES;
 };
 
 struct DiscussionTranscriptPageTurn {
   DiscussionTurn turn;
+  std::size_t prose_byte_offset = 0U;
+  std::size_t prose_total_bytes = 0U;
   bool prose_truncated = false;
   bool stderr_truncated = false;
 };
@@ -58,7 +63,9 @@ struct DiscussionTranscriptPage {
   DiscussionId discussion_id;
   std::size_t total_turns = 0U;
   std::size_t from_index = 0U;
+  std::size_t from_prose_byte_offset = 0U;
   std::size_t next_index = 0U;
+  std::size_t next_prose_byte_offset = 0U;
   bool has_more = false;
   std::vector<DiscussionTranscriptPageTurn> turns;
 };
@@ -73,6 +80,22 @@ struct DiscussionCreateOutcome {
   std::optional<std::string> error = std::nullopt;
 };
 
+struct DiscussionPendingArchive {
+  DiscussionId id;
+  std::uint64_t generation = 0U;
+};
+
+struct DiscussionArchiveConfirmationInput {
+  bool confirmed = false;
+  std::optional<DiscussionId> expected_id = std::nullopt;
+  std::optional<std::uint64_t> expected_generation = std::nullopt;
+};
+
+struct DiscussionIdleExpiry {
+  DiscussionTimestamp cutoff = DiscussionTimestamp(0);
+  DiscussionTimestamp archived_at = DiscussionTimestamp(0);
+};
+
 class DiscussionManager {
  public:
   [[nodiscard]] static DiscussionManager load(
@@ -80,7 +103,7 @@ class DiscussionManager {
       DiscussionProviderCommandConfig config = configured_discussion_provider_config(),
       DiscussionTimestamp now = current_discussion_timestamp());
   [[nodiscard]] static DiscussionManager load_or_recover(
-      std::filesystem::path store_path,
+      std::filesystem::path const& store_path,
       DiscussionProviderCommandConfig config = configured_discussion_provider_config(),
       DiscussionTimestamp now = current_discussion_timestamp());
 
@@ -108,14 +131,29 @@ class DiscussionManager {
 
   [[nodiscard]] AgentArchiveOutcome request_archive(DiscussionId const& id,
                                                     DiscussionTimestamp now);
+  [[nodiscard]] bool resolve_archive_confirmation(DiscussionArchiveConfirmationInput const& input,
+                                                  DiscussionTimestamp now);
   [[nodiscard]] bool resolve_archive_confirmation(bool confirmed, DiscussionTimestamp now);
-  void cancel_archive_confirmation() noexcept { pending_archive_id.reset(); }
-  [[nodiscard]] std::optional<DiscussionId> const& pending_archive_confirmation() const noexcept {
-    return pending_archive_id;
+  void cancel_archive_confirmation() noexcept { pending_archive.reset(); }
+  [[nodiscard]] std::optional<DiscussionId> pending_archive_confirmation() const noexcept {
+    return pending_archive.has_value() ? std::optional<DiscussionId>(pending_archive->id)
+                                       : std::nullopt;
+  }
+  [[nodiscard]] std::optional<DiscussionPendingArchive> const& pending_archive_details()
+      const noexcept {
+    return pending_archive;
   }
 
   [[nodiscard]] std::size_t archive_tray(std::string_view tray_key, DiscussionTimestamp now);
+  [[nodiscard]] std::size_t archive_idle_discussions(DiscussionIdleExpiry const& expiry);
   [[nodiscard]] bool reopen_archived(DiscussionId const& id, DiscussionTimestamp now);
+  [[nodiscard]] bool has_in_flight_worker(DiscussionId const& id) const {
+    return worker->has_in_flight(id);
+  }
+  [[nodiscard]] bool workspace_conflicts_with_store(
+      std::filesystem::path const& workspace_path) const {
+    return store.conflicts_with_workspace(workspace_path);
+  }
 
   [[nodiscard]] bool record_handoff(DiscussionId const& id, AgentProvider provider,
                                     std::string approved_prompt, AgentSessionId session_id,
@@ -147,15 +185,16 @@ class DiscussionManager {
   [[nodiscard]] Discussion* find_mutable(DiscussionId const& id);
   [[nodiscard]] DiscussionId allocate_discussion_id();
   bool maybe_dispatch_next(Discussion& discussion, DiscussionTimestamp now);
-  void persist();
+  bool try_persist(std::string_view context);
 
   DiscussionStore store;
   std::vector<Discussion> discussions;
   DiscussionProviderCommandConfig provider_config;
   std::unique_ptr<DiscussionTurnWorker> worker;
   std::uint64_t next_sequence = 1U;
+  std::uint64_t next_archive_generation = 1U;
   std::optional<DiscussionId> open_id;
-  std::optional<DiscussionId> pending_archive_id;
+  std::optional<DiscussionPendingArchive> pending_archive;
   std::optional<std::string> notice;
 };
 

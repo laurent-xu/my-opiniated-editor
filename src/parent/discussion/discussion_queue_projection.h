@@ -91,7 +91,9 @@ class UnifiedQueueCoordinator {
   struct CycleEntry {
     QueueItemKey key;
     AgentSessionState state = AgentSessionState::SEEN_IDLE;
+    std::int64_t state_entered_at_ms = 0;
     std::optional<std::size_t> priority_rank = std::nullopt;
+    bool acknowledged_during_cycle = false;
 
     [[nodiscard]] friend bool operator==(CycleEntry const& lhs, CycleEntry const& rhs) = default;
   };
@@ -99,6 +101,7 @@ class UnifiedQueueCoordinator {
   std::vector<QueueItemKey> priority_order;
   std::vector<CycleEntry> nav_cycle;
   std::size_t nav_next_index = 0U;
+  bool nav_cycle_wrapped = false;
 };
 
 }  // namespace moe::parent

@@ -304,6 +304,32 @@ TEST(DiscussionQueueProjectionTest, QuickJumpPreservesCycleAcrossUnreadSeenAckno
   QueueItemTarget const j3 = require_value(queue.quick_jump_next(agents, discussions, key_unread));
   ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(j3));
   EXPECT_EQ(std::get<QueuePaneTarget>(j3).session_id, s_working);
+
+  // After completing a full cycle, a new WORKING -> UNREAD_FINISHED completion on s_unread
+  // must rebuild the cycle and jump straight back to s_unread (ahead of s_working).
+  ASSERT_TRUE(agents.handle_program_status("anonymous:1", pane_two,
+                                           OscProgramStatusEvent{
+                                               .state = OscProgramState::WORKING,
+                                               .blocked_kind = std::nullopt,
+                                               .app = "codex",
+                                           },
+                                           /*pane_visible=*/false, AgentSessionTimestamp(1300)));
+  ASSERT_TRUE(agents.handle_program_status("anonymous:1", pane_two,
+                                           OscProgramStatusEvent{
+                                               .state = OscProgramState::IDLE,
+                                               .blocked_kind = std::nullopt,
+                                               .app = "codex",
+                                           },
+                                           /*pane_visible=*/false, AgentSessionTimestamp(1400)));
+  ASSERT_EQ(agents.find(s_unread)->state, AgentSessionState::UNREAD_FINISHED);
+
+  QueueItemKey const key_working{.kind = QueueItemKind::AGENT_SESSION, .id = s_working.value()};
+  QueueItemTarget const j4 = require_value(queue.quick_jump_next(agents, discussions, key_working));
+  ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(j4));
+  EXPECT_EQ(std::get<QueuePaneTarget>(j4).session_id, s_action);
+  QueueItemTarget const j5 = require_value(queue.quick_jump_next(agents, discussions, key_action));
+  ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(j5));
+  EXPECT_EQ(std::get<QueuePaneTarget>(j5).session_id, s_unread);
 }
 
 }  // namespace

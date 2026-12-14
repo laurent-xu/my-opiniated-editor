@@ -34,7 +34,7 @@ class DiscussionTurnWorker {
   DiscussionTurnWorker& operator=(DiscussionTurnWorker const&) = delete;
   ~DiscussionTurnWorker();
 
-  void start_turn(DiscussionTurnWorkerRequest request);
+  [[nodiscard]] bool start_turn(DiscussionTurnWorkerRequest request);
   void cancel(DiscussionId const& discussion_id);
   void cancel_all();
 

@@ -710,6 +710,15 @@ std::vector<Discussion> DiscussionStore::load_and_reconcile_restart(
   return discussions;
 }
 
+bool DiscussionStore::conflicts_with_workspace(std::filesystem::path const& workspace_path) const {
+  if (workspace_path.empty()) {
+    return false;
+  }
+  std::filesystem::path const store_parent = store_path.parent_path();
+  return base::is_path_within_directory(store_path, workspace_path) ||
+         base::is_path_within_directory(store_parent, workspace_path);
+}
+
 void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
   discussion_persistence::DiscussionStoreRecord record;
   record.set_format_version(FORMAT_VERSION);
@@ -864,8 +873,7 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
   }
   std::filesystem::path const directory = store_path.parent_path();
   for (Discussion const& discussion : discussions) {
-    if (base::is_path_within_directory(store_path, discussion.location.workspace_path) ||
-        base::is_path_within_directory(directory, discussion.location.workspace_path)) {
+    if (conflicts_with_workspace(discussion.location.workspace_path)) {
       throw std::invalid_argument(
           "discussion store path must not be inside a discussion workspace: " +
           store_path.string());

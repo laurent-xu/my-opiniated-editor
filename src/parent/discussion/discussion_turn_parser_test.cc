@@ -472,5 +472,24 @@ TEST(DiscussionTurnParserTest, OversizedJsonlEventsFailClosedUnlessFollowedByVer
   EXPECT_EQ(require_value(agy_verified.response_text), "Done");
 }
 
+TEST(DiscussionTurnParserTest, SanitizesInvalidUtf8ProseBeforeValidJsonTrailer) {
+  std::string raw_response = "Valid prefix ";
+  raw_response.push_back(static_cast<char>(0xFF));
+  raw_response.push_back(static_cast<char>(0xFE));
+  raw_response.push_back(static_cast<char>(0x80));
+  raw_response.push_back('\0');
+  raw_response += " valid utf8 \xC3\xA9 suffix\n```json\n{\"verdict\":\"AGREED\"}\n```";
+
+  ParsedDiscussionTurnResult const parsed =
+      parse_discussion_turn_trailer(AgentProvider::CODEX, raw_response, 1U);
+  ASSERT_TRUE(parsed.payload.has_value()) << parsed.error.value_or("");
+  ParsedDiscussionTurnPayload const& payload = require_value(parsed.payload);
+  EXPECT_EQ(payload.verdict, DiscussionTurnVerdict::AGREED);
+  EXPECT_NE(payload.prose.find("Valid prefix"), std::string::npos);
+  EXPECT_NE(payload.prose.find("valid utf8 \xC3\xA9 suffix"), std::string::npos);
+  EXPECT_EQ(payload.prose.find(static_cast<char>(0xFF)), std::string::npos);
+  EXPECT_EQ(payload.prose.find('\0'), std::string::npos);
+}
+
 }  // namespace
 }  // namespace moe::parent

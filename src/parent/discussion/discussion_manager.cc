@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -42,59 +43,161 @@ std::uint64_t next_sequence_from_discussions(std::vector<Discussion> const& disc
   return highest + 1U;
 }
 
-std::string truncate_utf8_prefix(std::string_view const input, std::size_t const max_bytes,
+std::size_t json_char_bytes(unsigned char const byte) noexcept {
+  if (byte == '"' || byte == '\\' || byte == '\n' || byte == '\r' || byte == '\t' || byte == '\b' ||
+      byte == '\f') {
+    return 2U;
+  }
+  if (byte < 0x20U) {
+    return 6U;
+  }
+  return 1U;
+}
+
+std::size_t estimate_json_string_bytes(std::string_view const input) noexcept {
+  std::size_t total = 2U;
+  for (char const ch : input) {
+    total += json_char_bytes(static_cast<unsigned char>(ch));
+  }
+  return total;
+}
+
+std::size_t utf8_codepoint_length(std::string_view const input, std::size_t const offset) noexcept {
+  if (offset >= input.size()) {
+    return 0U;
+  }
+  auto const b0 = static_cast<unsigned char>(input[offset]);
+  if (b0 < 0x80U) {
+    return 1U;
+  }
+  if ((b0 & 0xE0U) == 0xC0U && offset + 2U <= input.size()) {
+    return 2U;
+  }
+  if ((b0 & 0xF0U) == 0xE0U && offset + 3U <= input.size()) {
+    return 3U;
+  }
+  if ((b0 & 0xF8U) == 0xF0U && offset + 4U <= input.size()) {
+    return 4U;
+  }
+  return 1U;
+}
+
+std::string slice_utf8_for_json_budget(std::string_view const input, std::size_t start_offset,
+                                       std::size_t const max_json_bytes, std::size_t& end_offset) {
+  if (start_offset >= input.size()) {
+    end_offset = input.size();
+    return {};
+  }
+  while (start_offset < input.size() &&
+         (static_cast<unsigned char>(input[start_offset]) & 0xC0U) == 0x80U) {
+    ++start_offset;
+  }
+  std::size_t cursor = start_offset;
+  std::size_t used_json_bytes = 2U;
+  while (cursor < input.size()) {
+    std::size_t const cp_len = utf8_codepoint_length(input, cursor);
+    std::size_t cp_json = 0U;
+    for (std::size_t k = 0U; k < cp_len; ++k) {
+      cp_json += json_char_bytes(static_cast<unsigned char>(input[cursor + k]));
+    }
+    if (cursor > start_offset && used_json_bytes + cp_json > max_json_bytes) {
+      break;
+    }
+    used_json_bytes += cp_json;
+    cursor += cp_len;
+  }
+  end_offset = cursor;
+  return std::string(input.substr(start_offset, end_offset - start_offset));
+}
+
+std::string truncate_utf8_prefix(std::string_view const input, std::size_t const max_json_bytes,
                                  bool& truncated) {
-  if (input.size() <= max_bytes) {
+  if (estimate_json_string_bytes(input) <= max_json_bytes) {
     truncated = false;
     return std::string(input);
   }
   truncated = true;
   constexpr std::string_view SUFFIX = "\n... [truncated]";
-  if (max_bytes <= SUFFIX.size()) {
-    return std::string(SUFFIX.substr(0U, max_bytes));
+  std::size_t const suffix_json = estimate_json_string_bytes(SUFFIX);
+  if (max_json_bytes <= suffix_json) {
+    return std::string(SUFFIX.substr(0U, max_json_bytes));
   }
-  std::size_t cut = max_bytes - SUFFIX.size();
-  while (cut > 0U && (static_cast<unsigned char>(input[cut]) & 0xC0U) == 0x80U) {
-    --cut;
-  }
-  std::string out(input.substr(0U, cut));
+  std::size_t end_offset = 0U;
+  std::string out = slice_utf8_for_json_budget(input, 0U, max_json_bytes - suffix_json, end_offset);
   out.append(SUFFIX);
   return out;
 }
 
-std::size_t estimate_turn_bytes(DiscussionTurn const& turn) {
-  std::size_t total = 256U + turn.prose.size() + turn.stderr_diagnostics.size();
+std::size_t estimate_turn_json_bytes(DiscussionTurn const& turn) noexcept {
+  std::size_t total = 384U + estimate_json_string_bytes(turn.prose) +
+                      estimate_json_string_bytes(turn.stderr_diagnostics);
   if (turn.brief.has_value()) {
-    total += turn.brief->size();
+    total += estimate_json_string_bytes(*turn.brief) + 16U;
   }
   if (turn.disputed_decision.has_value()) {
-    total += turn.disputed_decision->size();
+    total += estimate_json_string_bytes(*turn.disputed_decision) + 24U;
   }
   if (turn.evidence.has_value()) {
-    total += turn.evidence->size();
+    total += estimate_json_string_bytes(*turn.evidence) + 16U;
   }
   if (turn.resolution_condition.has_value()) {
-    total += turn.resolution_condition->size();
+    total += estimate_json_string_bytes(*turn.resolution_condition) + 28U;
+  }
+  if (turn.hard_block_reason.has_value()) {
+    total += estimate_json_string_bytes(*turn.hard_block_reason) + 24U;
   }
   for (std::string const& ref : turn.refs) {
-    total += ref.size() + 8U;
+    total += estimate_json_string_bytes(ref) + 4U;
   }
   for (std::string const& assumption : turn.working_assumptions) {
-    total += assumption.size() + 8U;
-  }
-  for (DiscussionDecisionPoint const& pt : turn.points) {
-    total += pt.id.value().size() + pt.title.size() + pt.recommendation.size() + 64U;
-  }
-  for (DiscussionPointStance const& st : turn.point_stances) {
-    total += st.point_id.value().size() + st.rationale.size() + 64U;
-    if (st.alternative.has_value()) {
-      total += st.alternative->size();
-    }
-  }
-  for (DiscussionTrailItem const& item : turn.trail) {
-    total += item.title.size() + item.attribution.size() + item.summary.size() + 48U;
+    total += estimate_json_string_bytes(assumption) + 4U;
   }
   return total;
+}
+
+bool is_valid_git_metadata_dir(std::filesystem::path const& git_dir) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(git_dir, ec) || ec) {
+    return false;
+  }
+  std::filesystem::path const head = git_dir / "HEAD";
+  return std::filesystem::is_regular_file(head, ec) && !ec;
+}
+
+bool is_valid_git_entry(std::filesystem::path const& repo_dir) {
+  std::filesystem::path const git_entry = repo_dir / ".git";
+  std::error_code ec;
+  if (!std::filesystem::exists(git_entry, ec) || ec) {
+    return false;
+  }
+  if (std::filesystem::is_directory(git_entry, ec) && !ec) {
+    return is_valid_git_metadata_dir(git_entry);
+  }
+  if (!std::filesystem::is_regular_file(git_entry, ec) || ec) {
+    return false;
+  }
+  std::ifstream input(git_entry);
+  if (!input.is_open()) {
+    return false;
+  }
+  std::string line;
+  if (!std::getline(input, line)) {
+    return false;
+  }
+  std::string const trimmed = base::trim_ascii_whitespace(std::move(line));
+  constexpr std::string_view GITDIR_PREFIX = "gitdir:";
+  if (!trimmed.starts_with(GITDIR_PREFIX)) {
+    return false;
+  }
+  std::string const raw_target = base::trim_ascii_whitespace(trimmed.substr(GITDIR_PREFIX.size()));
+  if (raw_target.empty()) {
+    return false;
+  }
+  std::filesystem::path target(raw_target);
+  if (target.is_relative()) {
+    target = repo_dir / target;
+  }
+  return is_valid_git_metadata_dir(target);
 }
 
 }  // namespace
@@ -123,13 +226,12 @@ DiscussionProviderCommandConfig configured_discussion_provider_config() {
 
 bool detect_git_repository(std::filesystem::path const& workspace_path) {
   std::error_code ec;
-  if (workspace_path.empty() || !std::filesystem::exists(workspace_path, ec)) {
+  if (workspace_path.empty() || !std::filesystem::is_directory(workspace_path, ec) || ec) {
     return false;
   }
   std::filesystem::path current = workspace_path;
   while (!current.empty()) {
-    std::filesystem::path const git_entry = current / ".git";
-    if (std::filesystem::exists(git_entry, ec)) {
+    if (is_valid_git_entry(current)) {
       return true;
     }
     std::filesystem::path const parent = current.parent_path();
@@ -209,42 +311,90 @@ DiscussionTranscriptPage slice_discussion_transcript(
       request.max_bytes == 0U ? MAX_DISCUSSION_TRANSCRIPT_PAGE_BYTES : request.max_bytes, 4096U,
       MAX_DISCUSSION_TRANSCRIPT_PAGE_BYTES);
 
+  std::size_t const start_index = std::min(request.from_index, discussion.turns.size());
+  std::size_t const start_prose_offset =
+      start_index < discussion.turns.size()
+          ? std::min(request.from_prose_byte_offset, discussion.turns[start_index].prose.size())
+          : 0U;
+
   DiscussionTranscriptPage page{
       .discussion_id = discussion.id,
       .total_turns = discussion.turns.size(),
-      .from_index = std::min(request.from_index, discussion.turns.size()),
-      .next_index = std::min(request.from_index, discussion.turns.size()),
+      .from_index = start_index,
+      .from_prose_byte_offset = start_prose_offset,
+      .next_index = start_index,
+      .next_prose_byte_offset = start_prose_offset,
       .has_more = false,
       .turns = {},
   };
 
-  std::size_t used_bytes = 0U;
-  for (std::size_t index = page.from_index;
+  constexpr std::size_t ENVELOPE_OVERHEAD_BYTES = 512U;
+  std::size_t used_bytes = ENVELOPE_OVERHEAD_BYTES;
+  for (std::size_t index = start_index;
        index < discussion.turns.size() && page.turns.size() < clamped_turns; ++index) {
-    DiscussionTurn copy = discussion.turns[index];
-    bool prose_truncated = false;
+    DiscussionTurn const& original = discussion.turns[index];
+    std::size_t const prose_offset = (index == start_index) ? start_prose_offset : 0U;
+    bool const is_continuation = prose_offset > 0U;
+
+    DiscussionTurn copy = original;
+    copy.prose.clear();
     bool stderr_truncated = false;
-    std::size_t const per_field_budget =
-        std::min(MAX_SINGLE_TRANSCRIPT_TURN_BYTES, clamped_bytes / 2U);
-    copy.prose = truncate_utf8_prefix(copy.prose, per_field_budget, prose_truncated);
-    copy.stderr_diagnostics =
-        truncate_utf8_prefix(copy.stderr_diagnostics, per_field_budget / 2U, stderr_truncated);
-    if (copy.brief.has_value() && copy.brief->size() > per_field_budget) {
-      bool brief_truncated = false;
-      copy.brief = truncate_utf8_prefix(*copy.brief, per_field_budget, brief_truncated);
+    std::size_t const aux_field_budget = std::min<std::size_t>(
+        MAX_SINGLE_TRANSCRIPT_TURN_BYTES / 4U, std::max<std::size_t>(1024U, clamped_bytes / 6U));
+    if (is_continuation) {
+      copy.stderr_diagnostics.clear();
+      copy.brief.reset();
+      copy.disputed_decision.reset();
+      copy.evidence.reset();
+      copy.resolution_condition.reset();
+      copy.refs.clear();
+      copy.working_assumptions.clear();
+    } else {
+      copy.stderr_diagnostics =
+          truncate_utf8_prefix(copy.stderr_diagnostics, aux_field_budget, stderr_truncated);
+      if (copy.brief.has_value()) {
+        bool brief_truncated = false;
+        copy.brief = truncate_utf8_prefix(*copy.brief, aux_field_budget, brief_truncated);
+      }
     }
 
-    std::size_t const turn_bytes = estimate_turn_bytes(copy);
+    std::size_t const non_prose_bytes = estimate_turn_json_bytes(copy);
+    if (!page.turns.empty() && used_bytes + non_prose_bytes + 512U > clamped_bytes) {
+      break;
+    }
+
+    std::size_t const remaining_for_prose =
+        (used_bytes + non_prose_bytes < clamped_bytes)
+            ? std::min<std::size_t>(MAX_SINGLE_TRANSCRIPT_TURN_BYTES,
+                                    clamped_bytes - used_bytes - non_prose_bytes)
+            : 512U;
+    std::size_t end_offset = prose_offset;
+    copy.prose =
+        slice_utf8_for_json_budget(original.prose, prose_offset, remaining_for_prose, end_offset);
+    bool const more_prose_in_turn = end_offset < original.prose.size();
+    std::size_t const turn_bytes = estimate_turn_json_bytes(copy);
+
     if (!page.turns.empty() && used_bytes + turn_bytes > clamped_bytes) {
       break;
     }
+
     used_bytes += turn_bytes;
     page.turns.push_back(DiscussionTranscriptPageTurn{
         .turn = std::move(copy),
-        .prose_truncated = prose_truncated,
+        .prose_byte_offset = prose_offset,
+        .prose_total_bytes = original.prose.size(),
+        .prose_truncated = more_prose_in_turn,
         .stderr_truncated = stderr_truncated,
     });
+
+    if (more_prose_in_turn) {
+      page.next_index = index;
+      page.next_prose_byte_offset = end_offset;
+      page.has_more = true;
+      return page;
+    }
     page.next_index = index + 1U;
+    page.next_prose_byte_offset = 0U;
   }
 
   page.has_more = page.next_index < discussion.turns.size();
@@ -330,27 +480,56 @@ DiscussionManager DiscussionManager::load(std::filesystem::path store_path,
   std::uint64_t const next_seq = next_sequence_from_discussions(raw);
   DiscussionManager manager(std::move(store_value), std::move(raw), std::move(config), next_seq);
   if (any_reconciled) {
-    manager.persist();
+    static_cast<void>(manager.try_persist("reconcile discussions after restart"));
   }
   return manager;
 }
 
-DiscussionManager DiscussionManager::load_or_recover(std::filesystem::path store_path,
+DiscussionManager DiscussionManager::load_or_recover(std::filesystem::path const& store_path,
                                                      DiscussionProviderCommandConfig config,
                                                      DiscussionTimestamp const now) {
+  DiscussionStore store_value(store_path);
+  std::vector<Discussion> raw;
+  bool recovered_from_corrupt = false;
   try {
-    return load(store_path, config, now);
+    raw = store_value.load();
   } catch (std::exception const& error) {
     std::cerr << "workspace_parent: failed to load discussion store (" << store_path.string()
-              << "): " << error.what() << "; starting with empty discussions\n";
-    std::error_code rename_error;
-    std::filesystem::path backup = store_path;
-    backup += ".corrupt";
-    std::filesystem::rename(store_path, backup, rename_error);
-    DiscussionManager recovered(DiscussionStore(std::move(store_path)), {}, std::move(config), 1U);
-    recovered.set_status_notice("Recovered from unreadable discussions store");
-    return recovered;
+              << "): " << error.what() << "\n";
+    std::error_code exists_ec;
+    bool const file_exists = std::filesystem::exists(store_path, exists_ec) && !exists_ec;
+    if (file_exists) {
+      std::error_code rename_error;
+      std::filesystem::path backup = store_path;
+      backup += ".corrupt";
+      if (std::filesystem::exists(backup, exists_ec) && !exists_ec) {
+        backup = store_path;
+        backup += ".corrupt." + std::to_string(now.milliseconds_since_epoch());
+      }
+      std::filesystem::rename(store_path, backup, rename_error);
+      if (rename_error) {
+        throw std::runtime_error("failed to back up corrupt discussion store (" +
+                                 store_path.string() + "): " + rename_error.message());
+      }
+    }
+    recovered_from_corrupt = true;
+    raw.clear();
   }
+
+  bool any_reconciled = false;
+  for (Discussion& discussion : raw) {
+    if (reconcile_discussion_restart(discussion, now)) {
+      any_reconciled = true;
+    }
+  }
+  std::uint64_t const next_seq = next_sequence_from_discussions(raw);
+  DiscussionManager manager(std::move(store_value), std::move(raw), std::move(config), next_seq);
+  if (recovered_from_corrupt) {
+    manager.set_status_notice("Recovered from unreadable discussions store");
+  } else if (any_reconciled) {
+    static_cast<void>(manager.try_persist("reconcile discussions after restart"));
+  }
+  return manager;
 }
 
 DiscussionManager::DiscussionManager(DiscussionStore store_value,
@@ -379,22 +558,60 @@ DiscussionId DiscussionManager::allocate_discussion_id() {
   return DiscussionId("disc-" + std::to_string(next_sequence++));
 }
 
-void DiscussionManager::persist() { store.save(discussions); }
+bool DiscussionManager::try_persist(std::string_view const context) {
+  try {
+    store.save(discussions);
+    return true;
+  } catch (std::exception const& error) {
+    std::string const message =
+        "Failed to save discussions (" + std::string(context) + "): " + error.what();
+    std::cerr << "workspace_parent: " << message << "\n";
+    notice = message;
+    return false;
+  }
+}
 
 bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTimestamp const now) {
+  if (worker->has_in_flight(discussion.id)) {
+    return false;
+  }
   std::optional<DiscussionDispatchPlan> const plan = next_discussion_dispatch(discussion);
   if (!plan.has_value()) {
     return false;
   }
+  Discussion const rollback_copy = discussion;
   mark_turn_dispatched(discussion, *plan, now);
   Discussion snapshot = discussion;
-  persist();
-  worker->start_turn(DiscussionTurnWorkerRequest{
-      .discussion_id = discussion.id,
-      .plan = *plan,
-      .discussion_snapshot = std::move(snapshot),
-      .config = provider_config,
-  });
+  if (!try_persist("dispatch turn")) {
+    discussion = rollback_copy;
+    return false;
+  }
+  try {
+    if (!worker->start_turn(DiscussionTurnWorkerRequest{
+            .discussion_id = discussion.id,
+            .plan = *plan,
+            .discussion_snapshot = std::move(snapshot),
+            .config = provider_config,
+        })) {
+      discussion = rollback_copy;
+      static_cast<void>(try_persist("rollback deferred dispatch"));
+      return false;
+    }
+  } catch (std::exception const& error) {
+    discussion = rollback_copy;
+    static_cast<void>(apply_discussion_turn_failure(
+        discussion,
+        DiscussionTurnFailureInput{
+            .attempt_id = discussion.active_attempt_id,
+            .message = std::string("Failed to start discussion turn worker: ") + error.what(),
+            .stderr_diagnostics = error.what(),
+            .blocking_tool_denial = false,
+        },
+        now));
+    notice = std::string("Failed to start discussion turn: ") + error.what();
+    static_cast<void>(try_persist("worker start failure"));
+    return false;
+  }
   return true;
 }
 
@@ -409,6 +626,12 @@ DiscussionCreateOutcome DiscussionManager::create_and_start(
   if (location.workspace_path.empty() || !location.workspace_path.is_absolute()) {
     return {.error = "Discussion workspace must be an absolute directory path."};
   }
+  if (store.conflicts_with_workspace(location.workspace_path)) {
+    return {
+        .error = "Discussion workspace cannot contain MOE's state directory (" +
+                 store.path().parent_path().string() + "). Choose a project subdirectory instead.",
+    };
+  }
   if (participants.empty()) {
     participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX};
   }
@@ -416,6 +639,7 @@ DiscussionCreateOutcome DiscussionManager::create_and_start(
     return {.error = "Discussion requires two distinct participants."};
   }
 
+  std::uint64_t const previous_sequence = next_sequence;
   DiscussionId const id = allocate_discussion_id();
   Discussion created = create_discussion(
       DiscussionCreateRequest{
@@ -430,9 +654,12 @@ DiscussionCreateOutcome DiscussionManager::create_and_start(
   }
   discussions.push_back(std::move(created));
   Discussion& stored = discussions.back();
-  if (!maybe_dispatch_next(stored, now)) {
-    persist();
+  if (!try_persist("create discussion")) {
+    discussions.pop_back();
+    next_sequence = previous_sequence;
+    return {.error = notice.value_or("Failed to persist new discussion.")};
   }
+  static_cast<void>(maybe_dispatch_next(stored, now));
   return {.id = id, .error = std::nullopt};
 }
 
@@ -473,7 +700,19 @@ std::vector<DiscussionId> DiscussionManager::poll_completed_turns(DiscussionTime
 
     // Dispatch next turn in the burst if still active, otherwise persist settled boundary.
     if (!maybe_dispatch_next(*discussion, now)) {
-      persist();
+      static_cast<void>(try_persist("commit turn"));
+    }
+  }
+
+  // After reaping any cancelled worker threads, dispatch deferred restarts (e.g. cancel+resume).
+  for (Discussion& discussion : discussions) {
+    if (discussion.state == AgentSessionState::ARCHIVED) {
+      continue;
+    }
+    if (maybe_dispatch_next(discussion, now)) {
+      if (std::ranges::find(changed, discussion.id) == changed.end()) {
+        changed.push_back(discussion.id);
+      }
     }
   }
   return changed;
@@ -495,7 +734,7 @@ bool DiscussionManager::nudge(DiscussionId const& id, std::string message,
   }
   append_discussion_nudge(*discussion, std::move(trimmed), now, answered_decision_ids);
   if (!maybe_dispatch_next(*discussion, now)) {
-    persist();
+    static_cast<void>(try_persist("nudge"));
   }
   return true;
 }
@@ -506,7 +745,7 @@ bool DiscussionManager::pause(DiscussionId const& id) {
     return false;
   }
   pause_discussion(*discussion);
-  persist();
+  static_cast<void>(try_persist("pause"));
   return true;
 }
 
@@ -517,7 +756,7 @@ bool DiscussionManager::resume(DiscussionId const& id, DiscussionTimestamp const
   }
   resume_discussion(*discussion, now);
   if (!maybe_dispatch_next(*discussion, now)) {
-    persist();
+    static_cast<void>(try_persist("resume"));
   }
   return true;
 }
@@ -529,7 +768,7 @@ bool DiscussionManager::cancel_active_turn(DiscussionId const& id, DiscussionTim
   }
   worker->cancel(id);
   cancel_active_discussion_turn(*discussion, now);
-  persist();
+  static_cast<void>(try_persist("cancel"));
   return true;
 }
 
@@ -542,7 +781,7 @@ bool DiscussionManager::retry(DiscussionId const& id, DiscussionTimestamp const 
     return false;
   }
   if (!maybe_dispatch_next(*discussion, now)) {
-    persist();
+    static_cast<void>(try_persist("retry"));
   }
   return true;
 }
@@ -556,7 +795,7 @@ bool DiscussionManager::mark_seen(DiscussionId const& id, std::uint64_t const su
   if (!mark_discussion_seen(*discussion, summary_revision, now)) {
     return false;
   }
-  persist();
+  static_cast<void>(try_persist("mark seen"));
   return true;
 }
 
@@ -567,7 +806,10 @@ AgentArchiveOutcome DiscussionManager::request_archive(DiscussionId const& id,
     return AgentArchiveOutcome::NOT_FOUND;
   }
   if (discussion->state == AgentSessionState::WORKING) {
-    pending_archive_id = id;
+    pending_archive = DiscussionPendingArchive{
+        .id = id,
+        .generation = next_archive_generation++,
+    };
     return AgentArchiveOutcome::NEEDS_CONFIRMATION;
   }
   worker->cancel(id);
@@ -575,21 +817,28 @@ AgentArchiveOutcome DiscussionManager::request_archive(DiscussionId const& id,
   if (open_id == id) {
     open_id.reset();
   }
-  if (pending_archive_id == id) {
-    pending_archive_id.reset();
+  if (pending_archive.has_value() && pending_archive->id == id) {
+    pending_archive.reset();
   }
-  persist();
+  static_cast<void>(try_persist("archive"));
   return AgentArchiveOutcome::ARCHIVED;
 }
 
-bool DiscussionManager::resolve_archive_confirmation(bool const confirmed,
-                                                     DiscussionTimestamp const now) {
-  if (!pending_archive_id.has_value()) {
+bool DiscussionManager::resolve_archive_confirmation(
+    DiscussionArchiveConfirmationInput const& input, DiscussionTimestamp const now) {
+  if (!pending_archive.has_value()) {
     return false;
   }
-  DiscussionId const target = *pending_archive_id;
-  pending_archive_id.reset();
-  if (!confirmed) {
+  if (input.expected_id.has_value() && *input.expected_id != pending_archive->id) {
+    return false;
+  }
+  if (input.expected_generation.has_value() &&
+      *input.expected_generation != pending_archive->generation) {
+    return false;
+  }
+  DiscussionId const target = pending_archive->id;
+  pending_archive.reset();
+  if (!input.confirmed) {
     return true;
   }
   Discussion* const discussion = find_mutable(target);
@@ -601,8 +850,14 @@ bool DiscussionManager::resolve_archive_confirmation(bool const confirmed,
   if (open_id == target) {
     open_id.reset();
   }
-  persist();
+  static_cast<void>(try_persist("confirm archive"));
   return true;
+}
+
+bool DiscussionManager::resolve_archive_confirmation(bool const confirmed,
+                                                     DiscussionTimestamp const now) {
+  return resolve_archive_confirmation(DiscussionArchiveConfirmationInput{.confirmed = confirmed},
+                                      now);
 }
 
 std::size_t DiscussionManager::archive_tray(std::string_view const tray_key,
@@ -618,13 +873,39 @@ std::size_t DiscussionManager::archive_tray(std::string_view const tray_key,
     if (open_id == discussion.id) {
       open_id.reset();
     }
-    if (pending_archive_id == discussion.id) {
-      pending_archive_id.reset();
+    if (pending_archive.has_value() && pending_archive->id == discussion.id) {
+      pending_archive.reset();
     }
     ++archived;
   }
   if (archived > 0U) {
-    persist();
+    static_cast<void>(try_persist("archive tray"));
+  }
+  return archived;
+}
+
+std::size_t DiscussionManager::archive_idle_discussions(DiscussionIdleExpiry const& expiry) {
+  std::size_t archived = 0U;
+  for (Discussion& discussion : discussions) {
+    if (discussion.state != AgentSessionState::SEEN_IDLE) {
+      continue;
+    }
+    if (discussion.last_activity_at.milliseconds_since_epoch() >
+        expiry.cutoff.milliseconds_since_epoch()) {
+      continue;
+    }
+    worker->cancel(discussion.id);
+    archive_discussion(discussion, expiry.archived_at);
+    if (open_id == discussion.id) {
+      open_id.reset();
+    }
+    if (pending_archive.has_value() && pending_archive->id == discussion.id) {
+      pending_archive.reset();
+    }
+    ++archived;
+  }
+  if (archived > 0U) {
+    static_cast<void>(try_persist("archive idle discussions"));
   }
   return archived;
 }
@@ -637,7 +918,7 @@ bool DiscussionManager::reopen_archived(DiscussionId const& id, DiscussionTimest
   if (!reopen_archived_discussion(*discussion, now)) {
     return false;
   }
-  persist();
+  static_cast<void>(try_persist("reopen archived"));
   return true;
 }
 
@@ -656,7 +937,7 @@ bool DiscussionManager::record_handoff(DiscussionId const& id, AgentProvider con
   if (discussion->state == AgentSessionState::SEEN_IDLE) {
     discussion->last_seen_summary_revision = discussion->summary_revision;
   }
-  persist();
+  static_cast<void>(try_persist("record handoff"));
   return true;
 }
 

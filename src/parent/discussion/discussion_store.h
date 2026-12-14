@@ -18,6 +18,7 @@ class DiscussionStore {
   [[nodiscard]] static std::filesystem::path default_path();
 
   [[nodiscard]] std::filesystem::path const& path() const noexcept { return store_path; }
+  [[nodiscard]] bool conflicts_with_workspace(std::filesystem::path const& workspace_path) const;
 
   [[nodiscard]] std::vector<Discussion> load() const;
   [[nodiscard]] std::vector<Discussion> load_and_reconcile_restart(DiscussionTimestamp now) const;

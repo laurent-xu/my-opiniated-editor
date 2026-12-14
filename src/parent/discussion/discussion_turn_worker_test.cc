@@ -93,12 +93,12 @@ TEST(DiscussionTurnWorkerTest, ExecutesTurnAsynchronouslyAndNotifiesEventLoop) {
   mark_turn_dispatched(discussion, plan, DiscussionTimestamp(1100));
 
   DiscussionTurnWorker worker;
-  worker.start_turn(DiscussionTurnWorkerRequest{
+  ASSERT_TRUE(worker.start_turn(DiscussionTurnWorkerRequest{
       .discussion_id = discussion.id,
       .plan = plan,
       .discussion_snapshot = discussion,
       .config = config,
-  });
+  }));
 
   ASSERT_TRUE(wait_for_pipe_ready(worker.notification_descriptor(), std::chrono::seconds(5)));
   std::vector<DiscussionTurnWorkerCompletion> const done = worker.take_completed();
@@ -129,19 +129,25 @@ TEST(DiscussionTurnWorkerTest, CancelsInFlightTurnWithoutEmittingStaleCompletion
   mark_turn_dispatched(discussion, plan, DiscussionTimestamp(1100));
 
   DiscussionTurnWorker worker;
-  worker.start_turn(DiscussionTurnWorkerRequest{
+  ASSERT_TRUE(worker.start_turn(DiscussionTurnWorkerRequest{
       .discussion_id = discussion.id,
       .plan = plan,
       .discussion_snapshot = discussion,
       .config = config,
-  });
+  }));
   EXPECT_TRUE(worker.has_in_flight(discussion.id));
 
   worker.cancel(discussion.id);
-  EXPECT_FALSE(worker.has_in_flight(discussion.id));
-  EXPECT_FALSE(
-      wait_for_pipe_ready(worker.notification_descriptor(), std::chrono::milliseconds(150)));
+  // Slot stays occupied (one-subprocess-per-discussion) until cancelled subprocess exits & reaps.
+  EXPECT_FALSE(worker.start_turn(DiscussionTurnWorkerRequest{
+      .discussion_id = discussion.id,
+      .plan = plan,
+      .discussion_snapshot = discussion,
+      .config = config,
+  }));
+  ASSERT_TRUE(wait_for_pipe_ready(worker.notification_descriptor(), std::chrono::seconds(5)));
   EXPECT_TRUE(worker.take_completed().empty());
+  EXPECT_FALSE(worker.has_in_flight(discussion.id));
 }
 
 TEST(DiscussionTurnWorkerTest, RunsTwoDiscussionsConcurrentlyWithoutCrossTalk) {
@@ -177,10 +183,10 @@ TEST(DiscussionTurnWorkerTest, RunsTwoDiscussionsConcurrentlyWithoutCrossTalk) {
   mark_turn_dispatched(d2, p2, DiscussionTimestamp(1100));
 
   DiscussionTurnWorker worker;
-  worker.start_turn(DiscussionTurnWorkerRequest{
-      .discussion_id = d1.id, .plan = p1, .discussion_snapshot = d1, .config = config});
-  worker.start_turn(DiscussionTurnWorkerRequest{
-      .discussion_id = d2.id, .plan = p2, .discussion_snapshot = d2, .config = config});
+  ASSERT_TRUE(worker.start_turn(DiscussionTurnWorkerRequest{
+      .discussion_id = d1.id, .plan = p1, .discussion_snapshot = d1, .config = config}));
+  ASSERT_TRUE(worker.start_turn(DiscussionTurnWorkerRequest{
+      .discussion_id = d2.id, .plan = p2, .discussion_snapshot = d2, .config = config}));
 
   std::vector<DiscussionTurnWorkerCompletion> collected;
   auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
