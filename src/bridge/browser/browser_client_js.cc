@@ -1525,11 +1525,16 @@ std::string browser_client_js() {
   }
 
   function sendCommand(command, payload) {
-    if (socket.readyState !== WebSocket.OPEN) {
-      return;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return false;
     }
-    const body = encoder.encode(`${command}${payload}`);
-    socket.send(body);
+    try {
+      const body = encoder.encode(`${command}${payload}`);
+      socket.send(body);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   function sendTraySwitch(trayNumber) {
@@ -1572,7 +1577,7 @@ std::string browser_client_js() {
   }
 
   function sendDiscussionAction(payload) {
-    sendCommand(BrowserToBridgeDiscriminator.DISCUSSION_ACTION, JSON.stringify(payload));
+    return sendCommand(BrowserToBridgeDiscriminator.DISCUSSION_ACTION, JSON.stringify(payload));
   }
 
   const USER_ACTIVITY_THROTTLE_MS = 5000;
@@ -1755,6 +1760,9 @@ std::string browser_client_js() {
   }
 
   function focusActiveTerminal() {
+    if (discussionPanel.isOpen() || discussionPanel.isDialogOpen()) {
+      return;
+    }
     if (activeOverlay === "none" && activePaneView !== null) {
       const focused = paneTerminals.get(paneTerminalKey(activeTrayKey, activePaneView.focusedPane));
       if (focused?.terminal) {
@@ -1785,19 +1793,33 @@ std::string browser_client_js() {
   });
   agentArchiveConfirmYesButton.addEventListener("click", () => {
     if (agentQueue?.pendingArchiveDiscussionId) {
-      sendDiscussionAction({ action: "confirmArchive", confirmed: true });
+      sendDiscussionAction({
+        action: "confirmArchive",
+        discussionId: agentQueue.pendingArchiveDiscussionId,
+        confirmationGeneration: Number(agentQueue.pendingArchiveDiscussionGeneration || 0),
+        confirmed: true,
+      });
     } else {
       sendAgentAction({ action: "confirmArchive", confirmed: true });
     }
-    focusActiveTerminal();
+    if (!discussionPanel.isOpen()) {
+      focusActiveTerminal();
+    }
   });
   agentArchiveConfirmNoButton.addEventListener("click", () => {
     if (agentQueue?.pendingArchiveDiscussionId) {
-      sendDiscussionAction({ action: "confirmArchive", confirmed: false });
+      sendDiscussionAction({
+        action: "confirmArchive",
+        discussionId: agentQueue.pendingArchiveDiscussionId,
+        confirmationGeneration: Number(agentQueue.pendingArchiveDiscussionGeneration || 0),
+        confirmed: false,
+      });
     } else {
       sendAgentAction({ action: "confirmArchive", confirmed: false });
     }
-    focusActiveTerminal();
+    if (!discussionPanel.isOpen()) {
+      focusActiveTerminal();
+    }
   });
   if (agentLaunchDiscussionButton) {
     agentLaunchDiscussionButton.addEventListener("click", () => {
@@ -1826,11 +1848,21 @@ std::string browser_client_js() {
   });
 
   function paneTerminalOwnsInput() {
-    return activeOverlay === "none" && !paneTextSelection.isActive();
+    return activeOverlay === "none" && !paneTextSelection.isActive() &&
+      !discussionPanel.isOpen() && !discussionPanel.isDialogOpen();
   }
 
   function primaryTerminalOwnsInput() {
-    return activeOverlay !== "none" || activePaneView === null;
+    return (activeOverlay !== "none" || activePaneView === null) &&
+      !discussionPanel.isOpen() && !discussionPanel.isDialogOpen();
+  }
+
+  function isEditableElement(el) {
+    if (!el || typeof el !== "object") {
+      return false;
+    }
+    const tag = String(el.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
   }
 
   function isTabKey(event) {
@@ -2350,10 +2382,19 @@ std::string browser_client_js() {
       if (!event.repeat) {
         const decision = trayActionConfirmationFromKey(event);
         if (decision !== null) {
+          if (agentQueue?.pendingArchiveDiscussionId) {
+            return {
+              type: KeyActionType.DISCUSSION_ACTION,
+              payload: {
+                action: "confirmArchive",
+                discussionId: agentQueue.pendingArchiveDiscussionId,
+                confirmationGeneration: Number(agentQueue.pendingArchiveDiscussionGeneration || 0),
+                confirmed: decision === "y",
+              },
+            };
+          }
           return {
-            type: agentQueue?.pendingArchiveDiscussionId
-              ? KeyActionType.DISCUSSION_ACTION
-              : KeyActionType.AGENT_ACTION,
+            type: KeyActionType.AGENT_ACTION,
             payload: { action: "confirmArchive", confirmed: decision === "y" },
           };
         }
@@ -2530,6 +2571,34 @@ std::string browser_client_js() {
         return dispatchKeyAction(event, action);
       }
     }
+    if ((agentQueue?.pendingArchiveSessionId || agentQueue?.pendingArchiveDiscussionId) &&
+        !isEditableElement(document.activeElement) &&
+        !event.altKey && !event.ctrlKey && !event.metaKey) {
+      const decision = trayActionConfirmationFromKey(event);
+      if (decision !== null) {
+        if (event.repeat) {
+          event.preventDefault();
+          return true;
+        }
+        return dispatchKeyAction(
+          event,
+          agentQueue?.pendingArchiveDiscussionId
+            ? {
+              type: KeyActionType.DISCUSSION_ACTION,
+              payload: {
+                action: "confirmArchive",
+                discussionId: agentQueue.pendingArchiveDiscussionId,
+                confirmationGeneration: Number(agentQueue.pendingArchiveDiscussionGeneration || 0),
+                confirmed: decision === "y",
+              },
+            }
+            : {
+              type: KeyActionType.AGENT_ACTION,
+              payload: { action: "confirmArchive", confirmed: decision === "y" },
+            },
+        );
+      }
+    }
     if (focusInFileSearchPane() || discussionPanel.isOpen()) {
       return false;
     }
@@ -2630,7 +2699,9 @@ std::string browser_client_js() {
     reportRenderedPaneVisibility(true);
     flushPendingUserActivity();
     discussionPanel.onSocketOpen();
-    terminal.focus();
+    if (shouldAutoFocusTerminal()) {
+      terminal.focus();
+    }
   });
 
   socket.addEventListener("message", (event) => {
@@ -2746,6 +2817,7 @@ std::string browser_client_js() {
   );
 
   socket.addEventListener("close", () => {
+    discussionPanel.onSocketClose();
     for (const record of paneTerminals.values()) {
       flushResizeCoalesce(record);
     }

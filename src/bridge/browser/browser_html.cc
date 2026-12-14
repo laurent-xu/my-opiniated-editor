@@ -123,7 +123,7 @@ std::string browser_html() {
         <div id="surface">
           <div id="pane-root" aria-label="workspace panes"></div>
           <div id="pane-staging" aria-hidden="true"></div>
-          <section id="discussion-panel" aria-label="Multi-provider discussion" aria-hidden="true" hidden>
+          <section id="discussion-panel" tabindex="-1" aria-label="Multi-provider discussion" aria-hidden="true" hidden>
             <header id="discussion-header">
               <div id="discussion-header-main">
                 <h2 id="discussion-header-topic">Discussion</h2>
@@ -134,6 +134,7 @@ std::string browser_html() {
             <div id="discussion-status-banner" role="status" aria-live="polite" hidden></div>
             <div id="discussion-body"></div>
             <footer id="discussion-composer">
+              <div id="discussion-composer-notice" class="disc-dialog-hint disc-inline-error" role="status" aria-live="polite" hidden></div>
               <div id="discussion-composer-chips" hidden></div>
               <form id="discussion-composer-form" autocomplete="off">
                 <textarea id="discussion-nudge-input" rows="2" spellcheck="true"
@@ -406,14 +407,23 @@ std::string browser_html() {
             <span id="discussion-handoff-topic" class="disc-dialog-sub"></span>
           </header>
           <div id="discussion-handoff-workspace" class="disc-dialog-banner"></div>
+          <div id="discussion-handoff-stale" class="disc-dialog-banner disc-banner-warn" hidden>
+            <span id="discussion-handoff-stale-text">Discussion summary updated since this preview opened.</span>
+            <button id="discussion-handoff-refresh" type="button" class="disc-action-btn">Refresh Preview</button>
+          </div>
           <div class="disc-dialog-field">
             <span class="disc-dialog-label">Implementer (Discussion Participant)</span>
             <div id="discussion-handoff-providers" role="radiogroup" aria-label="Implementer provider"></div>
           </div>
+          <label id="discussion-handoff-replace-wrap" class="disc-checkbox-row" hidden>
+            <input id="discussion-handoff-replace" type="checkbox">
+            <span id="discussion-handoff-replace-text">Replace existing live implementer session</span>
+          </label>
           <div class="disc-dialog-field">
             <label class="disc-dialog-label" for="discussion-handoff-prompt">Editable Handoff Prompt Preview</label>
             <textarea id="discussion-handoff-prompt" rows="12" spellcheck="true"></textarea>
             <span class="disc-dialog-hint">Edits customize the implementer prompt without modifying the agreed brief.</span>
+            <span id="discussion-handoff-error" class="disc-dialog-hint disc-inline-error" role="status" aria-live="polite" hidden></span>
           </div>
           <footer class="disc-dialog-footer">
             <span class="disc-dialog-hint"><kbd>Ctrl+Enter</kbd> launch &middot; <kbd>Esc</kbd> cancel</span>

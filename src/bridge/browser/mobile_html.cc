@@ -290,10 +290,18 @@ std::string mobile_html() {
         </div>
         <div class="sheet-body new-agent-body">
           <p id="mobile-handoff-workspace" class="notify-help"></p>
+          <div id="mobile-handoff-stale" class="mobile-discussion-banner banner-warn" hidden>
+            <span id="mobile-handoff-stale-text">Summary updated since this preview opened.</span>
+            <button id="mobile-handoff-refresh-btn" type="button" class="btn-secondary btn-sm">Refresh Preview</button>
+          </div>
           <div class="field-group">
             <label class="field-label">Implementer</label>
             <div id="mobile-handoff-providers" class="segmented segmented-2" role="radiogroup" aria-label="Implementer provider"></div>
           </div>
+          <label id="mobile-handoff-replace-wrap" class="field-group" hidden>
+            <input id="mobile-handoff-replace" type="checkbox">
+            <span id="mobile-handoff-replace-text">Replace existing live implementer</span>
+          </label>
           <div class="field-group">
             <label class="field-label" for="mobile-handoff-prompt">Editable Handoff Prompt</label>
             <textarea id="mobile-handoff-prompt" rows="8" class="text-input"></textarea>

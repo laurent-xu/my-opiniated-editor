@@ -235,11 +235,13 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn("PANE_INPUT:", client_js)
     test_case.assertIn("sendPaneInput(record, data)", client_js)
     test_case.assertIn(
-        'return activeOverlay === "none" && !paneTextSelection.isActive()',
+        'return activeOverlay === "none" && !paneTextSelection.isActive() &&\n'
+        "      !discussionPanel.isOpen() && !discussionPanel.isDialogOpen();",
         client_js,
     )
     test_case.assertIn(
-        'return activeOverlay !== "none" || activePaneView === null',
+        'return (activeOverlay !== "none" || activePaneView === null) &&\n'
+        "      !discussionPanel.isOpen() && !discussionPanel.isDialogOpen();",
         client_js,
     )
     test_case.assertIn('document.addEventListener("keydown"', client_js)
@@ -269,14 +271,22 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('id="ledger-toggle"', html)
     test_case.assertIn('<dialog id="ledger-dispatch-dialog"', html)
     test_case.assertIn('id="discussion-panel"', html)
+    test_case.assertIn('id="discussion-panel" tabindex="-1"', html)
     test_case.assertIn('id="agent-launch-discussion"', html)
     test_case.assertIn('<dialog id="discussion-create-dialog"', html)
     test_case.assertIn('<dialog id="discussion-handoff-dialog"', html)
+    test_case.assertIn('id="discussion-handoff-stale"', html)
+    test_case.assertIn('id="discussion-handoff-refresh"', html)
+    test_case.assertIn('id="discussion-handoff-replace"', html)
     test_case.assertIn("createDiscussionController", client_js)
     test_case.assertIn('detail.event === "openDiscussion"', client_js)
     test_case.assertIn('detail.event === "discussionDetail"', client_js)
     test_case.assertIn('detail.event === "discussionTranscriptPage"', client_js)
     test_case.assertIn("sendDiscussionAction", client_js)
+    test_case.assertIn("confirmationGeneration", client_js)
+    test_case.assertIn("composeNudgePayload", client_js)
+    test_case.assertIn("fromProseByteOffset", client_js)
+    test_case.assertIn("onSocketClose", client_js)
     test_case.assertIn("<kbd>Esc+F</kbd>", html)
     test_case.assertIn("<kbd>Esc+B</kbd>", html)
     test_case.assertIn("<kbd>Esc+Shift+B</kbd>", html)
@@ -629,6 +639,13 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertIn('uiEvent.event === "discussionDetail"', mobile_js)
     test_case.assertIn('uiEvent.event === "discussionTranscriptPage"', mobile_js)
     test_case.assertIn("function renderMobileDiscussionView()", mobile_js)
+    test_case.assertIn("function composeMobileNudgePayload(", mobile_js)
+    test_case.assertIn("confirmationGeneration", mobile_js)
+    test_case.assertIn("fromProseByteOffset", mobile_js)
+    test_case.assertIn("pendingMobileHandoff", mobile_js)
+    test_case.assertIn('id="mobile-handoff-stale"', mobile_html)
+    test_case.assertIn('id="mobile-handoff-refresh-btn"', mobile_html)
+    test_case.assertIn('id="mobile-handoff-replace"', mobile_html)
     test_case.assertIn(".mobile-discussion-view", mobile_css)
     test_case.assertIn(".m-disc-point.consensus-controversial", mobile_css)
     test_case.assertIn(".m-disc-point.consensus-agreed", mobile_css)

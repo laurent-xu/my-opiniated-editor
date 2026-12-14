@@ -155,7 +155,13 @@ std::string mobile_js() {
   const handoffCloseBtn = document.getElementById("mobile-handoff-close-btn");
   const handoffTopicEl = document.getElementById("mobile-handoff-topic");
   const handoffWorkspaceEl = document.getElementById("mobile-handoff-workspace");
+  const handoffStaleEl = document.getElementById("mobile-handoff-stale");
+  const handoffStaleTextEl = document.getElementById("mobile-handoff-stale-text");
+  const handoffRefreshBtn = document.getElementById("mobile-handoff-refresh-btn");
   const handoffProvidersEl = document.getElementById("mobile-handoff-providers");
+  const handoffReplaceWrapEl = document.getElementById("mobile-handoff-replace-wrap");
+  const handoffReplaceCheckbox = document.getElementById("mobile-handoff-replace");
+  const handoffReplaceTextEl = document.getElementById("mobile-handoff-replace-text");
   const handoffPromptInput = document.getElementById("mobile-handoff-prompt");
   const handoffSubmitBtn = document.getElementById("mobile-handoff-submit-btn");
 
@@ -184,10 +190,13 @@ std::string mobile_js() {
   let activeDiscussionDetail = null;
   let discussionTranscriptExpanded = false;
   let discussionTranscriptLoading = false;
+  let mobileTranscriptRequestCounter = 0;
+  let pendingMobileTranscriptRequest = null;
   let discussionTranscriptState = {
     discussionId: null,
     totalTurns: 0,
     nextIndex: 0,
+    nextProseByteOffset: 0,
     hasMore: false,
     turns: [],
   };
@@ -197,6 +206,9 @@ std::string mobile_js() {
   const lastAckedDiscussionRev = new Map();
   let selectedDiscussionParticipants = "antigravity,codex";
   let mobileHandoffProvider = "";
+  let mobileHandoffTarget = null;
+  let pendingMobileHandoff = null;
+  let lastMobileQueueNotice = "";
   let selectedPaneRef = null;
   let queueSheetTab = "agents";
   let pendingDeepLinkSessionId = new URLSearchParams(window.location.search).get("session") || null;
@@ -300,11 +312,16 @@ std::string mobile_js() {
 
   function sendDiscussionAction(payload) {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
-      return;
+      return false;
     }
-    socket.send(
-      encoder.encode(`${BrowserToBridgeDiscriminator.DISCUSSION_ACTION}${JSON.stringify(payload)}`),
-    );
+    try {
+      socket.send(
+        encoder.encode(`${BrowserToBridgeDiscriminator.DISCUSSION_ACTION}${JSON.stringify(payload)}`),
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   const USER_ACTIVITY_THROTTLE_MS = 5000;
@@ -872,12 +889,50 @@ std::string mobile_js() {
     if (rev <= lastAcked) {
       return;
     }
-    lastAckedDiscussionRev.set(activeDiscussionDetail.id, rev);
-    sendDiscussionAction({
+    const sent = sendDiscussionAction({
       action: "markSeen",
       discussionId: activeDiscussionDetail.id,
       summaryRevision: rev,
     });
+    if (sent === true) {
+      lastAckedDiscussionRev.set(activeDiscussionDetail.id, rev);
+    }
+  }
+
+  function composeMobileNudgePayload(freeText, decisionMap) {
+    const answeredDecisionIds = Array.from(decisionMap.keys());
+    const structuredLines = [];
+    for (const [decId, chosen] of decisionMap.entries()) {
+      if (chosen) {
+        structuredLines.push(`${decId}: ${chosen}`);
+      }
+    }
+    const trimmedFreeText = String(freeText || "").trim();
+    const parts = [];
+    if (structuredLines.length > 0) {
+      parts.push(structuredLines.join("\n"));
+    }
+    if (trimmedFreeText) {
+      parts.push(trimmedFreeText);
+    }
+    let message = parts.join("\n\n");
+    if (!message && answeredDecisionIds.length > 0) {
+      message = `Answered decisions: ${answeredDecisionIds.join(", ")}`;
+    }
+    return { message, answeredDecisionIds };
+  }
+
+  function isMobileDetailHandoffEligible(detail) {
+    if (!detail) {
+      return false;
+    }
+    if (typeof detail.handoffEligible === "boolean") {
+      return detail.handoffEligible;
+    }
+    const settled = detail.resolutionStatus === "verified" ||
+      detail.resolutionStatus === "recommendationWithDissent";
+    return detail.state !== "archived" && detail.state !== "working" &&
+      !detail.burstInProgress && settled && Boolean((detail.currentBrief || "").trim());
   }
 
   function renderMobileDiscussionChips() {
@@ -904,18 +959,32 @@ std::string mobile_js() {
     }
   }
 
-  function requestMobileTranscriptPage(fromIndex) {
+  function requestMobileTranscriptPage(fromIndex, fromProseByteOffset = 0) {
     if (!selectedDiscussionId || discussionTranscriptLoading) {
       return;
     }
+    const requestId = `mtr-${++mobileTranscriptRequestCounter}-${Date.now()}`;
+    pendingMobileTranscriptRequest = {
+      requestId,
+      discussionId: selectedDiscussionId,
+      fromIndex,
+      fromProseByteOffset,
+    };
     discussionTranscriptLoading = true;
     renderMobileDiscussionView();
-    sendDiscussionAction({
+    const sent = sendDiscussionAction({
       action: "loadTranscript",
       discussionId: selectedDiscussionId,
       fromIndex,
+      fromProseByteOffset,
       maxTurns: 10,
+      requestId,
     });
+    if (sent !== true) {
+      discussionTranscriptLoading = false;
+      pendingMobileTranscriptRequest = null;
+      renderMobileDiscussionView();
+    }
   }
 
   function jumpToMobileTurn(turnNumber) {
@@ -938,16 +1007,18 @@ std::string mobile_js() {
     const nextIdx = discussionTranscriptState.discussionId === selectedDiscussionId
       ? discussionTranscriptState.nextIndex
       : 0;
-    requestMobileTranscriptPage(nextIdx);
+    const nextOff = discussionTranscriptState.discussionId === selectedDiscussionId
+      ? discussionTranscriptState.nextProseByteOffset
+      : 0;
+    requestMobileTranscriptPage(nextIdx, nextOff);
   }
 
-  function renderMobileHandoffProviders(detail) {
-    if (!handoffProvidersEl) {
+  function renderMobileHandoffProviders() {
+    if (!handoffProvidersEl || !mobileHandoffTarget) {
       return;
     }
     handoffProvidersEl.replaceChildren();
-    const participants = Array.isArray(detail.participants) ? detail.participants : [];
-    for (const p of participants) {
+    for (const p of mobileHandoffTarget.participants) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "seg-btn";
@@ -957,35 +1028,103 @@ std::string mobile_js() {
       btn.textContent = p.label || p.wire;
       btn.addEventListener("click", () => {
         mobileHandoffProvider = p.wire;
-        renderMobileHandoffProviders(detail);
+        renderMobileHandoffProviders();
       });
       handoffProvidersEl.append(btn);
     }
   }
 
-  function openMobileHandoffSheet(detail) {
-    if (!handoffSheet || !detail) {
+  function syncMobileHandoffSheetState() {
+    if (!mobileHandoffTarget) {
       return;
     }
-    const participants = Array.isArray(detail.participants) ? detail.participants : [];
-    mobileHandoffProvider = detail.boundImplementerProvider ||
-      (participants.length > 0 ? participants[participants.length - 1].wire : "codex");
     if (handoffTopicEl) {
-      handoffTopicEl.textContent = detail.topic || detail.id;
+      handoffTopicEl.textContent =
+        `${mobileHandoffTarget.topic} (rev ${mobileHandoffTarget.summaryRevision})`;
     }
     if (handoffWorkspaceEl) {
       handoffWorkspaceEl.textContent =
-        `Frozen workspace: ${detail.workspacePath} (${detail.isGitRepository ? "Git" : "Non-Git"})`;
+        `Frozen workspace: ${mobileHandoffTarget.workspacePath} (${mobileHandoffTarget.isGitRepository ? "Git" : "Non-Git"})`;
     }
-    renderMobileHandoffProviders(detail);
+    if (handoffStaleEl) {
+      handoffStaleEl.hidden = !mobileHandoffTarget.stale;
+    }
+    if (handoffStaleTextEl && mobileHandoffTarget.stale) {
+      const latestRev = Number(mobileHandoffTarget.latestDetail?.summaryRevision || 0);
+      handoffStaleTextEl.textContent = latestRev > 0
+        ? `Updated to rev ${latestRev} since preview opened (rev ${mobileHandoffTarget.summaryRevision}).`
+        : "Summary updated since preview opened.";
+    }
+    if (handoffReplaceWrapEl) {
+      handoffReplaceWrapEl.hidden = !mobileHandoffTarget.hasLiveImplementer;
+    }
+    if (handoffReplaceTextEl && mobileHandoffTarget.hasLiveImplementer) {
+      const bound = mobileHandoffTarget.boundImplementerSessionId || "existing session";
+      handoffReplaceTextEl.textContent = `Replace existing live implementer (${bound})`;
+    }
+    if (handoffSubmitBtn) {
+      const submitting = pendingMobileHandoff !== null;
+      handoffSubmitBtn.disabled = mobileHandoffTarget.stale || submitting;
+      handoffSubmitBtn.textContent = submitting ? "Launching..." : "Launch Implementer";
+    }
+  }
+
+  function bindMobileHandoffTargetFromDetail(detail) {
+    const participants = Array.isArray(detail.participants)
+      ? detail.participants.map((p) => ({ wire: p.wire, label: p.label || p.wire }))
+      : [];
+    mobileHandoffTarget = {
+      discussionId: detail.id,
+      topic: detail.topic || detail.id,
+      summaryRevision: Number(detail.summaryRevision || 0),
+      workspacePath: detail.workspacePath || "",
+      isGitRepository: Boolean(detail.isGitRepository),
+      participants,
+      hasLiveImplementer: Boolean(detail.hasLiveImplementer),
+      boundImplementerSessionId: detail.boundImplementerSessionId || null,
+      stale: false,
+      latestDetail: detail,
+    };
+    mobileHandoffProvider = detail.boundImplementerProvider &&
+        participants.some((p) => p.wire === detail.boundImplementerProvider)
+      ? detail.boundImplementerProvider
+      : (participants.length > 0 ? participants[participants.length - 1].wire : "");
+    if (handoffReplaceCheckbox) {
+      handoffReplaceCheckbox.checked = false;
+    }
     if (handoffPromptInput) {
       handoffPromptInput.value = detail.approvedHandoffPrompt || detail.handoffPromptPreview || "";
     }
+    renderMobileHandoffProviders();
+    syncMobileHandoffSheetState();
+  }
+
+  function openMobileHandoffSheet(detail) {
+    if (!handoffSheet || !detail || !isMobileDetailHandoffEligible(detail)) {
+      return;
+    }
+    pendingMobileHandoff = null;
+    bindMobileHandoffTargetFromDetail(detail);
     queueSheet.hidden = true;
     newSheet.hidden = true;
     notifySheet.hidden = true;
     handoffSheet.hidden = false;
     reportVisibility();
+  }
+
+  function refreshMobileHandoffPreview() {
+    if (!mobileHandoffTarget || !mobileHandoffTarget.latestDetail) {
+      return;
+    }
+    if (!isMobileDetailHandoffEligible(mobileHandoffTarget.latestDetail)) {
+      showNotice(
+        mobileHandoffTarget.latestDetail.handoffIneligibleReason ||
+          "Discussion is no longer eligible for handoff.",
+      );
+      return;
+    }
+    pendingMobileHandoff = null;
+    bindMobileHandoffTargetFromDetail(mobileHandoffTarget.latestDetail);
   }
 
   function renderMobileDiscussionView() {
@@ -1008,11 +1147,15 @@ std::string mobile_js() {
       return;
     }
 
-    const addBarBtn = (label, onClick, cls = "btn-secondary btn-sm") => {
+    const addBarBtn = (label, onClick, cls = "btn-secondary btn-sm", disabled = false, title = "") => {
       const b = document.createElement("button");
       b.type = "button";
       b.className = cls;
       b.textContent = label;
+      b.disabled = Boolean(disabled);
+      if (title) {
+        b.title = title;
+      }
       b.addEventListener("click", onClick);
       discussionBarEl.append(b);
     };
@@ -1038,7 +1181,18 @@ std::string mobile_js() {
       });
     }
     if (detail.state !== "archived") {
-      addBarBtn("Hand off", () => openMobileHandoffSheet(detail), "btn-primary btn-sm");
+      const canHandoff = isMobileDetailHandoffEligible(detail);
+      addBarBtn(
+        "Hand off",
+        () => {
+          if (isMobileDetailHandoffEligible(detail)) {
+            openMobileHandoffSheet(detail);
+          }
+        },
+        "btn-primary btn-sm",
+        !canHandoff,
+        canHandoff ? "" : (detail.handoffIneligibleReason || "Discussion must settle before handoff"),
+      );
       addBarBtn("Archive", () => {
         sendDiscussionAction({ action: "archive", discussionId: detail.id });
       }, "btn-ghost btn-sm");
@@ -1199,16 +1353,32 @@ std::string mobile_js() {
               selectedDiscussionDecisions.delete(dec.id);
             } else {
               selectedDiscussionDecisions.set(dec.id, opt);
-              if (!composeInput.value.includes(dec.id)) {
-                const pre = composeInput.value.trim() ? `${composeInput.value.trim()}\n` : "";
-                composeInput.value = `${pre}${dec.id}: ${opt}`;
-              }
             }
             renderMobileDiscussionChips();
             renderMobileDiscussionView();
           });
           opts.append(btn);
         }
+        const customBtn = document.createElement("button");
+        customBtn.type = "button";
+        customBtn.className = "m-disc-opt-btn";
+        if (selectedDiscussionDecisions.has(dec.id) && !selectedDiscussionDecisions.get(dec.id)) {
+          customBtn.classList.add("active");
+        }
+        customBtn.textContent = selectedDiscussionDecisions.has(dec.id)
+          ? "Marked answered"
+          : "Answer in nudge";
+        customBtn.addEventListener("click", () => {
+          if (selectedDiscussionDecisions.has(dec.id)) {
+            selectedDiscussionDecisions.delete(dec.id);
+          } else {
+            selectedDiscussionDecisions.set(dec.id, "");
+            applyKeyboardMode(false, { focus: true });
+          }
+          renderMobileDiscussionChips();
+          renderMobileDiscussionView();
+        });
+        opts.append(customBtn);
         decCard.append(opts);
       }
       discussionBodyEl.append(decCard);
@@ -1295,8 +1465,17 @@ std::string mobile_js() {
         more.type = "button";
         more.className = "btn-secondary btn-sm";
         more.disabled = discussionTranscriptLoading;
-        more.textContent = discussionTranscriptLoading ? "Loading..." : "Load more turns";
-        more.addEventListener("click", () => requestMobileTranscriptPage(discussionTranscriptState.nextIndex));
+        more.textContent = discussionTranscriptLoading
+          ? "Loading..."
+          : (discussionTranscriptState.nextProseByteOffset > 0
+              ? "Load remaining prose"
+              : "Load more turns");
+        more.addEventListener("click", () => {
+          requestMobileTranscriptPage(
+            discussionTranscriptState.nextIndex,
+            discussionTranscriptState.nextProseByteOffset,
+          );
+        });
         transCard.append(more);
       }
     }
@@ -1312,6 +1491,7 @@ std::string mobile_js() {
       activeDiscussionDetail = null;
       discussionTranscriptExpanded = false;
       discussionTranscriptLoading = false;
+      pendingMobileTranscriptRequest = null;
       pendingDiscussionScrollTurn = null;
       highlightedDiscussionTurn = null;
       selectedDiscussionDecisions.clear();
@@ -1319,6 +1499,7 @@ std::string mobile_js() {
         discussionId,
         totalTurns: 0,
         nextIndex: 0,
+        nextProseByteOffset: 0,
         hasMore: false,
         turns: [],
       };
@@ -1338,7 +1519,6 @@ std::string mobile_js() {
     renderHeader();
     mountSelectedPane();
     renderMobileDiscussionChips();
-    maybeMarkMobileDiscussionSeen();
   }
 
   function mountSelectedPane() {
@@ -1352,6 +1532,8 @@ std::string mobile_js() {
       clearMobileSelection(true);
       emptyStageEl.hidden = true;
       updateScrollBottomButton(null);
+      syncComposeInputAttributes(null);
+      applyKeyboardMode(false, { focus: false });
       if (keybarEl) {
         keybarEl.hidden = true;
       }
@@ -2806,6 +2988,28 @@ std::string mobile_js() {
     }
     wasTrayOpRunning = trayOpRunning;
 
+    const queueNotice = typeof status.agentQueue?.notice === "string"
+      ? status.agentQueue.notice
+      : "";
+    if (pendingMobileHandoff !== null) {
+      const discRow = findDiscussion(pendingMobileHandoff.discussionId);
+      const boundId = discRow?.boundImplementerSessionId || null;
+      if (boundId && boundId !== pendingMobileHandoff.previousBoundSessionId && findSession(boundId)) {
+        pendingMobileHandoff = null;
+        mobileHandoffTarget = null;
+        if (handoffSheet) {
+          handoffSheet.hidden = true;
+        }
+        selectedDiscussionId = null;
+        activeDiscussionDetail = null;
+        selectSession(boundId, false);
+      } else if (queueNotice && queueNotice !== pendingMobileHandoff.noticeBefore) {
+        pendingMobileHandoff = null;
+        syncMobileHandoffSheetState();
+      }
+    }
+    lastMobileQueueNotice = queueNotice;
+
     if (selectedDiscussionId !== null) {
       const discRow = findDiscussion(selectedDiscussionId);
       if (discRow && activeDiscussionDetail && activeDiscussionDetail.id === selectedDiscussionId &&
@@ -2831,8 +3035,14 @@ std::string mobile_js() {
 
     if (!selectedSessionId && !selectedDiscussionId && !selectedPaneRef &&
         queueSheet.hidden && newSheet.hidden) {
+      const serverOpenDisc = typeof status.agentQueue?.openDiscussionId === "string" &&
+          status.agentQueue.openDiscussionId.length > 0
+        ? status.agentQueue.openDiscussionId
+        : null;
       const agentSessions = sessions.filter((s) => s.kind !== "discussion");
-      if (agentSessions.length > 0) {
+      if (serverOpenDisc && findDiscussion(serverOpenDisc)) {
+        selectDiscussion(serverOpenDisc, false);
+      } else if (agentSessions.length > 0) {
         // Auto-select the top-priority session if the user opened /m directly with active agents.
         const focused = agentSessions.find(
           (s) => s.trayKey === status.trayKey && String(s.paneId) === String(status.paneView?.focusedPane),
@@ -2915,8 +3125,15 @@ std::string mobile_js() {
       reportVisibility(true);
       flushPendingUserActivity();
       sendLedgerAction({ action: "refresh" });
+      lastAckedDiscussionRev.clear();
       if (selectedDiscussionId !== null) {
         sendDiscussionAction({ action: "refreshDetail", discussionId: selectedDiscussionId });
+        maybeMarkMobileDiscussionSeen();
+        if (discussionTranscriptExpanded &&
+            discussionTranscriptState.discussionId === selectedDiscussionId &&
+            discussionTranscriptState.turns.length === 0 && !discussionTranscriptLoading) {
+          requestMobileTranscriptPage(0, 0);
+        }
       }
     });
 
@@ -2950,7 +3167,34 @@ std::string mobile_js() {
             selectDiscussion(uiEvent.discussionId, false);
           } else if (uiEvent && uiEvent.event === "discussionDetail" && uiEvent.discussion) {
             const next = uiEvent.discussion;
-            if (selectedDiscussionId === next.id) {
+            if (handoffSheet && !handoffSheet.hidden && mobileHandoffTarget &&
+                mobileHandoffTarget.discussionId === next.id) {
+              mobileHandoffTarget.latestDetail = next;
+              if (pendingMobileHandoff && pendingMobileHandoff.discussionId === next.id &&
+                  next.boundImplementerSessionId &&
+                  next.boundImplementerSessionId !== pendingMobileHandoff.previousBoundSessionId) {
+                const targetImplId = next.boundImplementerSessionId;
+                pendingMobileHandoff = null;
+                mobileHandoffTarget = null;
+                handoffSheet.hidden = true;
+                if (findSession(targetImplId)) {
+                  selectedDiscussionId = null;
+                  activeDiscussionDetail = null;
+                  selectSession(targetImplId, false);
+                }
+              } else if (Number(next.summaryRevision || 0) !== mobileHandoffTarget.summaryRevision) {
+                mobileHandoffTarget.stale = true;
+                syncMobileHandoffSheetState();
+              }
+            }
+            if (selectedDiscussionId === null && !selectedSessionId && !selectedPaneRef &&
+                queueSheet.hidden && newSheet.hidden) {
+              selectedDiscussionId = next.id;
+              activeDiscussionDetail = next;
+              renderHeader();
+              mountSelectedPane();
+              renderMobileDiscussionChips();
+            } else if (selectedDiscussionId === next.id) {
               const prevTurns = activeDiscussionDetail
                 ? Number(activeDiscussionDetail.turnCount || 0)
                 : 0;
@@ -2967,7 +3211,10 @@ std::string mobile_js() {
               if (discussionTranscriptExpanded && Number(next.turnCount || 0) > prevTurns &&
                   discussionTranscriptState.discussionId === next.id &&
                   !discussionTranscriptLoading) {
-                requestMobileTranscriptPage(discussionTranscriptState.nextIndex);
+                requestMobileTranscriptPage(
+                  discussionTranscriptState.nextIndex,
+                  discussionTranscriptState.nextProseByteOffset,
+                );
               }
               renderHeader();
               renderMobileDiscussionView();
@@ -2976,29 +3223,45 @@ std::string mobile_js() {
             }
           } else if (uiEvent && uiEvent.event === "discussionTranscriptPage" &&
                      uiEvent.discussionId) {
-            if (selectedDiscussionId === uiEvent.discussionId) {
+            if (pendingMobileTranscriptRequest &&
+                selectedDiscussionId === uiEvent.discussionId &&
+                uiEvent.requestId === pendingMobileTranscriptRequest.requestId) {
+              pendingMobileTranscriptRequest = null;
               discussionTranscriptLoading = false;
               const incoming = Array.isArray(uiEvent.turns) ? uiEvent.turns : [];
+              const fromIdx = Number(uiEvent.fromIndex || 0);
+              const fromOff = Number(uiEvent.fromProseByteOffset || 0);
               if (discussionTranscriptState.discussionId !== uiEvent.discussionId ||
-                  Number(uiEvent.fromIndex || 0) === 0) {
+                  (fromIdx === 0 && fromOff === 0)) {
                 discussionTranscriptState = {
                   discussionId: uiEvent.discussionId,
                   totalTurns: Number(uiEvent.totalTurns || 0),
                   nextIndex: Number(uiEvent.nextIndex || incoming.length),
+                  nextProseByteOffset: Number(uiEvent.nextProseByteOffset || 0),
                   hasMore: Boolean(uiEvent.hasMore),
-                  turns: incoming.slice(),
+                  turns: incoming.map((t) => ({ ...t })),
                 };
               } else {
-                const seen = new Set(discussionTranscriptState.turns.map((t) => Number(t.turnNumber)));
                 for (const t of incoming) {
-                  if (!seen.has(Number(t.turnNumber))) {
-                    discussionTranscriptState.turns.push(t);
+                  const turnNum = Number(t.turnNumber);
+                  const existing = discussionTranscriptState.turns.find(
+                    (cur) => Number(cur.turnNumber) === turnNum,
+                  );
+                  if (existing) {
+                    if (Number(t.proseByteOffset || 0) > 0) {
+                      existing.prose = `${existing.prose || ""}${t.prose || ""}`;
+                      existing.proseTruncated = Boolean(t.proseTruncated);
+                    }
+                  } else {
+                    discussionTranscriptState.turns.push({ ...t });
                   }
                 }
                 discussionTranscriptState.totalTurns =
                   Number(uiEvent.totalTurns || discussionTranscriptState.turns.length);
                 discussionTranscriptState.nextIndex =
                   Number(uiEvent.nextIndex || discussionTranscriptState.turns.length);
+                discussionTranscriptState.nextProseByteOffset =
+                  Number(uiEvent.nextProseByteOffset || 0);
                 discussionTranscriptState.hasMore = Boolean(uiEvent.hasMore);
               }
               renderMobileDiscussionView();
@@ -3014,7 +3277,10 @@ std::string mobile_js() {
                     el?.scrollIntoView({ behavior: "smooth", block: "center" });
                   });
                 } else if (discussionTranscriptState.hasMore) {
-                  requestMobileTranscriptPage(discussionTranscriptState.nextIndex);
+                  requestMobileTranscriptPage(
+                    discussionTranscriptState.nextIndex,
+                    discussionTranscriptState.nextProseByteOffset,
+                  );
                 } else {
                   pendingDiscussionScrollTurn = null;
                 }
@@ -3030,6 +3296,13 @@ std::string mobile_js() {
         return;
       }
       socket = null;
+      discussionTranscriptLoading = false;
+      pendingMobileTranscriptRequest = null;
+      lastAckedDiscussionRev.clear();
+      if (pendingMobileHandoff) {
+        pendingMobileHandoff = null;
+        syncMobileHandoffSheetState();
+      }
       connectionState = "reconnecting";
       renderHeader();
       fetch("/auth/session", { cache: "no-store" })
@@ -3063,20 +3336,27 @@ std::string mobile_js() {
   function submitComposeInput() {
     const text = composeInput.value;
     if (selectedDiscussionId !== null) {
-      const trimmed = text.trim();
-      const answeredDecisionIds = Array.from(selectedDiscussionDecisions.keys());
-      if (!trimmed && answeredDecisionIds.length === 0) {
+      const { message, answeredDecisionIds } = composeMobileNudgePayload(
+        text,
+        selectedDiscussionDecisions,
+      );
+      if (!message && answeredDecisionIds.length === 0) {
         return;
       }
-      sendDiscussionAction({
+      const sent = sendDiscussionAction({
         action: "nudge",
         discussionId: selectedDiscussionId,
-        message: trimmed || `Answered decisions: ${answeredDecisionIds.join(", ")}`,
+        message,
         answeredDecisionIds,
       });
+      if (sent !== true) {
+        showNotice("Disconnected \u2014 nudge not sent; draft preserved.");
+        return;
+      }
       composeInput.value = "";
       selectedDiscussionDecisions.clear();
       renderMobileDiscussionChips();
+      renderMobileDiscussionView();
       autoSizeComposeInput();
       return;
     }
@@ -4313,20 +4593,35 @@ std::string mobile_js() {
 
   archiveYesBtn.addEventListener("click", () => {
     if (latestStatus?.agentQueue?.pendingArchiveDiscussionId) {
-      sendDiscussionAction({ action: "confirmArchive", confirmed: true });
+      sendDiscussionAction({
+        action: "confirmArchive",
+        discussionId: latestStatus.agentQueue.pendingArchiveDiscussionId,
+        confirmationGeneration: Number(latestStatus.agentQueue.pendingArchiveDiscussionGeneration || 0),
+        confirmed: true,
+      });
     } else {
       sendAgentAction({ action: "confirmArchive", confirmed: true });
     }
   });
   archiveNoBtn.addEventListener("click", () => {
     if (latestStatus?.agentQueue?.pendingArchiveDiscussionId) {
-      sendDiscussionAction({ action: "confirmArchive", confirmed: false });
+      sendDiscussionAction({
+        action: "confirmArchive",
+        discussionId: latestStatus.agentQueue.pendingArchiveDiscussionId,
+        confirmationGeneration: Number(latestStatus.agentQueue.pendingArchiveDiscussionGeneration || 0),
+        confirmed: false,
+      });
     } else {
       sendAgentAction({ action: "confirmArchive", confirmed: false });
     }
   });
+  if (handoffRefreshBtn) {
+    handoffRefreshBtn.addEventListener("click", refreshMobileHandoffPreview);
+  }
   if (handoffCloseBtn) {
     handoffCloseBtn.addEventListener("click", () => {
+      pendingMobileHandoff = null;
+      mobileHandoffTarget = null;
       handoffSheet.hidden = true;
       reportVisibility();
       maybeMarkMobileDiscussionSeen();
@@ -4334,27 +4629,46 @@ std::string mobile_js() {
   }
   if (handoffSubmitBtn) {
     handoffSubmitBtn.addEventListener("click", () => {
-      if (!activeDiscussionDetail) {
+      if (!mobileHandoffTarget || pendingMobileHandoff) {
         return;
       }
-      pendingShellLaunch = null;
-      pendingLaunchBaselineIds = new Set(
-        sessionsList().filter((s) => s.kind !== "discussion").map((s) => s.id),
-      );
-      pendingLaunchProvider = mobileHandoffProvider;
-      sendDiscussionAction({
+      if (mobileHandoffTarget.stale) {
+        showNotice("Summary updated since preview opened; tap Refresh Preview first.");
+        return;
+      }
+      if (!mobileHandoffTarget.participants.some((p) => p.wire === mobileHandoffProvider)) {
+        showNotice("Select one of the discussion participants as implementer.");
+        return;
+      }
+      const promptValue = handoffPromptInput ? handoffPromptInput.value : "";
+      if (!promptValue.trim()) {
+        showNotice("Handoff prompt must not be empty.");
+        return;
+      }
+      const allowReplace = Boolean(handoffReplaceCheckbox && handoffReplaceCheckbox.checked);
+      if (mobileHandoffTarget.hasLiveImplementer && !allowReplace) {
+        showNotice("Confirm replacing the existing live implementer first.");
+        return;
+      }
+      const sent = sendDiscussionAction({
         action: "handoff",
-        discussionId: activeDiscussionDetail.id,
+        discussionId: mobileHandoffTarget.discussionId,
+        summaryRevision: mobileHandoffTarget.summaryRevision,
         provider: mobileHandoffProvider,
-        prompt: handoffPromptInput ? handoffPromptInput.value : "",
+        prompt: promptValue,
+        allowReplaceLiveImplementer: allowReplace,
       });
-      handoffSheet.hidden = true;
-      selectedDiscussionId = null;
-      activeDiscussionDetail = null;
+      if (sent !== true) {
+        showNotice("Disconnected \u2014 handoff not sent.");
+        return;
+      }
+      pendingMobileHandoff = {
+        discussionId: mobileHandoffTarget.discussionId,
+        previousBoundSessionId: mobileHandoffTarget.boundImplementerSessionId || null,
+        noticeBefore: lastMobileQueueNotice,
+      };
+      syncMobileHandoffSheetState();
       showNotice(`Handing off to ${mobileHandoffProvider}...`);
-      renderHeader();
-      mountSelectedPane();
-      reportVisibility();
     });
   }
 

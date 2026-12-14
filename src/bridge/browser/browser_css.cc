@@ -2708,6 +2708,25 @@ body {
   font-size: 12px;
   padding: 5px 12px;
 }
+
+#discussion-handoff-stale {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+.disc-checkbox-row {
+  align-items: center;
+  color: #d9e2df;
+  display: flex;
+  font-size: 12px;
+  gap: 8px;
+}
+
+.disc-inline-error {
+  color: #f48c95;
+}
 )CSS";
 }
 

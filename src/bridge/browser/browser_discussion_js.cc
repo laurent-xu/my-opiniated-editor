@@ -20,6 +20,7 @@ std::string browser_discussion_js() {
     const headerActionsEl = document.getElementById("discussion-header-actions");
     const bannerEl = document.getElementById("discussion-status-banner");
     const bodyEl = document.getElementById("discussion-body");
+    const composerNoticeEl = document.getElementById("discussion-composer-notice");
     const composerChipsEl = document.getElementById("discussion-composer-chips");
     const composerForm = document.getElementById("discussion-composer-form");
     const nudgeInput = document.getElementById("discussion-nudge-input");
@@ -36,8 +37,15 @@ std::string browser_discussion_js() {
     const handoffDialog = document.getElementById("discussion-handoff-dialog");
     const handoffTopicEl = document.getElementById("discussion-handoff-topic");
     const handoffWorkspaceEl = document.getElementById("discussion-handoff-workspace");
+    const handoffStaleEl = document.getElementById("discussion-handoff-stale");
+    const handoffStaleTextEl = document.getElementById("discussion-handoff-stale-text");
+    const handoffRefreshBtn = document.getElementById("discussion-handoff-refresh");
     const handoffProvidersEl = document.getElementById("discussion-handoff-providers");
+    const handoffReplaceWrapEl = document.getElementById("discussion-handoff-replace-wrap");
+    const handoffReplaceCheckbox = document.getElementById("discussion-handoff-replace");
+    const handoffReplaceTextEl = document.getElementById("discussion-handoff-replace-text");
     const handoffPromptInput = document.getElementById("discussion-handoff-prompt");
+    const handoffErrorEl = document.getElementById("discussion-handoff-error");
     const handoffCancelBtn = document.getElementById("discussion-handoff-cancel");
     const handoffSubmitBtn = document.getElementById("discussion-handoff-submit");
 
@@ -52,12 +60,18 @@ std::string browser_discussion_js() {
     let activeDetail = null;
     let selectedParticipantKey = PARTICIPANT_PRESETS[0].key;
     let handoffSelectedProvider = "";
+    let handoffTarget = null;
+    let pendingHandoffSubmission = null;
+    let lastSeenQueueNotice = "";
     let transcriptExpanded = false;
     let transcriptLoading = false;
+    let transcriptRequestCounter = 0;
+    let pendingTranscriptRequest = null;
     let transcriptState = {
       discussionId: null,
       totalTurns: 0,
       nextIndex: 0,
+      nextProseByteOffset: 0,
       hasMore: false,
       turns: [],
     };
@@ -65,6 +79,68 @@ std::string browser_discussion_js() {
     let highlightedTurnNumber = null;
     const selectedDecisions = new Map();
     const lastAckedRevisionById = new Map();
+
+    function setComposerNotice(text) {
+      if (!composerNoticeEl) {
+        return;
+      }
+      if (!text) {
+        composerNoticeEl.textContent = "";
+        composerNoticeEl.hidden = true;
+      } else {
+        composerNoticeEl.textContent = text;
+        composerNoticeEl.hidden = false;
+      }
+    }
+
+    function setHandoffError(text) {
+      if (!handoffErrorEl) {
+        return;
+      }
+      if (!text) {
+        handoffErrorEl.textContent = "";
+        handoffErrorEl.hidden = true;
+      } else {
+        handoffErrorEl.textContent = text;
+        handoffErrorEl.hidden = false;
+      }
+    }
+
+    function composeNudgePayload(freeText, decisionMap) {
+      const answeredDecisionIds = Array.from(decisionMap.keys());
+      const structuredLines = [];
+      for (const [decId, chosen] of decisionMap.entries()) {
+        if (chosen) {
+          structuredLines.push(`${decId}: ${chosen}`);
+        }
+      }
+      const trimmedFreeText = String(freeText || "").trim();
+      const parts = [];
+      if (structuredLines.length > 0) {
+        parts.push(structuredLines.join("\n"));
+      }
+      if (trimmedFreeText) {
+        parts.push(trimmedFreeText);
+      }
+      let message = parts.join("\n\n");
+      if (!message && answeredDecisionIds.length > 0) {
+        message = `Answered decisions: ${answeredDecisionIds.join(", ")}`;
+      }
+      return { message, answeredDecisionIds };
+    }
+
+    function isDetailHandoffEligible(detail) {
+      if (!detail) {
+        return false;
+      }
+      if (typeof detail.handoffEligible === "boolean") {
+        return detail.handoffEligible;
+      }
+      const settled = detail.resolutionStatus === "verified" ||
+        detail.resolutionStatus === "recommendationWithDissent";
+      return detail.state !== "archived" && detail.state !== "working" &&
+        !detail.burstInProgress && settled && Boolean((detail.currentBrief || "").trim());
+    }
 
     function isDialogOpen() {
       return Boolean((createDialog && createDialog.open) || (handoffDialog && handoffDialog.open));
@@ -86,15 +162,34 @@ std::string browser_discussion_js() {
     function resetTranscript(discussionId) {
       transcriptExpanded = false;
       transcriptLoading = false;
+      pendingTranscriptRequest = null;
       pendingScrollTurnNumber = null;
       highlightedTurnNumber = null;
       transcriptState = {
         discussionId: discussionId || null,
         totalTurns: 0,
         nextIndex: 0,
+        nextProseByteOffset: 0,
         hasMore: false,
         turns: [],
       };
+    }
+
+    function moveFocusIntoPanel() {
+      if (!panelEl || panelEl.hidden || isDialogOpen() || focusInPanel()) {
+        return;
+      }
+      if (document.activeElement && typeof document.activeElement.blur === "function" &&
+          document.activeElement !== document.body) {
+        document.activeElement.blur();
+      }
+      if (typeof panelEl.focus === "function") {
+        try {
+          panelEl.focus({ preventScroll: true });
+        } catch (_) {
+          panelEl.focus();
+        }
+      }
     }
 
     function syncPanelVisibility() {
@@ -105,11 +200,11 @@ std::string browser_discussion_js() {
       const wasHidden = panelEl.hidden;
       panelEl.hidden = !visible;
       panelEl.setAttribute("aria-hidden", String(!visible));
+      if (wasHidden && visible) {
+        moveFocusIntoPanel();
+      }
       if (wasHidden !== panelEl.hidden && typeof onPanelStateChange === "function") {
         onPanelStateChange(visible);
-      }
-      if (visible) {
-        maybeMarkSeen();
       }
     }
 
@@ -134,26 +229,42 @@ std::string browser_discussion_js() {
       if (rev <= lastAcked) {
         return;
       }
-      lastAckedRevisionById.set(activeDetail.id, rev);
-      sendDiscussionAction({
+      const sent = sendDiscussionAction({
         action: "markSeen",
         discussionId: activeDetail.id,
         summaryRevision: rev,
       });
+      if (sent === true) {
+        lastAckedRevisionById.set(activeDetail.id, rev);
+      }
     }
 
-    function requestTranscriptPage(fromIndex) {
+    function requestTranscriptPage(fromIndex, fromProseByteOffset = 0) {
       if (!openId || transcriptLoading) {
         return;
       }
+      const requestId = `dtr-${++transcriptRequestCounter}-${Date.now()}`;
+      pendingTranscriptRequest = {
+        requestId,
+        discussionId: openId,
+        fromIndex,
+        fromProseByteOffset,
+      };
       transcriptLoading = true;
       renderBody();
-      sendDiscussionAction({
+      const sent = sendDiscussionAction({
         action: "loadTranscript",
         discussionId: openId,
         fromIndex,
+        fromProseByteOffset,
         maxTurns: 10,
+        requestId,
       });
+      if (sent !== true) {
+        transcriptLoading = false;
+        pendingTranscriptRequest = null;
+        renderBody();
+      }
     }
 
     function jumpToTurn(turnNumber) {
@@ -171,7 +282,10 @@ std::string browser_discussion_js() {
         return;
       }
       const fromIndex = transcriptState.discussionId === openId ? transcriptState.nextIndex : 0;
-      requestTranscriptPage(fromIndex);
+      const fromOffset = transcriptState.discussionId === openId
+        ? transcriptState.nextProseByteOffset
+        : 0;
+      requestTranscriptPage(fromIndex, fromOffset);
     }
 
     function scrollToTurnElement(turnNumber) {
@@ -314,12 +428,13 @@ std::string browser_discussion_js() {
         headerMetaEl.append(implBtn);
       }
 
-      const addBtn = (label, title, onClick, extraClass = "") => {
+      const addBtn = (label, title, onClick, extraClass = "", disabled = false) => {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = extraClass ? `disc-action-btn ${extraClass}` : "disc-action-btn";
         btn.textContent = label;
         btn.title = title;
+        btn.disabled = Boolean(disabled);
         btn.addEventListener("click", onClick);
         headerActionsEl.append(btn);
       };
@@ -346,9 +461,15 @@ std::string browser_discussion_js() {
         });
       }
       if (activeDetail.state !== "archived") {
-        addBtn("Hand off", "Preview and edit prompt, then launch implementer", () => {
-          openHandoffDialog(activeDetail);
-        }, "disc-action-primary");
+        const canHandoff = isDetailHandoffEligible(activeDetail);
+        const handoffTitle = canHandoff
+          ? "Preview and edit prompt, then launch implementer"
+          : (activeDetail.handoffIneligibleReason || "Discussion must settle before handoff");
+        addBtn("Hand off", handoffTitle, () => {
+          if (isDetailHandoffEligible(activeDetail)) {
+            openHandoffDialog(activeDetail);
+          }
+        }, "disc-action-primary", !canHandoff);
         addBtn("Archive", "Archive discussion", () => {
           sendDiscussionAction({ action: "archive", discussionId: activeDetail.id });
         });
@@ -652,11 +773,8 @@ std::string browser_discussion_js() {
                 selectedDecisions.delete(dec.id);
               } else {
                 selectedDecisions.set(dec.id, opt);
-                if (nudgeInput && !nudgeInput.value.includes(dec.id)) {
-                  const prefix = nudgeInput.value.trim() ? `${nudgeInput.value.trim()}\n` : "";
-                  nudgeInput.value = `${prefix}${dec.id}: ${opt}`;
-                }
               }
+              setComposerNotice("");
               renderComposerChips();
               renderBody();
             });
@@ -745,7 +863,10 @@ std::string browser_discussion_js() {
         nudgeSection.className = "disc-section";
         const nudgeTitle = document.createElement("h3");
         nudgeTitle.className = "disc-section-title";
-        nudgeTitle.textContent = `User Nudges (${nudges.length})`;
+        const totalNudges = Number(activeDetail.totalNudges || nudges.length);
+        nudgeTitle.textContent = totalNudges > nudges.length
+          ? `User Nudges (latest ${nudges.length} of ${totalNudges})`
+          : `User Nudges (${nudges.length})`;
         nudgeSection.append(nudgeTitle);
         for (const n of nudges) {
           const row = document.createElement("div");
@@ -825,7 +946,7 @@ std::string browser_discussion_js() {
             if (turn.proseTruncated) {
               const trunc = document.createElement("div");
               trunc.className = "disc-muted";
-              trunc.textContent = "(turn prose truncated at storage bound)";
+              trunc.textContent = "(turn prose continues on next page)";
               card.append(trunc);
             }
             if (turn.disputedDecision) {
@@ -866,8 +987,12 @@ std::string browser_discussion_js() {
             moreBtn.disabled = transcriptLoading;
             moreBtn.textContent = transcriptLoading
               ? "Loading..."
-              : `Load more turns (${turns.length}/${transcriptState.totalTurns})`;
-            moreBtn.addEventListener("click", () => requestTranscriptPage(transcriptState.nextIndex));
+              : (transcriptState.nextProseByteOffset > 0
+                  ? `Load remaining prose (Turn ${transcriptState.nextIndex + 1}/${transcriptState.totalTurns})`
+                  : `Load more turns (${turns.length}/${transcriptState.totalTurns})`);
+            moreBtn.addEventListener("click", () => {
+              requestTranscriptPage(transcriptState.nextIndex, transcriptState.nextProseByteOffset);
+            });
             transSection.append(moreBtn);
           }
         }
@@ -881,6 +1006,7 @@ std::string browser_discussion_js() {
       renderBanner();
       renderBody();
       renderComposerChips();
+      maybeMarkSeen();
     }
 
     function openDiscussion(discussionId) {
@@ -892,9 +1018,11 @@ std::string browser_discussion_js() {
       if (changed) {
         activeDetail = null;
         selectedDecisions.clear();
+        setComposerNotice("");
         resetTranscript(discussionId);
       }
       renderAll();
+      moveFocusIntoPanel();
       sendDiscussionAction({ action: "refreshDetail", discussionId });
     }
 
@@ -912,20 +1040,28 @@ std::string browser_discussion_js() {
       if (!openId || !nudgeInput) {
         return;
       }
-      const message = nudgeInput.value.trim();
-      const answeredDecisionIds = Array.from(selectedDecisions.keys());
+      const { message, answeredDecisionIds } = composeNudgePayload(
+        nudgeInput.value,
+        selectedDecisions,
+      );
       if (!message && answeredDecisionIds.length === 0) {
         return;
       }
-      sendDiscussionAction({
+      const sent = sendDiscussionAction({
         action: "nudge",
         discussionId: openId,
-        message: message || `Answered decisions: ${answeredDecisionIds.join(", ")}`,
+        message,
         answeredDecisionIds,
       });
+      if (sent !== true) {
+        setComposerNotice("Disconnected \u2014 nudge not sent; your draft has been preserved.");
+        return;
+      }
+      setComposerNotice("");
       nudgeInput.value = "";
       selectedDecisions.clear();
       renderComposerChips();
+      renderBody();
     }
 
     function renderParticipantButtons() {
@@ -1008,13 +1144,12 @@ std::string browser_discussion_js() {
       createDialog.close();
     }
 
-    function renderHandoffProviders(detail) {
-      if (!handoffProvidersEl) {
+    function renderHandoffProviders() {
+      if (!handoffProvidersEl || !handoffTarget) {
         return;
       }
       handoffProvidersEl.replaceChildren();
-      const participants = Array.isArray(detail.participants) ? detail.participants : [];
-      for (const p of participants) {
+      for (const p of handoffTarget.participants) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "disc-preset-pill";
@@ -1024,51 +1159,149 @@ std::string browser_discussion_js() {
         btn.textContent = p.label || p.wire;
         btn.addEventListener("click", () => {
           handoffSelectedProvider = p.wire;
-          renderHandoffProviders(detail);
+          setHandoffError("");
+          renderHandoffProviders();
         });
         handoffProvidersEl.append(btn);
       }
     }
 
-    function openHandoffDialog(detail) {
-      if (!handoffDialog || !detail) {
+    function syncHandoffDialogState() {
+      if (!handoffTarget) {
         return;
       }
-      const participants = Array.isArray(detail.participants) ? detail.participants : [];
-      handoffSelectedProvider = detail.boundImplementerProvider ||
-        (participants.length > 0 ? participants[participants.length - 1].wire : "codex");
       if (handoffTopicEl) {
-        handoffTopicEl.textContent = detail.topic || detail.id;
+        handoffTopicEl.textContent = `${handoffTarget.topic} (rev ${handoffTarget.summaryRevision})`;
       }
       if (handoffWorkspaceEl) {
         handoffWorkspaceEl.textContent =
-          `Frozen workspace: ${detail.workspacePath} (${detail.isGitRepository ? "Git" : "Non-Git"})`;
+          `Frozen workspace: ${handoffTarget.workspacePath} (${handoffTarget.isGitRepository ? "Git" : "Non-Git"})`;
       }
-      renderHandoffProviders(detail);
+      if (handoffStaleEl) {
+        handoffStaleEl.hidden = !handoffTarget.stale;
+      }
+      if (handoffStaleTextEl && handoffTarget.stale) {
+        const latestRev = Number(handoffTarget.latestDetail?.summaryRevision || 0);
+        handoffStaleTextEl.textContent = latestRev > 0
+          ? `Discussion updated to rev ${latestRev} since this preview opened (rev ${handoffTarget.summaryRevision}).`
+          : "Discussion updated since this preview opened.";
+      }
+      if (handoffReplaceWrapEl) {
+        handoffReplaceWrapEl.hidden = !handoffTarget.hasLiveImplementer;
+      }
+      if (handoffReplaceTextEl && handoffTarget.hasLiveImplementer) {
+        const bound = handoffTarget.boundImplementerSessionId || "existing session";
+        handoffReplaceTextEl.textContent = `Replace existing live implementer (${bound})`;
+      }
+      if (handoffSubmitBtn) {
+        const submitting = pendingHandoffSubmission !== null;
+        handoffSubmitBtn.disabled = handoffTarget.stale || submitting;
+        handoffSubmitBtn.textContent = submitting ? "Launching..." : "Launch Implementer";
+      }
+    }
+
+    function bindHandoffTargetFromDetail(detail) {
+      const participants = Array.isArray(detail.participants)
+        ? detail.participants.map((p) => ({ wire: p.wire, label: p.label || p.wire }))
+        : [];
+      handoffTarget = {
+        discussionId: detail.id,
+        topic: detail.topic || detail.id,
+        summaryRevision: Number(detail.summaryRevision || 0),
+        workspacePath: detail.workspacePath || "",
+        isGitRepository: Boolean(detail.isGitRepository),
+        participants,
+        hasLiveImplementer: Boolean(detail.hasLiveImplementer),
+        boundImplementerSessionId: detail.boundImplementerSessionId || null,
+        stale: false,
+        latestDetail: detail,
+      };
+      const defaultProvider = detail.boundImplementerProvider &&
+          participants.some((p) => p.wire === detail.boundImplementerProvider)
+        ? detail.boundImplementerProvider
+        : (participants.length > 0 ? participants[participants.length - 1].wire : "");
+      handoffSelectedProvider = defaultProvider;
+      if (handoffReplaceCheckbox) {
+        handoffReplaceCheckbox.checked = false;
+      }
       if (handoffPromptInput) {
         handoffPromptInput.value = detail.approvedHandoffPrompt || detail.handoffPromptPreview || "";
       }
+      setHandoffError("");
+      renderHandoffProviders();
+      syncHandoffDialogState();
+    }
+
+    function openHandoffDialog(detail) {
+      if (!handoffDialog || !detail || !isDetailHandoffEligible(detail)) {
+        return;
+      }
+      pendingHandoffSubmission = null;
+      bindHandoffTargetFromDetail(detail);
       if (!handoffDialog.open) {
         handoffDialog.showModal();
       }
       handoffPromptInput?.focus();
     }
 
-    function submitHandoffDialog() {
-      if (!handoffDialog || !handoffDialog.open || !activeDetail) {
+    function refreshHandoffPreview() {
+      if (!handoffTarget || !handoffTarget.latestDetail) {
         return;
       }
+      if (!isDetailHandoffEligible(handoffTarget.latestDetail)) {
+        setHandoffError(
+          handoffTarget.latestDetail.handoffIneligibleReason ||
+            "Discussion is no longer eligible for handoff.",
+        );
+        return;
+      }
+      pendingHandoffSubmission = null;
+      bindHandoffTargetFromDetail(handoffTarget.latestDetail);
+    }
+
+    function submitHandoffDialog() {
+      if (!handoffDialog || !handoffDialog.open || !handoffTarget || pendingHandoffSubmission) {
+        return;
+      }
+      if (handoffTarget.stale) {
+        setHandoffError("Summary changed since preview opened; click Refresh Preview first.");
+        return;
+      }
+      if (!handoffTarget.participants.some((p) => p.wire === handoffSelectedProvider)) {
+        setHandoffError("Select one of the discussion participants as implementer.");
+        return;
+      }
+      const promptValue = handoffPromptInput ? handoffPromptInput.value : "";
+      if (!promptValue.trim()) {
+        setHandoffError("Handoff prompt must not be empty.");
+        handoffPromptInput?.focus();
+        return;
+      }
+      const allowReplace = Boolean(handoffReplaceCheckbox && handoffReplaceCheckbox.checked);
+      if (handoffTarget.hasLiveImplementer && !allowReplace) {
+        setHandoffError("Check 'Replace existing live implementer' to replace the active session.");
+        return;
+      }
+      setHandoffError("");
       armPendingDesktopClaim();
-      sendDiscussionAction({
+      const sent = sendDiscussionAction({
         action: "handoff",
-        discussionId: activeDetail.id,
+        discussionId: handoffTarget.discussionId,
+        summaryRevision: handoffTarget.summaryRevision,
         provider: handoffSelectedProvider,
-        prompt: handoffPromptInput ? handoffPromptInput.value : "",
+        prompt: promptValue,
+        allowReplaceLiveImplementer: allowReplace,
       });
-      handoffDialog.close();
-      openId = null;
-      syncPanelVisibility();
-      focusActiveTerminal();
+      if (sent !== true) {
+        setHandoffError("Disconnected \u2014 handoff not sent.");
+        return;
+      }
+      pendingHandoffSubmission = {
+        discussionId: handoffTarget.discussionId,
+        previousBoundSessionId: handoffTarget.boundImplementerSessionId || null,
+        noticeBefore: lastSeenQueueNotice,
+      };
+      syncHandoffDialogState();
     }
 
     if (composerForm) {
@@ -1120,8 +1353,15 @@ std::string browser_discussion_js() {
       });
     }
 
+    if (handoffRefreshBtn) {
+      handoffRefreshBtn.addEventListener("click", refreshHandoffPreview);
+    }
     if (handoffCancelBtn) {
-      handoffCancelBtn.addEventListener("click", () => handoffDialog?.close());
+      handoffCancelBtn.addEventListener("click", () => {
+        pendingHandoffSubmission = null;
+        handoffTarget = null;
+        handoffDialog?.close();
+      });
     }
     if (handoffSubmitBtn) {
       handoffSubmitBtn.addEventListener("click", submitHandoffDialog);
@@ -1131,6 +1371,13 @@ std::string browser_discussion_js() {
         if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
           event.preventDefault();
           submitHandoffDialog();
+        }
+      });
+      handoffDialog.addEventListener("close", () => {
+        pendingHandoffSubmission = null;
+        handoffTarget = null;
+        if (!isOpen()) {
+          focusActiveTerminal();
         }
       });
     }
@@ -1158,6 +1405,20 @@ std::string browser_discussion_js() {
       }
       if (detail.event === "discussionDetail" && detail.discussion) {
         const next = detail.discussion;
+        if (handoffDialog && handoffDialog.open && handoffTarget &&
+            handoffTarget.discussionId === next.id) {
+          handoffTarget.latestDetail = next;
+          if (pendingHandoffSubmission && pendingHandoffSubmission.discussionId === next.id &&
+              next.boundImplementerSessionId &&
+              next.boundImplementerSessionId !== pendingHandoffSubmission.previousBoundSessionId) {
+            pendingHandoffSubmission = null;
+            handoffTarget = null;
+            handoffDialog.close();
+          } else if (Number(next.summaryRevision || 0) !== handoffTarget.summaryRevision) {
+            handoffTarget.stale = true;
+            syncHandoffDialogState();
+          }
+        }
         if (openId !== next.id) {
           return;
         }
@@ -1175,34 +1436,47 @@ std::string browser_discussion_js() {
         }
         if (transcriptExpanded && Number(next.turnCount || 0) > prevTurns &&
             transcriptState.discussionId === next.id && !transcriptLoading) {
-          requestTranscriptPage(transcriptState.nextIndex);
+          requestTranscriptPage(transcriptState.nextIndex, transcriptState.nextProseByteOffset);
         }
         renderAll();
         return;
       }
       if (detail.event === "discussionTranscriptPage" && detail.discussionId) {
-        if (detail.discussionId !== openId) {
+        if (!pendingTranscriptRequest || detail.discussionId !== openId ||
+            detail.requestId !== pendingTranscriptRequest.requestId) {
           return;
         }
+        pendingTranscriptRequest = null;
         transcriptLoading = false;
         const incoming = Array.isArray(detail.turns) ? detail.turns : [];
-        if (transcriptState.discussionId !== detail.discussionId || Number(detail.fromIndex || 0) === 0) {
+        const fromIdx = Number(detail.fromIndex || 0);
+        const fromOff = Number(detail.fromProseByteOffset || 0);
+        if (transcriptState.discussionId !== detail.discussionId ||
+            (fromIdx === 0 && fromOff === 0)) {
           transcriptState = {
             discussionId: detail.discussionId,
             totalTurns: Number(detail.totalTurns || 0),
             nextIndex: Number(detail.nextIndex || incoming.length),
+            nextProseByteOffset: Number(detail.nextProseByteOffset || 0),
             hasMore: Boolean(detail.hasMore),
-            turns: incoming.slice(),
+            turns: incoming.map((t) => ({ ...t })),
           };
         } else {
-          const seen = new Set(transcriptState.turns.map((t) => Number(t.turnNumber)));
           for (const t of incoming) {
-            if (!seen.has(Number(t.turnNumber))) {
-              transcriptState.turns.push(t);
+            const turnNum = Number(t.turnNumber);
+            const existing = transcriptState.turns.find((cur) => Number(cur.turnNumber) === turnNum);
+            if (existing) {
+              if (Number(t.proseByteOffset || 0) > 0) {
+                existing.prose = `${existing.prose || ""}${t.prose || ""}`;
+                existing.proseTruncated = Boolean(t.proseTruncated);
+              }
+            } else {
+              transcriptState.turns.push({ ...t });
             }
           }
           transcriptState.totalTurns = Number(detail.totalTurns || transcriptState.turns.length);
           transcriptState.nextIndex = Number(detail.nextIndex || transcriptState.turns.length);
+          transcriptState.nextProseByteOffset = Number(detail.nextProseByteOffset || 0);
           transcriptState.hasMore = Boolean(detail.hasMore);
         }
         renderBody();
@@ -1215,7 +1489,7 @@ std::string browser_discussion_js() {
             pendingScrollTurnNumber = null;
             scrollToTurnElement(targetTurn);
           } else if (transcriptState.hasMore) {
-            requestTranscriptPage(transcriptState.nextIndex);
+            requestTranscriptPage(transcriptState.nextIndex, transcriptState.nextProseByteOffset);
           } else {
             pendingScrollTurnNumber = null;
           }
@@ -1231,10 +1505,35 @@ std::string browser_discussion_js() {
     window.addEventListener("focus", maybeMarkSeen);
 
     function applyAgentQueueStatus(queue) {
+      const queueNotice = typeof queue?.notice === "string" ? queue.notice : "";
       const serverOpenId = typeof queue?.openDiscussionId === "string" &&
           queue.openDiscussionId.length > 0
         ? queue.openDiscussionId
         : null;
+
+      if (pendingHandoffSubmission) {
+        const handoffRow = Array.isArray(queue?.sessions)
+          ? queue.sessions.find((s) => s.kind === "discussion" &&
+              s.id === pendingHandoffSubmission.discussionId)
+          : null;
+        const confirmedBound = Boolean(
+          handoffRow && handoffRow.boundImplementerSessionId &&
+          handoffRow.boundImplementerSessionId !== pendingHandoffSubmission.previousBoundSessionId,
+        );
+        if (confirmedBound || serverOpenId !== pendingHandoffSubmission.discussionId) {
+          pendingHandoffSubmission = null;
+          handoffTarget = null;
+          if (handoffDialog && handoffDialog.open) {
+            handoffDialog.close();
+          }
+        } else if (queueNotice && queueNotice !== pendingHandoffSubmission.noticeBefore) {
+          pendingHandoffSubmission = null;
+          setHandoffError(queueNotice);
+          syncHandoffDialogState();
+        }
+      }
+      lastSeenQueueNotice = queueNotice;
+
       if (serverOpenId !== null && serverOpenId !== openId) {
         openDiscussion(serverOpenId);
         return;
@@ -1243,6 +1542,7 @@ std::string browser_discussion_js() {
         openId = null;
         activeDetail = null;
         syncPanelVisibility();
+        focusActiveTerminal();
         return;
       }
       if (openId !== null && Array.isArray(queue?.sessions)) {
@@ -1257,9 +1557,26 @@ std::string browser_discussion_js() {
       syncPanelVisibility();
     }
 
+    function onSocketClose() {
+      transcriptLoading = false;
+      pendingTranscriptRequest = null;
+      lastAckedRevisionById.clear();
+      if (pendingHandoffSubmission) {
+        pendingHandoffSubmission = null;
+        setHandoffError("Disconnected before handoff confirmation; retry once reconnected.");
+        syncHandoffDialogState();
+      }
+    }
+
     function onSocketOpen() {
+      lastAckedRevisionById.clear();
       if (openId !== null) {
         sendDiscussionAction({ action: "refreshDetail", discussionId: openId });
+        maybeMarkSeen();
+        if (transcriptExpanded && transcriptState.discussionId === openId &&
+            transcriptState.turns.length === 0 && !transcriptLoading) {
+          requestTranscriptPage(0, 0);
+        }
       }
     }
 
@@ -1274,6 +1591,7 @@ std::string browser_discussion_js() {
       handleEscapeKey,
       applyAgentQueueStatus,
       onSocketOpen,
+      onSocketClose,
       syncPanelVisibility,
     };
   }
