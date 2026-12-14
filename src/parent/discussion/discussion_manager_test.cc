@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/discussion/discussion_store.pb.h"
 
 namespace moe::parent {
 namespace {
@@ -70,7 +71,8 @@ TEST(DiscussionManagerTest, ResolvesGitAndNonGitLocationsAndRejectsInvalidPaths)
   std::filesystem::path const git_root = dir / "repo";
   std::filesystem::path const git_sub = git_root / "nested" / "pkg";
   std::filesystem::create_directories(non_git);
-  std::filesystem::create_directories(git_root / ".git");
+  std::filesystem::create_directories(git_root / ".git" / "objects");
+  std::filesystem::create_directories(git_root / ".git" / "refs");
   {
     std::ofstream head(git_root / ".git" / "HEAD");
     head << "ref: refs/heads/main\n";
@@ -78,17 +80,32 @@ TEST(DiscussionManagerTest, ResolvesGitAndNonGitLocationsAndRejectsInvalidPaths)
   std::filesystem::create_directories(git_sub);
   std::filesystem::path const broken_git_dir = dir / "broken_dir";
   std::filesystem::create_directories(broken_git_dir / ".git");
+  // Dummy .git/HEAD without objects/refs must NOT be classified as a Git repository!
+  std::filesystem::path const head_only_git = dir / "head_only_git";
+  std::filesystem::create_directories(head_only_git / ".git");
+  {
+    std::ofstream head(head_only_git / ".git" / "HEAD");
+    head << "ref: refs/heads/main\n";
+  }
   std::filesystem::path const broken_git_file = dir / "broken_file";
   std::filesystem::create_directories(broken_git_file);
   {
     std::ofstream bad_git(broken_git_file / ".git");
     bad_git << "not a gitdir pointer\n";
   }
+  std::filesystem::path const worktree_admin = git_root / ".git" / "worktrees" / "wt";
+  std::filesystem::create_directories(worktree_admin);
   std::filesystem::path const worktree_dir = dir / "wt";
   std::filesystem::create_directories(worktree_dir);
   {
     std::ofstream wt_git(worktree_dir / ".git");
-    wt_git << "gitdir: " << (git_root / ".git").string() << "\n";
+    wt_git << "gitdir: " << worktree_admin.string() << "\n";
+    std::ofstream wt_head(worktree_admin / "HEAD");
+    wt_head << "ref: refs/heads/wt\n";
+    std::ofstream wt_common(worktree_admin / "commondir");
+    wt_common << "../..\n";
+    std::ofstream wt_back(worktree_admin / "gitdir");
+    wt_back << (worktree_dir / ".git").string() << "\n";
   }
 
   DiscussionLocationResolution const bad_rel = resolve_discussion_location(
@@ -116,8 +133,21 @@ TEST(DiscussionManagerTest, ResolvesGitAndNonGitLocationsAndRejectsInvalidPaths)
   EXPECT_EQ(git_loc.tray_label, "repo");
 
   EXPECT_FALSE(detect_git_repository(broken_git_dir));
+  EXPECT_FALSE(detect_git_repository(head_only_git));
+  std::string const head_only_str = head_only_git.string();
+  EXPECT_FALSE(require_value(resolve_discussion_location({.tray_key = "anonymous:1",
+                                                          .tray_label = "h",
+                                                          .workspace_path = head_only_str})
+                                 .location)
+                   .is_git_repository);
   EXPECT_FALSE(detect_git_repository(broken_git_file));
   EXPECT_TRUE(detect_git_repository(worktree_dir));
+  std::string const worktree_str = worktree_dir.string();
+  EXPECT_TRUE(require_value(resolve_discussion_location({.tray_key = "worktree:wt",
+                                                         .tray_label = "wt",
+                                                         .workspace_path = worktree_str})
+                                .location)
+                  .is_git_repository);
 }
 
 TEST(DiscussionManagerTest, RunsMultiRoundAsyncConvergenceAndPersistsHandoffAndReopen) {
@@ -379,9 +409,12 @@ TEST(DiscussionManagerTest, CancelThenImmediateResumeWaitsForSubprocessExitWitho
   std::filesystem::create_directories(workspace);
   std::filesystem::path const store_file = dir / "discussions.pb";
   std::filesystem::path const lock_file = dir / "active.lock";
+  std::filesystem::path const ready_file = dir / "turn1.ready";
   std::filesystem::path const overlap_marker = dir / "overlap.detected";
   std::filesystem::path const count_file = dir / "run.count";
 
+  // Install signal trap and increment counter BEFORE atomically publishing ready_file so
+  // cancellation cannot race script initialization.
   std::filesystem::path const fake_agy = write_executable_script(
       dir / "fake_agy.sh",
       "#!/bin/sh\n"
@@ -392,13 +425,13 @@ TEST(DiscussionManagerTest, CancelThenImmediateResumeWaitsForSubprocessExitWitho
           overlap_marker.string() +
           "'\n"
           "fi\n"
-          "echo $$ > '" +
-          lock_file.string() +
-          "'\n"
           "cleanup() { rm -f '" +
           lock_file.string() +
           "'; exit 0; }\n"
           "trap cleanup TERM INT\n"
+          "echo $$ > '" +
+          lock_file.string() +
+          "'\n"
           "n=0\n"
           "if [ -f '" +
           count_file.string() + "' ]; then n=$(cat '" + count_file.string() +
@@ -408,6 +441,12 @@ TEST(DiscussionManagerTest, CancelThenImmediateResumeWaitsForSubprocessExitWitho
           count_file.string() +
           "'\n"
           "if [ \"$n\" -eq 1 ]; then\n"
+          "  : > '" +
+          ready_file.string() +
+          ".tmp'\n"
+          "  mv '" +
+          ready_file.string() + ".tmp' '" + ready_file.string() +
+          "'\n"
           "  sleep 10 &\n"
           "  wait $!\n"
           "  rm -f '" +
@@ -461,12 +500,13 @@ TEST(DiscussionManagerTest, CancelThenImmediateResumeWaitsForSubprocessExitWitho
                                           DiscussionTimestamp(1100))
                         .id);
 
-  // Wait until first provider actually created the lock file.
-  auto const lock_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  while (!std::filesystem::exists(lock_file) && std::chrono::steady_clock::now() < lock_deadline) {
+  // Wait until first provider installed trap, incremented counter, and published ready_file.
+  auto const ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!std::filesystem::exists(ready_file) &&
+         std::chrono::steady_clock::now() < ready_deadline) {
     ::poll(nullptr, 0, 10);
   }
-  ASSERT_TRUE(std::filesystem::exists(lock_file));
+  ASSERT_TRUE(std::filesystem::exists(ready_file));
 
   // Cancel and immediately resume: second subprocess must wait until first is reaped.
   ASSERT_TRUE(manager.cancel_active_turn(id, DiscussionTimestamp(1200)));
@@ -545,6 +585,319 @@ TEST(DiscussionManagerTest, IdleExpiryArchivesStaleIdleDiscussionsOnly) {
             1U);
   EXPECT_EQ(manager.find(id_idle)->state, AgentSessionState::ARCHIVED);
   EXPECT_EQ(manager.find(id_unread)->state, AgentSessionState::UNREAD_FINISHED);
+}
+
+TEST(DiscussionManagerTest, WorkerStartAndDispatchPersistenceFailuresLeaveRetryableState) {
+  std::filesystem::path const dir = unique_temp_dir("dispatch_failures");
+  std::filesystem::path const workspace = dir / "ws";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::path const store_file = dir / "state" / "discussions.pb";
+
+  std::filesystem::path const fake_agy = write_executable_script(
+      dir / "fake_agy.sh",
+      "#!/bin/sh\n"
+      "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a1\","
+      "\"status\":\"SUCCESS\",\"response\":\"ok\\n```json\\n"
+      "{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":\\\"Recovered brief\\\","
+      "\\\"points\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+      "\\\"title\\\":\\\"T\\\",\\\"recommendation\\\":\\\"R\\\"}],"
+      "\\\"point_stances\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+      "\\\"stance\\\":\\\"support\\\",\\\"rationale\\\":\\\"ok\\\"}]}\\n```\"}}'\n");
+  std::filesystem::path const fake_codex = write_executable_script(
+      dir / "fake_codex.sh",
+      "#!/bin/sh\n"
+      "out=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  if [ \"$1\" = '-o' ] && [ $# -ge 2 ]; then out=\"$2\"; shift 2; continue; fi\n"
+      "  shift\n"
+      "done\n"
+      "cat <<'EOF' > \"$out\"\n"
+      "ok\n"
+      "```json\n"
+      "{\"verdict\":\"AGREED\",\"point_stances\":[{\"point_id\":\"p1\",\"revision\":1,"
+      "\"stance\":\"support\",\"rationale\":\"ok\"}]}\n"
+      "```\n"
+      "EOF\n"
+      "printf '%s\\n' '{\"type\":\"turn.completed\"}'\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {fake_agy.string()};
+  config.commands.codex = {fake_codex.string()};
+  config.scratch_directory = dir / "scratch";
+
+  DiscussionManager manager =
+      DiscussionManager::load_or_recover(store_file, config, DiscussionTimestamp(1000));
+  bool should_throw = true;
+  manager.set_worker_start_hook_for_test([&should_throw]() {
+    if (should_throw) {
+      throw std::runtime_error("simulated thread spawn exhaustion");
+    }
+  });
+
+  std::string const ws_str = workspace.string();
+  DiscussionLocation const loc =
+      require_value(resolve_discussion_location(
+                        {.tray_key = "anonymous:1", .tray_label = "ws", .workspace_path = ws_str})
+                        .location);
+  DiscussionId const id =
+      require_value(manager
+                        .create_and_start("Worker fail test", loc,
+                                          {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                                          DiscussionTimestamp(1100))
+                        .id);
+  Discussion const* const failed = manager.find(id);
+  ASSERT_NE(failed, nullptr);
+  EXPECT_EQ(failed->state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_EQ(failed->resolution_status, DiscussionResolutionStatus::OPERATIONAL_FAILURE);
+  EXPECT_EQ(failed->active_attempt_id, 0U);
+  EXPECT_FALSE(failed->burst_in_progress);
+  EXPECT_FALSE(manager.has_in_flight_worker(id));
+
+  // Clearing the fault and clicking Retry must converge cleanly.
+  should_throw = false;
+  ASSERT_TRUE(manager.retry(id, DiscussionTimestamp(1200)));
+  pump_until_settled(manager, id);
+  ASSERT_NE(manager.find(id), nullptr);
+  EXPECT_EQ(manager.find(id)->state, AgentSessionState::UNREAD_FINISHED);
+  EXPECT_EQ(manager.find(id)->resolution_status, DiscussionResolutionStatus::VERIFIED);
+
+  // Simulate deterministic persistence failure by replacing store_file with a symlink
+  // (DiscussionStore::save always rejects symlinks regardless of UID).
+  std::filesystem::remove(store_file);
+  std::filesystem::create_symlink(dir / "blocked_target.pb", store_file);
+
+  // Failed nudge save MUST roll back in-memory nudge and return false.
+  std::size_t const nudges_before = manager.find(id)->nudges.size();
+  EXPECT_FALSE(manager.nudge(id, "Must roll back on save failure", {}, DiscussionTimestamp(1300)));
+  EXPECT_EQ(manager.find(id)->nudges.size(), nudges_before);
+
+  // Failed record_handoff save MUST return false (durability warning) while keeping in-memory
+  // implementer binding so the parent can reconcile the already-launched implementer.
+  EXPECT_FALSE(manager.record_handoff(id, AgentProvider::CODEX, "Prompt", AgentSessionId("agent-7"),
+                                      DiscussionTimestamp(1350)));
+  EXPECT_EQ(manager.find(id)->bound_implementer_session_id,
+            std::optional<AgentSessionId>(AgentSessionId("agent-7")));
+
+  // Restore writable store, create a failed discussion, break store again, and retry ->
+  // dispatch persistence failure MUST transition cleanly to retryable OPERATIONAL_FAILURE
+  // with active_attempt_id == 0 and no phantom WORKING state.
+  std::filesystem::remove(store_file);
+  should_throw = true;
+  DiscussionId const id2 =
+      require_value(manager
+                        .create_and_start("Dispatch persist fail test", loc,
+                                          {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                                          DiscussionTimestamp(1400))
+                        .id);
+  ASSERT_EQ(manager.find(id2)->state, AgentSessionState::NEEDS_ACTION);
+  should_throw = false;
+  std::filesystem::remove(store_file);
+  std::filesystem::create_symlink(dir / "blocked_target.pb", store_file);
+  EXPECT_TRUE(manager.retry(id2, DiscussionTimestamp(1500)));
+  ASSERT_NE(manager.find(id2), nullptr);
+  EXPECT_EQ(manager.find(id2)->state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_EQ(manager.find(id2)->resolution_status, DiscussionResolutionStatus::OPERATIONAL_FAILURE);
+  EXPECT_EQ(manager.find(id2)->active_attempt_id, 0U);
+  EXPECT_FALSE(manager.find(id2)->burst_in_progress);
+  EXPECT_FALSE(manager.has_in_flight_worker(id2));
+  std::filesystem::remove(store_file);
+}
+
+TEST(DiscussionManagerTest, StoreRecoveryPreservesUnsupportedAndUnreadableStores) {
+  std::filesystem::path const dir = unique_temp_dir("store_recovery_classification");
+
+  // 1. Unsupported format version MUST NOT be renamed to .corrupt and MUST block overwrite.
+  std::filesystem::path const future_store = dir / "future" / "discussions.pb";
+  std::filesystem::create_directories(future_store.parent_path());
+  {
+    discussion_persistence::DiscussionStoreRecord rec;
+    rec.set_format_version(999U);
+    std::string bytes;
+    ASSERT_TRUE(rec.SerializeToString(&bytes));
+    std::ofstream out(future_store, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  }
+  DiscussionManager future_mgr = DiscussionManager::load_or_recover(
+      future_store, DiscussionProviderCommandConfig{}, DiscussionTimestamp(1000));
+  EXPECT_TRUE(future_mgr.is_persistence_blocked());
+  EXPECT_TRUE(std::filesystem::exists(future_store));
+  EXPECT_FALSE(std::filesystem::exists(future_store.string() + ".corrupt"));
+  std::filesystem::path const ws = dir / "ws";
+  std::filesystem::create_directories(ws);
+  std::string const ws_str = ws.string();
+  DiscussionLocation const loc =
+      require_value(resolve_discussion_location(
+                        {.tray_key = "anonymous:1", .tray_label = "ws", .workspace_path = ws_str})
+                        .location);
+  // Creating a discussion must fail without clobbering the preserved store!
+  DiscussionCreateOutcome const blocked_create = future_mgr.create_and_start(
+      "Must not clobber", loc, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+      DiscussionTimestamp(1100));
+  EXPECT_FALSE(blocked_create.id.has_value());
+  EXPECT_TRUE(std::filesystem::exists(future_store));
+
+  // 2. Operational read failure (store path is a directory) preserves original entry untouched.
+  std::filesystem::path const dir_store = dir / "is_dir" / "discussions.pb";
+  std::filesystem::create_directories(dir_store);
+  DiscussionManager io_mgr = DiscussionManager::load_or_recover(
+      dir_store, DiscussionProviderCommandConfig{}, DiscussionTimestamp(1000));
+  EXPECT_TRUE(io_mgr.is_persistence_blocked());
+  EXPECT_TRUE(std::filesystem::is_directory(dir_store));
+  EXPECT_FALSE(std::filesystem::exists(dir_store.string() + ".corrupt"));
+
+  // 3. Confirmed corrupt protobuf bytes DO get backed up to .corrupt and recover cleanly.
+  std::filesystem::path const corrupt_store = dir / "corrupt" / "discussions.pb";
+  std::filesystem::create_directories(corrupt_store.parent_path());
+  {
+    std::ofstream out(corrupt_store, std::ios::binary | std::ios::trunc);
+    out << "corrupt-protobuf-payload";
+  }
+  DiscussionManager corrupt_mgr = DiscussionManager::load_or_recover(
+      corrupt_store, DiscussionProviderCommandConfig{}, DiscussionTimestamp(1000));
+  EXPECT_FALSE(corrupt_mgr.is_persistence_blocked());
+  EXPECT_TRUE(std::filesystem::exists(corrupt_store.string() + ".corrupt"));
+}
+
+TEST(DiscussionManagerTest, EnforcesEmptyNudgePausedDissentReopenAndPendingArchiveGuards) {
+  std::filesystem::path const dir = unique_temp_dir("guards_and_settlement");
+  std::filesystem::path const workspace = dir / "ws";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::path const store_file = dir / "state" / "discussions.pb";
+
+  std::filesystem::path const slow_script = write_executable_script(dir / "slow.sh",
+                                                                    "#!/bin/sh\n"
+                                                                    "sleep 10\n");
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {slow_script.string()};
+  config.commands.codex = {slow_script.string()};
+  config.scratch_directory = dir / "scratch";
+
+  DiscussionManager manager =
+      DiscussionManager::load_or_recover(store_file, config, DiscussionTimestamp(1000));
+  std::string const ws_str = workspace.string();
+  DiscussionLocation const loc =
+      require_value(resolve_discussion_location(
+                        {.tray_key = "anonymous:1", .tray_label = "ws", .workspace_path = ws_str})
+                        .location);
+  DiscussionId const id1 =
+      require_value(manager
+                        .create_and_start("First working", loc,
+                                          {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                                          DiscussionTimestamp(1100))
+                        .id);
+  DiscussionId const id2 =
+      require_value(manager
+                        .create_and_start("Second working", loc,
+                                          {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                                          DiscussionTimestamp(1110))
+                        .id);
+
+  // Empty nudge with answered_decision_ids MUST be rejected (cannot silently close decisions).
+  EXPECT_FALSE(manager.nudge(id1, "   ", {"u1"}, DiscussionTimestamp(1120)));
+
+  // Pending archive on id1 MUST NOT be silently overwritten by request_archive(id2).
+  EXPECT_EQ(manager.request_archive(id1, DiscussionTimestamp(1130)),
+            AgentArchiveOutcome::NEEDS_CONFIRMATION);
+  DiscussionPendingArchive const pending1 = require_value(manager.pending_archive_details());
+  std::uint64_t const gen1 = pending1.generation;
+  EXPECT_EQ(pending1.id, id1);
+
+  EXPECT_EQ(manager.request_archive(id2, DiscussionTimestamp(1140)),
+            AgentArchiveOutcome::NEEDS_CONFIRMATION);
+  DiscussionPendingArchive const pending2 = require_value(manager.pending_archive_details());
+  EXPECT_EQ(pending2.id, id1);
+  EXPECT_EQ(pending2.generation, gen1);
+
+  // Clean up running workers before verifying paused dissent & reopen eligibility.
+  manager.shutdown();
+
+  // Paused RECOMMENDATION_WITH_DISSENT invalidated by new user nudge -> blocks handoff!
+  Discussion dissent = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-dissent"),
+          .topic = "Dissent test",
+          .location = loc,
+      },
+      DiscussionTimestamp(2000));
+  dissent.state = AgentSessionState::SEEN_IDLE;
+  dissent.burst_in_progress = false;
+  dissent.paused = true;
+  dissent.resolution_status = DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
+  dissent.current_brief = "Recommendation with dissent";
+  dissent.approved_handoff_prompt = "Old approved prompt";
+  EXPECT_FALSE(discussion_handoff_ineligible_reason(dissent).has_value());
+
+  append_discussion_nudge(dissent, "Actually reconsider point p1", DiscussionTimestamp(2100));
+  EXPECT_EQ(dissent.resolution_status, DiscussionResolutionStatus::UNVERIFIED_PENDING);
+  EXPECT_FALSE(dissent.approved_handoff_prompt.has_value());
+  EXPECT_TRUE(discussion_handoff_ineligible_reason(dissent).has_value());
+
+  // Reopening an archived unfinished discussion (only 1 turn / incomplete stances) MUST NOT
+  // fabricate settled RECOMMENDATION_WITH_DISSENT eligibility.
+  Discussion unfinished = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-unfinished"),
+          .topic = "Unfinished",
+          .location = loc,
+      },
+      DiscussionTimestamp(3000));
+  unfinished.current_brief = "Partial brief";
+  unfinished.current_points = {
+      DiscussionDecisionPoint{
+          .id = DecisionPointId("p1"),
+          .revision = 1U,
+          .title = "Choice",
+          .recommendation = "Option A",
+          .raised_by = AgentProvider::ANTIGRAVITY,
+      },
+  };
+  unfinished.current_stances = {
+      DiscussionPointStance{
+          .point_id = DecisionPointId("p1"),
+          .revision = 1U,
+          .provider = AgentProvider::CODEX,
+          .stance = DiscussionPointStanceKind::DISSENT,
+          .rationale = "Incomplete exchange",
+      },
+  };
+  archive_discussion(unfinished, DiscussionTimestamp(3100));
+  ASSERT_TRUE(reopen_archived_discussion(unfinished, DiscussionTimestamp(3200)));
+  EXPECT_EQ(unfinished.resolution_status, DiscussionResolutionStatus::UNVERIFIED_PENDING);
+  EXPECT_TRUE(discussion_handoff_ineligible_reason(unfinished).has_value());
+
+  // Transcript pagination enforces byte budget on Turn 1 even with huge evidence/refs/diagnostics.
+  Discussion huge_aux = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-aux"),
+          .topic = "Huge aux",
+          .location = loc,
+      },
+      DiscussionTimestamp(4000));
+  DiscussionTurn t1;
+  t1.turn_number = 1U;
+  t1.burst_number = 1U;
+  t1.provider = AgentProvider::ANTIGRAVITY;
+  t1.role = DiscussionTurnRole::PROPOSER;
+  t1.verdict = DiscussionTurnVerdict::PROPOSAL;
+  t1.prose = std::string(20000U, 'P');
+  t1.brief = std::string(30000U, 'B');
+  t1.evidence = std::string(30000U, 'E');
+  t1.stderr_diagnostics = std::string(30000U, 'D');
+  for (int i = 0; i < 200; ++i) {
+    t1.refs.push_back("path/to/file_" + std::to_string(i) + "_" + std::string(120U, 'r'));
+  }
+  huge_aux.turns.push_back(std::move(t1));
+
+  DiscussionTranscriptPage const p = slice_discussion_transcript(
+      huge_aux,
+      DiscussionTranscriptPageRequest{.from_index = 0U, .max_turns = 5U, .max_bytes = 8192U});
+  ASSERT_EQ(p.turns.size(), 1U);
+  EXPECT_TRUE(p.has_more);
+  EXPECT_EQ(p.next_index, 0U);
+  EXPECT_GT(p.next_prose_byte_offset, 0U);
+  EXPECT_LE(p.turns[0].turn.evidence.value_or("").size(), 4096U);
+  EXPECT_LE(p.turns[0].turn.brief.value_or("").size(), 4096U);
+  EXPECT_LE(p.turns[0].turn.stderr_diagnostics.size(), 4096U);
 }
 
 }  // namespace

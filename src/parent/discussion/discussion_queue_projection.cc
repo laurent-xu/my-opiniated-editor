@@ -360,6 +360,7 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
         .state = row.state,
         .state_entered_at_ms = row.state_entered_at_ms,
         .priority_rank = row.priority_rank,
+        .visited_in_cycle = false,
         .acknowledged_during_cycle = false,
     };
     if (row.state == AgentSessionState::WORKING) {
@@ -386,7 +387,10 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
         break;
       }
       if (recorded.state == AgentSessionState::UNREAD_FINISHED) {
-        if (live->state == AgentSessionState::SEEN_IDLE) {
+        bool const visited_or_current = recorded.visited_in_cycle ||
+                                        (current_item.has_value() && recorded.key == *current_item);
+        if (live->state == AgentSessionState::SEEN_IDLE && visited_or_current) {
+          recorded.visited_in_cycle = true;
           recorded.acknowledged_during_cycle = true;
           continue;
         }
@@ -415,6 +419,14 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
     return std::nullopt;
   }
 
+  if (current_item.has_value()) {
+    for (CycleEntry& entry : nav_cycle) {
+      if (entry.key == *current_item) {
+        entry.visited_in_cycle = true;
+      }
+    }
+  }
+
   std::size_t const total = nav_cycle.size();
   for (std::size_t step = 0U; step < total; ++step) {
     std::size_t const index = (nav_next_index + step) % total;
@@ -426,6 +438,7 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
     if (live == nullptr) {
       continue;
     }
+    nav_cycle[index].visited_in_cycle = true;
     if (index + 1U >= total) {
       nav_next_index = 0U;
       nav_cycle_wrapped = true;

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -183,6 +184,12 @@ class DiscussionManager {
   [[nodiscard]] std::optional<std::string> const& status_notice() const noexcept { return notice; }
   void set_status_notice(std::string text);
   void clear_status_notice() noexcept { notice.reset(); }
+  [[nodiscard]] bool is_persistence_blocked() const noexcept {
+    return persistence_blocked_reason.has_value();
+  }
+  void set_worker_start_hook_for_test(std::function<void()> hook) {
+    worker->set_before_start_hook_for_test(std::move(hook));
+  }
 
  private:
   DiscussionManager(DiscussionStore store_value, std::vector<Discussion> discussions_value,
@@ -203,6 +210,7 @@ class DiscussionManager {
   std::optional<DiscussionId> open_id;
   std::optional<DiscussionPendingArchive> pending_archive;
   std::optional<std::string> notice;
+  std::optional<std::string> persistence_blocked_reason;
 };
 
 }  // namespace moe::parent

@@ -93,6 +93,7 @@ class UnifiedQueueCoordinator {
     AgentSessionState state = AgentSessionState::SEEN_IDLE;
     std::int64_t state_entered_at_ms = 0;
     std::optional<std::size_t> priority_rank = std::nullopt;
+    bool visited_in_cycle = false;
     bool acknowledged_during_cycle = false;
 
     [[nodiscard]] friend bool operator==(CycleEntry const& lhs, CycleEntry const& rhs) = default;

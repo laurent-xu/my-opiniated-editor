@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -44,6 +45,9 @@ class DiscussionTurnWorker {
   }
   [[nodiscard]] std::vector<DiscussionTurnWorkerCompletion> take_completed();
   [[nodiscard]] bool has_in_flight(DiscussionId const& discussion_id) const;
+  void set_before_start_hook_for_test(std::function<void()> hook) {
+    before_start_hook_for_test = std::move(hook);
+  }
 
  private:
   struct WorkerEntry {
@@ -63,6 +67,7 @@ class DiscussionTurnWorker {
   mutable std::mutex mutex;
   std::vector<DiscussionTurnWorkerCompletion> completed;
   std::vector<WorkerEntry> workers;
+  std::function<void()> before_start_hook_for_test;
 };
 
 }  // namespace moe::parent

@@ -330,6 +330,43 @@ TEST(DiscussionQueueProjectionTest, QuickJumpPreservesCycleAcrossUnreadSeenAckno
   QueueItemTarget const j5 = require_value(queue.quick_jump_next(agents, discussions, key_action));
   ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(j5));
   EXPECT_EQ(std::get<QueuePaneTarget>(j5).session_id, s_unread);
+
+  // External acknowledgement on an UNVISITED unread item must NOT be conflated with a visit:
+  // With [s_unread_1 (UNREAD), s_unread_2 (UNREAD), s_unread_3 (UNREAD)], step only to s_unread_1,
+  // then externally acknowledge unvisited s_unread_2 -> cycle must rebuild so still-unread
+  // s_unread_3 is visited BEFORE newly-idle s_unread_2!
+  PaneId const pane_four = require_value(PaneId::from_value(4U));
+  AgentSessionId const s_u1 = agents.register_cli_launch(AgentProvider::CODEX,
+                                                         AgentSessionLocation{
+                                                             .tray_key = "anonymous:1",
+                                                             .tray_label = "ws",
+                                                             .workspace_path = workspace,
+                                                             .pane_id = pane_four,
+                                                         },
+                                                         AgentSessionTimestamp(1450));
+  ASSERT_TRUE(agents.handle_program_status(
+      "anonymous:1", pane_four,
+      OscProgramStatusEvent{.state = OscProgramState::WORKING, .app = "codex"},
+      /*pane_visible=*/false, AgentSessionTimestamp(1460)));
+  ASSERT_TRUE(agents.handle_program_status(
+      "anonymous:1", pane_four,
+      OscProgramStatusEvent{.state = OscProgramState::IDLE, .app = "codex"},
+      /*pane_visible=*/false, AgentSessionTimestamp(1470)));
+  // Now active unread items include s_unread (pane_two, t=1400) and s_u1 (pane_four, t=1470),
+  // plus s_action (pane_one, NEEDS_ACTION) and s_working (pane_three, WORKING).
+  queue.invalidate_navigation();
+  QueueItemTarget const r1 =
+      require_value(queue.quick_jump_next(agents, discussions, std::nullopt));
+  ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(r1));
+  EXPECT_EQ(std::get<QueuePaneTarget>(r1).session_id, s_action);
+  // Externally acknowledge unvisited s_unread (pane_two) -> drops from UNREAD to SEEN_IDLE.
+  ASSERT_TRUE(
+      agents.acknowledge_focused_pane("anonymous:1", pane_two, AgentSessionTimestamp(1500)));
+  ASSERT_EQ(agents.find(s_unread)->state, AgentSessionState::SEEN_IDLE);
+  // Cycle must rebuild and jump to still-UNREAD s_u1 ahead of externally-acknowledged s_unread!
+  QueueItemTarget const r2 = require_value(queue.quick_jump_next(agents, discussions, key_action));
+  ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(r2));
+  EXPECT_EQ(std::get<QueuePaneTarget>(r2).session_id, s_u1);
 }
 
 }  // namespace

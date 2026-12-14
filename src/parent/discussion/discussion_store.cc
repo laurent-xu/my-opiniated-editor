@@ -544,159 +544,169 @@ std::vector<Discussion> DiscussionStore::load() const {
 
   discussion_persistence::DiscussionStoreRecord record;
   if (!record.ParseFromString(bytes)) {
-    throw std::invalid_argument("failed to parse discussion store protobuf");
+    throw DiscussionStoreCorruptError("failed to parse discussion store protobuf");
   }
   if (record.format_version() != FORMAT_VERSION) {
-    throw std::invalid_argument("unsupported discussion store format version: " +
-                                std::to_string(record.format_version()));
+    throw DiscussionStoreUnsupportedFormatError("unsupported discussion store format version: " +
+                                                std::to_string(record.format_version()));
   }
 
   std::vector<Discussion> discussions;
   discussions.reserve(static_cast<std::size_t>(record.discussions_size()));
   std::set<std::string> seen_discussion_ids;
-  for (discussion_persistence::DiscussionRecord const& entry : record.discussions()) {
-    Discussion discussion{
-        .id = DiscussionId(entry.id()),
-        .topic = entry.topic(),
-        .location =
-            DiscussionLocation{
-                .tray_key = entry.tray_key(),
-                .tray_label = entry.tray_label(),
-                .workspace_path = std::filesystem::path(entry.workspace_path()),
-                .is_git_repository = entry.is_git_repository(),
-            },
-        .participants = {},
-        .state = from_proto(entry.state()),
-        .resolution_status = from_proto(entry.resolution_status()),
-        .needs_action_reason = from_proto(entry.needs_action_reason()),
-        .status_detail = optional_string(entry.status_detail()),
-        .paused = entry.paused(),
-        .burst_in_progress = entry.burst_in_progress(),
-        .burst_number = entry.burst_number(),
-        .burst_turns_completed = entry.burst_turns_completed(),
-        .brief_revision = entry.brief_revision(),
-        .brief_nudge_sequence = entry.brief_nudge_sequence(),
-        .summary_revision = entry.summary_revision(),
-        .last_seen_summary_revision = entry.last_seen_summary_revision(),
-        .next_attempt_id = entry.next_attempt_id(),
-        .active_attempt_id = entry.active_attempt_id(),
-        .active_turn_provider = from_optional_provider(entry.active_turn_provider()),
-        .active_turn_role = from_optional_role(entry.active_turn_role()),
-        .active_turn_started_at = entry.has_active_turn_started_at()
-                                      ? std::optional<DiscussionTimestamp>(
-                                            DiscussionTimestamp(entry.active_turn_started_at_ms()))
-                                      : std::nullopt,
-        .bound_implementer_session_id = entry.bound_implementer_session_id().empty()
-                                            ? std::nullopt
-                                            : std::optional<AgentSessionId>(AgentSessionId(
-                                                  entry.bound_implementer_session_id())),
-        .bound_implementer_provider = from_optional_provider(entry.bound_implementer_provider()),
-        .approved_handoff_prompt = optional_string(entry.approved_handoff_prompt()),
-        .ledger_item_id = optional_string(entry.ledger_item_id()),
-        .current_brief = entry.current_brief(),
-        .current_points = {},
-        .current_stances = {},
-        .current_refs = {},
-        .working_assumptions = {},
-        .batched_user_decisions = {},
-        .curated_trail = {},
-        .turns = {},
-        .nudges = {},
-        .last_failure_diagnostics = entry.last_failure_diagnostics(),
-        .state_entered_at = DiscussionTimestamp(entry.state_entered_at_ms()),
-        .last_activity_at = DiscussionTimestamp(entry.last_activity_at_ms()),
-    };
-
-    for (int const provider_raw : entry.participants()) {
-      discussion.participants.push_back(
-          from_proto(static_cast<discussion_persistence::DiscussionProviderProto>(provider_raw)));
-    }
-    for (discussion_persistence::DiscussionDecisionPointRecord const& pt : entry.current_points()) {
-      discussion.current_points.push_back(read_point_proto(pt));
-    }
-    for (discussion_persistence::DiscussionPointStanceRecord const& st : entry.current_stances()) {
-      discussion.current_stances.push_back(read_stance_proto(st));
-    }
-    for (std::string const& ref : entry.current_refs()) {
-      discussion.current_refs.push_back(ref);
-    }
-    for (std::string const& assumption : entry.working_assumptions()) {
-      discussion.working_assumptions.push_back(assumption);
-    }
-    for (discussion_persistence::DiscussionUserDecisionRecord const& dec :
-         entry.batched_user_decisions()) {
-      discussion.batched_user_decisions.push_back(read_user_decision_proto(dec));
-    }
-    for (discussion_persistence::DiscussionTrailItemRecord const& tr : entry.curated_trail()) {
-      discussion.curated_trail.push_back(read_trail_proto(tr));
-    }
-    for (discussion_persistence::DiscussionUserNudgeRecord const& nd : entry.nudges()) {
-      DiscussionUserNudge nudge{
-          .sequence = nd.sequence(),
-          .message = nd.message(),
-          .answered_decision_ids = {},
-          .created_at = DiscussionTimestamp(nd.created_at_ms()),
-          .addressed = nd.addressed(),
-      };
-      for (std::string const& answered_id : nd.answered_decision_ids()) {
-        nudge.answered_decision_ids.push_back(answered_id);
-      }
-      discussion.nudges.push_back(std::move(nudge));
-    }
-    for (discussion_persistence::DiscussionTurnRecord const& tr : entry.turns()) {
-      DiscussionTurn turn{
-          .turn_number = tr.turn_number(),
-          .burst_number = tr.burst_number(),
-          .provider = from_proto(tr.provider()),
-          .role = from_proto(tr.role()),
-          .verdict = from_proto(tr.verdict()),
-          .hard_blocked = tr.hard_blocked(),
-          .hard_block_kind = from_proto(tr.hard_block_kind()),
-          .hard_block_reason = optional_string(tr.hard_block_reason()),
-          .prose = tr.prose(),
-          .brief = optional_string(tr.brief()),
-          .disputed_decision = optional_string(tr.disputed_decision()),
-          .evidence = optional_string(tr.evidence()),
-          .resolution_condition = optional_string(tr.resolution_condition()),
-          .refs = {},
+  try {
+    for (discussion_persistence::DiscussionRecord const& entry : record.discussions()) {
+      Discussion discussion{
+          .id = DiscussionId(entry.id()),
+          .topic = entry.topic(),
+          .location =
+              DiscussionLocation{
+                  .tray_key = entry.tray_key(),
+                  .tray_label = entry.tray_label(),
+                  .workspace_path = std::filesystem::path(entry.workspace_path()),
+                  .is_git_repository = entry.is_git_repository(),
+              },
+          .participants = {},
+          .state = from_proto(entry.state()),
+          .resolution_status = from_proto(entry.resolution_status()),
+          .needs_action_reason = from_proto(entry.needs_action_reason()),
+          .status_detail = optional_string(entry.status_detail()),
+          .paused = entry.paused(),
+          .burst_in_progress = entry.burst_in_progress(),
+          .burst_number = entry.burst_number(),
+          .burst_turns_completed = entry.burst_turns_completed(),
+          .brief_revision = entry.brief_revision(),
+          .brief_nudge_sequence = entry.brief_nudge_sequence(),
+          .summary_revision = entry.summary_revision(),
+          .last_seen_summary_revision = entry.last_seen_summary_revision(),
+          .next_attempt_id = entry.next_attempt_id(),
+          .active_attempt_id = entry.active_attempt_id(),
+          .active_turn_provider = from_optional_provider(entry.active_turn_provider()),
+          .active_turn_role = from_optional_role(entry.active_turn_role()),
+          .active_turn_started_at = entry.has_active_turn_started_at()
+                                        ? std::optional<DiscussionTimestamp>(DiscussionTimestamp(
+                                              entry.active_turn_started_at_ms()))
+                                        : std::nullopt,
+          .bound_implementer_session_id = entry.bound_implementer_session_id().empty()
+                                              ? std::nullopt
+                                              : std::optional<AgentSessionId>(AgentSessionId(
+                                                    entry.bound_implementer_session_id())),
+          .bound_implementer_provider = from_optional_provider(entry.bound_implementer_provider()),
+          .approved_handoff_prompt = optional_string(entry.approved_handoff_prompt()),
+          .ledger_item_id = optional_string(entry.ledger_item_id()),
+          .current_brief = entry.current_brief(),
+          .current_points = {},
+          .current_stances = {},
+          .current_refs = {},
           .working_assumptions = {},
-          .deferred_user_decisions = {},
-          .points = {},
-          .point_stances = {},
-          .new_points = {},
-          .trail = {},
-          .stderr_diagnostics = tr.stderr_diagnostics(),
-          .tool_denial_detected = tr.tool_denial_detected(),
-          .brief_revision = tr.brief_revision(),
-          .created_at = DiscussionTimestamp(tr.created_at_ms()),
+          .batched_user_decisions = {},
+          .curated_trail = {},
+          .turns = {},
+          .nudges = {},
+          .last_failure_diagnostics = entry.last_failure_diagnostics(),
+          .state_entered_at = DiscussionTimestamp(entry.state_entered_at_ms()),
+          .last_activity_at = DiscussionTimestamp(entry.last_activity_at_ms()),
       };
-      for (std::string const& ref : tr.refs()) {
-        turn.refs.push_back(ref);
+
+      for (int const provider_raw : entry.participants()) {
+        discussion.participants.push_back(
+            from_proto(static_cast<discussion_persistence::DiscussionProviderProto>(provider_raw)));
       }
-      for (std::string const& assumption : tr.working_assumptions()) {
-        turn.working_assumptions.push_back(assumption);
+      for (discussion_persistence::DiscussionDecisionPointRecord const& pt :
+           entry.current_points()) {
+        discussion.current_points.push_back(read_point_proto(pt));
+      }
+      for (discussion_persistence::DiscussionPointStanceRecord const& st :
+           entry.current_stances()) {
+        discussion.current_stances.push_back(read_stance_proto(st));
+      }
+      for (std::string const& ref : entry.current_refs()) {
+        discussion.current_refs.push_back(ref);
+      }
+      for (std::string const& assumption : entry.working_assumptions()) {
+        discussion.working_assumptions.push_back(assumption);
       }
       for (discussion_persistence::DiscussionUserDecisionRecord const& dec :
-           tr.deferred_user_decisions()) {
-        turn.deferred_user_decisions.push_back(read_user_decision_proto(dec));
+           entry.batched_user_decisions()) {
+        discussion.batched_user_decisions.push_back(read_user_decision_proto(dec));
       }
-      for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.points()) {
-        turn.points.push_back(read_point_proto(pt));
+      for (discussion_persistence::DiscussionTrailItemRecord const& tr : entry.curated_trail()) {
+        discussion.curated_trail.push_back(read_trail_proto(tr));
       }
-      for (discussion_persistence::DiscussionPointStanceRecord const& st : tr.point_stances()) {
-        turn.point_stances.push_back(read_stance_proto(st));
+      for (discussion_persistence::DiscussionUserNudgeRecord const& nd : entry.nudges()) {
+        DiscussionUserNudge nudge{
+            .sequence = nd.sequence(),
+            .message = nd.message(),
+            .answered_decision_ids = {},
+            .created_at = DiscussionTimestamp(nd.created_at_ms()),
+            .addressed = nd.addressed(),
+        };
+        for (std::string const& answered_id : nd.answered_decision_ids()) {
+          nudge.answered_decision_ids.push_back(answered_id);
+        }
+        discussion.nudges.push_back(std::move(nudge));
       }
-      for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.new_points()) {
-        turn.new_points.push_back(read_point_proto(pt));
+      for (discussion_persistence::DiscussionTurnRecord const& tr : entry.turns()) {
+        DiscussionTurn turn{
+            .turn_number = tr.turn_number(),
+            .burst_number = tr.burst_number(),
+            .provider = from_proto(tr.provider()),
+            .role = from_proto(tr.role()),
+            .verdict = from_proto(tr.verdict()),
+            .hard_blocked = tr.hard_blocked(),
+            .hard_block_kind = from_proto(tr.hard_block_kind()),
+            .hard_block_reason = optional_string(tr.hard_block_reason()),
+            .prose = tr.prose(),
+            .brief = optional_string(tr.brief()),
+            .disputed_decision = optional_string(tr.disputed_decision()),
+            .evidence = optional_string(tr.evidence()),
+            .resolution_condition = optional_string(tr.resolution_condition()),
+            .refs = {},
+            .working_assumptions = {},
+            .deferred_user_decisions = {},
+            .points = {},
+            .point_stances = {},
+            .new_points = {},
+            .trail = {},
+            .stderr_diagnostics = tr.stderr_diagnostics(),
+            .tool_denial_detected = tr.tool_denial_detected(),
+            .brief_revision = tr.brief_revision(),
+            .created_at = DiscussionTimestamp(tr.created_at_ms()),
+        };
+        for (std::string const& ref : tr.refs()) {
+          turn.refs.push_back(ref);
+        }
+        for (std::string const& assumption : tr.working_assumptions()) {
+          turn.working_assumptions.push_back(assumption);
+        }
+        for (discussion_persistence::DiscussionUserDecisionRecord const& dec :
+             tr.deferred_user_decisions()) {
+          turn.deferred_user_decisions.push_back(read_user_decision_proto(dec));
+        }
+        for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.points()) {
+          turn.points.push_back(read_point_proto(pt));
+        }
+        for (discussion_persistence::DiscussionPointStanceRecord const& st : tr.point_stances()) {
+          turn.point_stances.push_back(read_stance_proto(st));
+        }
+        for (discussion_persistence::DiscussionDecisionPointRecord const& pt : tr.new_points()) {
+          turn.new_points.push_back(read_point_proto(pt));
+        }
+        for (discussion_persistence::DiscussionTrailItemRecord const& ti : tr.trail()) {
+          turn.trail.push_back(read_trail_proto(ti));
+        }
+        discussion.turns.push_back(std::move(turn));
       }
-      for (discussion_persistence::DiscussionTrailItemRecord const& ti : tr.trail()) {
-        turn.trail.push_back(read_trail_proto(ti));
-      }
-      discussion.turns.push_back(std::move(turn));
-    }
 
-    validate_loaded_discussion(discussion, seen_discussion_ids);
-    discussions.push_back(std::move(discussion));
+      validate_loaded_discussion(discussion, seen_discussion_ids);
+      discussions.push_back(std::move(discussion));
+    }
+  } catch (DiscussionStoreUnsupportedFormatError const&) {
+    throw;
+  } catch (DiscussionStoreCorruptError const&) {
+    throw;
+  } catch (std::invalid_argument const& error) {
+    throw DiscussionStoreCorruptError(error.what());
   }
   return discussions;
 }

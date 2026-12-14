@@ -1013,6 +1013,7 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;
   discussion.last_failure_diagnostics.clear();
+  discussion.approved_handoff_prompt.reset();
   ++discussion.summary_revision;
   discussion.last_activity_at = now;
 
@@ -1129,6 +1130,7 @@ bool apply_discussion_turn_failure(Discussion& discussion,
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;
+  discussion.burst_in_progress = false;
   discussion.state = AgentSessionState::NEEDS_ACTION;
   discussion.resolution_status = DiscussionResolutionStatus::OPERATIONAL_FAILURE;
   discussion.needs_action_reason = failure.blocking_tool_denial
@@ -1173,11 +1175,14 @@ void append_discussion_nudge(Discussion& discussion, std::string message,
       .created_at = now,
       .addressed = false,
   });
+  discussion.approved_handoff_prompt.reset();
   ++discussion.summary_revision;
   discussion.last_activity_at = now;
 
-  // Immediately invalidate Verified status until providers incorporate the new steering.
+  // Immediately invalidate any prior settled status (Verified OR Recommendation with Dissent)
+  // until providers incorporate the new steering, even when paused.
   if (discussion.resolution_status == DiscussionResolutionStatus::VERIFIED ||
+      discussion.resolution_status == DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT ||
       discussion.status_detail == "Verified") {
     discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
     discussion.status_detail = "Pending re-review after user nudge";
@@ -1289,6 +1294,7 @@ bool reconcile_discussion_restart(Discussion& discussion, DiscussionTimestamp co
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;
+  discussion.burst_in_progress = false;
   discussion.state = AgentSessionState::NEEDS_ACTION;
   discussion.resolution_status = DiscussionResolutionStatus::INTERRUPTED;
   discussion.needs_action_reason = DiscussionNeedsActionReason::INTERRUPTED;
@@ -1360,10 +1366,23 @@ bool reopen_archived_discussion(Discussion& discussion, DiscussionTimestamp cons
     std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
     discussion.state = AgentSessionState::SEEN_IDLE;
     discussion.needs_action_reason = std::nullopt;
-    if (is_brief_fully_verified(discussion)) {
+    bool const all_points_have_complete_stances =
+        !summaries.empty() &&
+        std::ranges::all_of(summaries, [](DiscussionPointSummary const& summary) {
+          return summary.pending_providers.empty();
+        });
+    bool const settled_dissent_ready =
+        !has_unaddressed_nudges(discussion) &&
+        !base::trim_ascii_whitespace(discussion.current_brief).empty() &&
+        discussion.turns.size() >= discussion.participants.size() &&
+        all_points_have_complete_stances && any_point_has_dissent(summaries);
+    if (has_unaddressed_nudges(discussion)) {
+      discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
+      discussion.status_detail = "Pending re-review after user nudge";
+    } else if (is_brief_fully_verified(discussion)) {
       discussion.resolution_status = DiscussionResolutionStatus::VERIFIED;
       discussion.status_detail = "Verified";
-    } else if (any_point_has_dissent(summaries)) {
+    } else if (settled_dissent_ready) {
       discussion.resolution_status = DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
       discussion.status_detail = "Reopened";
     } else {

@@ -1,6 +1,13 @@
 #include "src/parent/discussion/discussion_manager.h"
 
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -20,6 +27,9 @@
 #include <vector>
 
 #include "src/base/ascii_whitespace.h"
+#include "src/base/file_descriptor.h"
+#include "src/base/owned_file_descriptor.h"
+#include "src/base/process_id.h"
 #include "src/parent/discussion/discussion_reducer.h"
 
 namespace moe::parent {
@@ -155,13 +165,137 @@ std::size_t estimate_turn_json_bytes(DiscussionTurn const& turn) noexcept {
   return total;
 }
 
+bool is_valid_git_head_file(std::filesystem::path const& head_path) {
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(head_path, ec) || ec) {
+    return false;
+  }
+  std::ifstream input(head_path);
+  if (!input.is_open()) {
+    return false;
+  }
+  std::string line;
+  if (!std::getline(input, line)) {
+    return false;
+  }
+  std::string const trimmed = base::trim_ascii_whitespace(std::move(line));
+  if (trimmed.starts_with("ref: ") && trimmed.size() > 5U) {
+    return true;
+  }
+  if (trimmed.size() != 40U && trimmed.size() != 64U) {
+    return false;
+  }
+  return std::ranges::all_of(trimmed,
+                             [](unsigned char const ch) { return std::isxdigit(ch) != 0; });
+}
+
+bool has_git_object_store(std::filesystem::path const& common_dir) {
+  std::error_code ec;
+  return std::filesystem::is_directory(common_dir / "objects", ec) && !ec &&
+         std::filesystem::is_directory(common_dir / "refs", ec) && !ec;
+}
+
 bool is_valid_git_metadata_dir(std::filesystem::path const& git_dir) {
   std::error_code ec;
   if (!std::filesystem::is_directory(git_dir, ec) || ec) {
     return false;
   }
-  std::filesystem::path const head = git_dir / "HEAD";
-  return std::filesystem::is_regular_file(head, ec) && !ec;
+  if (!is_valid_git_head_file(git_dir / "HEAD")) {
+    return false;
+  }
+  if (has_git_object_store(git_dir)) {
+    return true;
+  }
+  std::filesystem::path const commondir_file = git_dir / "commondir";
+  if (!std::filesystem::is_regular_file(commondir_file, ec) || ec) {
+    return false;
+  }
+  std::ifstream input(commondir_file);
+  std::string line;
+  if (!input.is_open() || !std::getline(input, line)) {
+    return false;
+  }
+  std::string const trimmed = base::trim_ascii_whitespace(std::move(line));
+  if (trimmed.empty()) {
+    return false;
+  }
+  std::filesystem::path target(trimmed);
+  if (target.is_relative()) {
+    target = git_dir / target;
+  }
+  return has_git_object_store(target);
+}
+
+bool probe_git_worktree_capability(std::filesystem::path const& workspace_path,
+                                   bool const structural_fallback) {
+  std::array<int, 2> raw_pipe{-1, -1};
+  if (::pipe2(raw_pipe.data(), O_CLOEXEC) != 0) {
+    return structural_fallback;
+  }
+  base::OwnedFileDescriptor read_end{base::FileDescriptor(raw_pipe[0])};
+  base::OwnedFileDescriptor write_end{base::FileDescriptor(raw_pipe[1])};
+
+  base::ProcessId const child(::fork());
+  if (child.is_error()) {
+    return structural_fallback;
+  }
+  if (child.is_child_process()) {
+    read_end.reset();
+    int const devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      static_cast<void>(::dup2(devnull, STDIN_FILENO));
+      static_cast<void>(::dup2(devnull, STDERR_FILENO));
+      if (devnull > STDERR_FILENO) {
+        ::close(devnull);
+      }
+    }
+    static_cast<void>(::dup2(write_end.get().value(), STDOUT_FILENO));
+    write_end.reset();
+    std::string const path_arg = workspace_path.string();
+    std::string arg0 = "git";
+    std::string arg1 = "-C";
+    std::string arg2 = path_arg;
+    std::string arg3 = "rev-parse";
+    std::string arg4 = "--is-inside-work-tree";
+    std::array<char*, 6> argv = {arg0.data(), arg1.data(), arg2.data(),
+                                 arg3.data(), arg4.data(), nullptr};
+    ::execvp("git", argv.data());
+    _exit(127);
+  }
+
+  write_end.reset();
+  std::string output;
+  std::array<char, 128> buffer{};
+  while (true) {
+    ssize_t const count = ::read(read_end.get().value(), buffer.data(), buffer.size());
+    if (count > 0) {
+      if (output.size() < 256U) {
+        output.append(buffer.data(), static_cast<std::size_t>(count));
+      }
+      continue;
+    }
+    if (count == 0) {
+      break;
+    }
+    if (errno != EINTR) {
+      break;
+    }
+  }
+  read_end.reset();
+
+  int status = 0;
+  base::ProcessId waited;
+  do {
+    waited = base::ProcessId(::waitpid(child.value(), &status, 0));
+  } while (waited.is_error() && errno == EINTR);
+  if (waited != child || !WIFEXITED(status)) {
+    return false;
+  }
+  int const code = WEXITSTATUS(status);
+  if (code == 127) {
+    return structural_fallback;
+  }
+  return code == 0 && base::trim_ascii_whitespace(std::move(output)) == "true";
 }
 
 bool is_valid_git_entry(std::filesystem::path const& repo_dir) {
@@ -296,7 +430,8 @@ DiscussionLocationResolution resolve_discussion_location(DiscussionLocationInput
               .tray_key = std::move(key),
               .tray_label = std::move(label),
               .workspace_path = resolved,
-              .is_git_repository = detect_git_repository(resolved),
+              .is_git_repository =
+                  detect_git_repository(resolved) && probe_git_worktree_capability(resolved, true),
           },
       .error = std::nullopt,
   };
@@ -339,23 +474,81 @@ DiscussionTranscriptPage slice_discussion_transcript(
     DiscussionTurn copy = original;
     copy.prose.clear();
     bool stderr_truncated = false;
-    std::size_t const aux_field_budget = std::min<std::size_t>(
-        MAX_SINGLE_TRANSCRIPT_TURN_BYTES / 4U, std::max<std::size_t>(1024U, clamped_bytes / 6U));
+    std::size_t const max_aux_total =
+        std::max<std::size_t>(1024U, (clamped_bytes - ENVELOPE_OVERHEAD_BYTES) / 2U);
     if (is_continuation) {
       copy.stderr_diagnostics.clear();
       copy.brief.reset();
       copy.disputed_decision.reset();
       copy.evidence.reset();
       copy.resolution_condition.reset();
+      copy.hard_block_reason.reset();
       copy.refs.clear();
       copy.working_assumptions.clear();
     } else {
-      copy.stderr_diagnostics =
-          truncate_utf8_prefix(copy.stderr_diagnostics, aux_field_budget, stderr_truncated);
-      if (copy.brief.has_value()) {
-        bool brief_truncated = false;
-        copy.brief = truncate_utf8_prefix(*copy.brief, aux_field_budget, brief_truncated);
-      }
+      std::size_t aux_remaining = max_aux_total;
+      auto cap_string_field = [&aux_remaining](std::string& value, std::size_t const field_cap,
+                                               bool& truncated_flag) {
+        std::size_t const allowed = std::min(field_cap, aux_remaining);
+        if (allowed == 0U) {
+          if (!value.empty()) {
+            truncated_flag = true;
+            value.clear();
+          }
+          return;
+        }
+        std::size_t const before = value.size();
+        value = truncate_utf8_prefix(value, allowed, truncated_flag);
+        std::size_t const est = estimate_json_string_bytes(value);
+        if (est > allowed) {
+          std::size_t end_off = 0U;
+          value = slice_utf8_for_json_budget(value, 0U, allowed, end_off);
+          if (value.size() < before) {
+            truncated_flag = true;
+          }
+        }
+        std::size_t const consumed = estimate_json_string_bytes(value);
+        aux_remaining = (consumed < aux_remaining) ? (aux_remaining - consumed) : 0U;
+      };
+      auto cap_optional_field = [&cap_string_field](std::optional<std::string>& opt,
+                                                    std::size_t const field_cap) {
+        if (!opt.has_value()) {
+          return;
+        }
+        bool ignored = false;
+        cap_string_field(*opt, field_cap, ignored);
+      };
+      auto cap_string_list = [&aux_remaining](std::vector<std::string>& items,
+                                              std::size_t const per_item_cap) {
+        std::vector<std::string> bounded;
+        bounded.reserve(items.size());
+        for (std::string const& entry : items) {
+          if (aux_remaining <= 16U) {
+            break;
+          }
+          std::size_t const allowed = std::min(per_item_cap, aux_remaining - 8U);
+          std::size_t end_off = 0U;
+          std::string clipped = slice_utf8_for_json_budget(entry, 0U, allowed, end_off);
+          std::size_t const consumed = estimate_json_string_bytes(clipped) + 4U;
+          if (consumed > aux_remaining) {
+            break;
+          }
+          aux_remaining -= consumed;
+          bounded.push_back(std::move(clipped));
+        }
+        items = std::move(bounded);
+      };
+
+      std::size_t const field_cap = std::min<std::size_t>(
+          MAX_SINGLE_TRANSCRIPT_TURN_BYTES / 8U, std::max<std::size_t>(512U, max_aux_total / 4U));
+      cap_string_field(copy.stderr_diagnostics, field_cap, stderr_truncated);
+      cap_optional_field(copy.brief, field_cap);
+      cap_optional_field(copy.disputed_decision, field_cap);
+      cap_optional_field(copy.evidence, field_cap);
+      cap_optional_field(copy.resolution_condition, field_cap);
+      cap_optional_field(copy.hard_block_reason, field_cap);
+      cap_string_list(copy.refs, std::min<std::size_t>(field_cap, 512U));
+      cap_string_list(copy.working_assumptions, std::min<std::size_t>(field_cap, 512U));
     }
 
     std::size_t const non_prose_bytes = estimate_turn_json_bytes(copy);
@@ -367,7 +560,7 @@ DiscussionTranscriptPage slice_discussion_transcript(
         (used_bytes + non_prose_bytes < clamped_bytes)
             ? std::min<std::size_t>(MAX_SINGLE_TRANSCRIPT_TURN_BYTES,
                                     clamped_bytes - used_bytes - non_prose_bytes)
-            : 512U;
+            : 256U;
     std::size_t end_offset = prose_offset;
     copy.prose =
         slice_utf8_for_json_budget(original.prose, prose_offset, remaining_for_prose, end_offset);
@@ -488,6 +681,10 @@ std::optional<std::string> discussion_handoff_ineligible_reason(Discussion const
     case DiscussionResolutionStatus::INTERRUPTED:
       return "Resume and settle the interrupted discussion before handing off.";
   }
+  if (std::ranges::any_of(discussion.nudges,
+                          [](DiscussionUserNudge const& item) { return !item.addressed; })) {
+    return "Pending user nudge has not been incorporated yet.";
+  }
   if (base::trim_ascii_whitespace(discussion.current_brief).empty()) {
     return "Discussion has no agreed brief to hand off.";
   }
@@ -519,10 +716,11 @@ DiscussionManager DiscussionManager::load_or_recover(std::filesystem::path const
   DiscussionStore store_value(store_path);
   std::vector<Discussion> raw;
   bool recovered_from_corrupt = false;
+  std::optional<std::string> blocked_reason;
   try {
     raw = store_value.load();
-  } catch (std::exception const& error) {
-    std::cerr << "workspace_parent: failed to load discussion store (" << store_path.string()
+  } catch (DiscussionStoreCorruptError const& error) {
+    std::cerr << "workspace_parent: corrupt discussion store (" << store_path.string()
               << "): " << error.what() << "\n";
     std::error_code exists_ec;
     bool const file_exists = std::filesystem::exists(store_path, exists_ec) && !exists_ec;
@@ -542,6 +740,18 @@ DiscussionManager DiscussionManager::load_or_recover(std::filesystem::path const
     }
     recovered_from_corrupt = true;
     raw.clear();
+  } catch (DiscussionStoreUnsupportedFormatError const& error) {
+    std::cerr << "workspace_parent: unsupported discussion store format (" << store_path.string()
+              << "): " << error.what() << "\n";
+    blocked_reason =
+        "Discussion store uses an unsupported format version; original store preserved read-only.";
+    raw.clear();
+  } catch (std::exception const& error) {
+    std::cerr << "workspace_parent: unreadable discussion store (" << store_path.string()
+              << "): " << error.what() << "\n";
+    blocked_reason =
+        "Discussion store could not be read; original store preserved until error is resolved.";
+    raw.clear();
   }
 
   bool any_reconciled = false;
@@ -552,8 +762,11 @@ DiscussionManager DiscussionManager::load_or_recover(std::filesystem::path const
   }
   std::uint64_t const next_seq = next_sequence_from_discussions(raw);
   DiscussionManager manager(std::move(store_value), std::move(raw), std::move(config), next_seq);
-  if (recovered_from_corrupt) {
-    manager.set_status_notice("Recovered from unreadable discussions store");
+  if (blocked_reason.has_value()) {
+    manager.persistence_blocked_reason = *blocked_reason;
+    manager.set_status_notice(*blocked_reason);
+  } else if (recovered_from_corrupt) {
+    manager.set_status_notice("Recovered from corrupt discussions store");
   } else if (any_reconciled) {
     static_cast<void>(manager.try_persist("reconcile discussions after restart"));
   }
@@ -587,6 +800,10 @@ DiscussionId DiscussionManager::allocate_discussion_id() {
 }
 
 bool DiscussionManager::try_persist(std::string_view const context) {
+  if (persistence_blocked_reason.has_value()) {
+    notice = *persistence_blocked_reason;
+    return false;
+  }
   try {
     store.save(discussions);
     return true;
@@ -609,9 +826,19 @@ bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTi
   }
   Discussion const rollback_copy = discussion;
   mark_turn_dispatched(discussion, *plan, now);
+  std::uint64_t const dispatched_attempt_id = discussion.active_attempt_id;
   Discussion snapshot = discussion;
   if (!try_persist("dispatch turn")) {
-    discussion = rollback_copy;
+    std::string const persist_error =
+        notice.value_or("Failed to persist discussion turn dispatch.");
+    static_cast<void>(apply_discussion_turn_failure(discussion,
+                                                    DiscussionTurnFailureInput{
+                                                        .attempt_id = dispatched_attempt_id,
+                                                        .message = persist_error,
+                                                        .stderr_diagnostics = persist_error,
+                                                        .blocking_tool_denial = false,
+                                                    },
+                                                    now));
     return false;
   }
   try {
@@ -626,17 +853,17 @@ bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTi
       return false;
     }
   } catch (std::exception const& error) {
-    discussion = rollback_copy;
-    static_cast<void>(apply_discussion_turn_failure(
-        discussion,
-        DiscussionTurnFailureInput{
-            .attempt_id = discussion.active_attempt_id,
-            .message = std::string("Failed to start discussion turn worker: ") + error.what(),
-            .stderr_diagnostics = error.what(),
-            .blocking_tool_denial = false,
-        },
-        now));
-    notice = std::string("Failed to start discussion turn: ") + error.what();
+    std::string const start_error =
+        std::string("Failed to start discussion turn worker: ") + error.what();
+    static_cast<void>(apply_discussion_turn_failure(discussion,
+                                                    DiscussionTurnFailureInput{
+                                                        .attempt_id = dispatched_attempt_id,
+                                                        .message = start_error,
+                                                        .stderr_diagnostics = error.what(),
+                                                        .blocking_tool_denial = false,
+                                                    },
+                                                    now));
+    notice = start_error;
     static_cast<void>(try_persist("worker start failure"));
     return false;
   }
@@ -721,6 +948,10 @@ std::vector<DiscussionId> DiscussionManager::poll_completed_turns(DiscussionTime
     if (!accepted) {
       continue;
     }
+    if (pending_archive.has_value() && pending_archive->id == discussion->id &&
+        discussion->state != AgentSessionState::WORKING) {
+      pending_archive.reset();
+    }
 
     if (std::ranges::find(changed, discussion->id) == changed.end()) {
       changed.push_back(discussion->id);
@@ -754,16 +985,17 @@ bool DiscussionManager::nudge(DiscussionId const& id, std::string message,
     return false;
   }
   std::string trimmed = base::trim_ascii_whitespace(std::move(message));
-  if (trimmed.empty() && answered_decision_ids.empty()) {
+  if (trimmed.empty()) {
+    notice = "Enter a message or select a decision option before sending a nudge.";
     return false;
   }
-  if (trimmed.empty()) {
-    trimmed = "Answered open user decisions.";
-  }
+  Discussion const rollback = *discussion;
   append_discussion_nudge(*discussion, std::move(trimmed), now, answered_decision_ids);
-  if (!maybe_dispatch_next(*discussion, now)) {
-    static_cast<void>(try_persist("nudge"));
+  if (!try_persist("nudge")) {
+    *discussion = rollback;
+    return false;
   }
+  static_cast<void>(maybe_dispatch_next(*discussion, now));
   return true;
 }
 
@@ -834,6 +1066,13 @@ AgentArchiveOutcome DiscussionManager::request_archive(DiscussionId const& id,
     return AgentArchiveOutcome::NOT_FOUND;
   }
   if (discussion->state == AgentSessionState::WORKING) {
+    if (pending_archive.has_value() && pending_archive->id != id) {
+      Discussion const* const existing_pending = find(pending_archive->id);
+      if (existing_pending != nullptr && existing_pending->state == AgentSessionState::WORKING) {
+        notice = "Confirm or cancel pending archive of " + pending_archive->id.value() + " first.";
+        return AgentArchiveOutcome::NEEDS_CONFIRMATION;
+      }
+    }
     pending_archive = DiscussionPendingArchive{
         .id = id,
         .generation = next_archive_generation++,
@@ -965,8 +1204,7 @@ bool DiscussionManager::record_handoff(DiscussionId const& id, AgentProvider con
   if (discussion->state == AgentSessionState::SEEN_IDLE) {
     discussion->last_seen_summary_revision = discussion->summary_revision;
   }
-  static_cast<void>(try_persist("record handoff"));
-  return true;
+  return try_persist("record handoff");
 }
 
 void DiscussionManager::set_open_discussion(std::optional<DiscussionId> id) {

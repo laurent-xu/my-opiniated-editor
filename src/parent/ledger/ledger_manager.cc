@@ -556,6 +556,8 @@ LedgerMutationResult LedgerManager::record_dispatch(LedgerDispatchRecord const& 
   } else if (dispatch.mode == LedgerDispatchMode::MULTI_AGENT_DISCUSSION) {
     if (dispatch.discussion_id.has_value() && !dispatch.discussion_id->empty()) {
       it->linked_discussion_id = *dispatch.discussion_id;
+    } else {
+      it->linked_discussion_id.reset();
     }
     if (dispatch.session_id.has_value() && !dispatch.session_id->empty()) {
       it->linked_session_id = *dispatch.session_id;

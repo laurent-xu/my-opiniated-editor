@@ -553,6 +553,27 @@ TEST(LedgerManagerTest, RedispatchClearsIncompatibleLinkedDestination) {
   }
   EXPECT_EQ(handoff.item->linked_discussion_id, std::optional<std::string>("disc-10"));
   EXPECT_EQ(handoff.item->linked_session_id, std::optional<std::string>("agent-11"));
+
+  // Same-mode replacement discussion provisioning (discussion_id absent until provisioned)
+  // must clear the previous linked_discussion_id so jump cannot target the stale discussion.
+  LedgerMutationResult const repl = manager.record_dispatch(
+      LedgerDispatchRecord{
+          .id = item_id,
+          .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+          .provider = "discussion",
+          .tray_key = "worktree:/tmp/new-wt",
+          .session_id = std::nullopt,
+          .discussion_id = std::nullopt,
+      },
+      600);
+  ASSERT_TRUE(repl.ok);
+  if (!repl.item.has_value()) {
+    FAIL() << "expected replacement provisioning dispatch item";
+    return;
+  }
+  EXPECT_EQ(repl.item->linked_discussion_id, std::nullopt);
+  EXPECT_EQ(repl.item->linked_session_id, std::nullopt);
+  EXPECT_EQ(repl.item->linked_tray_key, std::optional<std::string>("worktree:/tmp/new-wt"));
 }
 
 }  // namespace

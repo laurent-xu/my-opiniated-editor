@@ -54,6 +54,11 @@ def main() -> int:
         else:
             return 2
         pathlib.Path(destination).mkdir(parents=True)
+        (pathlib.Path(destination) / "objects").mkdir(exist_ok=True)
+        (pathlib.Path(destination) / "refs").mkdir(exist_ok=True)
+        (pathlib.Path(destination) / "HEAD").write_text(
+            "ref: refs/heads/main\n", encoding="utf-8"
+        )
         return 0
 
     if operation == "rev-parse":
@@ -101,12 +106,22 @@ def main() -> int:
                 return 2
             administrative = bare_directory / "worktrees" / branch.replace("/", "-")
             administrative.mkdir(parents=True)
+            (bare_directory / "objects").mkdir(exist_ok=True)
+            (bare_directory / "refs").mkdir(exist_ok=True)
+            if not (bare_directory / "HEAD").exists():
+                (bare_directory / "HEAD").write_text(
+                    "ref: refs/heads/main\n", encoding="utf-8"
+                )
             worktree.mkdir(parents=True)
             (worktree / ".git").write_text(
                 f"gitdir: {administrative}\n", encoding="utf-8"
             )
             (administrative / "HEAD").write_text(
                 f"ref: refs/heads/{branch}\n", encoding="utf-8"
+            )
+            (administrative / "commondir").write_text("../..\n", encoding="utf-8")
+            (administrative / "gitdir").write_text(
+                f"{worktree / '.git'}\n", encoding="utf-8"
             )
             return 0
         if arguments[3] == "remove" and len(arguments) in {6, 7, 8}:

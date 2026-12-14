@@ -113,11 +113,40 @@ TEST(DiscussionTurnWorkerTest, CancelsInFlightTurnWithoutEmittingStaleCompletion
   std::filesystem::path const dir = unique_temp_dir("cancel_in_flight");
   std::filesystem::path const workspace = dir / "workspace";
   std::filesystem::create_directories(workspace);
+  std::filesystem::path const ready_file = dir / "provider.ready";
+  std::filesystem::path const term_seen_file = dir / "provider.term";
+  std::filesystem::path const release_file = dir / "provider.release";
 
-  std::filesystem::path const slow_agy = write_executable_script(dir / "slow_agy.sh",
-                                                                 "#!/bin/sh\n"
-                                                                 "sleep 10\n"
-                                                                 "echo '{}'\n");
+  // Deterministic trap barrier: install TERM trap first, publish readiness atomically,
+  // then hold exit on TERM until release_file appears so occupancy check never races scheduler.
+  std::filesystem::path const slow_agy =
+      write_executable_script(dir / "slow_agy.sh",
+                              "#!/bin/sh\n"
+                              "on_term() {\n"
+                              "  : > '" +
+                                  term_seen_file.string() +
+                                  "'\n"
+                                  "  while [ ! -f '" +
+                                  release_file.string() +
+                                  "' ]; do\n"
+                                  "    sleep 0.02\n"
+                                  "  done\n"
+                                  "  exit 0\n"
+                                  "}\n"
+                                  "trap on_term TERM INT\n"
+                                  ": > '" +
+                                  ready_file.string() +
+                                  ".tmp'\n"
+                                  "mv '" +
+                                  ready_file.string() + ".tmp' '" + ready_file.string() +
+                                  "'\n"
+                                  "while [ ! -f '" +
+                                  release_file.string() +
+                                  "' ]; do\n"
+                                  "  sleep 0.05 &\n"
+                                  "  wait $!\n"
+                                  "done\n"
+                                  "echo '{}'\n");
 
   DiscussionProviderCommandConfig config;
   config.commands.antigravity = {slow_agy.string()};
@@ -137,14 +166,33 @@ TEST(DiscussionTurnWorkerTest, CancelsInFlightTurnWithoutEmittingStaleCompletion
   }));
   EXPECT_TRUE(worker.has_in_flight(discussion.id));
 
+  auto const ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!std::filesystem::exists(ready_file) &&
+         std::chrono::steady_clock::now() < ready_deadline) {
+    ::poll(nullptr, 0, 10);
+  }
+  ASSERT_TRUE(std::filesystem::exists(ready_file));
+
   worker.cancel(discussion.id);
-  // Slot stays occupied (one-subprocess-per-discussion) until cancelled subprocess exits & reaps.
+  auto const term_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!std::filesystem::exists(term_seen_file) &&
+         std::chrono::steady_clock::now() < term_deadline) {
+    ::poll(nullptr, 0, 10);
+  }
+  ASSERT_TRUE(std::filesystem::exists(term_seen_file));
+
+  // Slot is guaranteed still occupied while cancelled subprocess holds before exiting.
   EXPECT_FALSE(worker.start_turn(DiscussionTurnWorkerRequest{
       .discussion_id = discussion.id,
       .plan = plan,
       .discussion_snapshot = discussion,
       .config = config,
   }));
+
+  {
+    std::ofstream rel(release_file);
+    rel << "go\n";
+  }
   ASSERT_TRUE(wait_for_pipe_ready(worker.notification_descriptor(), std::chrono::seconds(5)));
   EXPECT_TRUE(worker.take_completed().empty());
   EXPECT_FALSE(worker.has_in_flight(discussion.id));

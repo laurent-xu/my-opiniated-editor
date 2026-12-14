@@ -296,7 +296,7 @@ TEST(DiscussionStoreTest, RejectsCorruptAndSemanticallyInvalidPersistedRecords) 
   out.close();
 
   DiscussionStore const store(store_file);
-  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
 
   // P8: Syntactically valid protobuf with zero participants must be rejected on load!
   auto write_record = [&](discussion_persistence::DiscussionStoreRecord const& rec) {
@@ -362,11 +362,11 @@ TEST(DiscussionStoreTest, RejectsCorruptAndSemanticallyInvalidPersistedRecords) 
   EXPECT_THROW(symlink_out_store.save({ws_disc}), std::invalid_argument);
   EXPECT_TRUE(std::filesystem::is_symlink(outside_symlink));
 
-  // Legacy format version 1 is rejected after v2 schema bump.
+  // Legacy format version 1 is rejected as unsupported format (not corruption).
   discussion_persistence::DiscussionStoreRecord legacy_v1 = make_valid_record();
   legacy_v1.set_format_version(1U);
   write_record(legacy_v1);
-  EXPECT_THROW(static_cast<void>(store.load()), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreUnsupportedFormatError);
 
   // Zero participants -> rejected.
   discussion_persistence::DiscussionStoreRecord zero_participants = make_valid_record();

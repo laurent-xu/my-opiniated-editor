@@ -75,6 +75,9 @@ bool DiscussionTurnWorker::start_turn(DiscussionTurnWorkerRequest request) {
   if (has_in_flight(request.discussion_id)) {
     return false;
   }
+  if (before_start_hook_for_test != nullptr) {
+    before_start_hook_for_test();
+  }
 
   auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
   auto done_flag = std::make_shared<std::atomic<bool>>(false);

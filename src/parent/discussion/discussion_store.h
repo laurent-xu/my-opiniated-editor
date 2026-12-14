@@ -2,11 +2,23 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "src/parent/discussion/discussion.h"
 
 namespace moe::parent {
+
+class DiscussionStoreCorruptError : public std::invalid_argument {
+ public:
+  using std::invalid_argument::invalid_argument;
+};
+
+class DiscussionStoreUnsupportedFormatError : public std::invalid_argument {
+ public:
+  using std::invalid_argument::invalid_argument;
+};
 
 class DiscussionStore {
  public:

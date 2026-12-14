@@ -193,6 +193,8 @@ cc_library(
         ":discussion_turn_worker",
         "//src/base:ascii_whitespace",
         "//src/base:file_descriptor",
+        "//src/base:owned_file_descriptor",
+        "//src/base:process_id",
         "//src/parent/agent:agent_session",
         "//src/parent/agent:agent_session_runtime",
     ],
@@ -205,6 +207,7 @@ cc_test(
     deps = [
         ":discussion_manager",
         ":discussion_reducer",
+        ":discussion_store_cc_proto",
         "@googletest//:gtest_main",
     ],
 )
