@@ -24,6 +24,7 @@ struct BrowserToBridgeMessage {
     FILE_SEARCH_ACTION,
     USER_ACTIVITY,
     LEDGER_ACTION,
+    DISCUSSION_ACTION,
   };
 
   Type type;

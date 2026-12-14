@@ -313,6 +313,63 @@ TEST(ParentStatusTest, SerializesAgentQueueSidePaneAndSessions) {
   EXPECT_NE(serialized.find(R"("state":"closed","stateLabel":"Closed")"), std::string::npos);
 }
 
+TEST(ParentStatusTest, SerializesCompactDiscussionQueueRows) {
+  moe::parent::DiscussionQueueStatusSummary summary;
+  summary.topic = "External storage layout";
+  summary.resolution_status = "verified";
+  summary.resolution_label = "Verified";
+  summary.turn_count = 2U;
+  summary.burst_number = 1U;
+  summary.summary_revision = 4U;
+  summary.workspace_path = "/tmp/notes";
+  summary.is_git_repository = false;
+  summary.participants = {"antigravity", "codex"};
+  summary.participant_labels = {"Agy", "Codex"};
+  summary.bound_implementer_session_id = "agent-3";
+  summary.bound_implementer_provider = "codex";
+
+  moe::parent::AgentQueueStatusItem disc;
+  disc.id = "disc-1";
+  disc.state = moe::parent::AgentSessionState::UNREAD_FINISHED;
+  disc.priority_rank = 1U;
+  disc.tray_key = "anonymous:1";
+  disc.tray_label = "notes";
+  disc.age_label = "2m";
+  disc.discussion = std::move(summary);
+
+  moe::parent::ParentStatus const status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .agent_queue =
+          moe::parent::AgentQueueStatus{
+              .side_pane_open = true,
+              .counts = {.agents = 1U, .working = 0U, .action = 0U, .unread = 1U},
+              .archived_count = 0U,
+              .sessions = {std::move(disc)},
+              .open_discussion_id = "disc-1",
+              .active_workspace_path = "/tmp/notes",
+              .active_workspace_is_git = false,
+          },
+      .trays = {},
+      .panes = {},
+      .repositories = {},
+  };
+
+  std::string const serialized = moe::parent::serialize_parent_status(status);
+  EXPECT_NE(serialized.find(R"("openDiscussionId":"disc-1")"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("activeWorkspacePath":"/tmp/notes")"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("activeWorkspaceIsGit":false)"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("kind":"discussion")"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("resolutionStatus":"verified","resolutionLabel":"Verified")"),
+            std::string::npos);
+  EXPECT_NE(serialized.find(R"("isGitRepository":false)"), std::string::npos);
+  EXPECT_NE(serialized.find(R"("boundImplementerSessionId":"agent-3")"), std::string::npos);
+  EXPECT_EQ(serialized.find(R"("paneId")"), std::string::npos);
+}
+
 TEST(ParentStatusTest, SerializesPaneViewTrayKeyOverrideWhenPreviewingAnotherTray) {
   moe::parent::ParentStatus const status{
       .command_mode = false,

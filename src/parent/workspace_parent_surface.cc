@@ -155,14 +155,23 @@ std::optional<WorktreeOverlayControls> worktree_controls(
   };
 }
 
-AgentQueueStatus build_agent_queue_status(AgentContext const& agent,
+AgentQueueStatus build_agent_queue_status(TrayManager const& trays, AgentContext const& agent,
                                           WorkspaceServices const& services) {
   AgentSessionTimestamp const now = current_agent_timestamp();
+  std::int64_t const now_ms = now.milliseconds_since_epoch();
+  std::filesystem::path const active_ws = resolve_active_workspace_directory(trays);
+  std::optional<std::string> combined_notice = services.discussion.manager.status_notice();
+  if (!combined_notice.has_value()) {
+    combined_notice = agent.runtime.status_notice();
+  }
+  std::size_t const archived_discussions =
+      services.discussion.manager.archived_discussions().size();
   AgentQueueStatus status{
       .side_pane_open = agent.runtime.side_pane_open(),
-      .counts = agent.runtime.attention_counts(),
-      .archived_count = agent.runtime.ordered_archived_sessions().size(),
-      .notice = agent.runtime.status_notice(),
+      .counts = UnifiedQueueCoordinator::compute_attention_counts(agent.runtime,
+                                                                  services.discussion.manager),
+      .archived_count = agent.runtime.ordered_archived_sessions().size() + archived_discussions,
+      .notice = std::move(combined_notice),
       .pending_archive_session_id =
           agent.runtime.pending_archive_confirmation().has_value()
               ? std::optional<std::string>(agent.runtime.pending_archive_confirmation()->value())
@@ -176,32 +185,97 @@ AgentQueueStatus build_agent_queue_status(AgentContext const& agent,
                          ? std::optional<std::string>("sendQuote")
                          : std::nullopt,
       .sessions = {},
+      .open_discussion_id = services.discussion.manager.open_discussion_id().has_value()
+                                ? std::optional<std::string>(
+                                      services.discussion.manager.open_discussion_id()->value())
+                                : std::nullopt,
+      .pending_archive_discussion_id =
+          services.discussion.manager.pending_archive_confirmation().has_value()
+              ? std::optional<std::string>(
+                    services.discussion.manager.pending_archive_confirmation()->value())
+              : std::nullopt,
+      .archived_discussions_count = archived_discussions,
+      .active_workspace_path =
+          active_ws.empty() ? std::nullopt : std::optional<std::string>(active_ws.string()),
+      .active_workspace_is_git =
+          active_ws.empty() ? std::nullopt : std::optional<bool>(detect_git_repository(active_ws)),
   };
 
-  std::vector<AgentSession const*> const ordered = agent.runtime.ordered_active_sessions();
-  status.sessions.reserve(ordered.size());
-  for (AgentSession const* const session : ordered) {
-    std::string resolved_tray_label =
-        services.worktree_display.format_tray_key_label(session->location.tray_key);
-    if (resolved_tray_label.empty()) {
-      resolved_tray_label = session->location.tray_label;
+  std::vector<ProjectedQueueRow> const projected =
+      services.discussion.queue.project_active_queue(agent.runtime, services.discussion.manager);
+  status.sessions.reserve(projected.size());
+  for (ProjectedQueueRow const& row : projected) {
+    if (row.kind == QueueItemKind::AGENT_SESSION && row.agent_session != nullptr) {
+      AgentSession const* const session = row.agent_session;
+      std::string resolved_tray_label =
+          services.worktree_display.format_tray_key_label(session->location.tray_key);
+      if (resolved_tray_label.empty()) {
+        resolved_tray_label = session->location.tray_label;
+      }
+      status.sessions.push_back(AgentQueueStatusItem{
+          .id = session->id.value(),
+          .provider = session->provider,
+          .state = session->state,
+          .needs_action_reason = session->needs_action_reason,
+          .priority_rank = row.priority_rank,
+          .tray_key = session->location.tray_key,
+          .tray_label = std::move(resolved_tray_label),
+          .pane_id = session->location.pane_id,
+          .age_label = format_agent_relative_age_ms(
+              now_ms - session->last_activity_at.milliseconds_since_epoch()),
+          .resumable = session->provider_session_id.has_value(),
+          .prompt_snippet = session->prompt_snippet,
+          .spawned_by = session->spawned_by,
+          .ledger_item_id = session->ledger_item_id,
+      });
+    } else if (row.kind == QueueItemKind::DISCUSSION && row.discussion != nullptr) {
+      Discussion const* const disc = row.discussion;
+      DiscussionQueueStatusSummary summary;
+      summary.topic = disc->topic;
+      summary.resolution_status =
+          std::string(discussion_resolution_wire_name(disc->resolution_status));
+      summary.resolution_label =
+          std::string(discussion_resolution_status_label(disc->resolution_status));
+      if (disc->needs_action_reason.has_value()) {
+        summary.reason =
+            std::string(discussion_needs_action_reason_label(*disc->needs_action_reason));
+      }
+      summary.turn_count = static_cast<std::uint32_t>(disc->turns.size());
+      summary.burst_number = disc->burst_number;
+      summary.summary_revision = disc->summary_revision;
+      summary.workspace_path = disc->location.workspace_path.string();
+      summary.is_git_repository = disc->location.is_git_repository;
+      summary.paused = disc->paused;
+      summary.open_decision_count = disc->batched_user_decisions.size();
+      for (AgentProvider const participant : disc->participants) {
+        summary.participants.emplace_back(agent_provider_wire_name(participant));
+        summary.participant_labels.emplace_back(agent_provider_display_name(participant));
+      }
+      if (disc->bound_implementer_session_id.has_value()) {
+        summary.bound_implementer_session_id = disc->bound_implementer_session_id->value();
+      }
+      if (disc->bound_implementer_provider.has_value()) {
+        summary.bound_implementer_provider =
+            std::string(agent_provider_wire_name(*disc->bound_implementer_provider));
+      }
+
+      std::string resolved_disc_label =
+          services.worktree_display.format_tray_key_label(disc->location.tray_key);
+      if (resolved_disc_label.empty()) {
+        resolved_disc_label = disc->location.tray_label;
+      }
+      AgentQueueStatusItem item;
+      item.id = disc->id.value();
+      item.state = disc->state;
+      item.priority_rank = row.priority_rank;
+      item.tray_key = disc->location.tray_key;
+      item.tray_label = std::move(resolved_disc_label);
+      item.age_label =
+          format_agent_relative_age_ms(now_ms - disc->last_activity_at.milliseconds_since_epoch());
+      item.ledger_item_id = disc->ledger_item_id;
+      item.discussion = std::move(summary);
+      status.sessions.push_back(std::move(item));
     }
-    status.sessions.push_back(AgentQueueStatusItem{
-        .id = session->id.value(),
-        .provider = session->provider,
-        .state = session->state,
-        .needs_action_reason = session->needs_action_reason,
-        .priority_rank = agent.runtime.priority_rank(session->id),
-        .tray_key = session->location.tray_key,
-        .tray_label = std::move(resolved_tray_label),
-        .pane_id = session->location.pane_id,
-        .age_label = format_agent_relative_age_ms(
-            now.milliseconds_since_epoch() - session->last_activity_at.milliseconds_since_epoch()),
-        .resumable = session->provider_session_id.has_value(),
-        .prompt_snippet = session->prompt_snippet,
-        .spawned_by = session->spawned_by,
-        .ledger_item_id = session->ledger_item_id,
-    });
   }
   return status;
 }
@@ -320,8 +394,9 @@ std::vector<LivePaneStatus> build_live_panes(TrayManager const& trays,
     bool const is_active_tray = source.tray_id == active_id;
     std::optional<std::string> agent_session_id;
     for (AgentQueueStatusItem const& item : queue_status.sessions) {
-      if (item.state != AgentSessionState::CLOSED && item.state != AgentSessionState::ARCHIVED &&
-          item.tray_key == tray_key && item.pane_id == source.pane_id) {
+      if (!item.discussion.has_value() && item.pane_id.has_value() &&
+          item.state != AgentSessionState::CLOSED && item.state != AgentSessionState::ARCHIVED &&
+          item.tray_key == tray_key && *item.pane_id == source.pane_id) {
         agent_session_id = item.id;
         break;
       }
@@ -636,6 +711,34 @@ void send_open_ledger_dispatch_event(std::optional<base::FileDescriptor> const v
   send_optional_ui_event(view_descriptor, serialize_open_ledger_dispatch_event(item_id));
 }
 
+void send_open_discussion_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                DiscussionId const& discussion_id) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_open_discussion_event(discussion_id));
+}
+
+void send_discussion_detail_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                  Discussion const& discussion,
+                                  UnifiedQueueCoordinator const& queue) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  QueueItemKey const key{.kind = QueueItemKind::DISCUSSION, .id = discussion.id.value()};
+  send_optional_ui_event(view_descriptor,
+                         serialize_discussion_detail_event(discussion, queue.priority_rank(key)));
+}
+
+void send_discussion_transcript_page_event(
+    std::optional<base::FileDescriptor> const view_descriptor,
+    DiscussionTranscriptPage const& page) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor, serialize_discussion_transcript_page_event(page));
+}
+
 void broadcast_clipboard_change(WorkspaceServices& services,
                                 std::optional<base::FileDescriptor> const view_descriptor,
                                 ClipboardEntry const& entry,
@@ -766,7 +869,7 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
   } else if (worktree_overlay != nullptr) {
     overlay_start_row = worktree_overlay->opaque_region_start_row();
   }
-  AgentQueueStatus queue_status = build_agent_queue_status(agent, services);
+  AgentQueueStatus queue_status = build_agent_queue_status(trays, agent, services);
   std::vector<LivePaneStatus> live_panes = build_live_panes(trays, queue_status, services);
   HostResourcesStatus const& host_usage = services.host_resources.latest();
   std::optional<HostResourcesStatus> const host_resources =

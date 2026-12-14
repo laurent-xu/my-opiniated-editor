@@ -1,0 +1,545 @@
+#include <algorithm>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "src/base/ascii_whitespace.h"
+#include "src/parent/agent/agent_session.h"
+#include "src/parent/discussion/discussion.h"
+#include "src/parent/discussion/discussion_id.h"
+#include "src/parent/discussion/discussion_manager.h"
+#include "src/parent/discussion/discussion_queue_projection.h"
+#include "src/parent/ledger/ledger_types.h"
+#include "src/parent/tray/tray_id_kind.h"
+#include "src/parent/workspace_parent_internal.h"
+#include "src/parent/workspace_parent_wire.h"
+
+namespace moe::parent {
+namespace {
+
+std::optional<AgentProvider> parse_discussion_provider(std::string_view const raw) {
+  if (raw == "agy") {
+    return AgentProvider::ANTIGRAVITY;
+  }
+  return parse_agent_provider_wire_name(raw);
+}
+
+std::vector<AgentProvider> parse_participants_list(std::vector<std::string> const& raw) {
+  std::vector<AgentProvider> out;
+  for (std::string const& item : raw) {
+    if (std::optional<AgentProvider> const parsed = parse_discussion_provider(item);
+        parsed.has_value() && std::ranges::find(out, *parsed) == out.end()) {
+      out.push_back(*parsed);
+    }
+  }
+  if (out.empty()) {
+    return {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX};
+  }
+  return out;
+}
+
+std::optional<DiscussionId> parse_discussion_id(std::string_view const raw) {
+  if (!is_valid_discussion_identifier(raw)) {
+    return std::nullopt;
+  }
+  return DiscussionId(std::string(raw));
+}
+
+bool switch_to_discussion_handoff_tray(TrayManager& trays, std::string_view const tray_key) {
+  if (tray_key.empty() || tray_key == trays.active_id().key()) {
+    return true;
+  }
+  if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(tray_key); snap.has_value()) {
+    if (snap->id.kind() == TrayIdKind::ANONYMOUS) {
+      static_cast<void>(trays.switch_to(snap->id.anonymous_number()));
+    } else {
+      static_cast<void>(trays.switch_to_worktree(snap->id.worktree_root()));
+    }
+    return true;
+  }
+  constexpr std::string_view WORKTREE_PREFIX = "worktree:";
+  if (tray_key.starts_with(WORKTREE_PREFIX)) {
+    std::filesystem::path const root(tray_key.substr(WORKTREE_PREFIX.size()));
+    std::error_code ec;
+    if (std::filesystem::exists(root, ec) && !ec) {
+      try {
+        static_cast<void>(trays.switch_to_worktree(root));
+        return true;
+      } catch (std::exception const&) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+std::filesystem::path resolve_active_workspace_directory(TrayManager const& trays) {
+  TrayId const active_id = trays.active_id();
+  if (active_id.kind() == TrayIdKind::WORKTREE) {
+    return active_id.worktree_root();
+  }
+  if (std::optional<std::filesystem::path> const live =
+          trays.pane_working_directory(active_id.key(), trays.active_focused_pane_id());
+      live.has_value() && !live->empty()) {
+    return *live;
+  }
+  return trays.active_snapshot().working_directory;
+}
+
+bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                           AgentContext& agent, WorkspaceServices& services, DiscussionId const& id,
+                           ParentChannels const channels) {
+  Discussion const* existing = services.discussion.manager.find(id);
+  if (existing == nullptr) {
+    return false;
+  }
+  if (existing->state == AgentSessionState::ARCHIVED) {
+    if (!services.discussion.manager.reopen_archived(id, current_discussion_timestamp())) {
+      return false;
+    }
+    existing = services.discussion.manager.find(id);
+    if (existing == nullptr) {
+      return false;
+    }
+  }
+  agent.runtime.cancel_archive_confirmation();
+  services.discussion.manager.cancel_archive_confirmation();
+  dispatcher.cancel_pending_pane_close();
+  services.clipboard.overlay.reset();
+  services.ledger.overlay.reset();
+  agent.overlay.reset();
+  trays.clear_active_worktree_management_overlay();
+
+  services.discussion.manager.set_open_discussion(id);
+  send_open_discussion_event(channels.view, id);
+  send_discussion_detail_event(channels.view, *existing, services.discussion.queue);
+  return true;
+}
+
+bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
+                                     AgentContext& agent, WorkspaceServices& services,
+                                     ParentChannels const channels, bool const browser_pane_view) {
+  std::vector<DiscussionId> const changed =
+      services.discussion.manager.poll_completed_turns(current_discussion_timestamp());
+  if (changed.empty()) {
+    return false;
+  }
+  services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+  reload_agent_overlay_if_open(agent, services);
+  publish_parent_status(trays, dispatcher, agent, services, channels.status);
+  std::optional<DiscussionId> const open_id = services.discussion.manager.open_discussion_id();
+  for (DiscussionId const& id : changed) {
+    if (open_id.has_value() && *open_id == id) {
+      if (Discussion const* const detail = services.discussion.manager.find(id);
+          detail != nullptr) {
+        send_discussion_detail_event(channels.view, *detail, services.discussion.queue);
+      }
+    }
+  }
+  if (agent.overlay != nullptr) {
+    redraw_active_surface(trays, agent, services, browser_pane_view);
+  }
+  return true;
+}
+
+bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                      AgentContext& agent, WorkspaceServices& services,
+                                      std::string_view const payload, base::TerminalSize const size,
+                                      ParentChannels const channels) {
+  static_cast<void>(size);
+  std::optional<BrowserDiscussionActionPayload> const parsed =
+      parse_browser_discussion_action(payload);
+  if (!parsed.has_value()) {
+    return false;
+  }
+  BrowserDiscussionActionPayload const& action = *parsed;
+  DiscussionManager& manager = services.discussion.manager;
+  UnifiedQueueCoordinator& queue = services.discussion.queue;
+  DiscussionTimestamp const now = current_discussion_timestamp();
+  std::string_view const kind = action.action;
+
+  bool publish = false;
+  bool redraw = false;
+  bool sources_invalidated = false;
+
+  if (kind == "create") {
+    std::string workspace_input = base::trim_ascii_whitespace(action.workspace_path);
+    std::string tray_key = base::trim_ascii_whitespace(action.tray_key);
+    std::string tray_label;
+    if (tray_key.empty()) {
+      tray_key = trays.active_id().key();
+      tray_label = trays.active_id().label();
+    } else if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(tray_key);
+               snap.has_value()) {
+      tray_label = snap->id.label();
+    }
+    if (workspace_input.empty()) {
+      workspace_input = resolve_active_workspace_directory(trays).string();
+    }
+
+    DiscussionLocationResolution const loc_res = resolve_discussion_location(
+        {.tray_key = tray_key, .tray_label = tray_label, .workspace_path = workspace_input});
+    if (!loc_res.location.has_value()) {
+      manager.set_status_notice(loc_res.error.value_or("Invalid discussion workspace."));
+      publish = true;
+    } else {
+      std::vector<AgentProvider> const participants = parse_participants_list(action.participants);
+      std::optional<std::string> const ledger_id =
+          action.ledger_item_id.empty() ? std::nullopt
+                                        : std::optional<std::string>(action.ledger_item_id);
+      DiscussionCreateOutcome const created =
+          manager.create_and_start(action.topic, *loc_res.location, participants, now, ledger_id);
+      if (!created.id.has_value()) {
+        manager.set_status_notice(created.error.value_or("Failed to start discussion."));
+        publish = true;
+      } else {
+        if (ledger_id.has_value() && is_valid_ledger_item_id(*ledger_id)) {
+          static_cast<void>(services.ledger.manager.record_dispatch(
+              LedgerDispatchRecord{
+                  .id = LedgerItemId(*ledger_id),
+                  .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+                  .provider = "discussion",
+                  .tray_key = loc_res.location->tray_key,
+                  .session_id = std::nullopt,
+                  .discussion_id = created.id->value(),
+              },
+              current_ledger_timestamp_ms()));
+          send_ledger_snapshot_event(channels.view, services.ledger.manager);
+        }
+        static_cast<void>(
+            open_discussion_in_ui(trays, dispatcher, agent, services, *created.id, channels));
+        sources_invalidated = true;
+        redraw = true;
+        publish = true;
+      }
+    }
+  } else if (kind == "open") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      if (open_discussion_in_ui(trays, dispatcher, agent, services, *id, channels)) {
+        sources_invalidated = true;
+        redraw = true;
+        publish = true;
+      }
+    }
+  } else if (kind == "close") {
+    std::optional<DiscussionId> const target = parse_discussion_id(action.discussion_id);
+    if (!target.has_value() || manager.open_discussion_id() == target) {
+      manager.set_open_discussion(std::nullopt);
+      publish = true;
+    }
+  } else if (kind == "refreshDetail") {
+    std::optional<DiscussionId> target = parse_discussion_id(action.discussion_id);
+    if (!target.has_value()) {
+      target = manager.open_discussion_id();
+    }
+    if (target.has_value()) {
+      if (Discussion const* const detail = manager.find(*target); detail != nullptr) {
+        send_discussion_detail_event(channels.view, *detail, queue);
+      }
+    }
+  } else if (kind == "loadTranscript") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+        DiscussionTranscriptPage const page = slice_discussion_transcript(
+            *detail,
+            DiscussionTranscriptPageRequest{
+                .from_index = action.from_index,
+                .max_turns = action.max_turns == 0U ? DEFAULT_DISCUSSION_TRANSCRIPT_PAGE_TURNS
+                                                    : action.max_turns,
+                .max_bytes = MAX_DISCUSSION_TRANSCRIPT_PAGE_BYTES,
+            });
+        send_discussion_transcript_page_event(channels.view, page);
+      }
+    }
+  } else if (kind == "markSeen") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      if (manager.mark_seen(*id, action.summary_revision, now)) {
+        reload_agent_overlay_if_open(agent, services);
+        if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+          send_discussion_detail_event(channels.view, *detail, queue);
+        }
+        publish = true;
+        redraw = agent.overlay != nullptr;
+      }
+    }
+  } else if (kind == "nudge") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      if (manager.nudge(*id, action.message, action.answered_decision_ids, now)) {
+        reload_agent_overlay_if_open(agent, services);
+        if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+          send_discussion_detail_event(channels.view, *detail, queue);
+        }
+        publish = true;
+        redraw = agent.overlay != nullptr;
+      }
+    }
+  } else if (kind == "pause") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value() && manager.pause(*id)) {
+      if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+        send_discussion_detail_event(channels.view, *detail, queue);
+      }
+      publish = true;
+    }
+  } else if (kind == "resume") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value() && manager.resume(*id, now)) {
+      if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+        send_discussion_detail_event(channels.view, *detail, queue);
+      }
+      publish = true;
+    }
+  } else if (kind == "cancel") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value() && manager.cancel_active_turn(*id, now)) {
+      if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+        send_discussion_detail_event(channels.view, *detail, queue);
+      }
+      publish = true;
+    }
+  } else if (kind == "retry") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value() && manager.retry(*id, now)) {
+      if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+        send_discussion_detail_event(channels.view, *detail, queue);
+      }
+      publish = true;
+    }
+  } else if (kind == "archive") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      agent.runtime.cancel_archive_confirmation();
+      AgentArchiveOutcome const outcome = manager.request_archive(*id, now);
+      if (outcome == AgentArchiveOutcome::ARCHIVED) {
+        queue.sync_from_sources(agent.runtime, manager);
+        reload_agent_overlay_if_open(agent, services);
+        redraw = agent.overlay != nullptr;
+        sources_invalidated = agent.overlay != nullptr;
+      }
+      publish = outcome != AgentArchiveOutcome::NOT_FOUND;
+    }
+  } else if (kind == "confirmArchive") {
+    if (manager.resolve_archive_confirmation(action.confirmed, now)) {
+      queue.sync_from_sources(agent.runtime, manager);
+      reload_agent_overlay_if_open(agent, services);
+      redraw = agent.overlay != nullptr;
+      sources_invalidated = agent.overlay != nullptr;
+      publish = true;
+    }
+  } else if (kind == "reopen") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value() && manager.reopen_archived(*id, now)) {
+      static_cast<void>(open_discussion_in_ui(trays, dispatcher, agent, services, *id, channels));
+      sources_invalidated = true;
+      redraw = true;
+      publish = true;
+    }
+  } else if (kind == "togglePriority") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      QueueItemKey const key{.kind = QueueItemKind::DISCUSSION, .id = id->value()};
+      if (queue.toggle_priority(key, agent.runtime, manager)) {
+        reload_agent_overlay_if_open(agent, services, std::nullopt, id->value());
+        if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+          send_discussion_detail_event(channels.view, *detail, queue);
+        }
+        publish = true;
+        redraw = agent.overlay != nullptr;
+        sources_invalidated = agent.overlay != nullptr;
+      }
+    }
+  } else if (kind == "movePriority") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      QueueItemKey const key{.kind = QueueItemKind::DISCUSSION, .id = id->value()};
+      AgentPriorityDirection const dir =
+          action.direction == "down" ? AgentPriorityDirection::DOWN : AgentPriorityDirection::UP;
+      if (queue.move_priority(key, dir, agent.runtime, manager)) {
+        reload_agent_overlay_if_open(agent, services, std::nullopt, id->value());
+        if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+          send_discussion_detail_event(channels.view, *detail, queue);
+        }
+        publish = true;
+        redraw = agent.overlay != nullptr;
+        sources_invalidated = agent.overlay != nullptr;
+      }
+    }
+  } else if (kind == "handoff") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      Discussion const* const existing = manager.find(*id);
+      if (existing == nullptr || existing->state == AgentSessionState::ARCHIVED) {
+        manager.set_status_notice("Discussion is not available for handoff.");
+        publish = true;
+      } else {
+        Discussion const snapshot = *existing;
+        std::optional<AgentProvider> chosen = parse_discussion_provider(action.provider);
+        if (!chosen.has_value() && !snapshot.participants.empty()) {
+          chosen = snapshot.participants.back();
+        }
+        if (!chosen.has_value() ||
+            std::ranges::find(snapshot.participants, *chosen) == snapshot.participants.end()) {
+          manager.set_status_notice("Select one of the discussion participants as implementer.");
+          publish = true;
+        } else {
+          std::string approved_prompt = base::trim_ascii_whitespace(action.prompt);
+          if (approved_prompt.empty()) {
+            approved_prompt = build_discussion_handoff_prompt(snapshot);
+          }
+
+          static_cast<void>(switch_to_discussion_handoff_tray(trays, snapshot.location.tray_key));
+          std::string const launch_tray_key = trays.active_id().key();
+
+          AgentLaunchProvenance provenance{
+              .spawned_by = "Discussion " + snapshot.id.value(),
+              .ledger_item_id = snapshot.ledger_item_id,
+              .spawn_depth = 0U,
+          };
+          AgentLaunchResult const launched = launch_agent_in_tray(
+              trays, dispatcher, agent, services, launch_tray_key, *chosen, approved_prompt,
+              channels, std::move(provenance), snapshot.location.workspace_path);
+          sources_invalidated = launched.sources_invalidated || sources_invalidated;
+          redraw = launched.redraw || redraw;
+
+          if (!launched.launched || !launched.session_id.has_value()) {
+            manager.set_status_notice(
+                launched.error.value_or("Failed to launch implementer agent for handoff."));
+            publish = true;
+          } else {
+            static_cast<void>(manager.record_handoff(snapshot.id, *chosen, approved_prompt,
+                                                     *launched.session_id, now));
+            if (snapshot.ledger_item_id.has_value() &&
+                is_valid_ledger_item_id(*snapshot.ledger_item_id)) {
+              static_cast<void>(services.ledger.manager.record_dispatch(
+                  LedgerDispatchRecord{
+                      .id = LedgerItemId(*snapshot.ledger_item_id),
+                      .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+                      .provider = std::string(agent_provider_wire_name(*chosen)),
+                      .tray_key = launched.tray_key,
+                      .session_id = launched.session_id->value(),
+                      .discussion_id = snapshot.id.value(),
+                  },
+                  current_ledger_timestamp_ms()));
+              send_ledger_snapshot_event(channels.view, services.ledger.manager);
+            }
+            if (launched.pane_id.has_value()) {
+              static_cast<void>(trays.focus_tray_pane(launched.tray_key, *launched.pane_id));
+            }
+            if (Discussion const* const updated = manager.find(snapshot.id); updated != nullptr) {
+              send_discussion_detail_event(channels.view, *updated, queue);
+            }
+            manager.set_open_discussion(std::nullopt);
+            manager.set_status_notice("Handed off to " +
+                                      std::string(agent_provider_display_name(*chosen)) + " (" +
+                                      launched.session_id->value() + ")");
+            sources_invalidated = true;
+            redraw = true;
+            publish = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (publish) {
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
+  }
+  if (redraw) {
+    redraw_active_surface(trays, agent, services, true);
+  }
+  return sources_invalidated;
+}
+
+TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
+                                             ParentCommandDispatcher& dispatcher,
+                                             AgentContext& agent, WorkspaceServices& services,
+                                             TrayAgentSpawnRequest const& request,
+                                             std::string_view const tray_key,
+                                             std::filesystem::path const& workspace_path,
+                                             ParentChannels const channels) {
+  std::string topic = base::trim_ascii_whitespace(request.initial_prompt);
+  if (topic.empty() && request.ledger_item_id.has_value() &&
+      is_valid_ledger_item_id(*request.ledger_item_id)) {
+    static_cast<void>(services.ledger.manager.reload_if_changed());
+    if (LedgerItem const* const item =
+            services.ledger.manager.find(LedgerItemId(*request.ledger_item_id));
+        item != nullptr) {
+      topic = item->title;
+      if (!item->details.empty()) {
+        topic += "\n\n" + item->details;
+      }
+    }
+  }
+  if (topic.empty()) {
+    topic = "Multi-provider design discussion";
+  }
+
+  std::string tray_label;
+  if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(tray_key); snap.has_value()) {
+    tray_label = snap->id.label();
+  }
+  std::string const workspace_str = workspace_path.string();
+  DiscussionLocationResolution const loc_res = resolve_discussion_location(
+      {.tray_key = tray_key, .tray_label = tray_label, .workspace_path = workspace_str});
+  if (!loc_res.location.has_value()) {
+    TrayAgentSpawnResult err;
+    err.ok = false;
+    err.error = loc_res.error.value_or("Invalid discussion workspace.");
+    return err;
+  }
+
+  DiscussionCreateOutcome const created = services.discussion.manager.create_and_start(
+      std::move(topic), *loc_res.location, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+      current_discussion_timestamp(), request.ledger_item_id);
+  if (!created.id.has_value()) {
+    TrayAgentSpawnResult err;
+    err.ok = false;
+    err.error = created.error.value_or("Failed to start discussion.");
+    return err;
+  }
+
+  if (request.ledger_item_id.has_value() && is_valid_ledger_item_id(*request.ledger_item_id)) {
+    static_cast<void>(services.ledger.manager.record_dispatch(
+        LedgerDispatchRecord{
+            .id = LedgerItemId(*request.ledger_item_id),
+            .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+            .provider = "discussion",
+            .tray_key = loc_res.location->tray_key,
+            .session_id = std::nullopt,
+            .discussion_id = created.id->value(),
+        },
+        current_ledger_timestamp_ms()));
+    send_ledger_snapshot_event(channels.view, services.ledger.manager);
+  }
+
+  if (request.focus) {
+    static_cast<void>(
+        open_discussion_in_ui(trays, dispatcher, agent, services, *created.id, channels));
+  }
+
+  return TrayAgentSpawnResult{
+      .ok = true,
+      .status = "started",
+      .tray_key = loc_res.location->tray_key,
+      .branch = request.branch,
+      .worktree_path = loc_res.location->workspace_path.string(),
+      .session_id = {},
+      .discussion_id = created.id->value(),
+      .ledger_item_id = request.ledger_item_id.value_or(std::string{}),
+      .error = {},
+      .sources_invalidated = true,
+      .redraw = request.focus,
+  };
+}
+
+}  // namespace moe::parent

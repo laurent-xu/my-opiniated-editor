@@ -19,6 +19,7 @@ inline constexpr char CLIPBOARD_ACTION = 'D';
 inline constexpr char FILE_SEARCH_ACTION = 'E';
 inline constexpr char USER_ACTIVITY = 'F';
 inline constexpr char LEDGER_ACTION = 'G';
+inline constexpr char DISCUSSION_ACTION = 'H';
 
 }  // namespace moe::bridge::protocol::browser_to_bridge_discriminator
 

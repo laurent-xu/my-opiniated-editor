@@ -239,6 +239,9 @@ std::optional<BrowserApplicationMessage> parse_browser_application_message(
     case Type::LEDGER_ACTION:
       return BrowserApplicationMessage{
           parent::PaneViewLedgerAction{.payload = std::string(decoded->payload)}};
+    case Type::DISCUSSION_ACTION:
+      return BrowserApplicationMessage{
+          parent::PaneViewDiscussionAction{.payload = std::string(decoded->payload)}};
   }
   throw std::logic_error("invalid browser-to-bridge message type");
 }

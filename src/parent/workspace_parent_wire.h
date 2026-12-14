@@ -9,6 +9,8 @@
 #include "src/base/terminal_size.h"
 #include "src/parent/agent/agent_session.h"
 #include "src/parent/clipboard/clipboard_types.h"
+#include "src/parent/discussion/discussion.h"
+#include "src/parent/discussion/discussion_manager.h"
 #include "src/parent/pane/pane_id.h"
 #include "src/parent/search/file_search_runner.h"
 #include "src/parent/status/host_resources.h"
@@ -96,6 +98,25 @@ struct BrowserLedgerActionPayload {
   std::vector<std::string> clear_priority_scores;
 };
 
+struct BrowserDiscussionActionPayload {
+  std::string action;
+  std::string discussion_id;
+  std::string topic;
+  std::string workspace_path;
+  std::string tray_key;
+  std::vector<std::string> participants;
+  std::string message;
+  std::vector<std::string> answered_decision_ids;
+  std::uint64_t summary_revision = 0U;
+  std::uint32_t from_index = 0U;
+  std::uint32_t max_turns = 0U;
+  std::string provider;
+  std::string prompt;
+  bool confirmed = false;
+  std::string direction;
+  std::string ledger_item_id;
+};
+
 std::optional<BrowserClipboardActionPayload> parse_browser_clipboard_action(
     std::string_view payload);
 
@@ -105,6 +126,9 @@ std::optional<BrowserFileSearchActionPayload> parse_browser_file_search_action(
 std::optional<BrowserAgentActionPayload> parse_browser_agent_action(std::string_view payload);
 
 std::optional<BrowserLedgerActionPayload> parse_browser_ledger_action(std::string_view payload);
+
+std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
+    std::string_view payload);
 
 std::optional<std::string> serialize_open_prompt_composer_event(
     AgentProvider provider, TrayId const& tray_id, QuotedPromptContext const& quoted,
@@ -137,5 +161,13 @@ std::optional<std::string> serialize_clipboard_sync_payload(ClipboardEntry const
                                                             std::string_view source_label);
 
 std::optional<std::string> serialize_open_ledger_dispatch_event(std::string_view item_id);
+
+std::optional<std::string> serialize_open_discussion_event(DiscussionId const& discussion_id);
+
+std::optional<std::string> serialize_discussion_detail_event(
+    Discussion const& discussion, std::optional<std::size_t> priority_rank = std::nullopt);
+
+std::optional<std::string> serialize_discussion_transcript_page_event(
+    DiscussionTranscriptPage const& page);
 
 }  // namespace moe::parent

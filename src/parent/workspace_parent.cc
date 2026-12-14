@@ -246,7 +246,7 @@ void process_workspace_ipc_events(TrayManager& trays, ParentCommandDispatcher& c
           },
   });
   if (agent_registered || spawn_updated) {
-    reload_agent_overlay_if_open(agent);
+    reload_agent_overlay_if_open(agent, services);
   }
   if (clipboard_updated || agent_registered || ledger_updated || spawn_updated ||
       repository_updated) {
@@ -426,10 +426,10 @@ bool poll_ledger_overlay(TrayManager const& trays,
   return false;
 }
 
-bool poll_agent_overlay(TrayManager& trays, ParentCommandDispatcher const& command_dispatcher,
-                        AgentContext& agent, WorkspaceServices const& services,
-                        pollfd const& descriptor, base::FileDescriptor const polled_overlay_fd,
-                        ParentChannels const channels, bool const browser_pane_view) {
+bool poll_agent_overlay(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,
+                        AgentContext& agent, WorkspaceServices& services, pollfd const& descriptor,
+                        base::FileDescriptor const polled_overlay_fd, ParentChannels const channels,
+                        bool const browser_pane_view) {
   if (agent.overlay == nullptr) {
     return false;
   }
@@ -447,12 +447,14 @@ bool poll_agent_overlay(TrayManager& trays, ParentCommandDispatcher const& comma
   changed = agent.overlay->refresh_process_state() || changed;
   if (agent.overlay->finished()) {
     std::optional<AgentSessionId> const selected = agent.overlay->selected_session_id();
+    std::optional<std::string> const selected_discussion = agent.overlay->selected_discussion_id();
     std::optional<QuotedPromptContext> pending_quote =
         std::move(agent.pending_existing_session_quote);
     agent.pending_existing_session_quote.reset();
     agent.overlay.reset();
     agent.preview_redraw_dirty = false;
     if (selected.has_value()) {
+      services.discussion.manager.set_open_discussion(std::nullopt);
       AgentSession const* const before = agent.runtime.find(*selected);
       bool const will_resume =
           before != nullptr &&
@@ -474,6 +476,10 @@ bool poll_agent_overlay(TrayManager& trays, ParentCommandDispatcher const& comma
                                                     will_resume);
         }
       }
+    } else if (selected_discussion.has_value() &&
+               is_valid_discussion_identifier(*selected_discussion)) {
+      static_cast<void>(open_discussion_in_ui(trays, command_dispatcher, agent, services,
+                                              DiscussionId(*selected_discussion), channels));
     }
     publish_parent_status(trays, command_dispatcher, agent, services, channels.status);
     redraw_active_surface(trays, agent, services, browser_pane_view);
@@ -790,6 +796,13 @@ int run_workspace_parent() {
               .overlay = nullptr,
               .fzf_executable = fzf_executable,
           },
+      .discussion =
+          DiscussionContext{
+              .manager = DiscussionManager::load_or_recover(DiscussionStore::default_path(),
+                                                            configured_discussion_provider_config(),
+                                                            current_discussion_timestamp()),
+              .queue = UnifiedQueueCoordinator(),
+          },
       .file_search = {},
       .ipc = std::move(ipc_channel),
       .editor_scripts = editor_scripts,
@@ -852,7 +865,7 @@ int run_workspace_parent() {
 
     if (trays->destroy_exited_trays()) {
       if (reconcile_closed_or_missing_panes(*trays, agent)) {
-        reload_agent_overlay_if_open(agent);
+        reload_agent_overlay_if_open(agent, services);
       }
       publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
       redraw_active_surface(*trays, agent, services, browser_pane_view);
@@ -877,7 +890,7 @@ int run_workspace_parent() {
           current_agent_timestamp());
       if (worktrees_changed || live_branches_changed || labels_changed || any_process_changed ||
           exited > 0U) {
-        reload_agent_overlay_if_open(agent);
+        reload_agent_overlay_if_open(agent, services);
         publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
         if (agent.overlay != nullptr) {
@@ -946,9 +959,10 @@ int run_workspace_parent() {
       static_cast<void>(cleanup_stale_prompt_files());
       std::size_t const maintained = agent.runtime.run_periodic_maintenance(loop_now);
       if (maintained > 0U) {
-        reload_agent_overlay_if_open(agent);
+        reload_agent_overlay_if_open(agent, services);
       }
-      if (maintained > 0U || !agent.runtime.ordered_active_sessions().empty()) {
+      if (maintained > 0U || !agent.runtime.ordered_active_sessions().empty() ||
+          !services.discussion.manager.active_discussions().empty()) {
         publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
       }
@@ -970,6 +984,8 @@ int run_workspace_parent() {
                                 : std::vector<WorkspaceIpcPollEntry>{};
     base::FileDescriptor const file_search_notify_fd =
         services.file_search.runner.notification_descriptor();
+    base::FileDescriptor const discussion_notify_fd =
+        services.discussion.manager.notification_descriptor();
     std::optional<base::FileDescriptor> const agent_overlay_fd =
         agent.overlay != nullptr ? agent.overlay->process_file_descriptor() : std::nullopt;
     std::optional<base::FileDescriptor> const clipboard_overlay_fd =
@@ -1010,6 +1026,8 @@ int run_workspace_parent() {
     }
     std::size_t const file_search_notify_index = descriptors.size();
     descriptors.push_back(readable_descriptor(file_search_notify_fd));
+    std::size_t const discussion_notify_index = descriptors.size();
+    descriptors.push_back(readable_descriptor(discussion_notify_fd));
     std::size_t const agent_event_start = descriptors.size();
     for (base::FileDescriptor const fd : agent_event_descriptors) {
       descriptors.push_back(readable_descriptor(fd));
@@ -1102,6 +1120,11 @@ int run_workspace_parent() {
       }
     }
 
+    if ((descriptors[discussion_notify_index].revents & POLLIN) != 0) {
+      static_cast<void>(poll_completed_discussion_turns(*trays, command_dispatcher, agent, services,
+                                                        channels, browser_pane_view));
+    }
+
     // Drain any incoming provider hook events from the Unix domain socket.
     bool agent_event_ready = false;
     for (std::size_t index = 0U; index < agent_event_descriptors.size(); ++index) {
@@ -1111,7 +1134,7 @@ int run_workspace_parent() {
       }
     }
     if (agent_event_ready && drain_agent_provider_events(*trays, agent, services)) {
-      reload_agent_overlay_if_open(agent);
+      reload_agent_overlay_if_open(agent, services);
       publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
       if (agent.overlay != nullptr) {
         redraw_active_surface(*trays, agent, services, browser_pane_view);
@@ -1230,7 +1253,7 @@ int run_workspace_parent() {
         }
       }
       if (any_changed) {
-        reload_agent_overlay_if_open(agent);
+        reload_agent_overlay_if_open(agent, services);
         publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
         if (agent.overlay != nullptr) {

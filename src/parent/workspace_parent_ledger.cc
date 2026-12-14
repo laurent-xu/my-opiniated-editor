@@ -199,16 +199,6 @@ TrayAgentSpawnResult spawn_error(std::string message) {
   return result;
 }
 
-// Dispatch seam for Multi-Provider Discussions (plan/product/multi-provider-discussions.md).
-// Once the `multi-agent` branch merges its DiscussionManager into parent_lib, wire it here
-// so both the Ledger UI and `moe spawn --mode discussion` launch discussions seamlessly.
-TrayAgentSpawnResult dispatch_to_multi_provider_discussion(TrayAgentSpawnRequest const& request) {
-  static_cast<void>(request);
-  return spawn_error(
-      "Multi-provider discussions require the multi-agent engine (not yet enabled in this "
-      "build; use single-agent dispatch or merge multi-agent)");
-}
-
 std::string serialize_spawn_result_json(TrayAgentSpawnResult const& result) {
   std::string out = R"({"ok":)";
   out.append(result.ok ? "true" : "false");
@@ -231,6 +221,10 @@ std::string serialize_spawn_result_json(TrayAgentSpawnResult const& result) {
   if (!result.session_id.empty()) {
     out.append(R"(,"sessionId":)");
     append_json_string(out, result.session_id);
+  }
+  if (!result.discussion_id.empty()) {
+    out.append(R"(,"discussionId":)");
+    append_json_string(out, result.discussion_id);
   }
   if (!result.ledger_item_id.empty()) {
     out.append(R"(,"ledgerItemId":)");
@@ -340,9 +334,8 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
                                               TrayAgentSpawnRequest const& request,
                                               base::TerminalSize const size,
                                               ParentChannels const channels) {
-  if (request.dispatch_mode == LedgerDispatchMode::MULTI_AGENT_DISCUSSION) {
-    return dispatch_to_multi_provider_discussion(request);
-  }
+  bool const is_discussion_mode =
+      request.dispatch_mode == LedgerDispatchMode::MULTI_AGENT_DISCUSSION;
 
   if (request.from_agent) {
     std::uint32_t const max_depth = configured_max_agent_spawn_depth();
@@ -379,9 +372,10 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
   }
 
   std::string const raw_provider = base::trim_ascii_whitespace(request.provider);
-  bool const launch_shell = raw_provider == "zsh" || raw_provider == "shell";
+  bool const launch_shell =
+      !is_discussion_mode && (raw_provider == "zsh" || raw_provider == "shell");
   std::optional<AgentProvider> launch_provider;
-  if (!raw_provider.empty() && !launch_shell) {
+  if (!is_discussion_mode && !raw_provider.empty() && !launch_shell) {
     launch_provider = parse_agent_provider_wire_name(raw_provider);
     if (!launch_provider.has_value()) {
       return spawn_error("Unknown agent provider: " + raw_provider);
@@ -478,7 +472,9 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
     std::string const predicted_tray_key = TrayId::worktree(worktree_path).key();
     if (linked_ledger_id.has_value()) {
       std::string dispatch_provider;
-      if (launch_provider.has_value()) {
+      if (is_discussion_mode) {
+        dispatch_provider = "discussion";
+      } else if (launch_provider.has_value()) {
         dispatch_provider = std::string(agent_provider_wire_name(*launch_provider));
       } else if (launch_shell) {
         dispatch_provider = "zsh";
@@ -507,6 +503,7 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
         .branch = effective_branch,
         .worktree_path = worktree_path.string(),
         .session_id = {},
+        .discussion_id = {},
         .ledger_item_id = linked_ledger_id.has_value() ? linked_ledger_id->value() : std::string{},
         .error = {},
         .sources_invalidated = true,
@@ -532,11 +529,39 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
       .branch = {},
       .worktree_path = {},
       .session_id = {},
+      .discussion_id = {},
       .ledger_item_id = linked_ledger_id.has_value() ? linked_ledger_id->value() : std::string{},
       .error = {},
       .sources_invalidated = !target_was_live || request.focus,
       .redraw = request.focus,
   };
+
+  if (is_discussion_mode) {
+    std::filesystem::path workspace_path;
+    if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(*resolved_tray_key);
+        snap.has_value()) {
+      if (snap->id.kind() == TrayIdKind::WORKTREE) {
+        workspace_path = snap->id.worktree_root();
+      } else if (std::optional<PaneId> const pane_id =
+                     trays.tray_focused_pane_id(*resolved_tray_key);
+                 pane_id.has_value()) {
+        workspace_path = trays.pane_working_directory(*resolved_tray_key, *pane_id)
+                             .value_or(snap->working_directory);
+      } else {
+        workspace_path = snap->working_directory;
+      }
+    }
+    if (workspace_path.empty()) {
+      workspace_path = resolve_active_workspace_directory(trays);
+    }
+    TrayAgentSpawnRequest disc_req = request;
+    disc_req.initial_prompt = effective_prompt;
+    disc_req.ledger_item_id = linked_ledger_id.has_value()
+                                  ? std::optional<std::string>(linked_ledger_id->value())
+                                  : std::nullopt;
+    return start_ledger_discussion(trays, dispatcher, agent, services, disc_req, *resolved_tray_key,
+                                   workspace_path, channels);
+  }
 
   if (launch_provider.has_value()) {
     std::optional<std::string> prompt_opt =
@@ -719,8 +744,17 @@ bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& d
       static_cast<void>(ledger.reload_if_changed());
       if (LedgerItem const* const item = ledger.find(*target_id); item != nullptr) {
         bool jumped = false;
-        if (item->linked_session_id.has_value() &&
-            is_valid_agent_identifier(*item->linked_session_id)) {
+        if (item->linked_discussion_id.has_value() &&
+            is_valid_discussion_identifier(*item->linked_discussion_id)) {
+          services.ledger.overlay.reset();
+          if (open_discussion_in_ui(trays, dispatcher, agent, services,
+                                    DiscussionId(*item->linked_discussion_id), channels)) {
+            sources_invalidated = true;
+            redraw = true;
+            jumped = true;
+          }
+        } else if (item->linked_session_id.has_value() &&
+                   is_valid_agent_identifier(*item->linked_session_id)) {
           services.ledger.overlay.reset();
           static_cast<void>(focus_or_resume_session(AgentSessionId(*item->linked_session_id), trays,
                                                     agent, services, channels.view));
@@ -988,8 +1022,16 @@ bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& d
         sources_invalidated = true;
         redraw = true;
       }
-      if (item->linked_session_id.has_value() &&
-          is_valid_agent_identifier(*item->linked_session_id)) {
+      if (item->linked_discussion_id.has_value() &&
+          is_valid_discussion_identifier(*item->linked_discussion_id)) {
+        if (open_discussion_in_ui(trays, dispatcher, agent, services,
+                                  DiscussionId(*item->linked_discussion_id), channels)) {
+          sources_invalidated = true;
+          redraw = true;
+          publish = true;
+        }
+      } else if (item->linked_session_id.has_value() &&
+                 is_valid_agent_identifier(*item->linked_session_id)) {
         FocusOrResumeResult const focused = focus_or_resume_session(
             AgentSessionId(*item->linked_session_id), trays, agent, services, channels.view);
         sources_invalidated = focused.sources_invalidated || sources_invalidated;

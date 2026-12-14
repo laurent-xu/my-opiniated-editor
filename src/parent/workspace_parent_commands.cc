@@ -206,8 +206,10 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
   if (agent.overlay != nullptr) {
     if (std::holds_alternative<EscapeCommand>(command)) {
       bool closed_overlay = false;
-      if (agent.runtime.pending_archive_confirmation().has_value()) {
+      if (agent.runtime.pending_archive_confirmation().has_value() ||
+          services.discussion.manager.pending_archive_confirmation().has_value()) {
         agent.runtime.cancel_archive_confirmation();
+        services.discussion.manager.cancel_archive_confirmation();
       } else {
         agent.overlay.reset();
         agent.pending_existing_session_quote.reset();
@@ -221,11 +223,17 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
     if (auto const* const nav = std::get_if<NavigateOverlayCommand>(&command); nav != nullptr) {
       if (nav->navigation == OverlayNavigation::TAB) {
         agent.runtime.cancel_archive_confirmation();
+        services.discussion.manager.cancel_archive_confirmation();
         AgentPickerView const next_view = agent.overlay->view() == AgentPickerView::RECENT
                                               ? AgentPickerView::ARCHIVE
                                               : AgentPickerView::RECENT;
-        agent.overlay->reload(next_view, build_agent_picker_rows(agent.runtime, next_view,
-                                                                 current_agent_timestamp()));
+        std::vector<AgentSessionPickerRow> rows =
+            agent.pending_existing_session_quote.has_value()
+                ? build_agent_picker_rows(agent.runtime, next_view, current_agent_timestamp())
+                : services.discussion.queue.build_unified_picker_rows(
+                      agent.runtime, services.discussion.manager, next_view,
+                      current_agent_timestamp().milliseconds_since_epoch());
+        agent.overlay->reload(next_view, std::move(rows));
         publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
         status_published = true;
         redraw_active_surface(trays, agent, services, browser_pane_view);
@@ -260,8 +268,10 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
       return false;
     }
   } else if (std::holds_alternative<EscapeCommand>(command) &&
-             agent.runtime.pending_archive_confirmation().has_value()) {
+             (agent.runtime.pending_archive_confirmation().has_value() ||
+              services.discussion.manager.pending_archive_confirmation().has_value())) {
     agent.runtime.cancel_archive_confirmation();
+    services.discussion.manager.cancel_archive_confirmation();
     publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
     status_published = true;
     return false;
@@ -386,6 +396,14 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
         send_host_resources_event(view_descriptor, services.host_resources.latest());
         static_cast<void>(services.ledger.manager.reload_if_changed());
         send_ledger_snapshot_event(view_descriptor, services.ledger.manager);
+        if (std::optional<DiscussionId> const open_disc =
+                services.discussion.manager.open_discussion_id();
+            open_disc.has_value()) {
+          if (Discussion const* const detail = services.discussion.manager.find(*open_disc);
+              detail != nullptr) {
+            send_discussion_detail_event(view_descriptor, *detail, services.discussion.queue);
+          }
+        }
         if (services.search_editor_overlay != nullptr ||
             services.search_history_overlay != nullptr || agent.overlay != nullptr ||
             clipboard.overlay != nullptr || services.ledger.overlay != nullptr ||
@@ -428,6 +446,14 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
       sources_invalidated =
           handle_ledger_browser_action(
               trays, command_dispatcher, agent, services, ledger_action->payload, size,
+              ParentChannels{.status = status_descriptor, .view = view_descriptor}) ||
+          sources_invalidated;
+    } else if (auto const* const discussion_action =
+                   std::get_if<PaneViewDiscussionAction>(&*message);
+               discussion_action != nullptr) {
+      sources_invalidated =
+          handle_discussion_browser_action(
+              trays, command_dispatcher, agent, services, discussion_action->payload, size,
               ParentChannels{.status = status_descriptor, .view = view_descriptor}) ||
           sources_invalidated;
     } else if (auto const* const focus = std::get_if<PaneViewFocus>(&*message); focus != nullptr) {

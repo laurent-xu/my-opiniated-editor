@@ -147,11 +147,23 @@ TEST(ParentPtySessionTest, StartsParentAndExchangesBytes) {
     expected_folder = home;
   }
   std::string const status = read_parent_status(*session);
-  std::string const expected_prefix =
-      std::string(R"({"type":"parent.status","commandMode":false,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"none","paneMode":"none","paneSelectedNodes":0,"agentQueue":{"sidePaneOpen":true,"counts":{"agents":0,"working":0,"action":0,"unread":0},"archivedCount":0,"sessions":[]},"clipboard":{"shortCount":0,"longCount":0,"longTotalBytes":0},"fileSearch":{"open":false,"folder":")") + expected_folder + R"(","folderOverridden":false,"fileQuery":"","fileRegex":false,"contentQuery":"","contentRegex":false,"searching":false},"ledger":{"open":false,"counts":{"open":0,"inProgress":0,"done":0,"archived":0},"revision":0},"trays":[{"key":"anonymous:1","label":"tray 1","kind":"anonymous","active":true,"live":true},{"key":"anonymous:2","label":"tray 2","kind":"anonymous","active":false,"live":false},{"key":"anonymous:3","label":"tray 3","kind":"anonymous","active":false,"live":false},{"key":"anonymous:4","label":"tray 4","kind":"anonymous","active":false,"live":false},{"key":"anonymous:5","label":"tray 5","kind":"anonymous","active":false,"live":false},{"key":"anonymous:6","label":"tray 6","kind":"anonymous","active":false,"live":false},{"key":"anonymous:7","label":"tray 7","kind":"anonymous","active":false,"live":false},{"key":"anonymous:8","label":"tray 8","kind":"anonymous","active":false,"live":false},{"key":"anonymous:9","label":"tray 9","kind":"anonymous","active":false,"live":false}],"panes":[{"trayKey":"anonymous:1","trayLabel":"tray 1","paneId":"1","activeTray":true,"focused":true,"busy":false}],"hostResources":{"memoryPercent":)";
+  std::string const prefix_before_git =
+      std::string(
+          R"({"type":"parent.status","commandMode":false,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"none","paneMode":"none","paneSelectedNodes":0,"agentQueue":{"sidePaneOpen":true,"counts":{"agents":0,"working":0,"action":0,"unread":0},"archivedCount":0,"sessions":[],"activeWorkspacePath":")") +
+      expected_folder + R"(","activeWorkspaceIsGit":)";
+  std::string const prefix_after_git =
+      std::string(
+          R"(},"clipboard":{"shortCount":0,"longCount":0,"longTotalBytes":0},"fileSearch":{"open":false,"folder":")") +
+      expected_folder +
+      R"(","folderOverridden":false,"fileQuery":"","fileRegex":false,"contentQuery":"","contentRegex":false,"searching":false},"ledger":{"open":false,"counts":{"open":0,"inProgress":0,"done":0,"archived":0},"revision":0},"trays":[{"key":"anonymous:1","label":"tray 1","kind":"anonymous","active":true,"live":true},{"key":"anonymous:2","label":"tray 2","kind":"anonymous","active":false,"live":false},{"key":"anonymous:3","label":"tray 3","kind":"anonymous","active":false,"live":false},{"key":"anonymous:4","label":"tray 4","kind":"anonymous","active":false,"live":false},{"key":"anonymous:5","label":"tray 5","kind":"anonymous","active":false,"live":false},{"key":"anonymous:6","label":"tray 6","kind":"anonymous","active":false,"live":false},{"key":"anonymous:7","label":"tray 7","kind":"anonymous","active":false,"live":false},{"key":"anonymous:8","label":"tray 8","kind":"anonymous","active":false,"live":false},{"key":"anonymous:9","label":"tray 9","kind":"anonymous","active":false,"live":false}],"panes":[{"trayKey":"anonymous:1","trayLabel":"tray 1","paneId":"1","activeTray":true,"focused":true,"busy":false}],"hostResources":{"memoryPercent":)";
+  std::string const expected_prefix_true = prefix_before_git + "true" + prefix_after_git;
+  std::string const expected_prefix_false = prefix_before_git + "false" + prefix_after_git;
   std::string const expected_suffix =
       R"(},"paneView":{"focusedPane":"1","maximized":false,"layout":{"id":"1","pane":"1"},"selection":null,"move":null}})";
-  ASSERT_TRUE(status.starts_with(expected_prefix)) << status;
+  bool const matched_true = status.starts_with(expected_prefix_true);
+  bool const matched_false = status.starts_with(expected_prefix_false);
+  ASSERT_TRUE(matched_true || matched_false) << status;
+  std::string const& expected_prefix = matched_true ? expected_prefix_true : expected_prefix_false;
   ASSERT_TRUE(status.ends_with(expected_suffix)) << status;
   std::string_view const memory_percent_text = std::string_view(status).substr(
       expected_prefix.size(), status.size() - expected_prefix.size() - expected_suffix.size());

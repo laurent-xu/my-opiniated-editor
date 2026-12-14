@@ -29,6 +29,8 @@
 #include "src/parent/clipboard/clipboard_manager.h"
 #include "src/parent/clipboard/clipboard_overlay.h"
 #include "src/parent/clipboard/clipboard_types.h"
+#include "src/parent/discussion/discussion_manager.h"
+#include "src/parent/discussion/discussion_queue_projection.h"
 #include "src/parent/input/command/parent_input_command.h"
 #include "src/parent/input/parent_input_decoder.h"
 #include "src/parent/ipc/workspace_ipc_channel.h"
@@ -100,6 +102,11 @@ struct LedgerContext {
   std::string fzf_executable;
 };
 
+struct DiscussionContext {
+  DiscussionManager manager;
+  UnifiedQueueCoordinator queue;
+};
+
 struct PendingTrayProvision {
   std::unique_ptr<WorktreeOverlayProcess> process;
   std::filesystem::path repository_root;
@@ -118,6 +125,7 @@ struct PendingTrayProvision {
 struct WorkspaceServices {
   ClipboardContext clipboard;
   LedgerContext ledger;
+  DiscussionContext discussion;
   FileSearchContext file_search;
   std::unique_ptr<WorkspaceIpcChannel> ipc;
   std::optional<EditorIntegrationPaths> editor_scripts;
@@ -242,6 +250,7 @@ struct TrayAgentSpawnResult {
   std::string branch;
   std::string worktree_path;
   std::string session_id;
+  std::string discussion_id;
   std::string ledger_item_id;
   std::string error;
   bool sources_invalidated = false;
@@ -293,6 +302,13 @@ void send_ledger_snapshot_event(std::optional<base::FileDescriptor> view_descrip
                                 LedgerManager const& ledger);
 void send_open_ledger_dispatch_event(std::optional<base::FileDescriptor> view_descriptor,
                                      std::string_view item_id);
+void send_open_discussion_event(std::optional<base::FileDescriptor> view_descriptor,
+                                DiscussionId const& discussion_id);
+void send_discussion_detail_event(std::optional<base::FileDescriptor> view_descriptor,
+                                  Discussion const& discussion,
+                                  UnifiedQueueCoordinator const& queue);
+void send_discussion_transcript_page_event(std::optional<base::FileDescriptor> view_descriptor,
+                                           DiscussionTranscriptPage const& page);
 void broadcast_clipboard_change(WorkspaceServices& services,
                                 std::optional<base::FileDescriptor> view_descriptor,
                                 ClipboardEntry const& entry,
@@ -350,8 +366,10 @@ std::optional<AgentSessionLocation> resolve_pane_location(TrayManager const& tra
                                                           WorkspaceServices const& services,
                                                           std::string_view tray_key,
                                                           PaneId pane_id);
-void reload_agent_overlay_if_open(AgentContext& agent,
-                                  std::optional<AgentSessionId> const& keep_id = std::nullopt);
+void reload_agent_overlay_if_open(
+    AgentContext& agent, WorkspaceServices const& services,
+    std::optional<AgentSessionId> const& keep_id = std::nullopt,
+    std::optional<std::string> const& keep_discussion_id = std::nullopt);
 bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneId pane_id,
                                 std::optional<base::FileDescriptor> view_descriptor);
 bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
@@ -375,13 +393,12 @@ AgentLaunchResult launch_agent_in_active_tray(
     WorkspaceServices const& services, AgentProvider provider,
     std::optional<std::string> initial_prompt, ParentChannels channels,
     AgentLaunchProvenance provenance = {});
-AgentLaunchResult launch_agent_in_tray(TrayManager& trays,
-                                       ParentCommandDispatcher const& dispatcher,
-                                       AgentContext& agent, WorkspaceServices const& services,
-                                       std::string_view target_tray_key, AgentProvider provider,
-                                       std::optional<std::string> initial_prompt,
-                                       ParentChannels channels,
-                                       AgentLaunchProvenance provenance = {});
+AgentLaunchResult launch_agent_in_tray(
+    TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
+    WorkspaceServices const& services, std::string_view target_tray_key, AgentProvider provider,
+    std::optional<std::string> initial_prompt, ParentChannels channels,
+    AgentLaunchProvenance provenance = {},
+    std::optional<std::filesystem::path> working_directory_override = std::nullopt);
 bool open_tray_selector_for_agent(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                   AgentContext& agent, WorkspaceServices& services,
                                   AgentProvider provider, std::optional<QuotedPromptContext> quoted,
@@ -395,6 +412,23 @@ bool poll_pending_tray_provisions(TrayManager& trays, ParentCommandDispatcher& d
                                   std::span<pollfd const> descriptors,
                                   std::span<base::FileDescriptor const> polled_fds,
                                   ParentChannels channels, bool browser_pane_view);
+
+// Multi-provider discussion handlers (workspace_parent_discussion.cc).
+std::filesystem::path resolve_active_workspace_directory(TrayManager const& trays);
+bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                           AgentContext& agent, WorkspaceServices& services, DiscussionId const& id,
+                           ParentChannels channels);
+bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
+                                     AgentContext& agent, WorkspaceServices& services,
+                                     ParentChannels channels, bool browser_pane_view);
+bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                      AgentContext& agent, WorkspaceServices& services,
+                                      std::string_view payload, base::TerminalSize size,
+                                      ParentChannels channels);
+TrayAgentSpawnResult start_ledger_discussion(
+    TrayManager& trays, ParentCommandDispatcher& dispatcher, AgentContext& agent,
+    WorkspaceServices& services, TrayAgentSpawnRequest const& request, std::string_view tray_key,
+    std::filesystem::path const& workspace_path, ParentChannels channels);
 
 // Ledger actions, IPC handlers, and unified tray/agent spawning (workspace_parent_ledger.cc).
 std::string ledger_preview_command(WorkspaceServices const& services);

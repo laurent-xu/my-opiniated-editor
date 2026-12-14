@@ -1,5 +1,6 @@
 #include "src/parent/workspace_parent_wire.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -10,6 +11,8 @@
 #include "google/protobuf/json/json.h"
 #include "src/parent/agent/provider_event_wire.pb.h"
 #include "src/parent/clipboard/clipboard_wire.pb.h"
+#include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/discussion/discussion_wire.pb.h"
 #include "src/parent/ledger/ledger_wire.pb.h"
 #include "src/parent/search/file_search_wire.pb.h"
 #include "src/parent/view/ui_event_wire.pb.h"
@@ -151,6 +154,43 @@ std::optional<BrowserLedgerActionPayload> parse_browser_ledger_action(
   action.clear_priority_scores.reserve(static_cast<std::size_t>(proto.clear_scorers_size()));
   for (std::string const& scorer : proto.clear_scorers()) {
     action.clear_priority_scores.push_back(scorer);
+  }
+  return action;
+}
+
+std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
+    std::string_view const payload) {
+  discussion_wire::BrowserDiscussionAction proto;
+  if (!google::protobuf::json::JsonStringToMessage(payload, &proto, browser_action_parse_options())
+           .ok()) {
+    return std::nullopt;
+  }
+  BrowserDiscussionActionPayload action{
+      .action = proto.action(),
+      .discussion_id = proto.discussion_id(),
+      .topic = proto.topic(),
+      .workspace_path = proto.workspace_path(),
+      .tray_key = proto.tray_key(),
+      .participants = {},
+      .message = proto.message(),
+      .answered_decision_ids = {},
+      .summary_revision = proto.summary_revision(),
+      .from_index = proto.from_index(),
+      .max_turns = proto.max_turns(),
+      .provider = proto.provider(),
+      .prompt = proto.prompt(),
+      .confirmed = proto.confirmed(),
+      .direction = proto.direction(),
+      .ledger_item_id = proto.ledger_item_id(),
+  };
+  action.participants.reserve(static_cast<std::size_t>(proto.participants_size()));
+  for (std::string const& participant : proto.participants()) {
+    action.participants.push_back(participant);
+  }
+  action.answered_decision_ids.reserve(
+      static_cast<std::size_t>(proto.answered_decision_ids_size()));
+  for (std::string const& decision_id : proto.answered_decision_ids()) {
+    action.answered_decision_ids.push_back(decision_id);
   }
   return action;
 }
@@ -323,6 +363,337 @@ std::optional<std::string> serialize_open_ledger_dispatch_event(std::string_view
   ledger_wire::OpenLedgerDispatchEvent message;
   message.set_event("openLedgerDispatch");
   message.set_item_id(std::string(item_id));
+  return serialize_ui_proto(message);
+}
+
+std::optional<std::string> serialize_open_discussion_event(DiscussionId const& discussion_id) {
+  discussion_wire::OpenDiscussionEvent message;
+  message.set_event("openDiscussion");
+  message.set_discussion_id(discussion_id.value());
+  return serialize_ui_proto(message);
+}
+
+namespace {
+
+std::string_view discussion_state_wire_name(AgentSessionState const state) noexcept {
+  switch (state) {
+    case AgentSessionState::NEEDS_ACTION:
+      return "action";
+    case AgentSessionState::UNREAD_FINISHED:
+      return "unread";
+    case AgentSessionState::WORKING:
+      return "working";
+    case AgentSessionState::SEEN_IDLE:
+      return "idle";
+    case AgentSessionState::CLOSED:
+      return "closed";
+    case AgentSessionState::ARCHIVED:
+      return "archived";
+  }
+  return "idle";
+}
+
+std::string_view discussion_consensus_wire_name(DiscussionPointConsensus const consensus) noexcept {
+  switch (consensus) {
+    case DiscussionPointConsensus::CONTROVERSIAL:
+      return "controversial";
+    case DiscussionPointConsensus::PENDING:
+      return "pending";
+    case DiscussionPointConsensus::AGREED:
+      return "agreed";
+  }
+  return "pending";
+}
+
+std::string_view discussion_stance_wire_name(DiscussionPointStanceKind const stance) noexcept {
+  switch (stance) {
+    case DiscussionPointStanceKind::SUPPORT:
+      return "support";
+    case DiscussionPointStanceKind::DISSENT:
+      return "dissent";
+  }
+  return "support";
+}
+
+std::string_view discussion_role_wire_name(DiscussionTurnRole const role) noexcept {
+  return role == DiscussionTurnRole::PROPOSER ? "proposer" : "reviewer";
+}
+
+std::string_view discussion_verdict_wire_name(DiscussionTurnVerdict const verdict) noexcept {
+  switch (verdict) {
+    case DiscussionTurnVerdict::PROPOSAL:
+      return "PROPOSAL";
+    case DiscussionTurnVerdict::AGREED:
+      return "AGREED";
+    case DiscussionTurnVerdict::PUSHBACK:
+      return "PUSHBACK";
+  }
+  return "PROPOSAL";
+}
+
+std::string_view discussion_hard_block_kind_wire_name(DiscussionHardBlockKind const kind) noexcept {
+  return kind == DiscussionHardBlockKind::OPERATIONAL ? "operational" : "user_decision";
+}
+
+std::string sanitize_utf8_wire_text(std::string_view const raw, std::size_t const max_bytes) {
+  std::string out;
+  out.reserve(std::min(raw.size(), max_bytes));
+  for (std::size_t idx = 0U; idx < raw.size() && out.size() < max_bytes;) {
+    auto const b0 = static_cast<unsigned char>(raw[idx]);
+    if (b0 < 0x80U) {
+      if (b0 == '\n' || b0 == '\r' || b0 == '\t' || (b0 >= 0x20U && b0 != 0x7fU)) {
+        out.push_back(static_cast<char>(b0));
+      } else {
+        out.push_back('?');
+      }
+      ++idx;
+      continue;
+    }
+    std::size_t seq_len = 0U;
+    bool valid = false;
+    if (b0 >= 0xc2U && b0 <= 0xdfU && idx + 2U <= raw.size()) {
+      auto const b1 = static_cast<unsigned char>(raw[idx + 1U]);
+      valid = (b1 >= 0x80U && b1 <= 0xbfU);
+      seq_len = 2U;
+    } else if (b0 >= 0xe0U && b0 <= 0xefU && idx + 3U <= raw.size()) {
+      auto const b1 = static_cast<unsigned char>(raw[idx + 1U]);
+      auto const b2 = static_cast<unsigned char>(raw[idx + 2U]);
+      bool b1_ok = (b1 >= 0x80U && b1 <= 0xbfU);
+      if (b0 == 0xe0U) {
+        b1_ok = (b1 >= 0xa0U && b1 <= 0xbfU);
+      } else if (b0 == 0xedU) {
+        b1_ok = (b1 >= 0x80U && b1 <= 0x9fU);
+      }
+      valid = b1_ok && (b2 >= 0x80U && b2 <= 0xbfU);
+      seq_len = 3U;
+    } else if (b0 >= 0xf0U && b0 <= 0xf4U && idx + 4U <= raw.size()) {
+      auto const b1 = static_cast<unsigned char>(raw[idx + 1U]);
+      auto const b2 = static_cast<unsigned char>(raw[idx + 2U]);
+      auto const b3 = static_cast<unsigned char>(raw[idx + 3U]);
+      bool b1_ok = (b1 >= 0x80U && b1 <= 0xbfU);
+      if (b0 == 0xf0U) {
+        b1_ok = (b1 >= 0x90U && b1 <= 0xbfU);
+      } else if (b0 == 0xf4U) {
+        b1_ok = (b1 >= 0x80U && b1 <= 0x8fU);
+      }
+      valid = b1_ok && (b2 >= 0x80U && b2 <= 0xbfU) && (b3 >= 0x80U && b3 <= 0xbfU);
+      seq_len = 4U;
+    }
+    if (valid && out.size() + seq_len <= max_bytes) {
+      out.append(raw.substr(idx, seq_len));
+      idx += seq_len;
+    } else if (valid) {
+      break;
+    } else {
+      out.push_back('?');
+      ++idx;
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+std::optional<std::string> serialize_discussion_detail_event(
+    Discussion const& discussion, std::optional<std::size_t> const priority_rank) {
+  discussion_wire::DiscussionDetailEvent envelope;
+  envelope.set_event("discussionDetail");
+  discussion_wire::DiscussionDetailPayload* const out = envelope.mutable_discussion();
+  out->set_id(discussion.id.value());
+  out->set_topic(discussion.topic);
+  out->set_tray_key(discussion.location.tray_key);
+  out->set_tray_label(discussion.location.tray_label);
+  out->set_workspace_path(discussion.location.workspace_path.string());
+  out->set_is_git_repository(discussion.location.is_git_repository);
+  out->set_state(std::string(discussion_state_wire_name(discussion.state)));
+  out->set_state_label(std::string(agent_state_label(discussion.state)));
+  out->set_resolution_status(
+      std::string(discussion_resolution_wire_name(discussion.resolution_status)));
+  out->set_resolution_label(
+      std::string(discussion_resolution_status_label(discussion.resolution_status)));
+  if (discussion.needs_action_reason.has_value()) {
+    out->set_needs_action_reason(
+        std::string(discussion_needs_action_reason_label(*discussion.needs_action_reason)));
+  }
+  if (discussion.status_detail.has_value()) {
+    out->set_status_detail(*discussion.status_detail);
+  }
+  out->set_paused(discussion.paused);
+  out->set_burst_in_progress(discussion.burst_in_progress);
+  out->set_burst_number(discussion.burst_number);
+  out->set_burst_turns_completed(discussion.burst_turns_completed);
+  out->set_turn_count(static_cast<std::uint32_t>(discussion.turns.size()));
+  out->set_summary_revision(discussion.summary_revision);
+  out->set_last_seen_summary_revision(discussion.last_seen_summary_revision);
+  if (priority_rank.has_value()) {
+    out->set_priority_rank(static_cast<std::uint32_t>(*priority_rank));
+  }
+  for (AgentProvider const participant : discussion.participants) {
+    discussion_wire::DiscussionParticipantEvent* const entry = out->add_participants();
+    entry->set_wire(std::string(agent_provider_wire_name(participant)));
+    entry->set_label(std::string(agent_provider_display_name(participant)));
+  }
+  if (discussion.active_turn_provider.has_value()) {
+    out->set_active_turn_provider(
+        std::string(agent_provider_wire_name(*discussion.active_turn_provider)));
+    out->set_active_turn_provider_label(
+        std::string(agent_provider_display_name(*discussion.active_turn_provider)));
+  }
+  if (discussion.active_turn_role.has_value()) {
+    out->set_active_turn_role(std::string(discussion_role_wire_name(*discussion.active_turn_role)));
+  }
+  if (discussion.bound_implementer_session_id.has_value()) {
+    out->set_bound_implementer_session_id(discussion.bound_implementer_session_id->value());
+  }
+  if (discussion.bound_implementer_provider.has_value()) {
+    out->set_bound_implementer_provider(
+        std::string(agent_provider_wire_name(*discussion.bound_implementer_provider)));
+    out->set_bound_implementer_provider_label(
+        std::string(agent_provider_display_name(*discussion.bound_implementer_provider)));
+  }
+  if (discussion.approved_handoff_prompt.has_value()) {
+    out->set_approved_handoff_prompt(*discussion.approved_handoff_prompt);
+  }
+  out->set_handoff_prompt_preview(build_discussion_handoff_prompt(discussion));
+  if (discussion.ledger_item_id.has_value()) {
+    out->set_ledger_item_id(*discussion.ledger_item_id);
+  }
+  out->set_current_brief(discussion.current_brief);
+  for (std::string const& assumption : discussion.working_assumptions) {
+    out->add_working_assumptions(assumption);
+  }
+  for (std::string const& ref : discussion.current_refs) {
+    out->add_current_refs(ref);
+  }
+
+  std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
+  for (DiscussionPointSummary const& summary : summaries) {
+    discussion_wire::DiscussionPointSummaryEvent* const pt = out->add_points();
+    pt->set_point_id(summary.point.id.value());
+    pt->set_revision(summary.point.revision);
+    pt->set_title(summary.point.title);
+    pt->set_recommendation(summary.point.recommendation);
+    if (summary.point.raised_by.has_value()) {
+      pt->set_raised_by(std::string(agent_provider_wire_name(*summary.point.raised_by)));
+      pt->set_raised_by_label(std::string(agent_provider_display_name(*summary.point.raised_by)));
+    }
+    pt->set_outside_signed_off_brief(summary.point.outside_signed_off_brief);
+    pt->set_consensus(std::string(discussion_consensus_wire_name(summary.consensus)));
+    pt->set_consensus_label(std::string(discussion_point_consensus_label(summary.consensus)));
+    for (DiscussionPointStance const& stance : summary.stances) {
+      discussion_wire::DiscussionPointStanceEvent* const st = pt->add_stances();
+      st->set_provider(std::string(agent_provider_wire_name(stance.provider)));
+      st->set_provider_label(std::string(agent_provider_display_name(stance.provider)));
+      st->set_stance(std::string(discussion_stance_wire_name(stance.stance)));
+      st->set_stance_label(std::string(discussion_stance_label(stance.stance)));
+      st->set_rationale(stance.rationale);
+      if (stance.alternative.has_value()) {
+        st->set_alternative(*stance.alternative);
+      }
+      st->set_turn_number(stance.turn_number);
+    }
+    for (AgentProvider const pending : summary.pending_providers) {
+      discussion_wire::DiscussionParticipantEvent* const entry = pt->add_pending_providers();
+      entry->set_wire(std::string(agent_provider_wire_name(pending)));
+      entry->set_label(std::string(agent_provider_display_name(pending)));
+    }
+  }
+
+  for (DiscussionUserDecision const& dec : discussion.batched_user_decisions) {
+    discussion_wire::DiscussionUserDecisionEvent* const entry = out->add_batched_user_decisions();
+    entry->set_id(dec.id);
+    entry->set_question(dec.question);
+    for (std::string const& opt : dec.options) {
+      entry->add_options(opt);
+    }
+    entry->set_recommendation(dec.recommendation);
+  }
+
+  for (DiscussionTrailItem const& trail : discussion.curated_trail) {
+    discussion_wire::DiscussionTrailItemEvent* const entry = out->add_curated_trail();
+    entry->set_title(trail.title);
+    entry->set_attribution(trail.attribution);
+    entry->set_summary(trail.summary);
+    for (std::uint32_t const src_turn : trail.source_turns) {
+      entry->add_source_turns(src_turn);
+    }
+  }
+
+  for (DiscussionUserNudge const& nudge : discussion.nudges) {
+    discussion_wire::DiscussionUserNudgeEvent* const entry = out->add_nudges();
+    entry->set_sequence(nudge.sequence);
+    entry->set_message(nudge.message);
+    for (std::string const& dec_id : nudge.answered_decision_ids) {
+      entry->add_answered_decision_ids(dec_id);
+    }
+    entry->set_addressed(nudge.addressed);
+  }
+
+  if (!discussion.last_failure_diagnostics.empty()) {
+    constexpr std::size_t MAX_DIAG_BYTES = 4096U;
+    out->set_last_failure_diagnostics(
+        sanitize_utf8_wire_text(discussion.last_failure_diagnostics, MAX_DIAG_BYTES));
+  }
+
+  return serialize_ui_proto(envelope);
+}
+
+std::optional<std::string> serialize_discussion_transcript_page_event(
+    DiscussionTranscriptPage const& page) {
+  discussion_wire::DiscussionTranscriptPageEvent message;
+  message.set_event("discussionTranscriptPage");
+  message.set_discussion_id(page.discussion_id.value());
+  message.set_total_turns(static_cast<std::uint32_t>(page.total_turns));
+  message.set_from_index(static_cast<std::uint32_t>(page.from_index));
+  message.set_next_index(static_cast<std::uint32_t>(page.next_index));
+  message.set_has_more(page.has_more);
+
+  for (DiscussionTranscriptPageTurn const& wrapped : page.turns) {
+    DiscussionTurn const& turn = wrapped.turn;
+    discussion_wire::DiscussionTranscriptTurnEvent* const out = message.add_turns();
+    out->set_turn_number(turn.turn_number);
+    out->set_burst_number(turn.burst_number);
+    out->set_provider(std::string(agent_provider_wire_name(turn.provider)));
+    out->set_provider_label(std::string(agent_provider_display_name(turn.provider)));
+    out->set_role(std::string(discussion_role_wire_name(turn.role)));
+    out->set_verdict(std::string(discussion_verdict_wire_name(turn.verdict)));
+    out->set_hard_blocked(turn.hard_blocked);
+    if (turn.hard_blocked) {
+      out->set_hard_block_kind(
+          std::string(discussion_hard_block_kind_wire_name(turn.hard_block_kind)));
+    }
+    if (turn.hard_block_reason.has_value()) {
+      out->set_hard_block_reason(*turn.hard_block_reason);
+    }
+    out->set_prose(turn.prose);
+    out->set_prose_truncated(wrapped.prose_truncated);
+    if (turn.brief.has_value()) {
+      out->set_brief(*turn.brief);
+    }
+    if (turn.disputed_decision.has_value()) {
+      out->set_disputed_decision(*turn.disputed_decision);
+    }
+    if (turn.evidence.has_value()) {
+      out->set_evidence(*turn.evidence);
+    }
+    if (turn.resolution_condition.has_value()) {
+      out->set_resolution_condition(*turn.resolution_condition);
+    }
+    for (std::string const& ref : turn.refs) {
+      out->add_refs(ref);
+    }
+    for (std::string const& assumption : turn.working_assumptions) {
+      out->add_working_assumptions(assumption);
+    }
+    if (!turn.stderr_diagnostics.empty()) {
+      out->set_stderr_diagnostics(
+          sanitize_utf8_wire_text(turn.stderr_diagnostics, MAX_SINGLE_TRANSCRIPT_TURN_BYTES));
+    }
+    out->set_stderr_truncated(wrapped.stderr_truncated);
+    out->set_tool_denial_detected(turn.tool_denial_detected);
+    out->set_created_at_ms(turn.created_at.milliseconds_since_epoch());
+  }
+
   return serialize_ui_proto(message);
 }
 

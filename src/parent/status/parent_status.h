@@ -31,31 +31,55 @@ struct WorktreeOverlayControls {
   bool running;
 };
 
+struct DiscussionQueueStatusSummary {
+  std::string topic;
+  std::string resolution_status;
+  std::string resolution_label;
+  std::optional<std::string> reason = std::nullopt;
+  std::uint32_t turn_count = 0U;
+  std::uint32_t burst_number = 0U;
+  std::uint64_t summary_revision = 0U;
+  std::string workspace_path;
+  bool is_git_repository = true;
+  bool paused = false;
+  std::size_t open_decision_count = 0U;
+  std::vector<std::string> participants;
+  std::vector<std::string> participant_labels;
+  std::optional<std::string> bound_implementer_session_id = std::nullopt;
+  std::optional<std::string> bound_implementer_provider = std::nullopt;
+};
+
 struct AgentQueueStatusItem {
   std::string id;
-  AgentProvider provider;
-  AgentSessionState state;
-  std::optional<AgentNeedsActionReason> needs_action_reason;
-  std::optional<std::size_t> priority_rank;
+  AgentProvider provider = AgentProvider::CODEX;
+  AgentSessionState state = AgentSessionState::SEEN_IDLE;
+  std::optional<AgentNeedsActionReason> needs_action_reason = std::nullopt;
+  std::optional<std::size_t> priority_rank = std::nullopt;
   std::string tray_key;
   std::string tray_label;
-  PaneId pane_id;
+  std::optional<PaneId> pane_id = std::nullopt;
   std::string age_label;
   bool resumable = false;
   std::optional<std::string> prompt_snippet = std::nullopt;
   std::optional<std::string> spawned_by = std::nullopt;
   std::optional<std::string> ledger_item_id = std::nullopt;
+  std::optional<DiscussionQueueStatusSummary> discussion = std::nullopt;
 };
 
 struct AgentQueueStatus {
   bool side_pane_open = false;
   AgentAttentionCounts counts;
   std::size_t archived_count = 0U;
-  std::optional<std::string> notice;
-  std::optional<std::string> pending_archive_session_id;
+  std::optional<std::string> notice = std::nullopt;
+  std::optional<std::string> pending_archive_session_id = std::nullopt;
   std::optional<std::string> picker_view = std::nullopt;
   std::optional<std::string> picker_mode = std::nullopt;
   std::vector<AgentQueueStatusItem> sessions;
+  std::optional<std::string> open_discussion_id = std::nullopt;
+  std::optional<std::string> pending_archive_discussion_id = std::nullopt;
+  std::size_t archived_discussions_count = 0U;
+  std::optional<std::string> active_workspace_path = std::nullopt;
+  std::optional<bool> active_workspace_is_git = std::nullopt;
 };
 
 struct ClipboardStatus {

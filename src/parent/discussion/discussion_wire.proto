@@ -113,3 +113,157 @@ message ClaudeJsonEnvelopeWire {
   string result = 4;
   string session_id = 5;
 }
+
+message BrowserDiscussionAction {
+  string action = 1;
+  string discussion_id = 2;
+  string topic = 3;
+  string workspace_path = 4;
+  string tray_key = 5;
+  repeated string participants = 6;
+  string message = 7;
+  repeated string answered_decision_ids = 8;
+  uint64 summary_revision = 9;
+  uint32 from_index = 10;
+  uint32 max_turns = 11;
+  string provider = 12;
+  string prompt = 13;
+  bool confirmed = 14;
+  string direction = 15;
+  string ledger_item_id = 16;
+}
+
+message OpenDiscussionEvent {
+  string event = 1;
+  string discussion_id = 2;
+}
+
+message DiscussionParticipantEvent {
+  string wire = 1;
+  string label = 2;
+}
+
+message DiscussionPointStanceEvent {
+  string provider = 1;
+  string provider_label = 2;
+  string stance = 3;
+  string stance_label = 4;
+  string rationale = 5;
+  optional string alternative = 6;
+  uint32 turn_number = 7;
+}
+
+message DiscussionPointSummaryEvent {
+  string point_id = 1;
+  uint32 revision = 2;
+  string title = 3;
+  string recommendation = 4;
+  optional string raised_by = 5;
+  optional string raised_by_label = 6;
+  bool outside_signed_off_brief = 7;
+  string consensus = 8;
+  string consensus_label = 9;
+  repeated DiscussionPointStanceEvent stances = 10;
+  repeated DiscussionParticipantEvent pending_providers = 11;
+}
+
+message DiscussionTrailItemEvent {
+  string title = 1;
+  string attribution = 2;
+  string summary = 3;
+  repeated uint32 source_turns = 4;
+}
+
+message DiscussionUserDecisionEvent {
+  string id = 1;
+  string question = 2;
+  repeated string options = 3;
+  string recommendation = 4;
+}
+
+message DiscussionUserNudgeEvent {
+  uint32 sequence = 1;
+  string message = 2;
+  repeated string answered_decision_ids = 3;
+  bool addressed = 4;
+}
+
+message DiscussionDetailPayload {
+  string id = 1;
+  string topic = 2;
+  string tray_key = 3;
+  string tray_label = 4;
+  string workspace_path = 5;
+  bool is_git_repository = 6;
+  string state = 7;
+  string state_label = 8;
+  string resolution_status = 9;
+  string resolution_label = 10;
+  optional string needs_action_reason = 11;
+  optional string status_detail = 12;
+  bool paused = 13;
+  bool burst_in_progress = 14;
+  uint32 burst_number = 15;
+  uint32 burst_turns_completed = 16;
+  uint32 turn_count = 17;
+  uint64 summary_revision = 18;
+  uint64 last_seen_summary_revision = 19;
+  optional uint32 priority_rank = 20;
+  repeated DiscussionParticipantEvent participants = 21;
+  optional string active_turn_provider = 22;
+  optional string active_turn_provider_label = 23;
+  optional string active_turn_role = 24;
+  optional string bound_implementer_session_id = 25;
+  optional string bound_implementer_provider = 26;
+  optional string bound_implementer_provider_label = 27;
+  optional string approved_handoff_prompt = 28;
+  string handoff_prompt_preview = 29;
+  optional string ledger_item_id = 30;
+  string current_brief = 31;
+  repeated string working_assumptions = 32;
+  repeated string current_refs = 33;
+  repeated DiscussionPointSummaryEvent points = 34;
+  repeated DiscussionUserDecisionEvent batched_user_decisions = 35;
+  repeated DiscussionTrailItemEvent curated_trail = 36;
+  repeated DiscussionUserNudgeEvent nudges = 37;
+  optional string last_failure_diagnostics = 38;
+}
+
+message DiscussionDetailEvent {
+  string event = 1;
+  DiscussionDetailPayload discussion = 2;
+}
+
+message DiscussionTranscriptTurnEvent {
+  uint32 turn_number = 1;
+  uint32 burst_number = 2;
+  string provider = 3;
+  string provider_label = 4;
+  string role = 5;
+  string verdict = 6;
+  bool hard_blocked = 7;
+  optional string hard_block_kind = 8;
+  optional string hard_block_reason = 9;
+  string prose = 10;
+  bool prose_truncated = 11;
+  optional string brief = 12;
+  optional string disputed_decision = 13;
+  optional string evidence = 14;
+  optional string resolution_condition = 15;
+  repeated string refs = 16;
+  repeated string working_assumptions = 17;
+  optional string stderr_diagnostics = 18;
+  bool stderr_truncated = 19;
+  bool tool_denial_detected = 20;
+  int64 created_at_ms = 21;
+}
+
+message DiscussionTranscriptPageEvent {
+  string event = 1;
+  string discussion_id = 2;
+  uint32 total_turns = 3;
+  uint32 from_index = 4;
+  uint32 next_index = 5;
+  bool has_more = 6;
+  repeated DiscussionTranscriptTurnEvent turns = 7;
+}

@@ -87,6 +87,9 @@ std::optional<BrowserToBridgeMessage> decode_browser_to_bridge_message(
     case browser_to_bridge_discriminator::LEDGER_ACTION:
       type = BrowserToBridgeMessage::Type::LEDGER_ACTION;
       break;
+    case browser_to_bridge_discriminator::DISCUSSION_ACTION:
+      type = BrowserToBridgeMessage::Type::DISCUSSION_ACTION;
+      break;
     default:
       return std::nullopt;
   }

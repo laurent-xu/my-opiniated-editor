@@ -366,6 +366,78 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
     AgentQueueStatusItem const& item = queue.sessions[index];
     output.append(R"({"id":)");
     append_json_string(output, item.id);
+    if (item.discussion.has_value()) {
+      DiscussionQueueStatusSummary const& disc = *item.discussion;
+      output.append(R"(,"kind":"discussion")");
+      output.append(R"(,"state":)");
+      append_json_string(output, agent_state_wire_name(item.state));
+      output.append(R"(,"stateLabel":)");
+      append_json_string(output, agent_state_label(item.state));
+      if (disc.reason.has_value()) {
+        output.append(R"(,"reason":)");
+        append_json_string(output, *disc.reason);
+      }
+      if (item.priority_rank.has_value()) {
+        output.append(R"(,"priorityRank":)");
+        output.append(std::to_string(*item.priority_rank));
+      }
+      output.append(R"(,"trayKey":)");
+      append_json_string(output, item.tray_key);
+      output.append(R"(,"trayLabel":)");
+      append_json_string(output, item.tray_label);
+      output.append(R"(,"age":)");
+      append_json_string(output, item.age_label);
+      output.append(R"(,"topic":)");
+      append_json_string(output, disc.topic);
+      output.append(R"(,"resolutionStatus":)");
+      append_json_string(output, disc.resolution_status);
+      output.append(R"(,"resolutionLabel":)");
+      append_json_string(output, disc.resolution_label);
+      output.append(R"(,"turnCount":)");
+      output.append(std::to_string(disc.turn_count));
+      output.append(R"(,"burstNumber":)");
+      output.append(std::to_string(disc.burst_number));
+      output.append(R"(,"summaryRevision":)");
+      output.append(std::to_string(disc.summary_revision));
+      output.append(R"(,"workspacePath":)");
+      append_json_string(output, disc.workspace_path);
+      output.append(R"(,"isGitRepository":)");
+      output.append(disc.is_git_repository ? "true" : "false");
+      output.append(R"(,"paused":)");
+      output.append(disc.paused ? "true" : "false");
+      output.append(R"(,"openDecisionCount":)");
+      output.append(std::to_string(disc.open_decision_count));
+      output.append(R"(,"participants":[)");
+      for (std::size_t p_idx = 0U; p_idx < disc.participants.size(); ++p_idx) {
+        if (p_idx > 0U) {
+          output.push_back(',');
+        }
+        append_json_string(output, disc.participants[p_idx]);
+      }
+      output.append(R"(],"participantLabels":[)");
+      for (std::size_t p_idx = 0U; p_idx < disc.participant_labels.size(); ++p_idx) {
+        if (p_idx > 0U) {
+          output.push_back(',');
+        }
+        append_json_string(output, disc.participant_labels[p_idx]);
+      }
+      output.push_back(']');
+      if (disc.bound_implementer_session_id.has_value()) {
+        output.append(R"(,"boundImplementerSessionId":)");
+        append_json_string(output, *disc.bound_implementer_session_id);
+      }
+      if (disc.bound_implementer_provider.has_value()) {
+        output.append(R"(,"boundImplementerProvider":)");
+        append_json_string(output, *disc.bound_implementer_provider);
+      }
+      if (item.ledger_item_id.has_value()) {
+        output.append(R"(,"ledgerItemId":)");
+        append_json_string(output, *item.ledger_item_id);
+      }
+      output.push_back('}');
+      continue;
+    }
+    output.append(R"(,"kind":"agent")");
     output.append(R"(,"provider":)");
     append_json_string(output, agent_provider_wire_name(item.provider));
     output.append(R"(,"providerLabel":)");
@@ -386,8 +458,10 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
     append_json_string(output, item.tray_key);
     output.append(R"(,"trayLabel":)");
     append_json_string(output, item.tray_label);
-    output.append(R"(,"paneId":)");
-    append_pane_id(output, item.pane_id);
+    if (item.pane_id.has_value()) {
+      output.append(R"(,"paneId":)");
+      append_pane_id(output, *item.pane_id);
+    }
     output.append(R"(,"age":)");
     append_json_string(output, item.age_label);
     output.append(R"(,"resumable":)");
@@ -406,7 +480,28 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
     }
     output.push_back('}');
   }
-  output.append("]}");
+  output.push_back(']');
+  if (queue.pending_archive_discussion_id.has_value()) {
+    output.append(R"(,"pendingArchiveDiscussionId":)");
+    append_json_string(output, *queue.pending_archive_discussion_id);
+  }
+  if (queue.open_discussion_id.has_value()) {
+    output.append(R"(,"openDiscussionId":)");
+    append_json_string(output, *queue.open_discussion_id);
+  }
+  if (queue.archived_discussions_count > 0U) {
+    output.append(R"(,"archivedDiscussionsCount":)");
+    output.append(std::to_string(queue.archived_discussions_count));
+  }
+  if (queue.active_workspace_path.has_value()) {
+    output.append(R"(,"activeWorkspacePath":)");
+    append_json_string(output, *queue.active_workspace_path);
+  }
+  if (queue.active_workspace_is_git.has_value()) {
+    output.append(R"(,"activeWorkspaceIsGit":)");
+    output.append(*queue.active_workspace_is_git ? "true" : "false");
+  }
+  output.push_back('}');
 }
 
 }  // namespace

@@ -71,6 +71,7 @@ class Tray {
   [[nodiscard]] bool pane_bracketed_paste_enabled(PaneId pane_id) const;
   [[nodiscard]] bool pane_has_foreground_process(PaneId pane_id) const;
   [[nodiscard]] std::optional<base::ProcessId> pane_foreground_process_group(PaneId pane_id) const;
+  [[nodiscard]] std::optional<std::filesystem::path> pane_working_directory(PaneId pane_id) const;
   [[nodiscard]] std::uint64_t pane_prompt_generation(PaneId pane_id) const;
   [[nodiscard]] bool launch_command_in_pane(PaneId pane_id,
                                             std::vector<std::string> const& command);

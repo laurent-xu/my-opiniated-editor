@@ -22,6 +22,7 @@ proto_library(
 
 cc_proto_library(
     name = "discussion_wire_cc_proto",
+    visibility = ["//src/parent:__pkg__"],
     deps = [":discussion_wire_proto"],
 )
 

@@ -119,10 +119,10 @@ std::string format_agent_picker_line(AgentSession const& session,
 
 }  // namespace
 
-void UnifiedQueueCoordinator::sync_from_sources(AgentSessionRuntime const& agents,
-                                                DiscussionManager const& discussions) {
-  // Prune any removed, closed, archived, or agent-unprioritized entries.
-  std::erase_if(priority_order, [&](QueueItemKey const& key) {
+std::vector<QueueItemKey> UnifiedQueueCoordinator::effective_priority_order(
+    AgentSessionRuntime const& agents, DiscussionManager const& discussions) const {
+  std::vector<QueueItemKey> effective = priority_order;
+  std::erase_if(effective, [&](QueueItemKey const& key) {
     if (key.kind == QueueItemKind::AGENT_SESSION) {
       AgentSession const* const session = agents.find(AgentSessionId(key.id));
       if (session == nullptr || !is_priority_eligible(session->state)) {
@@ -134,7 +134,6 @@ void UnifiedQueueCoordinator::sync_from_sources(AgentSessionRuntime const& agent
     return discussion == nullptr || !is_priority_eligible(discussion->state);
   });
 
-  // Pull in any persisted or newly prioritized agent sessions in their registry rank order.
   std::vector<std::pair<std::size_t, AgentSessionId>> missing_agents;
   for (AgentSession const* const session : agents.ordered_active_sessions()) {
     if (!is_priority_eligible(session->state)) {
@@ -145,7 +144,7 @@ void UnifiedQueueCoordinator::sync_from_sources(AgentSessionRuntime const& agent
       continue;
     }
     QueueItemKey const key{.kind = QueueItemKind::AGENT_SESSION, .id = session->id.value()};
-    if (std::ranges::find(priority_order, key) == priority_order.end()) {
+    if (std::ranges::find(effective, key) == effective.end()) {
       missing_agents.emplace_back(*rank, session->id);
     }
   }
@@ -153,8 +152,14 @@ void UnifiedQueueCoordinator::sync_from_sources(AgentSessionRuntime const& agent
                     [](auto const& lhs, auto const& rhs) { return lhs.first < rhs.first; });
   for (auto const& [rank, id] : missing_agents) {
     static_cast<void>(rank);
-    priority_order.push_back(QueueItemKey{.kind = QueueItemKind::AGENT_SESSION, .id = id.value()});
+    effective.push_back(QueueItemKey{.kind = QueueItemKind::AGENT_SESSION, .id = id.value()});
   }
+  return effective;
+}
+
+void UnifiedQueueCoordinator::sync_from_sources(AgentSessionRuntime const& agents,
+                                                DiscussionManager const& discussions) {
+  priority_order = effective_priority_order(agents, discussions);
 }
 
 std::optional<std::size_t> UnifiedQueueCoordinator::priority_rank(QueueItemKey const& key) const {
@@ -227,8 +232,15 @@ bool UnifiedQueueCoordinator::move_priority(QueueItemKey const& key,
 }
 
 std::vector<ProjectedQueueRow> UnifiedQueueCoordinator::project_active_queue(
-    AgentSessionRuntime const& agents, DiscussionManager const& discussions) {
-  sync_from_sources(agents, discussions);
+    AgentSessionRuntime const& agents, DiscussionManager const& discussions) const {
+  std::vector<QueueItemKey> const effective_order = effective_priority_order(agents, discussions);
+  auto rank_for = [&effective_order](QueueItemKey const& key) -> std::optional<std::size_t> {
+    auto const it = std::ranges::find(effective_order, key);
+    if (it == effective_order.end()) {
+      return std::nullopt;
+    }
+    return static_cast<std::size_t>(std::distance(effective_order.begin(), it)) + 1U;
+  };
 
   std::vector<ProjectedQueueRow> rows;
   std::vector<AgentSession const*> const active_agents = agents.ordered_active_sessions();
@@ -241,7 +253,7 @@ std::vector<ProjectedQueueRow> UnifiedQueueCoordinator::project_active_queue(
         .kind = QueueItemKind::AGENT_SESSION,
         .id = session->id.value(),
         .state = session->state,
-        .priority_rank = priority_rank(key),
+        .priority_rank = rank_for(key),
         .state_entered_at_ms = session->state_entered_at.milliseconds_since_epoch(),
         .last_activity_at_ms = session->last_activity_at.milliseconds_since_epoch(),
         .agent_session = session,
@@ -261,7 +273,7 @@ std::vector<ProjectedQueueRow> UnifiedQueueCoordinator::project_active_queue(
         .kind = QueueItemKind::DISCUSSION,
         .id = discussion->id.value(),
         .state = discussion->state,
-        .priority_rank = priority_rank(key),
+        .priority_rank = rank_for(key),
         .state_entered_at_ms = discussion->state_entered_at.milliseconds_since_epoch(),
         .last_activity_at_ms = discussion->last_activity_at.milliseconds_since_epoch(),
         .agent_session = nullptr,
@@ -333,31 +345,54 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
   std::vector<ProjectedQueueRow> const rows = project_active_queue(agents, discussions);
 
   std::vector<CycleEntry> desired_cycle;
-  std::vector<QueueItemTarget> desired_targets;
   std::vector<CycleEntry> working_cycle;
-  std::vector<QueueItemTarget> working_targets;
+  std::vector<std::pair<QueueItemKey, ProjectedQueueRow const*>> eligible_rows;
+  eligible_rows.reserve(rows.size());
 
   for (ProjectedQueueRow const& row : rows) {
     if (!is_quick_jump_eligible(row.state)) {
       continue;
     }
+    QueueItemKey const key{.kind = row.kind, .id = row.id};
+    eligible_rows.emplace_back(key, &row);
     CycleEntry entry{
-        .key = QueueItemKey{.kind = row.kind, .id = row.id},
+        .key = key,
         .state = row.state,
         .priority_rank = row.priority_rank,
     };
     if (row.state == AgentSessionState::WORKING) {
       working_cycle.push_back(std::move(entry));
-      working_targets.push_back(row.target);
     } else {
       desired_cycle.push_back(std::move(entry));
-      desired_targets.push_back(row.target);
     }
   }
   desired_cycle.insert(desired_cycle.end(), working_cycle.begin(), working_cycle.end());
-  desired_targets.insert(desired_targets.end(), working_targets.begin(), working_targets.end());
 
-  if (desired_cycle != nav_cycle) {
+  auto find_live_row = [&eligible_rows](QueueItemKey const& key) -> ProjectedQueueRow const* {
+    auto const it = std::ranges::find_if(eligible_rows,
+                                         [&key](auto const& entry) { return entry.first == key; });
+    return it == eligible_rows.end() ? nullptr : it->second;
+  };
+
+  bool cycle_compatible = !nav_cycle.empty() && nav_cycle.size() == eligible_rows.size();
+  if (cycle_compatible) {
+    for (CycleEntry const& recorded : nav_cycle) {
+      ProjectedQueueRow const* const live = find_live_row(recorded.key);
+      if (live == nullptr || live->priority_rank != recorded.priority_rank) {
+        cycle_compatible = false;
+        break;
+      }
+      bool const state_matches =
+          live->state == recorded.state || (recorded.state == AgentSessionState::UNREAD_FINISHED &&
+                                            live->state == AgentSessionState::SEEN_IDLE);
+      if (!state_matches) {
+        cycle_compatible = false;
+        break;
+      }
+    }
+  }
+
+  if (!cycle_compatible) {
     nav_cycle = std::move(desired_cycle);
     nav_next_index = 0U;
   }
@@ -368,19 +403,31 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
   std::size_t const total = nav_cycle.size();
   for (std::size_t step = 0U; step < total; ++step) {
     std::size_t const index = (nav_next_index + step) % total;
-    if (current_item.has_value() && nav_cycle[index].key == *current_item) {
+    QueueItemKey const& candidate_key = nav_cycle[index].key;
+    if (current_item.has_value() && candidate_key == *current_item) {
+      continue;
+    }
+    ProjectedQueueRow const* const live = find_live_row(candidate_key);
+    if (live == nullptr) {
       continue;
     }
     nav_next_index = (index + 1U) % total;
-    return desired_targets[index];
+    return live->target;
   }
   return std::nullopt;
 }
 
 std::vector<AgentSessionPickerRow> UnifiedQueueCoordinator::build_unified_picker_rows(
     AgentSessionRuntime const& agents, DiscussionManager const& discussions,
-    AgentPickerView const view, std::int64_t const now_ms) {
-  sync_from_sources(agents, discussions);
+    AgentPickerView const view, std::int64_t const now_ms) const {
+  std::vector<QueueItemKey> const effective_order = effective_priority_order(agents, discussions);
+  auto rank_for = [&effective_order](QueueItemKey const& key) -> std::optional<std::size_t> {
+    auto const it = std::ranges::find(effective_order, key);
+    if (it == effective_order.end()) {
+      return std::nullopt;
+    }
+    return static_cast<std::size_t>(std::distance(effective_order.begin(), it)) + 1U;
+  };
 
   struct Candidate {
     AgentSessionPickerRow row;
@@ -406,8 +453,7 @@ std::vector<AgentSessionPickerRow> UnifiedQueueCoordinator::build_unified_picker
         .row =
             AgentSessionPickerRow{
                 .id = session->id,
-                .display_line =
-                    format_agent_picker_line(*session, priority_rank(key), view, now_ms),
+                .display_line = format_agent_picker_line(*session, rank_for(key), view, now_ms),
                 .discussion_id = std::nullopt,
             },
         .primary_ts = view == AgentPickerView::RECENT ? last_ms : entered_ms,
@@ -425,7 +471,7 @@ std::vector<AgentSessionPickerRow> UnifiedQueueCoordinator::build_unified_picker
             AgentSessionPickerRow{
                 .id = std::nullopt,
                 .display_line =
-                    format_discussion_picker_line(*discussion, priority_rank(key), view, now_ms),
+                    format_discussion_picker_line(*discussion, rank_for(key), view, now_ms),
                 .discussion_id = discussion->id.value(),
             },
         .primary_ts = view == AgentPickerView::RECENT ? last_ms : entered_ms,

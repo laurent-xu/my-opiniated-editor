@@ -275,14 +275,20 @@ std::optional<AgentSessionLocation> resolve_pane_location(TrayManager const& tra
   };
 }
 
-void reload_agent_overlay_if_open(AgentContext& agent,
-                                  std::optional<AgentSessionId> const& keep_id) {
+void reload_agent_overlay_if_open(AgentContext& agent, WorkspaceServices const& services,
+                                  std::optional<AgentSessionId> const& keep_id,
+                                  std::optional<std::string> const& keep_discussion_id) {
   if (agent.overlay == nullptr) {
     return;
   }
   AgentPickerView const view = agent.overlay->view();
-  agent.overlay->reload(
-      view, build_agent_picker_rows(agent.runtime, view, current_agent_timestamp()), keep_id);
+  std::vector<AgentSessionPickerRow> rows =
+      agent.pending_existing_session_quote.has_value()
+          ? build_agent_picker_rows(agent.runtime, view, current_agent_timestamp())
+          : services.discussion.queue.build_unified_picker_rows(
+                agent.runtime, services.discussion.manager, view,
+                current_agent_timestamp().milliseconds_since_epoch());
+  agent.overlay->reload(view, std::move(rows), keep_id, keep_discussion_id);
 }
 
 bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneId const pane_id,
@@ -633,7 +639,8 @@ AgentLaunchResult launch_agent_in_tray(
     TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
     WorkspaceServices const& services, std::string_view const target_tray_key,
     AgentProvider const provider, std::optional<std::string> initial_prompt,
-    ParentChannels const channels, AgentLaunchProvenance provenance) {
+    ParentChannels const channels, AgentLaunchProvenance provenance,
+    std::optional<std::filesystem::path> working_directory_override) {
   AgentLaunchResult result;
   result.tray_key = std::string(target_tray_key);
   std::optional<TraySnapshot> const tray_snap = trays.tray_snapshot(target_tray_key);
@@ -669,17 +676,36 @@ AgentLaunchResult launch_agent_in_tray(
     publish_parent_status(trays, dispatcher, agent, services, channels.status);
     static_cast<void>(wait_for_pane_prompt_ready(trays, tray_snap->id, target_pane, channels.view));
   }
-  std::optional<AgentSessionLocation> const loc =
+  std::optional<AgentSessionLocation> loc =
       resolve_pane_location(trays, services, target_tray_key, target_pane);
   if (!loc.has_value()) {
     result.error = "Unable to resolve destination pane";
     return result;
   }
+  if (working_directory_override.has_value() && !working_directory_override->empty()) {
+    loc->workspace_path = *working_directory_override;
+  }
   AgentLaunchPlan const plan = agent.runtime.prepare_launch(
       provider, *loc, trays.pane_is_prompt_ready(target_tray_key, target_pane),
       *agent.event_channel, now, std::move(initial_prompt), std::move(provenance));
   if (plan.session_id.has_value()) {
-    if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, plan.command)) {
+    std::vector<std::string> exec_command = plan.command;
+    if (working_directory_override.has_value() && !working_directory_override->empty()) {
+      std::optional<std::filesystem::path> const live_cwd =
+          trays.pane_working_directory(loc->tray_key, loc->pane_id);
+      if (!live_cwd.has_value() || *live_cwd != *working_directory_override) {
+        std::vector<std::string> wrapped;
+        wrapped.reserve(plan.command.size() + 5U);
+        wrapped.emplace_back("/bin/sh");
+        wrapped.emplace_back("-c");
+        wrapped.emplace_back(R"(cd -- "$1" && shift && exec "$@")");
+        wrapped.emplace_back("moe-cd");
+        wrapped.push_back(working_directory_override->string());
+        wrapped.insert(wrapped.end(), plan.command.begin(), plan.command.end());
+        exec_command = std::move(wrapped);
+      }
+    }
+    if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, exec_command)) {
       cleanup_prompt_file_from_command(plan.command);
       agent.runtime.rollback_launch(*plan.session_id);
       agent.runtime.set_status_notice("Pane is busy or shell prompt is not ready");
@@ -756,6 +782,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     publish = true;
   } else if (kind == "togglePicker") {
     agent.runtime.cancel_archive_confirmation();
+    services.discussion.manager.cancel_archive_confirmation();
     dispatcher.cancel_pending_pane_close();
     agent.pending_existing_session_quote.reset();
     if (agent.overlay != nullptr) {
@@ -764,9 +791,18 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       clipboard.overlay.reset();
       services.ledger.overlay.reset();
       trays.clear_active_worktree_management_overlay();
-      agent.overlay = AgentSessionOverlay::start(
-          agent.fzf_executable, AgentPickerView::RECENT,
-          build_agent_picker_rows(agent.runtime, AgentPickerView::RECENT, now), size);
+      std::optional<AgentPickerDiscussionTarget> initial_disc;
+      if (std::optional<DiscussionId> const open_disc =
+              services.discussion.manager.open_discussion_id();
+          open_disc.has_value()) {
+        initial_disc = AgentPickerDiscussionTarget{.discussion_id = open_disc->value()};
+      }
+      agent.overlay =
+          AgentSessionOverlay::start(agent.fzf_executable, AgentPickerView::RECENT,
+                                     services.discussion.queue.build_unified_picker_rows(
+                                         agent.runtime, services.discussion.manager,
+                                         AgentPickerView::RECENT, now.milliseconds_since_epoch()),
+                                     size, std::nullopt, std::nullopt, initial_disc);
     }
     publish = true;
     redraw = true;
@@ -817,6 +853,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     }
   } else if (kind == "quickJump") {
     agent.runtime.cancel_archive_confirmation();
+    services.discussion.manager.cancel_archive_confirmation();
     dispatcher.cancel_pending_pane_close();
     if (clipboard.overlay != nullptr) {
       clipboard.overlay.reset();
@@ -833,17 +870,40 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       sources_invalidated = true;
       redraw = true;
     }
-    if (agent.runtime.acknowledge_focused_pane(trays.active_id().key(),
-                                               trays.active_focused_pane_id(), now)) {
+    std::optional<DiscussionId> const open_disc = services.discussion.manager.open_discussion_id();
+    bool acknowledged_current = false;
+    if (!open_disc.has_value()) {
+      acknowledged_current = agent.runtime.acknowledge_focused_pane(
+          trays.active_id().key(), trays.active_focused_pane_id(), now);
+    }
+    if (acknowledged_current) {
       agent.runtime.clear_status_notice();
     } else {
-      std::optional<AgentSession> const target =
-          agent.runtime.quick_jump(trays.active_id().key(), trays.active_focused_pane_id());
+      std::optional<QueueItemKey> current_key;
+      if (open_disc.has_value()) {
+        current_key = QueueItemKey{.kind = QueueItemKind::DISCUSSION, .id = open_disc->value()};
+      } else if (AgentSession const* const active_agent = agent.runtime.find_active_for_pane(
+                     trays.active_id().key(), trays.active_focused_pane_id());
+                 active_agent != nullptr) {
+        current_key =
+            QueueItemKey{.kind = QueueItemKind::AGENT_SESSION, .id = active_agent->id.value()};
+      }
+      std::optional<QueueItemTarget> const target = services.discussion.queue.quick_jump_next(
+          agent.runtime, services.discussion.manager, current_key);
       if (target.has_value()) {
-        FocusOrResumeResult const focused =
-            focus_or_resume_session(target->id, trays, agent, services, channels.view);
-        sources_invalidated = focused.sources_invalidated || sources_invalidated;
-        redraw = true;
+        if (auto const* const disc_target = std::get_if<QueueDiscussionTarget>(&*target);
+            disc_target != nullptr) {
+          static_cast<void>(open_discussion_in_ui(trays, dispatcher, agent, services,
+                                                  disc_target->discussion_id, channels));
+          redraw = true;
+        } else if (auto const* const pane_target = std::get_if<QueuePaneTarget>(&*target);
+                   pane_target != nullptr) {
+          services.discussion.manager.set_open_discussion(std::nullopt);
+          FocusOrResumeResult const focused = focus_or_resume_session(
+              pane_target->session_id, trays, agent, services, channels.view);
+          sources_invalidated = focused.sources_invalidated || sources_invalidated;
+          redraw = true;
+        }
       }
     }
     publish = true;
@@ -991,6 +1051,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
           sources_invalidated = true;
         }
         if (trays.focus_tray_pane(action.tray_key, *pane_id)) {
+          services.discussion.manager.set_open_discussion(std::nullopt);
           static_cast<void>(agent.runtime.acknowledge_focused_pane(action.tray_key, *pane_id, now));
           publish = true;
           redraw = true;
@@ -1000,6 +1061,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
   } else if (kind == "focus") {
     if (std::optional<AgentSessionId> const id = resolve_target_session_id(); id.has_value()) {
       agent.runtime.cancel_archive_confirmation();
+      services.discussion.manager.cancel_archive_confirmation();
+      services.discussion.manager.set_open_discussion(std::nullopt);
       dispatcher.cancel_pending_pane_close();
       if (clipboard.overlay != nullptr) {
         clipboard.overlay.reset();
@@ -1018,29 +1081,68 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       sources_invalidated = focused.sources_invalidated || sources_invalidated;
       publish = true;
       redraw = true;
+    } else if (agent.overlay != nullptr) {
+      if (std::optional<std::string> const disc_id = agent.overlay->highlighted_discussion_id();
+          disc_id.has_value() && is_valid_discussion_identifier(*disc_id)) {
+        if (open_discussion_in_ui(trays, dispatcher, agent, services, DiscussionId(*disc_id),
+                                  channels)) {
+          sources_invalidated = true;
+          publish = true;
+          redraw = true;
+        }
+      }
     }
   } else if (kind == "togglePriority") {
     if (std::optional<AgentSessionId> const id = resolve_target_session_id(); id.has_value()) {
-      if (agent.runtime.toggle_priority(*id)) {
-        reload_agent_overlay_if_open(agent, id);
+      QueueItemKey const key{.kind = QueueItemKind::AGENT_SESSION, .id = id->value()};
+      if (services.discussion.queue.toggle_priority(key, agent.runtime,
+                                                    services.discussion.manager)) {
+        reload_agent_overlay_if_open(agent, services, id);
         publish = true;
         redraw = agent.overlay != nullptr;
         sources_invalidated = agent.overlay != nullptr;
       }
+    } else if (agent.overlay != nullptr) {
+      if (std::optional<std::string> const disc_id = agent.overlay->highlighted_discussion_id();
+          disc_id.has_value() && is_valid_discussion_identifier(*disc_id)) {
+        QueueItemKey const key{.kind = QueueItemKind::DISCUSSION, .id = *disc_id};
+        if (services.discussion.queue.toggle_priority(key, agent.runtime,
+                                                      services.discussion.manager)) {
+          reload_agent_overlay_if_open(agent, services, std::nullopt, disc_id);
+          publish = true;
+          redraw = true;
+          sources_invalidated = true;
+        }
+      }
     }
   } else if (kind == "movePriority") {
+    AgentPriorityDirection const direction =
+        action.direction == "down" ? AgentPriorityDirection::DOWN : AgentPriorityDirection::UP;
     if (std::optional<AgentSessionId> const id = resolve_target_session_id(); id.has_value()) {
-      AgentPriorityDirection const direction =
-          action.direction == "down" ? AgentPriorityDirection::DOWN : AgentPriorityDirection::UP;
-      if (agent.runtime.move_priority(*id, direction)) {
-        reload_agent_overlay_if_open(agent, id);
+      QueueItemKey const key{.kind = QueueItemKind::AGENT_SESSION, .id = id->value()};
+      if (services.discussion.queue.move_priority(key, direction, agent.runtime,
+                                                  services.discussion.manager)) {
+        reload_agent_overlay_if_open(agent, services, id);
         publish = true;
         redraw = agent.overlay != nullptr;
         sources_invalidated = agent.overlay != nullptr;
+      }
+    } else if (agent.overlay != nullptr) {
+      if (std::optional<std::string> const disc_id = agent.overlay->highlighted_discussion_id();
+          disc_id.has_value() && is_valid_discussion_identifier(*disc_id)) {
+        QueueItemKey const key{.kind = QueueItemKind::DISCUSSION, .id = *disc_id};
+        if (services.discussion.queue.move_priority(key, direction, agent.runtime,
+                                                    services.discussion.manager)) {
+          reload_agent_overlay_if_open(agent, services, std::nullopt, disc_id);
+          publish = true;
+          redraw = true;
+          sources_invalidated = true;
+        }
       }
     }
   } else if (kind == "archive") {
     if (std::optional<AgentSessionId> const id = resolve_target_session_id(); id.has_value()) {
+      services.discussion.manager.cancel_archive_confirmation();
       std::optional<AgentSessionLocation> location;
       if (AgentSession const* const existing = agent.runtime.find(*id);
           existing != nullptr && existing->state != AgentSessionState::CLOSED &&
@@ -1057,29 +1159,54 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
             redraw = true;
           }
         }
-        reload_agent_overlay_if_open(agent);
+        services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+        reload_agent_overlay_if_open(agent, services);
         redraw = redraw || agent.overlay != nullptr;
         sources_invalidated = sources_invalidated || agent.overlay != nullptr;
       }
       publish = outcome != AgentArchiveOutcome::NOT_FOUND;
+    } else if (agent.overlay != nullptr) {
+      if (std::optional<std::string> const disc_id = agent.overlay->highlighted_discussion_id();
+          disc_id.has_value() && is_valid_discussion_identifier(*disc_id)) {
+        agent.runtime.cancel_archive_confirmation();
+        AgentArchiveOutcome const outcome = services.discussion.manager.request_archive(
+            DiscussionId(*disc_id), current_discussion_timestamp());
+        if (outcome == AgentArchiveOutcome::ARCHIVED) {
+          services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+          reload_agent_overlay_if_open(agent, services);
+          redraw = true;
+          sources_invalidated = true;
+        }
+        publish = outcome != AgentArchiveOutcome::NOT_FOUND;
+      }
     }
   } else if (kind == "confirmArchive") {
-    AgentArchiveResolution const resolved =
-        agent.runtime.resolve_archive_confirmation(action.confirmed, now);
-    if (resolved.archived) {
-      if (resolved.location_to_interrupt.has_value()) {
-        ArchivePaneTeardownResult const teardown =
-            close_or_stop_archived_session_pane(trays, agent, *resolved.location_to_interrupt);
-        if (teardown.closed_pane) {
-          sources_invalidated = true;
-          redraw = true;
+    if (agent.runtime.pending_archive_confirmation().has_value()) {
+      AgentArchiveResolution const resolved =
+          agent.runtime.resolve_archive_confirmation(action.confirmed, now);
+      if (resolved.archived) {
+        if (resolved.location_to_interrupt.has_value()) {
+          ArchivePaneTeardownResult const teardown =
+              close_or_stop_archived_session_pane(trays, agent, *resolved.location_to_interrupt);
+          if (teardown.closed_pane) {
+            sources_invalidated = true;
+            redraw = true;
+          }
         }
+        services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+        reload_agent_overlay_if_open(agent, services);
+        redraw = redraw || agent.overlay != nullptr;
+        sources_invalidated = sources_invalidated || agent.overlay != nullptr;
       }
-      reload_agent_overlay_if_open(agent);
+      publish = true;
+    } else if (services.discussion.manager.resolve_archive_confirmation(
+                   action.confirmed, current_discussion_timestamp())) {
+      services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+      reload_agent_overlay_if_open(agent, services);
       redraw = redraw || agent.overlay != nullptr;
       sources_invalidated = sources_invalidated || agent.overlay != nullptr;
+      publish = true;
     }
-    publish = true;
   } else if (kind == "visibility") {
     agent.browser_document_visible = action.visible;
     agent.visible_tray_key = action.tray_key;
@@ -1107,7 +1234,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
           std::chrono::steady_clock::now() + std::chrono::seconds(35);
       std::array<PaneId, 1> const panes{*focused_pane};
       if (agent.runtime.report_visible_panes(action.tray_key, panes, now) > 0U) {
-        reload_agent_overlay_if_open(agent);
+        reload_agent_overlay_if_open(agent, services);
         redraw = agent.overlay != nullptr;
         publish = true;
       }
@@ -1159,7 +1286,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     } else {
       bool const destroyed = trays.destroy_tray(*tray_id);
       static_cast<void>(reconcile_closed_or_missing_panes(trays, agent));
-      reload_agent_overlay_if_open(agent);
+      reload_agent_overlay_if_open(agent, services);
       if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
           overlay != nullptr) {
         overlay->refresh_worktree_picker();
@@ -1208,9 +1335,11 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         bool const destroyed = trays.destroy_tray(*tray_id);
         std::string const removed_key = tray_id->key();
         static_cast<void>(reconcile_closed_or_missing_panes(trays, agent, removed_key));
+        static_cast<void>(
+            services.discussion.manager.archive_tray(removed_key, current_discussion_timestamp()));
         services.known_worktrees_mtime.reset();
         refresh_known_worktrees_if_changed(services);
-        reload_agent_overlay_if_open(agent);
+        reload_agent_overlay_if_open(agent, services);
         if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
             overlay != nullptr) {
           overlay->refresh_worktree_picker();
@@ -1388,7 +1517,26 @@ bool poll_pending_tray_provisions(TrayManager& trays, ParentCommandDispatcher& d
         overlay->refresh_worktree_picker();
       }
       std::string const target_tray_key = opened_tray->id.key();
-      if (launch_provider.has_value()) {
+      if (dispatch_mode == LedgerDispatchMode::MULTI_AGENT_DISCUSSION) {
+        TrayAgentSpawnRequest disc_req{
+            .repository_root = {},
+            .branch = branch,
+            .target_tray_key = target_tray_key,
+            .provider = {},
+            .dispatch_mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+            .initial_prompt = initial_prompt,
+            .ledger_item_id = provenance.ledger_item_id,
+            .focus = focus_on_complete,
+            .from_agent = false,
+            .caller_provider = {},
+            .caller_tray_key = {},
+        };
+        TrayAgentSpawnResult const disc_res = start_ledger_discussion(
+            trays, dispatcher, agent, services, disc_req, target_tray_key, worktree_path, channels);
+        if (!disc_res.ok && !disc_res.error.empty()) {
+          agent.runtime.set_status_notice(disc_res.error);
+        }
+      } else if (launch_provider.has_value()) {
         std::optional<std::string> prompt =
             initial_prompt.empty() ? std::nullopt : std::optional<std::string>(initial_prompt);
         AgentLaunchResult const launched =

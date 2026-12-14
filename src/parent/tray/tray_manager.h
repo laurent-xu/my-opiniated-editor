@@ -116,6 +116,8 @@ class TrayManager {
   [[nodiscard]] bool pane_has_foreground_process(std::string_view tray_key, PaneId pane_id) const;
   [[nodiscard]] std::optional<base::ProcessId> pane_foreground_process_group(
       std::string_view tray_key, PaneId pane_id) const;
+  [[nodiscard]] std::optional<std::filesystem::path> pane_working_directory(
+      std::string_view tray_key, PaneId pane_id) const;
   [[nodiscard]] std::uint64_t pane_prompt_generation(std::string_view tray_key,
                                                      PaneId pane_id) const;
   [[nodiscard]] bool has_pane(std::string_view tray_key, PaneId pane_id) const;

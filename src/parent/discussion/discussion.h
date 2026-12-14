@@ -256,6 +256,27 @@ struct Discussion {
   return "Unknown";
 }
 
+[[nodiscard]] constexpr std::string_view discussion_resolution_wire_name(
+    DiscussionResolutionStatus const status) noexcept {
+  switch (status) {
+    case DiscussionResolutionStatus::IN_PROGRESS:
+      return "inProgress";
+    case DiscussionResolutionStatus::VERIFIED:
+      return "verified";
+    case DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT:
+      return "recommendationWithDissent";
+    case DiscussionResolutionStatus::UNVERIFIED_PENDING:
+      return "unverifiedPending";
+    case DiscussionResolutionStatus::NEEDS_USER_DECISION:
+      return "needsUserDecision";
+    case DiscussionResolutionStatus::OPERATIONAL_FAILURE:
+      return "operationalFailure";
+    case DiscussionResolutionStatus::INTERRUPTED:
+      return "interrupted";
+  }
+  return "inProgress";
+}
+
 [[nodiscard]] constexpr std::string_view discussion_needs_action_reason_label(
     DiscussionNeedsActionReason const reason) noexcept {
   switch (reason) {

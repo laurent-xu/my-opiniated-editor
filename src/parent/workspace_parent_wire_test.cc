@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "src/parent/discussion/discussion_reducer.h"
+
 namespace moe::parent {
 namespace {
 
@@ -115,6 +117,22 @@ TEST(WorkspaceParentWireTest, ParsesBrowserActionsAndIgnoresUnknownFields) {
   EXPECT_FALSE(parse_browser_file_search_action("{invalid").has_value());
   EXPECT_FALSE(parse_browser_agent_action("{invalid").has_value());
   EXPECT_FALSE(parse_browser_ledger_action("{invalid").has_value());
+  EXPECT_FALSE(parse_browser_discussion_action("{invalid").has_value());
+
+  std::optional<BrowserDiscussionActionPayload> const disc = parse_browser_discussion_action(
+      R"({"action":"nudge","discussionId":"disc-1","message":"Keep simple","answeredDecisionIds":["u1"],"summaryRevision":7,"fromIndex":2,"maxTurns":5,"participants":["antigravity","codex"],"extra":true})");
+  if (!disc.has_value()) {
+    FAIL() << "expected discussion action to parse";
+    return;
+  }
+  EXPECT_EQ(disc->action, "nudge");
+  EXPECT_EQ(disc->discussion_id, "disc-1");
+  EXPECT_EQ(disc->message, "Keep simple");
+  EXPECT_EQ(disc->answered_decision_ids, (std::vector<std::string>{"u1"}));
+  EXPECT_EQ(disc->summary_revision, 7U);
+  EXPECT_EQ(disc->from_index, 2U);
+  EXPECT_EQ(disc->max_turns, 5U);
+  EXPECT_EQ(disc->participants, (std::vector<std::string>{"antigravity", "codex"}));
 }
 
 TEST(WorkspaceParentWireTest, SerializesSelectionSearchPasteTruncatingOnUtf8Boundary) {
@@ -219,6 +237,60 @@ TEST(WorkspaceParentWireTest, SerializesOpenLedgerDispatchEvent) {
   }
   EXPECT_NE(json->find("\"event\":\"openLedgerDispatch\""), std::string::npos);
   EXPECT_NE(json->find("\"itemId\":\"ldg-42\""), std::string::npos);
+}
+
+TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingRawStderr) {
+  Discussion disc = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-9"),
+          .topic = "Non-git external workspace",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "notes",
+                  .workspace_path = "/tmp/notes",
+                  .is_git_repository = false,
+              },
+      },
+      DiscussionTimestamp(1000));
+  disc.current_brief = "Keep state outside project.";
+  disc.last_failure_diagnostics = std::string("bad stderr \xff\xfe tail");
+  DiscussionTurn turn;
+  turn.turn_number = 1U;
+  turn.burst_number = 1U;
+  turn.provider = AgentProvider::ANTIGRAVITY;
+  turn.role = DiscussionTurnRole::PROPOSER;
+  turn.verdict = DiscussionTurnVerdict::PROPOSAL;
+  turn.prose = "Proposal prose";
+  turn.stderr_diagnostics = std::string("raw \xff err");
+  turn.created_at = DiscussionTimestamp(1234);
+  disc.turns.push_back(std::move(turn));
+
+  std::optional<std::string> const open_json = serialize_open_discussion_event(disc.id);
+  if (!open_json.has_value()) {
+    FAIL() << "expected open discussion event JSON";
+    return;
+  }
+  EXPECT_NE(open_json->find("\"event\":\"openDiscussion\""), std::string::npos);
+  EXPECT_NE(open_json->find("\"discussionId\":\"disc-9\""), std::string::npos);
+
+  std::optional<std::string> const detail_json = serialize_discussion_detail_event(disc, 1U);
+  if (!detail_json.has_value()) {
+    FAIL() << "expected discussion detail event JSON";
+    return;
+  }
+  EXPECT_NE(detail_json->find("\"event\":\"discussionDetail\""), std::string::npos);
+  EXPECT_NE(detail_json->find("\"handoffPromptPreview\""), std::string::npos);
+  EXPECT_NE(detail_json->find("\"priorityRank\":1"), std::string::npos);
+
+  DiscussionTranscriptPage const page = slice_discussion_transcript(disc);
+  std::optional<std::string> const page_json = serialize_discussion_transcript_page_event(page);
+  if (!page_json.has_value()) {
+    FAIL() << "expected discussion transcript page event JSON";
+    return;
+  }
+  EXPECT_NE(page_json->find("\"event\":\"discussionTranscriptPage\""), std::string::npos);
+  EXPECT_NE(page_json->find("\"prose\":\"Proposal prose\""), std::string::npos);
 }
 
 }  // namespace

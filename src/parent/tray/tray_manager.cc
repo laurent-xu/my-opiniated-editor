@@ -346,6 +346,12 @@ std::optional<base::ProcessId> TrayManager::pane_foreground_process_group(
   return target != nullptr ? target->pane_foreground_process_group(pane_id) : std::nullopt;
 }
 
+std::optional<std::filesystem::path> TrayManager::pane_working_directory(
+    std::string_view const tray_key, PaneId const pane_id) const {
+  Tray const* const target = find_tray(tray_key);
+  return target != nullptr ? target->pane_working_directory(pane_id) : std::nullopt;
+}
+
 std::uint64_t TrayManager::pane_prompt_generation(std::string_view const tray_key,
                                                   PaneId const pane_id) const {
   Tray const* const target = find_tray(tray_key);

@@ -70,7 +70,7 @@ class UnifiedQueueCoordinator {
                                    DiscussionManager const& discussions);
 
   [[nodiscard]] std::vector<ProjectedQueueRow> project_active_queue(
-      AgentSessionRuntime const& agents, DiscussionManager const& discussions);
+      AgentSessionRuntime const& agents, DiscussionManager const& discussions) const;
 
   [[nodiscard]] static AgentAttentionCounts compute_attention_counts(
       AgentSessionRuntime const& agents, DiscussionManager const& discussions);
@@ -81,11 +81,13 @@ class UnifiedQueueCoordinator {
 
   [[nodiscard]] std::vector<AgentSessionPickerRow> build_unified_picker_rows(
       AgentSessionRuntime const& agents, DiscussionManager const& discussions, AgentPickerView view,
-      std::int64_t now_ms);
+      std::int64_t now_ms) const;
 
   void invalidate_navigation() noexcept;
 
  private:
+  [[nodiscard]] std::vector<QueueItemKey> effective_priority_order(
+      AgentSessionRuntime const& agents, DiscussionManager const& discussions) const;
   struct CycleEntry {
     QueueItemKey key;
     AgentSessionState state = AgentSessionState::SEEN_IDLE;

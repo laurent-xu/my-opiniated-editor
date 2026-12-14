@@ -215,5 +215,96 @@ TEST(DiscussionQueueProjectionTest, ProjectsOrderingCountsPriorityQuickJumpAndPi
   EXPECT_EQ(archived[0].discussion_id, d_unread.value());
 }
 
+TEST(DiscussionQueueProjectionTest, QuickJumpPreservesCycleAcrossUnreadSeenAcknowledgements) {
+  std::filesystem::path const dir = unique_temp_dir("quick_jump_ack");
+  std::filesystem::path const workspace = dir / "ws";
+  std::filesystem::create_directories(workspace);
+
+  PaneId const pane_one = require_value(PaneId::from_value(1U));
+  PaneId const pane_two = require_value(PaneId::from_value(2U));
+  PaneId const pane_three = require_value(PaneId::from_value(3U));
+
+  AgentSessionRuntime agents = AgentSessionRuntime::load_or_recover(
+      dir / "agents.pb", AgentProviderCommands{}, AgentSessionTimestamp(1000));
+  AgentSessionId const s_action = agents.register_cli_launch(AgentProvider::CLAUDE_CODE,
+                                                             AgentSessionLocation{
+                                                                 .tray_key = "anonymous:1",
+                                                                 .tray_label = "ws",
+                                                                 .workspace_path = workspace,
+                                                                 .pane_id = pane_one,
+                                                             },
+                                                             AgentSessionTimestamp(1000));
+  AgentSessionId const s_unread = agents.register_cli_launch(AgentProvider::CODEX,
+                                                             AgentSessionLocation{
+                                                                 .tray_key = "anonymous:1",
+                                                                 .tray_label = "ws",
+                                                                 .workspace_path = workspace,
+                                                                 .pane_id = pane_two,
+                                                             },
+                                                             AgentSessionTimestamp(1010));
+  AgentSessionId const s_working = agents.register_cli_launch(AgentProvider::ANTIGRAVITY,
+                                                              AgentSessionLocation{
+                                                                  .tray_key = "anonymous:1",
+                                                                  .tray_label = "ws",
+                                                                  .workspace_path = workspace,
+                                                                  .pane_id = pane_three,
+                                                              },
+                                                              AgentSessionTimestamp(1020));
+
+  ASSERT_TRUE(agents.handle_program_status("anonymous:1", pane_one,
+                                           OscProgramStatusEvent{
+                                               .state = OscProgramState::BLOCKED,
+                                               .blocked_kind = OscBlockedKind::PERMISSION,
+                                               .app = "claude",
+                                           },
+                                           /*pane_visible=*/false, AgentSessionTimestamp(1100)));
+  ASSERT_TRUE(agents.handle_program_status("anonymous:1", pane_two,
+                                           OscProgramStatusEvent{
+                                               .state = OscProgramState::WORKING,
+                                               .blocked_kind = std::nullopt,
+                                               .app = "codex",
+                                           },
+                                           /*pane_visible=*/false, AgentSessionTimestamp(1110)));
+  ASSERT_TRUE(agents.handle_program_status("anonymous:1", pane_two,
+                                           OscProgramStatusEvent{
+                                               .state = OscProgramState::IDLE,
+                                               .blocked_kind = std::nullopt,
+                                               .app = "codex",
+                                           },
+                                           /*pane_visible=*/false, AgentSessionTimestamp(1120)));
+  ASSERT_TRUE(agents.handle_program_status("anonymous:1", pane_three,
+                                           OscProgramStatusEvent{
+                                               .state = OscProgramState::WORKING,
+                                               .blocked_kind = std::nullopt,
+                                               .app = "antigravity",
+                                           },
+                                           /*pane_visible=*/false, AgentSessionTimestamp(1130)));
+
+  DiscussionManager discussions = DiscussionManager::load_or_recover(
+      dir / "discussions.pb", DiscussionProviderCommandConfig{}, DiscussionTimestamp(1000));
+  UnifiedQueueCoordinator queue;
+
+  QueueItemTarget const j1 =
+      require_value(queue.quick_jump_next(agents, discussions, std::nullopt));
+  ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(j1));
+  EXPECT_EQ(std::get<QueuePaneTarget>(j1).session_id, s_action);
+
+  QueueItemKey const key_action{.kind = QueueItemKind::AGENT_SESSION, .id = s_action.value()};
+  QueueItemTarget const j2 = require_value(queue.quick_jump_next(agents, discussions, key_action));
+  ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(j2));
+  EXPECT_EQ(std::get<QueuePaneTarget>(j2).session_id, s_unread);
+
+  // Focusing s_unread acknowledges B -> D; quick-jump must continue to s_working rather than
+  // restarting back at s_action.
+  ASSERT_TRUE(
+      agents.acknowledge_focused_pane("anonymous:1", pane_two, AgentSessionTimestamp(1200)));
+  ASSERT_EQ(agents.find(s_unread)->state, AgentSessionState::SEEN_IDLE);
+
+  QueueItemKey const key_unread{.kind = QueueItemKind::AGENT_SESSION, .id = s_unread.value()};
+  QueueItemTarget const j3 = require_value(queue.quick_jump_next(agents, discussions, key_unread));
+  ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(j3));
+  EXPECT_EQ(std::get<QueuePaneTarget>(j3).session_id, s_working);
+}
+
 }  // namespace
 }  // namespace moe::parent

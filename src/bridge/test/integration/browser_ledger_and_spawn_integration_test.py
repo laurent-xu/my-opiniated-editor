@@ -178,7 +178,7 @@ sleep 30
             )
             self.assertEqual(reloaded["counts"]["open"], 2)
 
-            # 3. Verify multi-provider discussion dispatch seam fails cleanly without corruption.
+            # 3. Verify multi-provider discussion dispatch starts and links a real discussion.
             client.send_ledger_action(
                 {
                     "action": "dispatch",
@@ -189,10 +189,16 @@ sleep 30
                 }
             )
             seam_status = client.read_parent_status_where(
-                lambda s: "multi-agent" in (s.get("ledger", {}).get("notice") or ""),
-                "discussion dispatch seam surfaces clean notice",
+                lambda s: any(
+                    session.get("kind") == "discussion"
+                    and session.get("ledgerItemId") == "ldg-2"
+                    for session in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "discussion dispatch seam creates and links multi-provider discussion",
             )
-            self.assertEqual(seam_status["ledger"]["counts"]["open"], 2)
+            self.assertEqual(seam_status["ledger"]["counts"]["open"], 1)
+            self.assertEqual(seam_status["ledger"]["counts"]["inProgress"], 1)
+            self.assertTrue(seam_status["agentQueue"].get("openDiscussionId"))
 
             # 4. Dispatch ldg-1 to a new worktree tray with Codex.
             client.send_ledger_action(
@@ -246,7 +252,7 @@ sleep 30
                 ),
                 "ldg-1 linked to spawned tray and agent session",
             )
-            self.assertEqual(linked_snapshot["counts"]["inProgress"], 1)
+            self.assertEqual(linked_snapshot["counts"]["inProgress"], 2)
 
             # 5. Mark ldg-1 done.
             client.send_ledger_action(
@@ -256,7 +262,7 @@ sleep 30
                 lambda s: s.get("ledger", {}).get("counts", {}).get("done") == 1,
                 "ldg-1 marked done",
             )
-            self.assertEqual(done_status["ledger"]["counts"]["inProgress"], 0)
+            self.assertEqual(done_status["ledger"]["counts"]["inProgress"], 1)
         finally:
             if client is not None:
                 client.close()

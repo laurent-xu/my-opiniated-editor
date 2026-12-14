@@ -395,6 +395,40 @@ std::optional<base::ProcessId> Tray::pane_foreground_process_group(PaneId const 
   return found != panes.end() ? found->second->foreground_process_group() : std::nullopt;
 }
 
+std::optional<std::filesystem::path> Tray::pane_working_directory(PaneId const pane_id) const {
+  auto const found = panes.find(pane_id);
+  if (found == panes.end()) {
+    return std::nullopt;
+  }
+  auto read_proc_cwd = [](base::ProcessId const pid) -> std::optional<std::filesystem::path> {
+    std::error_code ec;
+    std::filesystem::path const link =
+        std::filesystem::path("/proc") / std::to_string(pid.value()) / "cwd";
+    std::filesystem::path target = std::filesystem::read_symlink(link, ec);
+    if (ec || target.empty() || !target.is_absolute()) {
+      return std::nullopt;
+    }
+    if (!std::filesystem::is_directory(target, ec) || ec) {
+      return std::nullopt;
+    }
+    return target;
+  };
+  if (std::optional<base::ProcessId> const pgid = found->second->foreground_process_group();
+      pgid.has_value()) {
+    if (std::optional<std::filesystem::path> live = read_proc_cwd(*pgid); live.has_value()) {
+      return live;
+    }
+  }
+  if (std::optional<std::filesystem::path> shell_cwd = read_proc_cwd(found->second->child_pid());
+      shell_cwd.has_value()) {
+    return shell_cwd;
+  }
+  if (!cwd.empty()) {
+    return cwd;
+  }
+  return std::nullopt;
+}
+
 std::uint64_t Tray::pane_prompt_generation(PaneId const pane_id) const {
   auto const found = panes.find(pane_id);
   return found != panes.end() ? found->second->prompt_generation() : 0U;

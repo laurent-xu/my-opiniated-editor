@@ -15,6 +15,6 @@ using BrowserApplicationMessage =
                  parent::PaneViewInput, parent::PaneViewResize, parent::PaneViewAgentAction,
                  parent::PaneViewFocus, parent::PaneViewClipboardAction,
                  parent::PaneViewFileSearchAction, parent::PaneViewLedgerAction,
-                 parent::ParentInputCommand>;
+                 parent::PaneViewDiscussionAction, parent::ParentInputCommand>;
 
 }  // namespace moe::bridge::protocol
