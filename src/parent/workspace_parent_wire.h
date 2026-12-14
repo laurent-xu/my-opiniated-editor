@@ -175,4 +175,15 @@ std::optional<std::string> serialize_discussion_detail_event(
 std::optional<std::string> serialize_discussion_transcript_page_event(
     DiscussionTranscriptPage const& page, std::string_view request_id = {});
 
+struct DiscussionHandoffResultEventInput {
+  std::string_view request_id;
+  std::string_view discussion_id;
+  bool ok = false;
+  std::optional<std::string_view> session_id = std::nullopt;
+  std::optional<std::string_view> error = std::nullopt;
+};
+
+std::optional<std::string> serialize_discussion_handoff_result_event(
+    DiscussionHandoffResultEventInput const& input);
+
 }  // namespace moe::parent

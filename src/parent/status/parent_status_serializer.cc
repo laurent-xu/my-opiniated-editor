@@ -489,6 +489,10 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
     output.append(R"(,"pendingArchiveDiscussionGeneration":)");
     output.append(std::to_string(*queue.pending_archive_discussion_generation));
   }
+  if (queue.pending_archive_discussion_topic.has_value()) {
+    output.append(R"(,"pendingArchiveDiscussionTopic":)");
+    append_json_string(output, *queue.pending_archive_discussion_topic);
+  }
   if (queue.open_discussion_id.has_value()) {
     output.append(R"(,"openDiscussionId":)");
     append_json_string(output, *queue.open_discussion_id);
@@ -791,10 +795,16 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
     if (queue.notice.has_value()) {
       queue.notice = truncate_utf8_status_field(*queue.notice, 160U);
     }
+    if (queue.pending_archive_discussion_topic.has_value()) {
+      queue.pending_archive_discussion_topic =
+          truncate_utf8_status_field(*queue.pending_archive_discussion_topic, 120U);
+    }
     for (AgentQueueStatusItem& item : queue.sessions) {
       item.prompt_snippet.reset();
       item.spawned_by.reset();
       item.ledger_item_id.reset();
+      item.tray_key = truncate_utf8_status_field(item.tray_key, 128U);
+      item.tray_label = truncate_utf8_status_field(item.tray_label, 80U);
       if (item.discussion.has_value()) {
         item.discussion->topic = truncate_utf8_status_field(item.discussion->topic, 80U);
         item.discussion->workspace_path =
@@ -838,7 +848,58 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
   status.repositories.clear();
   std::erase_if(status.trays, [](TrayChoiceStatus const& tray) { return !tray.active; });
   std::erase_if(status.panes, [](LivePaneStatus const& pane) { return !pane.active_tray; });
-  return serialize_parent_status(status, pane_view);
+  serialized = serialize_parent_status(status, pane_view);
+  if (serialized.size() <= max_bytes) {
+    return serialized;
+  }
+
+  // Pass 4: hard final size invariant — bound remaining top-level & protected-row string fields
+  // and drop optional sections so the serialized payload never exceeds max_bytes.
+  status.trays.clear();
+  status.panes.clear();
+  status.clipboard.reset();
+  status.file_search.reset();
+  status.tray_operation.reset();
+  if (status.ledger.has_value()) {
+    status.ledger->notice.reset();
+  }
+  if (status.agent_queue.has_value()) {
+    AgentQueueStatus& queue = *status.agent_queue;
+    if (queue.active_workspace_path.has_value()) {
+      queue.active_workspace_path = truncate_utf8_status_field(*queue.active_workspace_path, 96U);
+    }
+    if (queue.notice.has_value()) {
+      queue.notice = truncate_utf8_status_field(*queue.notice, 96U);
+    }
+    if (queue.pending_archive_discussion_topic.has_value()) {
+      queue.pending_archive_discussion_topic =
+          truncate_utf8_status_field(*queue.pending_archive_discussion_topic, 64U);
+    }
+    for (AgentQueueStatusItem& item : queue.sessions) {
+      item.id = truncate_utf8_status_field(item.id, 64U);
+      item.tray_key = truncate_utf8_status_field(item.tray_key, 64U);
+      item.tray_label = truncate_utf8_status_field(item.tray_label, 48U);
+      item.age_label = truncate_utf8_status_field(item.age_label, 24U);
+      if (item.discussion.has_value()) {
+        item.discussion->topic = truncate_utf8_status_field(item.discussion->topic, 48U);
+        item.discussion->workspace_path =
+            truncate_utf8_status_field(item.discussion->workspace_path, 64U);
+        item.discussion->reason.reset();
+        item.discussion->participants.clear();
+        item.discussion->participant_labels.clear();
+      }
+    }
+    serialized = serialize_parent_status(status, pane_view);
+    if (serialized.size() <= max_bytes) {
+      return serialized;
+    }
+    queue.sessions.clear();
+    queue.active_workspace_path.reset();
+    queue.notice.reset();
+    queue.pending_archive_discussion_topic.reset();
+    serialized = serialize_parent_status(status, pane_view);
+  }
+  return serialized;
 }
 
 }  // namespace moe::parent

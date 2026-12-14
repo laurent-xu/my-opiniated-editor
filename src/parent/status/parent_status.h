@@ -78,6 +78,7 @@ struct AgentQueueStatus {
   std::optional<std::string> open_discussion_id = std::nullopt;
   std::optional<std::string> pending_archive_discussion_id = std::nullopt;
   std::optional<std::uint64_t> pending_archive_discussion_generation = std::nullopt;
+  std::optional<std::string> pending_archive_discussion_topic = std::nullopt;
   std::size_t archived_discussions_count = 0U;
   std::optional<std::string> active_workspace_path = std::nullopt;
   std::optional<bool> active_workspace_is_git = std::nullopt;

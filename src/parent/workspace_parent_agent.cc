@@ -1,7 +1,9 @@
 #include <poll.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <csignal>
@@ -9,6 +11,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -21,6 +24,7 @@
 
 #include "src/base/ascii_whitespace.h"
 #include "src/base/file_descriptor.h"
+#include "src/base/private_temp_file.h"
 #include "src/base/process_id.h"
 #include "src/base/terminal_size.h"
 #include "src/parent/agent/agent_provider_event_channel.h"
@@ -235,6 +239,76 @@ bool has_pty_control_chars(std::string_view const value) noexcept {
   });
 }
 
+std::vector<std::string> wrap_command_in_directory_with_status(
+    std::filesystem::path const& directory, std::filesystem::path const& status_file,
+    std::vector<std::string> command) {
+  std::vector<std::string> wrapped;
+  wrapped.reserve(command.size() + 6U);
+  wrapped.emplace_back("/bin/sh");
+  wrapped.emplace_back("-c");
+  wrapped.emplace_back(
+      R"(if cd -- "$1" 2>/dev/null; then printf 'ok' > "$2"; shift 2; exec "$@"; else printf 'fail' > "$2"; exit 1; fi)");
+  wrapped.emplace_back("moe-cd");
+  wrapped.push_back(directory.string());
+  wrapped.push_back(status_file.string());
+  wrapped.insert(wrapped.end(), std::make_move_iterator(command.begin()),
+                 std::make_move_iterator(command.end()));
+  return wrapped;
+}
+
+std::string wait_for_cd_status_file(TrayManager& trays, TrayId const& tray_id, PaneId const pane_id,
+                                    std::filesystem::path const& status_file,
+                                    std::optional<base::FileDescriptor> const view_descriptor) {
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (is_parent_shutdown_requested()) {
+      return "shutdown";
+    }
+    {
+      std::ifstream input(status_file, std::ios::binary);
+      std::string content;
+      if (input.is_open() && std::getline(input, content) && !content.empty()) {
+        return base::trim_ascii_whitespace(std::move(content));
+      }
+    }
+    std::vector<TrayPaneOutputSource> const sources = trays.output_sources();
+    std::optional<base::FileDescriptor> pane_fd;
+    for (TrayPaneOutputSource const& source : sources) {
+      if (source.tray_id == tray_id && source.pane_id == pane_id) {
+        pane_fd = source.file_descriptor;
+        break;
+      }
+    }
+    if (!pane_fd.has_value()) {
+      break;
+    }
+    pollfd pfd{.fd = pane_fd->value(), .events = POLLIN, .revents = 0};
+    int const ready = ::poll(&pfd, 1, 15);
+    if (ready < 0 && errno == EINTR) {
+      if (is_parent_shutdown_requested()) {
+        return "shutdown";
+      }
+      continue;
+    }
+    if (ready > 0 && (pfd.revents & POLLIN) != 0) {
+      std::optional<std::string> const output = trays.read_output(tray_id, pane_id);
+      if (output.has_value() && !output->empty() && view_descriptor.has_value()) {
+        write_all(*view_descriptor, encode_pane_view_frame(PaneViewOutput{
+                                        .tray_key = tray_id.key(),
+                                        .pane_id = pane_id,
+                                        .bytes = *output,
+                                    }));
+      }
+    }
+  }
+  std::ifstream input(status_file, std::ios::binary);
+  std::string content;
+  if (input.is_open() && std::getline(input, content)) {
+    return base::trim_ascii_whitespace(std::move(content));
+  }
+  return {};
+}
+
 std::vector<std::string> wrap_command_in_directory_if_needed(TrayManager const& trays,
                                                              AgentSessionLocation const& loc,
                                                              std::vector<std::string> command) {
@@ -305,10 +379,13 @@ std::optional<AgentSessionLocation> resolve_pane_location(TrayManager const& tra
   if (!snapshot.has_value()) {
     return std::nullopt;
   }
+  std::optional<std::filesystem::path> const live_cwd =
+      trays.pane_working_directory(tray_key, pane_id);
   return AgentSessionLocation{
       .tray_key = snapshot->id.key(),
       .tray_label = format_tray_display_name(snapshot->id, services),
-      .workspace_path = snapshot->working_directory,
+      .workspace_path =
+          (live_cwd.has_value() && !live_cwd->empty()) ? *live_cwd : snapshot->working_directory,
       .pane_id = pane_id,
   };
 }
@@ -333,6 +410,9 @@ bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneI
                                 std::optional<base::FileDescriptor> const view_descriptor) {
   auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
   while (std::chrono::steady_clock::now() < deadline) {
+    if (is_parent_shutdown_requested()) {
+      return false;
+    }
     if (trays.pane_is_prompt_ready(tray_id.key(), pane_id)) {
       return true;
     }
@@ -348,7 +428,14 @@ bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneI
       return false;
     }
     pollfd pfd{.fd = pane_fd->value(), .events = POLLIN, .revents = 0};
-    if (::poll(&pfd, 1, 25) > 0 && (pfd.revents & POLLIN) != 0) {
+    int const ready = ::poll(&pfd, 1, 25);
+    if (ready < 0 && errno == EINTR) {
+      if (is_parent_shutdown_requested()) {
+        return false;
+      }
+      continue;
+    }
+    if (ready > 0 && (pfd.revents & POLLIN) != 0) {
       std::optional<std::string> const output = trays.read_output(tray_id, pane_id);
       if (output.has_value() && !output->empty() && view_descriptor.has_value()) {
         write_all(*view_descriptor, encode_pane_view_frame(PaneViewOutput{
@@ -705,6 +792,11 @@ AgentLaunchResult launch_agent_in_tray(
       result.error = "Workspace directory does not exist: " + working_directory_override->string();
       return result;
     }
+    if (::access(working_directory_override->c_str(), R_OK | X_OK) != 0) {
+      result.error =
+          "Workspace directory is not accessible: " + working_directory_override->string();
+      return result;
+    }
     if (has_pty_control_chars(working_directory_override->string())) {
       result.error = "Workspace directory path contains unsafe control characters";
       return result;
@@ -750,16 +842,47 @@ AgentLaunchResult launch_agent_in_tray(
       provider, *loc, trays.pane_is_prompt_ready(target_tray_key, target_pane),
       *agent.event_channel, now, std::move(initial_prompt), std::move(provenance));
   if (plan.session_id.has_value()) {
-    std::vector<std::string> const exec_command =
-        (working_directory_override.has_value() && !working_directory_override->empty())
-            ? wrap_command_in_directory_if_needed(trays, *loc, plan.command)
-            : plan.command;
+    bool const use_explicit_dir =
+        working_directory_override.has_value() && !working_directory_override->empty();
+    std::optional<std::filesystem::path> cd_status_file;
+    std::vector<std::string> exec_command = plan.command;
+    if (use_explicit_dir) {
+      std::optional<std::filesystem::path> const live_cwd =
+          trays.pane_working_directory(loc->tray_key, loc->pane_id);
+      if (!live_cwd.has_value() || *live_cwd != loc->workspace_path) {
+        cd_status_file = base::create_private_temp_file(
+            base::default_user_private_directory("moe-cd-status"), "cd", "");
+        exec_command = wrap_command_in_directory_with_status(loc->workspace_path, *cd_status_file,
+                                                             plan.command);
+      }
+    }
     if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, exec_command)) {
+      if (cd_status_file.has_value()) {
+        std::error_code ignored;
+        std::filesystem::remove(*cd_status_file, ignored);
+      }
       cleanup_prompt_file_from_command(plan.command);
       agent.runtime.rollback_launch(*plan.session_id);
       agent.runtime.set_status_notice("Pane is busy or shell prompt is not ready");
       result.error = "Pane is busy or shell prompt is not ready";
       return result;
+    }
+    if (cd_status_file.has_value()) {
+      std::string const cd_status = wait_for_cd_status_file(trays, tray_snap->id, loc->pane_id,
+                                                            *cd_status_file, channels.view);
+      std::error_code ignored;
+      std::filesystem::remove(*cd_status_file, ignored);
+      if (cd_status != "ok") {
+        cleanup_prompt_file_from_command(plan.command);
+        agent.runtime.rollback_launch(*plan.session_id);
+        std::string const err = cd_status == "fail"
+                                    ? ("Handoff failed: unable to enter workspace directory " +
+                                       loc->workspace_path.string())
+                                    : "Handoff interrupted before entering workspace directory";
+        agent.runtime.set_status_notice(err);
+        result.error = err;
+        return result;
+      }
     }
     result.launched = true;
     result.session_id = *plan.session_id;

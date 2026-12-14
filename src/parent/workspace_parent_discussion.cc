@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <charconv>
+#include <exception>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -17,6 +18,7 @@
 #include "src/parent/ledger/ledger_types.h"
 #include "src/parent/tray/tray_id_kind.h"
 #include "src/parent/tray/tray_number.h"
+#include "src/parent/view/pane_view_protocol.h"
 #include "src/parent/workspace_parent_internal.h"
 #include "src/parent/workspace_parent_wire.h"
 
@@ -98,6 +100,17 @@ bool switch_to_discussion_handoff_tray(TrayManager& trays, std::string_view cons
     }
   }
   return false;
+}
+
+void send_discussion_handoff_result_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                          DiscussionHandoffResultEventInput const& input) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  if (std::optional<std::string> const payload = serialize_discussion_handoff_result_event(input);
+      payload.has_value()) {
+    write_all(*view_descriptor, encode_pane_view_frame(PaneViewUiEvent{.payload = *payload}));
+  }
 }
 
 }  // namespace
@@ -210,15 +223,20 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     std::string workspace_input = base::trim_ascii_whitespace(action.workspace_path);
     std::string tray_key = base::trim_ascii_whitespace(action.tray_key);
     std::string tray_label;
+    bool tray_valid = true;
     if (tray_key.empty()) {
       tray_key = trays.active_id().key();
       tray_label = trays.active_id().label();
     } else if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(tray_key);
                snap.has_value()) {
       tray_label = snap->id.label();
+    } else {
+      manager.set_status_notice("Unknown destination tray specified for discussion.");
+      publish = true;
+      tray_valid = false;
     }
-    bool workspace_resolved_ok = true;
-    if (workspace_input.empty()) {
+    bool workspace_resolved_ok = tray_valid;
+    if (workspace_resolved_ok && workspace_input.empty()) {
       std::optional<std::filesystem::path> const resolved_tray_ws =
           resolve_tray_workspace_directory(trays, std::string_view(tray_key));
       if (!resolved_tray_ws.has_value() || resolved_tray_ws->empty()) {
@@ -309,6 +327,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value()) {
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+        constexpr std::size_t WIRE_TRANSCRIPT_PAGE_BYTES = static_cast<std::size_t>(48U) * 1024U;
         DiscussionTranscriptPage const page = slice_discussion_transcript(
             *detail,
             DiscussionTranscriptPageRequest{
@@ -316,7 +335,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                 .from_prose_byte_offset = action.from_prose_byte_offset,
                 .max_turns = action.max_turns == 0U ? DEFAULT_DISCUSSION_TRANSCRIPT_PAGE_TURNS
                                                     : action.max_turns,
-                .max_bytes = MAX_DISCUSSION_TRANSCRIPT_PAGE_BYTES,
+                .max_bytes = WIRE_TRANSCRIPT_PAGE_BYTES,
             });
         send_discussion_transcript_page_event(channels.view, page, action.request_id);
       }
@@ -452,24 +471,33 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       }
     }
   } else if (kind == "handoff") {
+    auto fail_handoff = [&](std::string const& message) {
+      manager.set_status_notice(message);
+      send_discussion_handoff_result_event(channels.view, DiscussionHandoffResultEventInput{
+                                                              .request_id = action.request_id,
+                                                              .discussion_id = action.discussion_id,
+                                                              .ok = false,
+                                                              .error = message,
+                                                          });
+      publish = true;
+    };
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
-        id.has_value()) {
+        !id.has_value()) {
+      fail_handoff("Invalid discussion ID for handoff.");
+    } else {
       Discussion const* const existing = manager.find(*id);
       if (existing == nullptr) {
-        manager.set_status_notice("Discussion is not available for handoff.");
-        publish = true;
+        fail_handoff("Discussion is not available for handoff.");
       } else if (std::optional<std::string> const ineligible =
                      discussion_handoff_ineligible_reason(*existing);
                  ineligible.has_value()) {
-        manager.set_status_notice(*ineligible);
         send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
-        publish = true;
+        fail_handoff(*ineligible);
       } else if (action.summary_revision == 0U ||
                  action.summary_revision != existing->summary_revision) {
-        manager.set_status_notice(
-            "Discussion summary changed since preview opened; refresh preview before handing off.");
         send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
-        publish = true;
+        fail_handoff(
+            "Discussion summary changed since preview opened; refresh preview before handing off.");
       } else {
         Discussion const snapshot = *existing;
         std::optional<AgentProvider> const chosen = parse_discussion_provider(action.provider);
@@ -490,74 +518,84 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
 
         if (!chosen.has_value() ||
             std::ranges::find(snapshot.participants, *chosen) == snapshot.participants.end()) {
-          manager.set_status_notice("Select one of the discussion participants as implementer.");
-          publish = true;
+          fail_handoff("Select one of the discussion participants as implementer.");
         } else if (base::trim_ascii_whitespace(action.prompt).empty()) {
-          manager.set_status_notice("Handoff prompt must not be empty.");
-          publish = true;
+          fail_handoff("Handoff prompt must not be empty.");
         } else if (has_live_implementer && !action.allow_replace_live_implementer) {
-          manager.set_status_notice("Discussion already has a live implementer (" +
-                                    snapshot.bound_implementer_session_id->value() +
-                                    "); confirm replacement before launching a new one.");
           send_discussion_detail_event(channels.view, snapshot, queue, agent.runtime);
-          publish = true;
+          fail_handoff("Discussion already has a live implementer (" +
+                       snapshot.bound_implementer_session_id->value() +
+                       "); confirm replacement before launching a new one.");
         } else if (!workspace_ready) {
-          manager.set_status_notice(
-              "Handoff blocked: frozen workspace directory no longer exists.");
-          publish = true;
+          fail_handoff("Handoff blocked: frozen workspace directory no longer exists.");
         } else if (!switch_to_discussion_handoff_tray(trays, snapshot.location.tray_key)) {
-          manager.set_status_notice("Handoff blocked: target tray '" + snapshot.location.tray_key +
-                                    "' is unavailable.");
-          publish = true;
+          fail_handoff("Handoff blocked: target tray '" + snapshot.location.tray_key +
+                       "' is unavailable.");
         } else {
-          std::string const& approved_prompt = action.prompt;
-          std::string const launch_tray_key = trays.active_id().key();
+          try {
+            std::string const& approved_prompt = action.prompt;
+            std::string const launch_tray_key = trays.active_id().key();
 
-          AgentLaunchProvenance provenance{
-              .spawned_by = "Discussion " + snapshot.id.value(),
-              .ledger_item_id = snapshot.ledger_item_id,
-              .spawn_depth = 0U,
-          };
-          AgentLaunchResult const launched = launch_agent_in_tray(
-              trays, dispatcher, agent, services, launch_tray_key, *chosen, approved_prompt,
-              channels, std::move(provenance), snapshot.location.workspace_path);
-          sources_invalidated = launched.sources_invalidated || sources_invalidated;
-          redraw = launched.redraw || redraw;
+            AgentLaunchProvenance provenance{
+                .spawned_by = "Discussion " + snapshot.id.value(),
+                .ledger_item_id = snapshot.ledger_item_id,
+                .spawn_depth = 0U,
+            };
+            AgentLaunchResult const launched = launch_agent_in_tray(
+                trays, dispatcher, agent, services, launch_tray_key, *chosen, approved_prompt,
+                channels, std::move(provenance), snapshot.location.workspace_path);
+            sources_invalidated = launched.sources_invalidated || sources_invalidated;
+            redraw = launched.redraw || redraw;
 
-          if (!launched.launched || !launched.session_id.has_value()) {
-            manager.set_status_notice(
-                launched.error.value_or("Failed to launch implementer agent for handoff."));
-            publish = true;
-          } else {
-            static_cast<void>(manager.record_handoff(snapshot.id, *chosen, approved_prompt,
-                                                     *launched.session_id, now));
-            if (snapshot.ledger_item_id.has_value() &&
-                is_valid_ledger_item_id(*snapshot.ledger_item_id)) {
-              static_cast<void>(services.ledger.manager.record_dispatch(
-                  LedgerDispatchRecord{
-                      .id = LedgerItemId(*snapshot.ledger_item_id),
-                      .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
-                      .provider = std::string(agent_provider_wire_name(*chosen)),
-                      .tray_key = launched.tray_key,
-                      .session_id = launched.session_id->value(),
-                      .discussion_id = snapshot.id.value(),
-                  },
-                  current_ledger_timestamp_ms()));
-              send_ledger_snapshot_event(channels.view, services.ledger.manager);
+            if (!launched.launched || !launched.session_id.has_value()) {
+              fail_handoff(
+                  launched.error.value_or("Failed to launch implementer agent for handoff."));
+            } else {
+              bool const persisted = manager.record_handoff(snapshot.id, *chosen, approved_prompt,
+                                                            *launched.session_id, now);
+              if (snapshot.ledger_item_id.has_value() &&
+                  is_valid_ledger_item_id(*snapshot.ledger_item_id)) {
+                static_cast<void>(services.ledger.manager.record_dispatch(
+                    LedgerDispatchRecord{
+                        .id = LedgerItemId(*snapshot.ledger_item_id),
+                        .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+                        .provider = std::string(agent_provider_wire_name(*chosen)),
+                        .tray_key = launched.tray_key,
+                        .session_id = launched.session_id->value(),
+                        .discussion_id = snapshot.id.value(),
+                    },
+                    current_ledger_timestamp_ms()));
+                send_ledger_snapshot_event(channels.view, services.ledger.manager);
+              }
+              if (launched.pane_id.has_value()) {
+                static_cast<void>(trays.focus_tray_pane(launched.tray_key, *launched.pane_id));
+              }
+              if (Discussion const* const updated = manager.find(snapshot.id); updated != nullptr) {
+                send_discussion_detail_event(channels.view, *updated, queue, agent.runtime);
+              }
+              send_discussion_handoff_result_event(channels.view,
+                                                   DiscussionHandoffResultEventInput{
+                                                       .request_id = action.request_id,
+                                                       .discussion_id = snapshot.id.value(),
+                                                       .ok = true,
+                                                       .session_id = launched.session_id->value(),
+                                                   });
+              manager.set_open_discussion(std::nullopt);
+              if (persisted) {
+                manager.set_status_notice("Handed off to " +
+                                          std::string(agent_provider_display_name(*chosen)) + " (" +
+                                          launched.session_id->value() + ")");
+              } else {
+                manager.set_status_notice("Implementer launched (" + launched.session_id->value() +
+                                          "), but discussion handoff state failed to save: " +
+                                          manager.status_notice().value_or("store error"));
+              }
+              sources_invalidated = true;
+              redraw = true;
+              publish = true;
             }
-            if (launched.pane_id.has_value()) {
-              static_cast<void>(trays.focus_tray_pane(launched.tray_key, *launched.pane_id));
-            }
-            if (Discussion const* const updated = manager.find(snapshot.id); updated != nullptr) {
-              send_discussion_detail_event(channels.view, *updated, queue, agent.runtime);
-            }
-            manager.set_open_discussion(std::nullopt);
-            manager.set_status_notice("Handed off to " +
-                                      std::string(agent_provider_display_name(*chosen)) + " (" +
-                                      launched.session_id->value() + ")");
-            sources_invalidated = true;
-            redraw = true;
-            publish = true;
+          } catch (std::exception const& error) {
+            fail_handoff(std::string("Handoff failed unexpectedly: ") + error.what());
           }
         }
       }

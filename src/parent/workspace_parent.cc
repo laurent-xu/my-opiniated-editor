@@ -81,6 +81,12 @@ void handle_stop_signal(int const signal_number) {
   stop_requested = 1;
 }
 
+}  // namespace
+
+bool is_parent_shutdown_requested() noexcept { return stop_requested != 0; }
+
+namespace {
+
 std::optional<base::FileDescriptor> inherited_descriptor_from_environment(
     char const* const environment) {
   char const* const value = std::getenv(environment);
@@ -454,6 +460,7 @@ bool poll_agent_overlay(TrayManager& trays, ParentCommandDispatcher& command_dis
     agent.overlay.reset();
     agent.preview_redraw_dirty = false;
     if (selected.has_value()) {
+      bool const had_open_discussion = services.discussion.manager.open_discussion_id().has_value();
       services.discussion.manager.set_open_discussion(std::nullopt);
       AgentSession const* const before = agent.runtime.find(*selected);
       bool const will_resume =
@@ -466,7 +473,8 @@ bool poll_agent_overlay(TrayManager& trays, ParentCommandDispatcher& command_dis
            (trays.pane_is_prompt_ready(before->location.tray_key, before->location.pane_id) &&
             !trays.pane_has_foreground_process(before->location.tray_key,
                                                before->location.pane_id)));
-      static_cast<void>(focus_or_resume_session(*selected, trays, agent, services, channels.view));
+      static_cast<void>(focus_or_resume_session(*selected, trays, agent, services, channels.view,
+                                                had_open_discussion));
       if (pending_quote.has_value()) {
         if (AgentSession const* const target = agent.runtime.find(*selected);
             target != nullptr && target->state != AgentSessionState::ARCHIVED &&

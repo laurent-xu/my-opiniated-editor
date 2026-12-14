@@ -316,6 +316,74 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   EXPECT_NE(page_json->find("\"requestId\":\"req-42\""), std::string::npos);
   EXPECT_NE(page_json->find("\"proseTotalBytes\":14"), std::string::npos);
   EXPECT_NE(page_json->find("\"prose\":\"Proposal prose\""), std::string::npos);
+
+  // Oversized discussion detail & transcript envelopes MUST stay strictly bounded <= 60 KiB
+  // and requestId must be capped.
+  disc.current_brief = std::string(40000U, 'B');
+  disc.approved_handoff_prompt = std::string(40000U, 'A');
+  for (int i = 0; i < 40; ++i) {
+    disc.current_points.push_back(DiscussionDecisionPoint{
+        .id = DecisionPointId("p" + std::to_string(i)),
+        .revision = 1U,
+        .title = std::string(500U, 'T'),
+        .recommendation = std::string(1500U, 'R'),
+        .raised_by = AgentProvider::ANTIGRAVITY,
+    });
+  }
+  std::optional<std::string> const bounded_detail =
+      serialize_discussion_detail_event(disc, 1U, false);
+  if (!bounded_detail.has_value()) {
+    FAIL() << "expected bounded discussion detail JSON";
+    return;
+  }
+  EXPECT_LE(bounded_detail->size(), static_cast<std::size_t>(60U) * 1024U);
+
+  std::string const huge_req_id(2000U, 'q');
+  DiscussionTranscriptPage const small_page =
+      slice_discussion_transcript(disc, DiscussionTranscriptPageRequest{
+                                            .from_index = 0U,
+                                            .max_turns = 5U,
+                                            .max_bytes = static_cast<std::size_t>(48U) * 1024U,
+                                        });
+  std::optional<std::string> const bounded_page =
+      serialize_discussion_transcript_page_event(small_page, huge_req_id);
+  if (!bounded_page.has_value()) {
+    FAIL() << "expected bounded transcript page JSON";
+    return;
+  }
+  EXPECT_LE(bounded_page->size(), static_cast<std::size_t>(60U) * 1024U);
+  EXPECT_EQ(bounded_page->find(huge_req_id), std::string::npos);
+
+  // Correlated handoff result event (ok & error cases).
+  std::optional<std::string> const ok_handoff =
+      serialize_discussion_handoff_result_event(DiscussionHandoffResultEventInput{
+          .request_id = "ho-1",
+          .discussion_id = "disc-9",
+          .ok = true,
+          .session_id = "agent-77",
+      });
+  if (!ok_handoff.has_value()) {
+    FAIL() << "expected handoff ok event JSON";
+    return;
+  }
+  EXPECT_NE(ok_handoff->find("\"event\":\"discussionHandoffResult\""), std::string::npos);
+  EXPECT_NE(ok_handoff->find("\"requestId\":\"ho-1\""), std::string::npos);
+  EXPECT_NE(ok_handoff->find("\"ok\":true"), std::string::npos);
+  EXPECT_NE(ok_handoff->find("\"sessionId\":\"agent-77\""), std::string::npos);
+
+  std::optional<std::string> const err_handoff =
+      serialize_discussion_handoff_result_event(DiscussionHandoffResultEventInput{
+          .request_id = "ho-2",
+          .discussion_id = "disc-9",
+          .ok = false,
+          .error = "Stale revision",
+      });
+  if (!err_handoff.has_value()) {
+    FAIL() << "expected handoff error event JSON";
+    return;
+  }
+  EXPECT_NE(err_handoff->find("\"ok\":false"), std::string::npos);
+  EXPECT_NE(err_handoff->find("\"error\":\"Stale revision\""), std::string::npos);
 }
 
 }  // namespace

@@ -475,6 +475,9 @@ int run_spawn_tray_cli_command(std::span<char*> arguments);
 int run_list_trays_cli_command(std::span<char*> arguments);
 int run_moe_cli_command(std::span<char*> arguments);
 
+// Process lifecycle signal check (workspace_parent.cc).
+[[nodiscard]] bool is_parent_shutdown_requested() noexcept;
+
 // Input routing and parent command dispatch (workspace_parent_commands.cc).
 bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& command_dispatcher,
                              AgentContext& agent, WorkspaceServices& services,

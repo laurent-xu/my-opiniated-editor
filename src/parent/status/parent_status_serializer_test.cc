@@ -697,6 +697,49 @@ TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtecte
   EXPECT_NE(bounded.find(R"("id":"disc-79")"), std::string::npos);
   EXPECT_NE(bounded.find(R"("id":"disc-78")"), std::string::npos);
   EXPECT_NE(bounded.find(R"("pendingArchiveDiscussionGeneration":42)"), std::string::npos);
+
+  // Pass 4 hard size invariant: even a PROTECTED row with a massive non-topic identifier
+  // (100 KiB trayKey + 100 KiB workspacePath + 100 KiB topic) MUST NOT exceed max_bytes.
+  moe::parent::AgentQueueStatus huge_queue;
+  huge_queue.side_pane_open = true;
+  huge_queue.counts = {.agents = 1U, .working = 1U, .action = 0U, .unread = 0U};
+  huge_queue.open_discussion_id = "disc-huge";
+  huge_queue.pending_archive_discussion_id = "disc-huge";
+  huge_queue.pending_archive_discussion_generation = 9U;
+  huge_queue.pending_archive_discussion_topic = std::string(10000U, 'T');
+  huge_queue.active_workspace_path = "/" + std::string(20000U, 'w');
+  moe::parent::DiscussionQueueStatusSummary huge_summary;
+  huge_summary.topic = std::string(20000U, 't');
+  huge_summary.resolution_status = "inProgress";
+  huge_summary.resolution_label = "In Progress";
+  huge_summary.workspace_path = "/" + std::string(20000U, 'p');
+  moe::parent::AgentQueueStatusItem huge_item;
+  huge_item.id = "disc-huge";
+  huge_item.state = moe::parent::AgentSessionState::WORKING;
+  huge_item.tray_key = "custom:" + std::string(40000U, 'k');
+  huge_item.tray_label = std::string(20000U, 'l');
+  huge_item.age_label = "1s";
+  huge_item.discussion = std::move(huge_summary);
+  huge_queue.sessions.push_back(std::move(huge_item));
+
+  moe::parent::ParentStatus huge_status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .agent_queue = std::move(huge_queue),
+      .trays = {},
+      .panes = {},
+      .repositories = {},
+  };
+  constexpr std::size_t TIGHT_BUDGET = static_cast<std::size_t>(4U) * 1024U;
+  std::string const tight_bounded =
+      moe::parent::serialize_parent_status_bounded(std::move(huge_status), pane_view, TIGHT_BUDGET);
+  EXPECT_LE(tight_bounded.size(), TIGHT_BUDGET);
+  EXPECT_NE(tight_bounded.find(R"("openDiscussionId":"disc-huge")"), std::string::npos);
+  EXPECT_NE(tight_bounded.find(R"("pendingArchiveDiscussionGeneration":9)"), std::string::npos);
+  EXPECT_NE(tight_bounded.find(R"("pendingArchiveDiscussionTopic":)"), std::string::npos);
 }
 
 }  // namespace

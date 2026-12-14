@@ -52,6 +52,7 @@ cc_library(
         ":workspace_parent_wire",
         "//src/base:ascii_whitespace",
         "//src/base:file_descriptor",
+        "//src/base:private_temp_file",
         "//src/base:process_id",
         "//src/base:terminal_size",
         "//src/parent/agent:agent_picker_preview",

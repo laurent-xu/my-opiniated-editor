@@ -280,3 +280,12 @@ message DiscussionTranscriptPageEvent {
   uint32 from_prose_byte_offset = 9;
   uint32 next_prose_byte_offset = 10;
 }
+
+message DiscussionHandoffResultEvent {
+  string event = 1;
+  string request_id = 2;
+  string discussion_id = 3;
+  bool ok = 4;
+  optional string session_id = 5;
+  optional string error = 6;
+}

@@ -657,15 +657,88 @@ std::optional<std::string> serialize_discussion_detail_event(
         sanitize_utf8_wire_text(discussion.last_failure_diagnostics, MAX_DIAG_BYTES));
   }
 
-  return serialize_ui_proto(envelope);
+  constexpr std::size_t MAX_DETAIL_EVENT_BYTES = static_cast<std::size_t>(60U) * 1024U;
+  std::optional<std::string> serialized = serialize_ui_proto(envelope);
+  if (!serialized.has_value() || serialized->size() <= MAX_DETAIL_EVENT_BYTES) {
+    return serialized;
+  }
+
+  // Pass 1: compact verbose preview & diagnostics fields while preserving core executive summary.
+  out->set_handoff_prompt_preview(sanitize_utf8_wire_text(out->handoff_prompt_preview(), 8192U));
+  if (out->has_approved_handoff_prompt()) {
+    out->set_approved_handoff_prompt(
+        sanitize_utf8_wire_text(out->approved_handoff_prompt(), 8192U));
+  }
+  out->set_current_brief(sanitize_utf8_wire_text(out->current_brief(), 12288U));
+  if (out->has_last_failure_diagnostics()) {
+    out->set_last_failure_diagnostics(
+        sanitize_utf8_wire_text(out->last_failure_diagnostics(), 1024U));
+  }
+  for (int i = 0; i < out->nudges_size(); ++i) {
+    out->mutable_nudges(i)->set_message(sanitize_utf8_wire_text(out->nudges(i).message(), 1024U));
+  }
+  for (int i = 0; i < out->curated_trail_size(); ++i) {
+    out->mutable_curated_trail(i)->set_summary(
+        sanitize_utf8_wire_text(out->curated_trail(i).summary(), 512U));
+  }
+  for (int i = 0; i < out->points_size(); ++i) {
+    auto* const pt = out->mutable_points(i);
+    pt->set_title(sanitize_utf8_wire_text(pt->title(), 256U));
+    pt->set_recommendation(sanitize_utf8_wire_text(pt->recommendation(), 512U));
+    for (int j = 0; j < pt->stances_size(); ++j) {
+      auto* const st = pt->mutable_stances(j);
+      st->set_rationale(sanitize_utf8_wire_text(st->rationale(), 512U));
+      if (st->has_alternative()) {
+        st->set_alternative(sanitize_utf8_wire_text(st->alternative(), 512U));
+      }
+    }
+  }
+  serialized = serialize_ui_proto(envelope);
+  if (!serialized.has_value() || serialized->size() <= MAX_DETAIL_EVENT_BYTES) {
+    return serialized;
+  }
+
+  // Pass 2: trim secondary lists and further compact text so the envelope strictly fits budget.
+  out->set_topic(sanitize_utf8_wire_text(out->topic(), 512U));
+  out->set_current_brief(sanitize_utf8_wire_text(out->current_brief(), 4096U));
+  out->set_handoff_prompt_preview(sanitize_utf8_wire_text(out->handoff_prompt_preview(), 4096U));
+  if (out->has_approved_handoff_prompt()) {
+    out->set_approved_handoff_prompt(
+        sanitize_utf8_wire_text(out->approved_handoff_prompt(), 4096U));
+  }
+  out->clear_working_assumptions();
+  out->clear_current_refs();
+  out->clear_curated_trail();
+  while (out->nudges_size() > 5) {
+    out->mutable_nudges()->DeleteSubrange(0, 1);
+  }
+  serialized = serialize_ui_proto(envelope);
+  if (!serialized.has_value() || serialized->size() <= MAX_DETAIL_EVENT_BYTES) {
+    return serialized;
+  }
+
+  // Pass 3: hard final guarantee — trim remaining lists until envelope fits budget.
+  out->clear_nudges();
+  while (out->points_size() > 0 && serialized.has_value() &&
+         serialized->size() > MAX_DETAIL_EVENT_BYTES) {
+    out->mutable_points()->RemoveLast();
+    serialized = serialize_ui_proto(envelope);
+  }
+  while (out->batched_user_decisions_size() > 0 && serialized.has_value() &&
+         serialized->size() > MAX_DETAIL_EVENT_BYTES) {
+    out->mutable_batched_user_decisions()->RemoveLast();
+    serialized = serialize_ui_proto(envelope);
+  }
+  return serialized;
 }
 
 std::optional<std::string> serialize_discussion_transcript_page_event(
     DiscussionTranscriptPage const& page, std::string_view const request_id) {
+  constexpr std::size_t MAX_REQUEST_ID_BYTES = 128U;
   discussion_wire::DiscussionTranscriptPageEvent message;
   message.set_event("discussionTranscriptPage");
   message.set_discussion_id(page.discussion_id.value());
-  message.set_request_id(std::string(request_id));
+  message.set_request_id(sanitize_utf8_wire_text(request_id, MAX_REQUEST_ID_BYTES));
   message.set_total_turns(static_cast<std::uint32_t>(page.total_turns));
   message.set_from_index(static_cast<std::uint32_t>(page.from_index));
   message.set_from_prose_byte_offset(static_cast<std::uint32_t>(page.from_prose_byte_offset));
@@ -721,6 +794,23 @@ std::optional<std::string> serialize_discussion_transcript_page_event(
     out->set_created_at_ms(turn.created_at.milliseconds_since_epoch());
   }
 
+  return serialize_ui_proto(message);
+}
+
+std::optional<std::string> serialize_discussion_handoff_result_event(
+    DiscussionHandoffResultEventInput const& input) {
+  constexpr std::size_t MAX_REQUEST_ID_BYTES = 128U;
+  discussion_wire::DiscussionHandoffResultEvent message;
+  message.set_event("discussionHandoffResult");
+  message.set_request_id(sanitize_utf8_wire_text(input.request_id, MAX_REQUEST_ID_BYTES));
+  message.set_discussion_id(std::string(input.discussion_id));
+  message.set_ok(input.ok);
+  if (input.session_id.has_value() && !input.session_id->empty()) {
+    message.set_session_id(std::string(*input.session_id));
+  }
+  if (input.error.has_value() && !input.error->empty()) {
+    message.set_error(sanitize_utf8_wire_text(*input.error, 1024U));
+  }
   return serialize_ui_proto(message);
 }
 

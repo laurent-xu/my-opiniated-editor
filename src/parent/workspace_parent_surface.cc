@@ -190,6 +190,14 @@ AgentQueueStatus build_agent_queue_status(TrayManager const& trays, AgentContext
       services.discussion.manager.pending_archive_details();
   std::size_t const archived_discussions =
       services.discussion.manager.archived_discussions().size();
+  std::optional<std::string> pending_archive_discussion_topic;
+  if (pending_archive.has_value()) {
+    if (Discussion const* const pending_disc =
+            services.discussion.manager.find(pending_archive->id);
+        pending_disc != nullptr) {
+      pending_archive_discussion_topic = truncate_utf8_preview(pending_disc->topic, 120U);
+    }
+  }
   AgentQueueStatus status{
       .side_pane_open = agent.runtime.side_pane_open(),
       .counts = UnifiedQueueCoordinator::compute_attention_counts(agent.runtime,
@@ -219,6 +227,7 @@ AgentQueueStatus build_agent_queue_status(TrayManager const& trays, AgentContext
       .pending_archive_discussion_generation =
           pending_archive.has_value() ? std::optional<std::uint64_t>(pending_archive->generation)
                                       : std::nullopt,
+      .pending_archive_discussion_topic = std::move(pending_archive_discussion_topic),
       .archived_discussions_count = archived_discussions,
       .active_workspace_path = (active_ws.has_value() && !active_ws->empty())
                                    ? std::optional<std::string>(active_ws->string())
