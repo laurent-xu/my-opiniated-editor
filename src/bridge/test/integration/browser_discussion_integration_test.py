@@ -1,6 +1,7 @@
 import fcntl
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import subprocess
@@ -235,7 +236,7 @@ printf '%s' "$last_arg" > "{handoff_prompt_file}"
   printf 'SPAWNED_BY=%s\\n' "$MOE_AGENT_SPAWNED_BY"
 }} > "{handoff_log}"
 printf '{{"session_id":"codex-handoff-1","hook_event_name":"Stop","prompt":"Implemented SQLite handoff"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
-sleep 30
+exec sleep 30
 """,
         )
 
@@ -2015,7 +2016,7 @@ printf 'ran\\n' > "{live_marker}"
 if [ -f "{handoff_exit_flag}" ]; then
   exit 0
 fi
-sleep 30
+exec sleep 30
 """,
         )
 
@@ -2073,6 +2074,7 @@ sleep 30
                     "discussionId": "disc-1",
                     "fromIndex": 0,
                     "maxTurns": 5,
+                    "summaryRevision": rev,
                     "requestId": "req-r4-decpage",
                 }
             )
@@ -2431,7 +2433,7 @@ EOF
   printf '%s\\n' '{"type":"turn.completed"}'
   exit 0
 fi
-sleep 30
+exec sleep 30
 """,
         )
 
@@ -2648,7 +2650,7 @@ if [ -f "{closed_exit_flag}" ]; then
   printf '{{"session_id":"codex-r5-closed-99","hook_event_name":"Stop","prompt":"Done"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
   exit 0
 fi
-sleep 30
+exec sleep 30
 """,
         )
 
@@ -2881,7 +2883,7 @@ EOF
   exit 0
 fi
 printf 'ran\\n' > "{handoff_marker}"
-sleep 30
+exec sleep 30
 """,
         )
 
@@ -3200,7 +3202,7 @@ fi
 if [ -f "{picker_archive_arm}" ]; then
   printf 'ran\\n' > "{picker_archive_ran}"
 fi
-sleep 30
+exec sleep 30
 """,
         )
 
@@ -3705,7 +3707,7 @@ if [ -f "{closed_exit_flag}" ]; then
   printf '{{"session_id":"codex-r7-closed-99","hook_event_name":"Stop","prompt":"Closing"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
   exit 0
 fi
-sleep 30
+exec sleep 30
 """,
         )
 
@@ -4154,9 +4156,12 @@ printf 'CWD=%s|ARGS=%s\\n' "$(pwd)" "$*" >> {codex_launch_log}
 if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
   printf '{{"session_id":"codex-r8-%s","hook_event_name":"Stop","prompt":"Interactive"}}' "$$" | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
 fi
-while IFS= read -r line; do
-  printf 'STDIN=%s\\n' "$line" >> {codex_stdin_log}
-done
+exec {shlex.quote(sys.executable)} -u -c 'import sys
+out = open(sys.argv[1], "a", encoding="utf-8")
+for line in sys.stdin:
+    out.write("STDIN=" + line)
+    out.flush()
+' {shlex.quote(str(codex_stdin_log))}
 """,
         )
 
@@ -4770,7 +4775,7 @@ printf 'LAUNCHED|LEN=%s\\n' "${{#2}}" >> {codex_launch_log}
 if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
   printf '{{"session_id":"codex-r9-%s","hook_event_name":"Stop","prompt":"Interactive"}}' "$$" | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
 fi
-sleep 30
+exec sleep 30
 """,
         )
 

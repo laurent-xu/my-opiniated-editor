@@ -7,7 +7,6 @@
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/user.h>
 #include <sys/wait.h>
@@ -1046,44 +1045,6 @@ TraceExecTargetKind classify_traced_exec_target(pid_t const child) {
   return TraceExecTargetKind::DIRECT_BINARY;
 }
 
-bool is_child_blocked_on_stderr_write(pid_t const child) {
-  std::string const proc_path = "/proc/" + std::to_string(child) + "/syscall";
-  int const fd = ::open(proc_path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
-    return false;
-  }
-  std::array<char, 128> buf{};
-  ssize_t const n = ::read(fd, buf.data(), buf.size() - 1U);
-  ::close(fd);
-  if (n <= 0) {
-    return false;
-  }
-  std::string_view line(buf.data(), static_cast<std::size_t>(n));
-  std::size_t const sp1 = line.find(' ');
-  if (sp1 == std::string_view::npos) {
-    return false;
-  }
-  std::string_view const nr_tok = line.substr(0U, sp1);
-  long syscall_nr = -1L;
-  auto const r1 = std::from_chars(nr_tok.data(), nr_tok.data() + nr_tok.size(), syscall_nr);
-  if (r1.ec != std::errc{} || r1.ptr != nr_tok.data() + nr_tok.size()) {
-    return false;
-  }
-  if (syscall_nr != SYS_write && syscall_nr != SYS_writev) {
-    return false;
-  }
-  std::string_view rest = line.substr(sp1 + 1U);
-  std::size_t const sp2 = rest.find_first_of(" \n\t");
-  std::string_view arg0_tok = (sp2 == std::string_view::npos) ? rest : rest.substr(0U, sp2);
-  if (arg0_tok.starts_with("0x") || arg0_tok.starts_with("0X")) {
-    arg0_tok.remove_prefix(2U);
-  }
-  unsigned long long arg0 = 0ULL;
-  auto const r2 = std::from_chars(arg0_tok.data(), arg0_tok.data() + arg0_tok.size(), arg0, 16);
-  return r2.ec == std::errc{} && r2.ptr == arg0_tok.data() + arg0_tok.size() &&
-         arg0 == static_cast<unsigned long long>(STDERR_FILENO);
-}
-
 int run_verified_launch_command(std::span<char*> const arguments) {
   // Usage: workspace_parent --verified-launch <ticket> <claimed> <committed> <status> <dir> --
   //        <cmd> [args...]
@@ -1192,13 +1153,9 @@ int run_verified_launch_command(std::span<char*> const arguments) {
 
   sigset_t block_set{};
   sigset_t prev_set{};
-  sigset_t sigchld_set{};
   sigemptyset(&block_set);
   sigaddset(&block_set, SIGINT);
   sigaddset(&block_set, SIGTERM);
-  sigaddset(&block_set, SIGCHLD);
-  sigemptyset(&sigchld_set);
-  sigaddset(&sigchld_set, SIGCHLD);
   static_cast<void>(::sigprocmask(SIG_BLOCK, &block_set, &prev_set));
 
   pid_t const child = ::fork();
@@ -1329,16 +1286,12 @@ int run_verified_launch_command(std::span<char*> const arguments) {
 
   // Supervisor keeps running through SIGINT/SIGTERM so the provider child handles signals directly
   // and this supervisor verifies PTRACE_EVENT_EXEC + ELF AT_ENTRY completion (following chained
-  // env/shell execs and catching failed wrapper dispatch exits 126/127), detaches cleanly,
-  // publishes status, and reaps child before returning control to the pane's interactive shell.
+  // env/shell execs without any elapsed-time confirmation heuristic and rejecting every nonzero
+  // pre-confirmation shell exit), detaches cleanly, publishes status, and reaps child before
+  // returning control to the pane's interactive shell.
   static_cast<void>(std::signal(SIGINT, SIG_IGN));
   static_cast<void>(std::signal(SIGTERM, SIG_IGN));
-  // Unblock SIGINT/SIGTERM (now SIG_IGN) while keeping SIGCHLD blocked for sigtimedwait().
-  sigset_t unblock_term{};
-  sigemptyset(&unblock_term);
-  sigaddset(&unblock_term, SIGINT);
-  sigaddset(&unblock_term, SIGTERM);
-  static_cast<void>(::sigprocmask(SIG_UNBLOCK, &unblock_term, nullptr));
+  static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
   ::close(exec_pipe[1]);
 
   bool child_reaped = false;
@@ -1354,10 +1307,6 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   std::size_t exec_hops = 0U;
   constexpr std::size_t MAX_EXEC_HOPS = 8U;
   bool shell_post_entry_monitoring = false;
-  std::chrono::steady_clock::time_point shell_confirm_deadline{};
-  std::chrono::steady_clock::time_point shell_max_stderr_deadline{};
-  bool waiting_detach_stop = false;
-  bool synthetic_sigstop_pending = false;
 
   auto abort_traced_child = [&](std::string reason) {
     trace_error = std::move(reason);
@@ -1371,10 +1320,10 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   };
 
   auto enter_shell_post_entry_monitoring = [&]() -> bool {
+    // R10-H3: Never treat elapsed time as proof of provider startup. Keep tracing the shell wrapper
+    // until it either chains execve() into a verified DIRECT_BINARY (AT_ENTRY) or exits 0 cleanly;
+    // any nonzero exit or signal fails closed with exec_fail.
     shell_post_entry_monitoring = true;
-    auto const now = std::chrono::steady_clock::now();
-    shell_confirm_deadline = now + std::chrono::milliseconds(150);
-    shell_max_stderr_deadline = now + std::chrono::milliseconds(500);
     if (::ptrace(PTRACE_CONT, child, 0UL, 0UL) != 0) {
       abort_traced_child("exec_fail:unable to continue shell wrapper verification");
       return false;
@@ -1383,43 +1332,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   };
 
   while (!provider_confirmed && !child_reaped) {
-    pid_t w = -1;
-    if (shell_post_entry_monitoring && !waiting_detach_stop) {
-      w = ::waitpid(child, &wstatus, WNOHANG);
-      if (w == 0) {
-        auto const now = std::chrono::steady_clock::now();
-        if (now >= shell_confirm_deadline) {
-          if (now < shell_max_stderr_deadline && is_child_blocked_on_stderr_write(child)) {
-            timespec const wait_slice{.tv_sec = 0, .tv_nsec = 10L * 1000L * 1000L};
-            static_cast<void>(::sigtimedwait(&sigchld_set, nullptr, &wait_slice));
-            continue;
-          }
-          if (::kill(child, SIGSTOP) == 0) {
-            waiting_detach_stop = true;
-            synthetic_sigstop_pending = true;
-            continue;
-          }
-          if (errno == ESRCH) {
-            continue;
-          }
-          abort_traced_child("exec_fail:unable to synchronize shell wrapper detach");
-          break;
-        }
-        auto const rem_ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(shell_confirm_deadline - now);
-        auto const slice_ns =
-            std::min<std::chrono::nanoseconds>(rem_ns, std::chrono::milliseconds(10));
-        timespec const wait_slice{
-            .tv_sec = 0,
-            .tv_nsec = static_cast<long>(std::max<std::int64_t>(slice_ns.count(), 100000L)),
-        };
-        static_cast<void>(::sigtimedwait(&sigchld_set, nullptr, &wait_slice));
-        continue;
-      }
-    } else {
-      w = ::waitpid(child, &wstatus, 0);
-    }
-
+    pid_t const w = ::waitpid(child, &wstatus, 0);
     if (w < 0) {
       if (errno == EINTR) {
         continue;
@@ -1434,11 +1347,11 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       if (shell_post_entry_monitoring) {
         if (WIFEXITED(wstatus)) {
           int const exit_code = WEXITSTATUS(wstatus);
-          if (exit_code == 126 || exit_code == 127) {
+          if (exit_code == 0) {
+            provider_confirmed = true;
+          } else {
             trace_error =
                 "exec_fail:provider wrapper failed with exit " + std::to_string(exit_code);
-          } else {
-            provider_confirmed = true;
           }
         } else if (WIFSIGNALED(wstatus)) {
           trace_error = "exec_fail:provider terminated by signal " +
@@ -1476,7 +1389,6 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       exec_event_seen = true;
       entry_bp = {};
       shell_post_entry_monitoring = false;
-      waiting_detach_stop = false;
       ++exec_hops;
       if (exec_hops > MAX_EXEC_HOPS) {
         abort_traced_child("exec_fail:too many exec hops during provider launch");
@@ -1485,7 +1397,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       current_target_kind = classify_traced_exec_target(child);
       if (current_target_kind == TraceExecTargetKind::ENV_WRAPPER) {
         // `/usr/bin/env` must succeed a chained execve() into the real runtime before launch can
-        // be confirmed; continue tracing so missing runtimes fail closed on exit 126/127.
+        // be confirmed; continue tracing so missing runtimes fail closed on nonzero exit.
         if (::ptrace(PTRACE_CONT, child, 0UL, 0UL) != 0) {
           abort_traced_child("exec_fail:unable to continue env wrapper verification");
           break;
@@ -1549,28 +1461,6 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       }
     }
 
-    if (stop_sig == SIGSTOP && ptrace_event == 0U && synthetic_sigstop_pending) {
-      synthetic_sigstop_pending = false;
-      if (waiting_detach_stop) {
-        if (::ptrace(PTRACE_DETACH, child, 0UL, 0UL) != 0) {
-          abort_traced_child("exec_fail:unable to detach shell wrapper after verification");
-          break;
-        }
-        provider_confirmed = true;
-        break;
-      }
-      // A chained exec raced ahead of our synthetic SIGSTOP: swallow it so the newly exec'd
-      // provider is not left stopped.
-      if (::ptrace(PTRACE_CONT, child, 0UL, 0UL) != 0) {
-        if (errno == ESRCH) {
-          continue;
-        }
-        abort_traced_child("exec_fail:unable to resume after raced detach stop");
-        break;
-      }
-      continue;
-    }
-
     unsigned long const deliver_sig =
         (ptrace_event == 0U) ? static_cast<unsigned long>(stop_sig) : 0UL;
     if (::ptrace(PTRACE_CONT, child, 0UL, deliver_sig) != 0) {
@@ -1581,8 +1471,6 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       break;
     }
   }
-
-  static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
 
   std::array<char, 1U + sizeof(int)> pipe_buf{};
   std::size_t received = 0U;

@@ -765,5 +765,50 @@ TEST(AgentSessionRuntimeTest, RollbackLaunchCanForceDiscardAlreadyIdentifiedProv
   EXPECT_EQ(reloaded.find(id), nullptr);
 }
 
+TEST(AgentSessionRuntimeTest, MarkResumeFailureSurvivesUnwritableStoreDirectory) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-unwritable-resume";
+  std::error_code cleanup_ec;
+  std::filesystem::permissions(temp_dir, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace, cleanup_ec);
+  std::filesystem::remove_all(temp_dir, cleanup_ec);
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent");
+
+  AgentSessionRuntime runtime =
+      AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+  AgentSessionId const id = require_session_id(
+      runtime
+          .prepare_launch(AgentProvider::CODEX, location("anonymous:1", 1, temp_dir), true,
+                          *channel, AgentSessionTimestamp(1100))
+          .session_id);
+  EXPECT_EQ(runtime.archive_tray("anonymous:1", AgentSessionTimestamp(1200)), 1U);
+
+  // Make the store directory read-only so persist() throws on atomic temp-file creation.
+  std::filesystem::permissions(
+      temp_dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+      std::filesystem::perm_options::replace);
+  struct RestorePermsGuard {
+    std::filesystem::path dir;
+    ~RestorePermsGuard() {
+      std::error_code ignored;
+      std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+                                   std::filesystem::perm_options::replace, ignored);
+    }
+  } const restore_guard{temp_dir};
+
+  // R10-H4: mark_resume_failure() MUST NOT throw when its own persist() fails!
+  EXPECT_NO_THROW(runtime.mark_resume_failure(id, AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED,
+                                              "Resume failed: destination pane is busy"));
+  ASSERT_NE(runtime.find(id), nullptr);
+  EXPECT_EQ(runtime.find(id)->resume_failure_reason,
+            AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED);
+  ASSERT_TRUE(runtime.status_notice().has_value());
+  EXPECT_NE(runtime.status_notice().value_or("").find("destination pane is busy"),
+            std::string::npos);
+}
+
 }  // namespace
 }  // namespace moe::parent

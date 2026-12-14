@@ -1,11 +1,11 @@
 #pragma once
 
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -83,17 +83,16 @@ class AsyncGitWorktreeProbe {
       std::vector<AsyncGitWorktreeProbe*> const& probes) noexcept;
 
  private:
-  static constexpr std::size_t MAX_RETAINED_UNREAPED_PIDS = 8U;
-
   void begin_termination(std::chrono::steady_clock::time_point now) noexcept;
-  void retain_unreaped_pid(base::ProcessId pid) noexcept;
+  void retain_active_child_in_reserved_slot() noexcept;
   void reap_unreaped_pids_nonblocking() noexcept;
 
   base::ProcessId child_pid{-1};
-  std::array<base::ProcessId, MAX_RETAINED_UNREAPED_PIDS> unreaped_pids{
-      base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1),
-      base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1)};
-  std::size_t unreaped_count = 0U;
+  // R10-M6: Each started probe pre-allocates one node in reserved_pid_slot outside noexcept
+  // boundaries so move-assignment can transfer unbounded surviving PIDs via O(1) noexcept splice()
+  // without fixed-capacity abandonment or heap allocation.
+  std::list<base::ProcessId> unreaped_pids;
+  std::list<base::ProcessId> reserved_pid_slot;
   base::OwnedFileDescriptor stdout_fd;
   std::chrono::steady_clock::time_point deadline;
   std::chrono::steady_clock::time_point reap_deadline;

@@ -548,8 +548,6 @@ bool detect_git_repository(std::filesystem::path const& workspace_path) {
 
 AsyncGitWorktreeProbe::AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noexcept
     : child_pid(other.child_pid),
-      unreaped_pids(other.unreaped_pids),
-      unreaped_count(other.unreaped_count),
       stdout_fd(std::move(other.stdout_fd)),
       deadline(other.deadline),
       reap_deadline(other.reap_deadline),
@@ -560,8 +558,9 @@ AsyncGitWorktreeProbe::AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noex
       bytes_drained(other.bytes_drained),
       output(std::move(other.output)),
       completed_result(other.completed_result) {
+  unreaped_pids.splice(unreaped_pids.end(), other.unreaped_pids);
+  reserved_pid_slot.splice(reserved_pid_slot.end(), other.reserved_pid_slot);
   other.child_pid = base::ProcessId(-1);
-  other.unreaped_count = 0U;
   other.pipe_eof = true;
   other.terminating = false;
   other.shutdown_reap_attempted = false;
@@ -569,26 +568,16 @@ AsyncGitWorktreeProbe::AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noex
 
 AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& other) noexcept {
   if (this != &other) {
-    // R8-M3 + R9-M3: Kill & reap our existing child(ren) under bounded wait; if any PID still
-    // survives the deadline, retain ownership in unreaped_pids instead of overwriting it!
+    // R8-M3 + R9-M3 + R10-M6: Kill & reap our existing child(ren) under bounded wait; if any PID
+    // still survives the deadline, transfer it into unreaped_pids using the pre-allocated
+    // reserved_pid_slot node and splice other's list with O(1) noexcept unbounded retention!
     force_kill_and_reap_on_shutdown();
-    std::array<base::ProcessId, MAX_RETAINED_UNREAPED_PIDS> surviving{
-        base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1),
-        base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1)};
-    std::size_t surviving_count = 0U;
-    if (child_pid.value() > 0 && surviving_count < MAX_RETAINED_UNREAPED_PIDS) {
-      surviving[surviving_count++] = child_pid;
-    }
-    for (std::size_t i = 0U; i < unreaped_count && surviving_count < MAX_RETAINED_UNREAPED_PIDS;
-         ++i) {
-      if (unreaped_pids[i].value() > 0) {
-        surviving[surviving_count++] = unreaped_pids[i];
-      }
-    }
+    retain_active_child_in_reserved_slot();
 
     child_pid = other.child_pid;
-    unreaped_pids = other.unreaped_pids;
-    unreaped_count = other.unreaped_count;
+    unreaped_pids.splice(unreaped_pids.end(), other.unreaped_pids);
+    reserved_pid_slot.clear();
+    reserved_pid_slot.splice(reserved_pid_slot.end(), other.reserved_pid_slot);
     stdout_fd = std::move(other.stdout_fd);
     deadline = other.deadline;
     reap_deadline = other.reap_deadline;
@@ -599,12 +588,8 @@ AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& 
     bytes_drained = other.bytes_drained;
     output = std::move(other.output);
     completed_result = other.completed_result;
-    for (std::size_t i = 0U; i < surviving_count; ++i) {
-      retain_unreaped_pid(surviving[i]);
-    }
 
     other.child_pid = base::ProcessId(-1);
-    other.unreaped_count = 0U;
     other.pipe_eof = true;
     other.terminating = false;
     other.shutdown_reap_attempted = false;
@@ -622,21 +607,23 @@ AsyncGitWorktreeProbe::~AsyncGitWorktreeProbe() {
   force_kill_and_reap_on_shutdown();
 }
 
-void AsyncGitWorktreeProbe::retain_unreaped_pid(base::ProcessId const pid) noexcept {
-  if (pid.value() <= 0) {
+void AsyncGitWorktreeProbe::retain_active_child_in_reserved_slot() noexcept {
+  reap_unreaped_pids_nonblocking();
+  if (child_pid.value() <= 0) {
     return;
   }
-  reap_unreaped_pids_nonblocking();
-  if (unreaped_count < MAX_RETAINED_UNREAPED_PIDS) {
-    unreaped_pids[unreaped_count++] = pid;
+  if (!reserved_pid_slot.empty()) {
+    reserved_pid_slot.front() = child_pid;
+    unreaped_pids.splice(unreaped_pids.end(), reserved_pid_slot, reserved_pid_slot.begin());
   }
+  child_pid = base::ProcessId(-1);
 }
 
 void AsyncGitWorktreeProbe::reap_unreaped_pids_nonblocking() noexcept {
-  std::size_t kept = 0U;
-  for (std::size_t i = 0U; i < unreaped_count; ++i) {
-    pid_t const pid = unreaped_pids[i].value();
+  for (auto it = unreaped_pids.begin(); it != unreaped_pids.end();) {
+    pid_t const pid = it->value();
     if (pid <= 0) {
+      it = unreaped_pids.erase(it);
       continue;
     }
     int ignored_status = 0;
@@ -645,11 +632,11 @@ void AsyncGitWorktreeProbe::reap_unreaped_pids_nonblocking() noexcept {
       w = ::waitpid(pid, &ignored_status, WNOHANG);
     } while (w < 0 && errno == EINTR);
     if (w == pid || (w < 0 && errno == ECHILD)) {
+      it = unreaped_pids.erase(it);
       continue;
     }
-    unreaped_pids[kept++] = unreaped_pids[i];
+    ++it;
   }
-  unreaped_count = kept;
 }
 
 void AsyncGitWorktreeProbe::begin_shutdown_kill() noexcept {
@@ -659,9 +646,9 @@ void AsyncGitWorktreeProbe::begin_shutdown_kill() noexcept {
   if (child_pid.value() > 0) {
     static_cast<void>(::kill(-child_pid.value(), SIGKILL));
   }
-  for (std::size_t i = 0U; i < unreaped_count; ++i) {
-    if (unreaped_pids[i].value() > 0) {
-      static_cast<void>(::kill(-unreaped_pids[i].value(), SIGKILL));
+  for (base::ProcessId const retained : unreaped_pids) {
+    if (retained.value() > 0) {
+      static_cast<void>(::kill(-retained.value(), SIGKILL));
     }
   }
 }
@@ -679,7 +666,7 @@ bool AsyncGitWorktreeProbe::try_reap_nonblocking() noexcept {
       child_pid = base::ProcessId(-1);
     }
   }
-  return child_pid.value() <= 0 && unreaped_count == 0U;
+  return child_pid.value() <= 0 && unreaped_pids.empty();
 }
 
 void AsyncGitWorktreeProbe::force_kill_and_reap_all_on_shutdown(
@@ -780,6 +767,7 @@ AsyncGitWorktreeProbe AsyncGitWorktreeProbe::start(std::filesystem::path const& 
   if (flags >= 0) {
     static_cast<void>(::fcntl(read_end.get().value(), F_SETFL, flags | O_NONBLOCK));
   }
+  probe.reserved_pid_slot.emplace_back(-1);
   probe.child_pid = child;
   probe.stdout_fd = std::move(read_end);
   return probe;

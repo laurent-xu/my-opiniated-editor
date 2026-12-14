@@ -667,7 +667,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                 .request_id = action.request_id,
                 .expected_summary_revision = action.summary_revision,
             });
-        if (action.summary_revision > 0U && action.summary_revision != detail->summary_revision) {
+        if (action.summary_revision != detail->summary_revision) {
           send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
         }
       }
@@ -684,7 +684,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                 .request_id = action.request_id,
                 .expected_summary_revision = action.summary_revision,
             });
-        if (action.summary_revision > 0U && action.summary_revision != detail->summary_revision) {
+        if (action.summary_revision != detail->summary_revision) {
           send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
         }
       }

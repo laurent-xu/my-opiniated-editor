@@ -505,13 +505,14 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   EXPECT_NE(first_dec.options(0), first_dec.options(1));
 
   // Paginated loadDecisions delivers FULL untruncated options + matching tokens inside <= 60 KiB!
-  std::optional<std::string> const dec_page_json =
-      serialize_discussion_decisions_page_event(disc, DiscussionDecisionsPageRequest{
-                                                          .from_index = 0U,
-                                                          .from_field = {},
-                                                          .max_decisions = 10U,
-                                                          .request_id = "req-dec-1",
-                                                      });
+  std::optional<std::string> const dec_page_json = serialize_discussion_decisions_page_event(
+      disc, DiscussionDecisionsPageRequest{
+                .from_index = 0U,
+                .from_field = {},
+                .max_decisions = 10U,
+                .request_id = "req-dec-1",
+                .expected_summary_revision = disc.summary_revision,
+            });
   if (!dec_page_json.has_value()) {
     FAIL() << "expected decisions page JSON";
     return;
@@ -564,6 +565,7 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
                             .max_decisions = 10U,
                             .request_id = "req-2k",
                             .max_bytes = static_cast<std::size_t>(16U) * 1024U,
+                            .expected_summary_revision = many_opts_disc.summary_revision,
                         });
     if (!page_json.has_value()) {
       FAIL() << "expected bounded 2000-option decisions page JSON";
@@ -627,6 +629,7 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
                                .max_decisions = 10U,
                                .request_id = "req-esc",
                                .max_bytes = static_cast<std::size_t>(60U) * 1024U,
+                               .expected_summary_revision = escaped_opts_disc.summary_revision,
                            });
     if (!page_json.has_value()) {
       FAIL() << "expected bounded escaped-options page JSON";
@@ -774,15 +777,17 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   constexpr std::size_t TIGHT_DEC_PAGE = static_cast<std::size_t>(16U) * 1024U;
   while (chunk_pages < 40U) {
     std::optional<std::string> const page_json = serialize_discussion_decisions_page_event(
-        oversized_single_disc, DiscussionDecisionsPageRequest{
-                                   .from_index = cur_idx,
-                                   .from_option_index = cur_opt,
-                                   .from_field = cur_field,
-                                   .from_byte_offset = cur_off,
-                                   .max_decisions = 5U,
-                                   .request_id = "req-giant",
-                                   .max_bytes = TIGHT_DEC_PAGE,
-                               });
+        oversized_single_disc,
+        DiscussionDecisionsPageRequest{
+            .from_index = cur_idx,
+            .from_option_index = cur_opt,
+            .from_field = cur_field,
+            .from_byte_offset = cur_off,
+            .max_decisions = 5U,
+            .request_id = "req-giant",
+            .max_bytes = TIGHT_DEC_PAGE,
+            .expected_summary_revision = oversized_single_disc.summary_revision,
+        });
     ASSERT_TRUE(page_json.has_value());
     EXPECT_LE(page_json->size(), TIGHT_DEC_PAGE);
     discussion_wire::DiscussionDecisionsPageEvent page_msg;
@@ -1016,6 +1021,107 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*stale_hp_json, &stale_hp_msg).ok());
   EXPECT_TRUE(stale_hp_msg.stale_revision());
   EXPECT_TRUE(stale_hp_msg.chunk().empty());
+
+  // R10-M5: Unbound expected_summary_revision == 0 MUST also be rejected as stale when
+  // summary_revision > 0 for both loadDecisions and loadHandoffPrompt!
+  {
+    std::optional<std::string> const zero_dec_json =
+        serialize_discussion_decisions_page_event(rev_disc, DiscussionDecisionsPageRequest{
+                                                                .from_index = 0U,
+                                                                .from_option_index = 0U,
+                                                                .from_field = {},
+                                                                .from_byte_offset = 0U,
+                                                                .max_decisions = 5U,
+                                                                .request_id = "req-zero-dec",
+                                                                .expected_summary_revision = 0U,
+                                                            });
+    ASSERT_TRUE(zero_dec_json.has_value());
+    discussion_wire::DiscussionDecisionsPageEvent zero_dec_msg;
+    ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*zero_dec_json, &zero_dec_msg).ok());
+    EXPECT_TRUE(zero_dec_msg.stale_revision());
+    EXPECT_EQ(zero_dec_msg.decisions_size(), 0);
+
+    std::optional<std::string> const zero_hp_json = serialize_discussion_handoff_prompt_page_event(
+        big_handoff_disc, DiscussionHandoffPromptPageRequest{
+                              .field = "approved",
+                              .from_byte_offset = 0U,
+                              .request_id = "req-zero-hp",
+                              .expected_summary_revision = 0U,
+                          });
+    ASSERT_TRUE(zero_hp_json.has_value());
+    discussion_wire::DiscussionHandoffPromptPageEvent zero_hp_msg;
+    ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*zero_hp_json, &zero_hp_msg).ok());
+    EXPECT_TRUE(zero_hp_msg.stale_revision());
+    EXPECT_TRUE(zero_hp_msg.chunk().empty());
+  }
+
+  // R10-M3: Accepted handoff prompts containing JSON-escapable ASCII control characters such as
+  // form-feed (\x0c) and ESC (\x1b) MUST be recovered 100% byte-for-byte via BOTH detail and
+  // loadHandoffPrompt without '?' replacement!
+  {
+    Discussion ctrl_disc = disc;
+    ctrl_disc.summary_revision = 11U;
+    ctrl_disc.handoff_summary_revision = 11U;
+    std::string const exact_ctrl_prompt =
+        "CTRL_HEAD\x0c"
+        "MIDDLE\x1b" +
+        std::string(std::size_t{90U} * 1024U, 'B') +
+        "\x0c"
+        "CTRL_TAIL_\xF0\x9F\x9A\x80";
+    ctrl_disc.approved_handoff_prompt = exact_ctrl_prompt;
+    std::optional<std::string> const ctrl_detail_json = serialize_discussion_detail_event(
+        ctrl_disc, std::nullopt, false, static_cast<std::size_t>(60U) * 1024U);
+    ASSERT_TRUE(ctrl_detail_json.has_value());
+    discussion_wire::DiscussionDetailEvent ctrl_detail_msg;
+    ASSERT_TRUE(
+        google::protobuf::json::JsonStringToMessage(*ctrl_detail_json, &ctrl_detail_msg).ok());
+    EXPECT_TRUE(ctrl_detail_msg.discussion().approved_handoff_prompt_truncated());
+
+    std::string reassembled_ctrl;
+    std::size_t ctrl_off = 0U;
+    std::size_t ctrl_pages = 0U;
+    while (ctrl_pages < 20U) {
+      std::optional<std::string> const page_json = serialize_discussion_handoff_prompt_page_event(
+          ctrl_disc, DiscussionHandoffPromptPageRequest{
+                         .field = "approved",
+                         .from_byte_offset = ctrl_off,
+                         .request_id = "req-hp-ctrl",
+                         .max_bytes = static_cast<std::size_t>(48U) * 1024U,
+                         .expected_summary_revision = 11U,
+                     });
+      ASSERT_TRUE(page_json.has_value());
+      EXPECT_LE(page_json->size(), static_cast<std::size_t>(48U) * 1024U);
+      discussion_wire::DiscussionHandoffPromptPageEvent page_msg;
+      ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*page_json, &page_msg).ok());
+      EXPECT_FALSE(page_msg.stale_revision());
+      EXPECT_EQ(page_msg.byte_offset(), ctrl_off);
+      EXPECT_EQ(page_msg.total_bytes(), exact_ctrl_prompt.size());
+      reassembled_ctrl += page_msg.chunk();
+      ++ctrl_pages;
+      if (!page_msg.has_more()) {
+        break;
+      }
+      ctrl_off = page_msg.next_byte_offset();
+    }
+    EXPECT_GT(ctrl_pages, 1U);
+    EXPECT_EQ(reassembled_ctrl, exact_ctrl_prompt);
+
+    // Short form-feed prompt fits directly in discussionDetail without replacement or truncation!
+    ctrl_disc.status_detail.reset();
+    ctrl_disc.current_brief = "Short brief";
+    ctrl_disc.current_points.clear();
+    ctrl_disc.batched_user_decisions.clear();
+    ctrl_disc.nudges.clear();
+    ctrl_disc.approved_handoff_prompt = std::string("PAGE1\x0cPAGE2");
+    std::optional<std::string> const short_ctrl_json = serialize_discussion_detail_event(
+        ctrl_disc, std::nullopt, false, static_cast<std::size_t>(60U) * 1024U);
+    ASSERT_TRUE(short_ctrl_json.has_value());
+    discussion_wire::DiscussionDetailEvent short_ctrl_msg;
+    ASSERT_TRUE(
+        google::protobuf::json::JsonStringToMessage(*short_ctrl_json, &short_ctrl_msg).ok());
+    EXPECT_FALSE(short_ctrl_msg.discussion().approved_handoff_prompt_truncated());
+    EXPECT_EQ(short_ctrl_msg.discussion().approved_handoff_prompt(), std::string("PAGE1\x0cPAGE2"));
+  }
 }
 
 }  // namespace

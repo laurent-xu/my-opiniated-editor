@@ -780,7 +780,12 @@ void AgentSessionRuntime::mark_resume_failure(AgentSessionId const& id,
                                               std::string notice_text) {
   set_status_notice(std::move(notice_text));
   if (registry.mark_resume_failure(id, reason)) {
-    persist();
+    try {
+      persist();
+    } catch (std::exception const& error) {
+      set_status_notice(notice.value_or("Resume failed") +
+                        " (registry save failed: " + error.what() + ")");
+    }
   }
 }
 

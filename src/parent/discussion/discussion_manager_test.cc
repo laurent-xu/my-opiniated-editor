@@ -1255,16 +1255,18 @@ TEST(DiscussionManagerTest, NoisyGitProbeAndGrandchildAreBoundedAndReaped) {
   EXPECT_LT(cancel_elapsed.count(), 100);
   EXPECT_FALSE(require_value(cancel_reap));
 
-  // R8-M3: Move-assigning over a live AsyncGitWorktreeProbe AND batch shutdown across multiple live
-  // probes MUST definitively reap child PIDs (no unreaped zombies left behind) under one shared
-  // bounded deadline!
+  // R8-M3 + R10-M6: Repeated move-assignments (> 8 replacements) over a live
+  // AsyncGitWorktreeProbe AND batch shutdown across multiple live probes MUST definitively reap
+  // every child PID (no unreaped zombies left behind) under one shared bounded deadline!
   ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", noisy_git.c_str(), 1), 0);
   {
     AsyncGitWorktreeProbe replaced =
         AsyncGitWorktreeProbe::start(fake_repo, true, std::chrono::milliseconds(3000));
-    AsyncGitWorktreeProbe replacement =
-        AsyncGitWorktreeProbe::start(fake_repo, true, std::chrono::milliseconds(3000));
-    replaced = std::move(replacement);
+    for (int i = 0; i < 12; ++i) {
+      AsyncGitWorktreeProbe replacement =
+          AsyncGitWorktreeProbe::start(fake_repo, true, std::chrono::milliseconds(3000));
+      replaced = std::move(replacement);
+    }
     replaced.force_kill_and_reap_on_shutdown();
   }
   int zombie_status = 0;
