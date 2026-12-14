@@ -295,7 +295,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
     refresh_known_worktrees_if_changed(services);
   }
   bool const reconciled = reconcile_closed_or_missing_panes(
-      trays, agent,
+      trays, agent, services,
       effects.removed_tray_key.has_value()
           ? std::optional<std::string_view>(*effects.removed_tray_key)
           : std::nullopt);
@@ -401,7 +401,8 @@ bool read_pane_view_input(TrayManager& trays, ParentCommandDispatcher& command_d
             open_disc.has_value()) {
           if (Discussion const* const detail = services.discussion.manager.find(*open_disc);
               detail != nullptr) {
-            send_discussion_detail_event(view_descriptor, *detail, services.discussion.queue);
+            send_discussion_detail_event(view_descriptor, *detail, services.discussion.queue,
+                                         agent.runtime);
           }
         }
         if (services.search_editor_overlay != nullptr ||

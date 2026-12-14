@@ -546,11 +546,29 @@ LedgerMutationResult LedgerManager::record_dispatch(LedgerDispatchRecord const& 
   if (dispatch.tray_key.has_value() && !dispatch.tray_key->empty()) {
     it->linked_tray_key = *dispatch.tray_key;
   }
-  if (dispatch.session_id.has_value() && !dispatch.session_id->empty()) {
-    it->linked_session_id = *dispatch.session_id;
-  }
-  if (dispatch.discussion_id.has_value() && !dispatch.discussion_id->empty()) {
-    it->linked_discussion_id = *dispatch.discussion_id;
+  if (dispatch.mode == LedgerDispatchMode::SINGLE_AGENT) {
+    it->linked_discussion_id.reset();
+    if (dispatch.session_id.has_value() && !dispatch.session_id->empty()) {
+      it->linked_session_id = *dispatch.session_id;
+    } else {
+      it->linked_session_id.reset();
+    }
+  } else if (dispatch.mode == LedgerDispatchMode::MULTI_AGENT_DISCUSSION) {
+    if (dispatch.discussion_id.has_value() && !dispatch.discussion_id->empty()) {
+      it->linked_discussion_id = *dispatch.discussion_id;
+    }
+    if (dispatch.session_id.has_value() && !dispatch.session_id->empty()) {
+      it->linked_session_id = *dispatch.session_id;
+    } else {
+      it->linked_session_id.reset();
+    }
+  } else {
+    if (dispatch.session_id.has_value() && !dispatch.session_id->empty()) {
+      it->linked_session_id = *dispatch.session_id;
+    }
+    if (dispatch.discussion_id.has_value() && !dispatch.discussion_id->empty()) {
+      it->linked_discussion_id = *dispatch.discussion_id;
+    }
   }
   LedgerItem updated = *it;
   persist_locked();

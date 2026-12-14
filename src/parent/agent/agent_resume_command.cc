@@ -105,7 +105,11 @@ std::vector<std::string> attach_agent_initial_prompt(
 
   append_prompt_flag(instrumented_command, provider);
   std::vector<std::string> wrapped{
-      "sh", "-c", R"(p=$(cat "$1"); rm -f "$1"; shift; exec "$@" "$p")", "_", prompt_file.string(),
+      "sh",
+      "-c",
+      R"(p=$(cat "$1"; printf x); rm -f "$1"; p=${p%x}; shift; exec "$@" "$p")",
+      "_",
+      prompt_file.string(),
   };
   wrapped.insert(wrapped.end(), std::make_move_iterator(instrumented_command.begin()),
                  std::make_move_iterator(instrumented_command.end()));

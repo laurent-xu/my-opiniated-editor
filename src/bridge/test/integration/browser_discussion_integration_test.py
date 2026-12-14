@@ -374,6 +374,7 @@ sleep 30
                 {
                     "action": "handoff",
                     "discussionId": "disc-1",
+                    "summaryRevision": summary_rev,
                     "provider": "codex",
                     "prompt": custom_prompt,
                 }

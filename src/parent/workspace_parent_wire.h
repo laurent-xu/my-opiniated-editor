@@ -115,6 +115,10 @@ struct BrowserDiscussionActionPayload {
   bool confirmed = false;
   std::string direction;
   std::string ledger_item_id;
+  std::uint64_t confirmation_generation = 0U;
+  std::uint32_t from_prose_byte_offset = 0U;
+  std::string request_id;
+  bool allow_replace_live_implementer = false;
 };
 
 std::optional<BrowserClipboardActionPayload> parse_browser_clipboard_action(
@@ -165,9 +169,10 @@ std::optional<std::string> serialize_open_ledger_dispatch_event(std::string_view
 std::optional<std::string> serialize_open_discussion_event(DiscussionId const& discussion_id);
 
 std::optional<std::string> serialize_discussion_detail_event(
-    Discussion const& discussion, std::optional<std::size_t> priority_rank = std::nullopt);
+    Discussion const& discussion, std::optional<std::size_t> priority_rank = std::nullopt,
+    bool has_live_implementer = false);
 
 std::optional<std::string> serialize_discussion_transcript_page_event(
-    DiscussionTranscriptPage const& page);
+    DiscussionTranscriptPage const& page, std::string_view request_id = {});
 
 }  // namespace moe::parent

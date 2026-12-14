@@ -636,4 +636,67 @@ TEST(ParentStatusTest, SerializesCustomActiveTrayLabelAndRepositoryNicknames) {
       << serialized;
 }
 
+TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtectedRows) {
+  moe::parent::AgentQueueStatus queue;
+  queue.side_pane_open = true;
+  queue.counts = {.agents = 80U, .working = 1U, .action = 0U, .unread = 79U};
+  queue.open_discussion_id = "disc-79";
+  queue.pending_archive_discussion_id = "disc-78";
+  queue.pending_archive_discussion_generation = 42U;
+  for (int idx = 0; idx < 80; ++idx) {
+    moe::parent::DiscussionQueueStatusSummary summary;
+    summary.topic = "Long topic " + std::to_string(idx) + " " + std::string(1500U, 'x');
+    summary.resolution_status = "verified";
+    summary.resolution_label = "Verified";
+    summary.workspace_path = "/tmp/external/project/" + std::to_string(idx);
+    summary.participants = {"antigravity", "codex"};
+    summary.participant_labels = {"Agy", "Codex"};
+
+    moe::parent::AgentQueueStatusItem item;
+    item.id = "disc-" + std::to_string(idx);
+    item.state = moe::parent::AgentSessionState::UNREAD_FINISHED;
+    item.tray_key = "anonymous:1";
+    item.tray_label = "tray 1";
+    item.age_label = "1m";
+    item.discussion = std::move(summary);
+    queue.sessions.push_back(std::move(item));
+  }
+
+  moe::parent::ParentStatus status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .agent_queue = std::move(queue),
+      .trays = {},
+      .panes = {},
+      .repositories = {},
+      .repository_nicknames = {},
+  };
+  moe::parent::PaneLayout const layout = moe::parent::PaneLayout::single(pane_id(1));
+  std::optional<moe::parent::PaneSelection> const no_selection;
+  std::optional<moe::parent::PaneMoveSession> const no_move;
+  moe::parent::ParentPaneView const pane_view{
+      .layout = layout,
+      .focused_pane = pane_id(1),
+      .maximized = false,
+      .selection = no_selection,
+      .move = no_move,
+  };
+
+  constexpr std::size_t BUDGET_BYTES = static_cast<std::size_t>(12U) * 1024U;
+  std::string const bounded =
+      moe::parent::serialize_parent_status_bounded(std::move(status), pane_view, BUDGET_BYTES);
+  EXPECT_LE(bounded.size(), BUDGET_BYTES);
+  ASSERT_FALSE(bounded.empty());
+  EXPECT_EQ(bounded.front(), '{');
+  EXPECT_EQ(bounded.back(), '}');
+  EXPECT_NE(bounded.find(R"("agents":80)"), std::string::npos);
+  EXPECT_NE(bounded.find(R"("openDiscussionId":"disc-79")"), std::string::npos);
+  EXPECT_NE(bounded.find(R"("id":"disc-79")"), std::string::npos);
+  EXPECT_NE(bounded.find(R"("id":"disc-78")"), std::string::npos);
+  EXPECT_NE(bounded.find(R"("pendingArchiveDiscussionGeneration":42)"), std::string::npos);
+}
+
 }  // namespace

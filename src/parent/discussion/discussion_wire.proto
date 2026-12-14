@@ -131,6 +131,10 @@ message BrowserDiscussionAction {
   bool confirmed = 14;
   string direction = 15;
   string ledger_item_id = 16;
+  uint64 confirmation_generation = 17;
+  uint32 from_prose_byte_offset = 18;
+  string request_id = 19;
+  bool allow_replace_live_implementer = 20;
 }
 
 message OpenDiscussionEvent {
@@ -227,6 +231,10 @@ message DiscussionDetailPayload {
   repeated DiscussionTrailItemEvent curated_trail = 36;
   repeated DiscussionUserNudgeEvent nudges = 37;
   optional string last_failure_diagnostics = 38;
+  uint32 total_nudges = 39;
+  bool handoff_eligible = 40;
+  optional string handoff_ineligible_reason = 41;
+  bool has_live_implementer = 42;
 }
 
 message DiscussionDetailEvent {
@@ -256,6 +264,8 @@ message DiscussionTranscriptTurnEvent {
   bool stderr_truncated = 19;
   bool tool_denial_detected = 20;
   int64 created_at_ms = 21;
+  uint32 prose_byte_offset = 22;
+  uint32 prose_total_bytes = 23;
 }
 
 message DiscussionTranscriptPageEvent {
@@ -266,4 +276,7 @@ message DiscussionTranscriptPageEvent {
   uint32 next_index = 5;
   bool has_more = 6;
   repeated DiscussionTranscriptTurnEvent turns = 7;
+  string request_id = 8;
+  uint32 from_prose_byte_offset = 9;
+  uint32 next_prose_byte_offset = 10;
 }

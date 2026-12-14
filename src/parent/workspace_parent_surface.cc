@@ -155,15 +155,39 @@ std::optional<WorktreeOverlayControls> worktree_controls(
   };
 }
 
+std::string truncate_utf8_preview(std::string_view const text, std::size_t const max_bytes) {
+  if (text.size() <= max_bytes) {
+    return std::string(text);
+  }
+  if (max_bytes <= 3U) {
+    std::string dots(max_bytes, '.');
+    return dots;
+  }
+  std::size_t limit = max_bytes - 3U;
+  while (limit > 0U && (static_cast<unsigned char>(text[limit]) & 0xC0U) == 0x80U) {
+    --limit;
+  }
+  std::string out(text.substr(0U, limit));
+  out.append("...");
+  return out;
+}
+
 AgentQueueStatus build_agent_queue_status(TrayManager const& trays, AgentContext const& agent,
                                           WorkspaceServices const& services) {
+  constexpr std::size_t MAX_QUEUE_TOPIC_PREVIEW_BYTES = 240U;
+  constexpr std::size_t MAX_QUEUE_NOTICE_BYTES = 512U;
   AgentSessionTimestamp const now = current_agent_timestamp();
   std::int64_t const now_ms = now.milliseconds_since_epoch();
-  std::filesystem::path const active_ws = resolve_active_workspace_directory(trays);
+  std::optional<std::filesystem::path> const active_ws = resolve_tray_workspace_directory(trays);
   std::optional<std::string> combined_notice = services.discussion.manager.status_notice();
   if (!combined_notice.has_value()) {
     combined_notice = agent.runtime.status_notice();
   }
+  if (combined_notice.has_value()) {
+    combined_notice = truncate_utf8_preview(*combined_notice, MAX_QUEUE_NOTICE_BYTES);
+  }
+  std::optional<DiscussionPendingArchive> const& pending_archive =
+      services.discussion.manager.pending_archive_details();
   std::size_t const archived_discussions =
       services.discussion.manager.archived_discussions().size();
   AgentQueueStatus status{
@@ -189,16 +213,19 @@ AgentQueueStatus build_agent_queue_status(TrayManager const& trays, AgentContext
                                 ? std::optional<std::string>(
                                       services.discussion.manager.open_discussion_id()->value())
                                 : std::nullopt,
-      .pending_archive_discussion_id =
-          services.discussion.manager.pending_archive_confirmation().has_value()
-              ? std::optional<std::string>(
-                    services.discussion.manager.pending_archive_confirmation()->value())
-              : std::nullopt,
+      .pending_archive_discussion_id = pending_archive.has_value()
+                                           ? std::optional<std::string>(pending_archive->id.value())
+                                           : std::nullopt,
+      .pending_archive_discussion_generation =
+          pending_archive.has_value() ? std::optional<std::uint64_t>(pending_archive->generation)
+                                      : std::nullopt,
       .archived_discussions_count = archived_discussions,
-      .active_workspace_path =
-          active_ws.empty() ? std::nullopt : std::optional<std::string>(active_ws.string()),
-      .active_workspace_is_git =
-          active_ws.empty() ? std::nullopt : std::optional<bool>(detect_git_repository(active_ws)),
+      .active_workspace_path = (active_ws.has_value() && !active_ws->empty())
+                                   ? std::optional<std::string>(active_ws->string())
+                                   : std::nullopt,
+      .active_workspace_is_git = (active_ws.has_value() && !active_ws->empty())
+                                     ? std::optional<bool>(detect_git_repository(*active_ws))
+                                     : std::nullopt,
   };
 
   std::vector<ProjectedQueueRow> const projected =
@@ -231,7 +258,7 @@ AgentQueueStatus build_agent_queue_status(TrayManager const& trays, AgentContext
     } else if (row.kind == QueueItemKind::DISCUSSION && row.discussion != nullptr) {
       Discussion const* const disc = row.discussion;
       DiscussionQueueStatusSummary summary;
-      summary.topic = disc->topic;
+      summary.topic = truncate_utf8_preview(disc->topic, MAX_QUEUE_TOPIC_PREVIEW_BYTES);
       summary.resolution_status =
           std::string(discussion_resolution_wire_name(disc->resolution_status));
       summary.resolution_label =
@@ -721,22 +748,34 @@ void send_open_discussion_event(std::optional<base::FileDescriptor> const view_d
 
 void send_discussion_detail_event(std::optional<base::FileDescriptor> const view_descriptor,
                                   Discussion const& discussion,
-                                  UnifiedQueueCoordinator const& queue) {
+                                  UnifiedQueueCoordinator const& queue,
+                                  AgentSessionRuntime const& agent_runtime) {
   if (!view_descriptor.has_value()) {
     return;
+  }
+  bool has_live_implementer = false;
+  if (discussion.bound_implementer_session_id.has_value()) {
+    if (AgentSession const* const bound =
+            agent_runtime.find(*discussion.bound_implementer_session_id);
+        bound != nullptr && bound->state != AgentSessionState::ARCHIVED &&
+        bound->state != AgentSessionState::CLOSED) {
+      has_live_implementer = true;
+    }
   }
   QueueItemKey const key{.kind = QueueItemKind::DISCUSSION, .id = discussion.id.value()};
   send_optional_ui_event(view_descriptor,
-                         serialize_discussion_detail_event(discussion, queue.priority_rank(key)));
+                         serialize_discussion_detail_event(discussion, queue.priority_rank(key),
+                                                           has_live_implementer));
 }
 
 void send_discussion_transcript_page_event(
-    std::optional<base::FileDescriptor> const view_descriptor,
-    DiscussionTranscriptPage const& page) {
+    std::optional<base::FileDescriptor> const view_descriptor, DiscussionTranscriptPage const& page,
+    std::string_view const request_id) {
   if (!view_descriptor.has_value()) {
     return;
   }
-  send_optional_ui_event(view_descriptor, serialize_discussion_transcript_page_event(page));
+  send_optional_ui_event(view_descriptor,
+                         serialize_discussion_transcript_page_event(page, request_id));
 }
 
 void broadcast_clipboard_change(WorkspaceServices& services,
@@ -902,7 +941,7 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
                                ledger_picker_view_wire_name(services.ledger.overlay->view())),
       .notice = services.ledger.manager.notice(),
   };
-  ParentStatus const status{
+  ParentStatus status{
       .command_mode = dispatcher.command_mode(),
       .active_tray = trays.active_id(),
       .active_tray_label = format_tray_display_name(trays.active_id(), services),
@@ -986,7 +1025,7 @@ void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher con
       .move = using_active_tray_decorations ? trays.active_pane_move_session() : no_move,
       .tray_key = std::move(pane_view_tray_key),
   };
-  std::string message = serialize_parent_status(status, pane_view);
+  std::string message = serialize_parent_status_bounded(std::move(status), pane_view);
   message.push_back('\n');
   write_all(*status_descriptor, message);
 }

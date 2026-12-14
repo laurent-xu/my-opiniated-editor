@@ -454,5 +454,106 @@ TEST(LedgerManagerTest, SortsItemsByOptionalPriorityScoreDescendingWithUnscoredL
   EXPECT_EQ(reloaded.items()[3].id, scored_zero);
 }
 
+TEST(LedgerManagerTest, RedispatchClearsIncompatibleLinkedDestination) {
+  std::filesystem::path const dir = unique_test_dir("redispatch");
+  LedgerManager manager = LedgerManager::load_or_recover(dir);
+
+  LedgerMutationResult const added = manager.add(
+      LedgerAddRequest{
+          .title = "Redispatch test item",
+          .details = {},
+          .repository_root = {},
+          .suggested_branch = {},
+          .tags = {},
+          .created_by = "user",
+          .priority_scores = {},
+      },
+      100);
+  ASSERT_TRUE(added.ok);
+  if (!added.item.has_value()) {
+    FAIL() << "expected added ledger item";
+    return;
+  }
+  LedgerItemId const item_id = added.item->id;
+
+  // Dispatch as multi-agent discussion first.
+  LedgerMutationResult const as_disc = manager.record_dispatch(
+      LedgerDispatchRecord{
+          .id = item_id,
+          .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+          .provider = "discussion",
+          .tray_key = "anonymous:1",
+          .session_id = std::nullopt,
+          .discussion_id = "disc-7",
+      },
+      200);
+  ASSERT_TRUE(as_disc.ok);
+  if (!as_disc.item.has_value()) {
+    FAIL() << "expected discussion dispatch item";
+    return;
+  }
+  EXPECT_EQ(as_disc.item->dispatch_mode, LedgerDispatchMode::MULTI_AGENT_DISCUSSION);
+  EXPECT_EQ(as_disc.item->linked_discussion_id, std::optional<std::string>("disc-7"));
+  EXPECT_EQ(as_disc.item->linked_session_id, std::nullopt);
+
+  // Redispatch to single agent must clear stale linked_discussion_id.
+  LedgerMutationResult const as_single = manager.record_dispatch(
+      LedgerDispatchRecord{
+          .id = item_id,
+          .mode = LedgerDispatchMode::SINGLE_AGENT,
+          .provider = "codex",
+          .tray_key = "anonymous:2",
+          .session_id = "agent-9",
+          .discussion_id = std::nullopt,
+      },
+      300);
+  ASSERT_TRUE(as_single.ok);
+  if (!as_single.item.has_value()) {
+    FAIL() << "expected single-agent redispatch item";
+    return;
+  }
+  EXPECT_EQ(as_single.item->dispatch_mode, LedgerDispatchMode::SINGLE_AGENT);
+  EXPECT_EQ(as_single.item->linked_discussion_id, std::nullopt);
+  EXPECT_EQ(as_single.item->linked_session_id, std::optional<std::string>("agent-9"));
+
+  // Redispatch back to a new discussion must clear stale linked_session_id.
+  LedgerMutationResult const as_disc2 = manager.record_dispatch(
+      LedgerDispatchRecord{
+          .id = item_id,
+          .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+          .provider = "discussion",
+          .tray_key = "anonymous:1",
+          .session_id = std::nullopt,
+          .discussion_id = "disc-10",
+      },
+      400);
+  ASSERT_TRUE(as_disc2.ok);
+  if (!as_disc2.item.has_value()) {
+    FAIL() << "expected second discussion dispatch item";
+    return;
+  }
+  EXPECT_EQ(as_disc2.item->linked_discussion_id, std::optional<std::string>("disc-10"));
+  EXPECT_EQ(as_disc2.item->linked_session_id, std::nullopt);
+
+  // Discussion handoff populates both discussion_id and implementer session_id.
+  LedgerMutationResult const handoff = manager.record_dispatch(
+      LedgerDispatchRecord{
+          .id = item_id,
+          .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+          .provider = "codex",
+          .tray_key = "anonymous:1",
+          .session_id = "agent-11",
+          .discussion_id = "disc-10",
+      },
+      500);
+  ASSERT_TRUE(handoff.ok);
+  if (!handoff.item.has_value()) {
+    FAIL() << "expected handoff dispatch item";
+    return;
+  }
+  EXPECT_EQ(handoff.item->linked_discussion_id, std::optional<std::string>("disc-10"));
+  EXPECT_EQ(handoff.item->linked_session_id, std::optional<std::string>("agent-11"));
+}
+
 }  // namespace
 }  // namespace moe::parent

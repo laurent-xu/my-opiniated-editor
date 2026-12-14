@@ -74,7 +74,7 @@ void terminate_child_process(base::ProcessId const child_pid) noexcept {
     return;
   }
   send_signal(child_pid, SIGHUP);
-  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
   while (std::chrono::steady_clock::now() < deadline) {
     result = wait_for_child(child_pid, WNOHANG);
     if (!result.is_child_process()) {
@@ -293,12 +293,11 @@ void ParentPtySession::resize(base::TerminalSize const size) const {
 }
 
 void ParentPtySession::reset() noexcept {
-  master_file_descriptor.reset();
-
   if (child_process_id.is_valid_parent_process()) {
     terminate_child_process(child_process_id);
     child_process_id = base::ProcessId{};
   }
+  master_file_descriptor.reset();
   status_descriptor.reset();
   view_descriptor.reset();
 }

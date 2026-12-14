@@ -681,6 +681,7 @@ int run_workspace_parent() {
   stop_requested = 0;
   std::signal(SIGTERM, handle_stop_signal);
   std::signal(SIGINT, handle_stop_signal);
+  std::signal(SIGHUP, handle_stop_signal);
 
   // Clear per-pane / per-agent env vars inherited when launching moe from inside another moe
   // instance or agent shell so panes in this instance always wire cleanly to this server.
@@ -864,7 +865,7 @@ int run_workspace_parent() {
     }
 
     if (trays->destroy_exited_trays()) {
-      if (reconcile_closed_or_missing_panes(*trays, agent)) {
+      if (reconcile_closed_or_missing_panes(*trays, agent, services)) {
         reload_agent_overlay_if_open(agent, services);
       }
       publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
@@ -958,10 +959,17 @@ int run_workspace_parent() {
       agent.last_maintenance_at = loop_now;
       static_cast<void>(cleanup_stale_prompt_files());
       std::size_t const maintained = agent.runtime.run_periodic_maintenance(loop_now);
-      if (maintained > 0U) {
+      DiscussionTimestamp const disc_now(loop_now.milliseconds_since_epoch());
+      DiscussionTimestamp const disc_cutoff(loop_now.milliseconds_since_epoch() -
+                                            DISCUSSION_IDLE_EXPIRY_MS);
+      std::size_t const expired_discussions = services.discussion.manager.archive_idle_discussions(
+          DiscussionIdleExpiry{.cutoff = disc_cutoff, .archived_at = disc_now});
+      if (maintained > 0U || expired_discussions > 0U) {
+        services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
         reload_agent_overlay_if_open(agent, services);
       }
-      if (maintained > 0U || !agent.runtime.ordered_active_sessions().empty() ||
+      if (maintained > 0U || expired_discussions > 0U ||
+          !agent.runtime.ordered_active_sessions().empty() ||
           !services.discussion.manager.active_discussions().empty()) {
         publish_parent_status(*trays, command_dispatcher, agent, services,
                               parent_status_descriptor);
@@ -1263,6 +1271,7 @@ int run_workspace_parent() {
     }
   }
 
+  services.discussion.manager.shutdown();
   return 0;
 }
 

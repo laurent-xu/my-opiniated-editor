@@ -90,4 +90,28 @@ TEST(PtyWebsocketHubTest, RepliesToWebsocketPingWithMatchingPong) {
   EXPECT_EQ(pong->payload, "ping");
 }
 
+TEST(PtyWebsocketHubTest, DiscardsOversizedStatusLineThroughNewlineAndRetainsLastValidStatus) {
+  std::unique_ptr<moe::bridge::ParentPtySession> session = moe::bridge::ParentPtySession::start(
+      {"/bin/sh", "-c",
+       R"(printf '{"type":"parent.status","seq":1}\n' >&"$MOE_PARENT_STATUS_FD"; )"
+       R"(dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\0' 'x' >&"$MOE_PARENT_STATUS_FD"; )"
+       R"(printf '\n{"type":"parent.status","seq":2}\n' >&"$MOE_PARENT_STATUS_FD"; )"
+       R"(sleep 1)"},
+      "", {.rows = 24, .cols = 80});
+  moe::bridge::server::PtyWebsocketHub hub(
+      *session, 20ms, [] { return true; }, [](std::string_view) {});
+
+  std::string observed_last;
+  auto const deadline = std::chrono::steady_clock::now() + 5s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    observed_last = hub.latest_status();
+    EXPECT_EQ(observed_last.find("xxxx"), std::string::npos) << observed_last;
+    if (observed_last == R"({"type":"parent.status","seq":2})") {
+      break;
+    }
+    std::this_thread::sleep_for(10ms);
+  }
+  EXPECT_EQ(observed_last, R"({"type":"parent.status","seq":2})");
+}
+
 }  // namespace

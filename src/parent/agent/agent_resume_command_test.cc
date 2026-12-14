@@ -1,7 +1,10 @@
 #include "src/parent/agent/agent_resume_command.h"
 
 #include <gtest/gtest.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <array>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -114,6 +117,41 @@ TEST(AgentResumeCommandTest, AttachesInlineTempFileAndLargeReferencePromptsSafel
   EXPECT_TRUE(std::filesystem::exists(leftover[4]));
   EXPECT_EQ(cleanup_stale_prompt_files(std::chrono::seconds(0), temp_dir), 1U);
   EXPECT_FALSE(std::filesystem::exists(leftover[4]));
+
+  // Prompt-file wrapper must preserve trailing newlines byte-for-byte.
+  std::string const exact_prompt = "Line 1\nLine 2\n\n";
+  std::vector<std::string> const exec_cmd = attach_agent_initial_prompt(
+      {"/bin/sh", "-c", R"(printf '%s' "$2")", "_"}, AgentProvider::CODEX, exact_prompt, temp_dir);
+  ASSERT_GE(exec_cmd.size(), 5U);
+  std::array<int, 2> pipe_fds{-1, -1};
+  ASSERT_EQ(::pipe(pipe_fds.data()), 0);
+  pid_t const child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    ::close(pipe_fds[0]);
+    ::dup2(pipe_fds[1], STDOUT_FILENO);
+    ::close(pipe_fds[1]);
+    std::vector<char*> argv;
+    argv.reserve(exec_cmd.size() + 1U);
+    for (std::string const& arg : exec_cmd) {
+      argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+    ::execvp(argv[0], argv.data());
+    _exit(127);
+  }
+  ::close(pipe_fds[1]);
+  std::string captured;
+  std::array<char, 256> buf{};
+  for (ssize_t count = ::read(pipe_fds[0], buf.data(), buf.size()); count > 0;
+       count = ::read(pipe_fds[0], buf.data(), buf.size())) {
+    captured.append(buf.data(), static_cast<std::size_t>(count));
+  }
+  ::close(pipe_fds[0]);
+  int wait_status = 0;
+  ASSERT_EQ(::waitpid(child, &wait_status, 0), child);
+  EXPECT_EQ(captured, exact_prompt);
+  EXPECT_FALSE(std::filesystem::exists(exec_cmd[4]));
 
   std::filesystem::remove_all(temp_dir);
 }

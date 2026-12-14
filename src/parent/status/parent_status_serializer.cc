@@ -485,6 +485,10 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
     output.append(R"(,"pendingArchiveDiscussionId":)");
     append_json_string(output, *queue.pending_archive_discussion_id);
   }
+  if (queue.pending_archive_discussion_generation.has_value()) {
+    output.append(R"(,"pendingArchiveDiscussionGeneration":)");
+    output.append(std::to_string(*queue.pending_archive_discussion_generation));
+  }
   if (queue.open_discussion_id.has_value()) {
     output.append(R"(,"openDiscussionId":)");
     append_json_string(output, *queue.open_discussion_id);
@@ -743,6 +747,98 @@ std::string serialize_parent_status(ParentStatus const& status, ParentPaneView c
   append_pane_preview(output, pane_preview);
   output.push_back('}');
   return output;
+}
+
+namespace {
+
+std::string truncate_utf8_status_field(std::string_view const text, std::size_t const max_bytes) {
+  if (text.size() <= max_bytes) {
+    return std::string(text);
+  }
+  if (max_bytes <= 3U) {
+    std::string dots(max_bytes, '.');
+    return dots;
+  }
+  std::size_t limit = max_bytes - 3U;
+  while (limit > 0U && (static_cast<unsigned char>(text[limit]) & 0xC0U) == 0x80U) {
+    --limit;
+  }
+  std::string out(text.substr(0U, limit));
+  out.append("...");
+  return out;
+}
+
+bool is_protected_queue_item(AgentQueueStatus const& queue, AgentQueueStatusItem const& item) {
+  return (queue.open_discussion_id.has_value() && item.id == *queue.open_discussion_id) ||
+         (queue.pending_archive_discussion_id.has_value() &&
+          item.id == *queue.pending_archive_discussion_id) ||
+         (queue.pending_archive_session_id.has_value() &&
+          item.id == *queue.pending_archive_session_id);
+}
+
+}  // namespace
+
+std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView const& pane_view,
+                                            std::size_t const max_bytes) {
+  std::string serialized = serialize_parent_status(status, pane_view);
+  if (serialized.size() <= max_bytes) {
+    return serialized;
+  }
+
+  // Pass 1: compact verbose optional previews while keeping all queue rows intact.
+  if (status.agent_queue.has_value()) {
+    AgentQueueStatus& queue = *status.agent_queue;
+    if (queue.notice.has_value()) {
+      queue.notice = truncate_utf8_status_field(*queue.notice, 160U);
+    }
+    for (AgentQueueStatusItem& item : queue.sessions) {
+      item.prompt_snippet.reset();
+      item.spawned_by.reset();
+      item.ledger_item_id.reset();
+      if (item.discussion.has_value()) {
+        item.discussion->topic = truncate_utf8_status_field(item.discussion->topic, 80U);
+        item.discussion->workspace_path =
+            truncate_utf8_status_field(item.discussion->workspace_path, 120U);
+        if (item.discussion->reason.has_value()) {
+          item.discussion->reason = truncate_utf8_status_field(*item.discussion->reason, 80U);
+        }
+      }
+    }
+    serialized = serialize_parent_status(status, pane_view);
+    if (serialized.size() <= max_bytes) {
+      return serialized;
+    }
+
+    // Pass 2: trim trailing non-essential rows while preserving counts and active/open targets.
+    while (serialized.size() > max_bytes) {
+      std::size_t removable = 0U;
+      for (AgentQueueStatusItem const& item : queue.sessions) {
+        if (!is_protected_queue_item(queue, item)) {
+          ++removable;
+        }
+      }
+      if (removable == 0U) {
+        break;
+      }
+      std::size_t to_drop = std::max<std::size_t>(1U, (removable + 3U) / 4U);
+      for (std::size_t idx = queue.sessions.size(); idx > 0U && to_drop > 0U; --idx) {
+        if (!is_protected_queue_item(queue, queue.sessions[idx - 1U])) {
+          queue.sessions.erase(queue.sessions.begin() + static_cast<std::ptrdiff_t>(idx - 1U));
+          --to_drop;
+        }
+      }
+      serialized = serialize_parent_status(status, pane_view);
+    }
+    if (serialized.size() <= max_bytes) {
+      return serialized;
+    }
+  }
+
+  // Pass 3: trim secondary metadata arrays if status is still over budget.
+  status.repositories.clear();
+  std::erase_if(status.trays, [](TrayChoiceStatus const& tray) { return !tray.active; });
+  std::erase_if(status.panes, [](LivePaneStatus const& pane) { return !pane.active_tray; });
+  return serialize_parent_status(status, pane_view);
 }
 
 }  // namespace moe::parent

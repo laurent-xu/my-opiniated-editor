@@ -70,6 +70,7 @@ class PtyWebsocketHub {
   std::vector<std::shared_ptr<WebsocketClientConnection>> clients;
   std::string latest_parent_status;
   std::string parent_status_buffer;
+  bool discarding_oversized_status = false;
   std::string pane_view_buffer;
   std::thread pty_reader;
 };

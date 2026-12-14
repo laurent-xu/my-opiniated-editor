@@ -2,6 +2,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <stdexcept>
@@ -15,6 +16,13 @@
 
 namespace moe::parent {
 namespace {
+
+bool has_unsafe_pty_control_char(std::string_view const argument) noexcept {
+  return std::ranges::any_of(argument, [](char const character) noexcept {
+    auto const byte = static_cast<unsigned char>(character);
+    return byte < 0x20U || byte == 0x7FU;
+  });
+}
 
 std::string shell_quote_argument(std::string_view const argument) {
   std::string quoted("'");
@@ -116,6 +124,11 @@ std::uint64_t Pane::prompt_generation() const noexcept {
 bool Pane::launch_command(std::vector<std::string> const& command) {
   if (command.empty() || !is_prompt_ready()) {
     return false;
+  }
+  for (std::string const& argument : command) {
+    if (has_unsafe_pty_control_char(argument)) {
+      return false;
+    }
   }
   std::string line(" ");
   for (std::size_t index = 0U; index < command.size(); ++index) {

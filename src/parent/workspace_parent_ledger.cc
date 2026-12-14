@@ -537,22 +537,10 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
   };
 
   if (is_discussion_mode) {
-    std::filesystem::path workspace_path;
-    if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(*resolved_tray_key);
-        snap.has_value()) {
-      if (snap->id.kind() == TrayIdKind::WORKTREE) {
-        workspace_path = snap->id.worktree_root();
-      } else if (std::optional<PaneId> const pane_id =
-                     trays.tray_focused_pane_id(*resolved_tray_key);
-                 pane_id.has_value()) {
-        workspace_path = trays.pane_working_directory(*resolved_tray_key, *pane_id)
-                             .value_or(snap->working_directory);
-      } else {
-        workspace_path = snap->working_directory;
-      }
-    }
-    if (workspace_path.empty()) {
-      workspace_path = resolve_active_workspace_directory(trays);
+    std::optional<std::filesystem::path> const workspace_path =
+        resolve_tray_workspace_directory(trays, std::string_view(*resolved_tray_key));
+    if (!workspace_path.has_value() || workspace_path->empty()) {
+      return spawn_error("Unable to determine live workspace directory for target tray");
     }
     TrayAgentSpawnRequest disc_req = request;
     disc_req.initial_prompt = effective_prompt;
@@ -560,7 +548,7 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
                                   ? std::optional<std::string>(linked_ledger_id->value())
                                   : std::nullopt;
     return start_ledger_discussion(trays, dispatcher, agent, services, disc_req, *resolved_tray_key,
-                                   workspace_path, channels);
+                                   *workspace_path, channels);
   }
 
   if (launch_provider.has_value()) {
@@ -744,36 +732,56 @@ bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& d
       static_cast<void>(ledger.reload_if_changed());
       if (LedgerItem const* const item = ledger.find(*target_id); item != nullptr) {
         bool jumped = false;
-        if (item->linked_discussion_id.has_value() &&
-            is_valid_discussion_identifier(*item->linked_discussion_id)) {
+        auto try_discussion_jump = [&]() -> bool {
+          if (!item->linked_discussion_id.has_value() ||
+              !is_valid_discussion_identifier(*item->linked_discussion_id)) {
+            return false;
+          }
           services.ledger.overlay.reset();
           if (open_discussion_in_ui(trays, dispatcher, agent, services,
                                     DiscussionId(*item->linked_discussion_id), channels)) {
             sources_invalidated = true;
             redraw = true;
-            jumped = true;
+            return true;
           }
-        } else if (item->linked_session_id.has_value() &&
-                   is_valid_agent_identifier(*item->linked_session_id)) {
+          return false;
+        };
+        auto try_session_jump = [&]() -> bool {
+          if (!item->linked_session_id.has_value() ||
+              !is_valid_agent_identifier(*item->linked_session_id)) {
+            return false;
+          }
+          bool const had_open_disc = services.discussion.manager.open_discussion_id().has_value();
+          services.discussion.manager.set_open_discussion(std::nullopt);
           services.ledger.overlay.reset();
           static_cast<void>(focus_or_resume_session(AgentSessionId(*item->linked_session_id), trays,
-                                                    agent, services, channels.view));
+                                                    agent, services, channels.view, had_open_disc));
           sources_invalidated = true;
           redraw = true;
-          jumped = true;
-        } else if (item->linked_tray_key.has_value()) {
+          return true;
+        };
+        auto try_tray_jump = [&]() -> bool {
+          if (!item->linked_tray_key.has_value()) {
+            return false;
+          }
           if (open_existing_tray_by_key(trays, *item->linked_tray_key, /*focus=*/true)
                   .has_value()) {
+            services.discussion.manager.set_open_discussion(std::nullopt);
             services.ledger.overlay.reset();
             static_cast<void>(agent.runtime.acknowledge_focused_pane(trays.active_id().key(),
                                                                      trays.active_focused_pane_id(),
                                                                      current_agent_timestamp()));
             sources_invalidated = true;
             redraw = true;
-            jumped = true;
-          } else {
-            ledger.set_notice("Linked tray is no longer available");
+            return true;
           }
+          ledger.set_notice("Linked tray is no longer available");
+          return false;
+        };
+        if (item->dispatch_mode == LedgerDispatchMode::MULTI_AGENT_DISCUSSION) {
+          jumped = try_discussion_jump() || try_session_jump() || try_tray_jump();
+        } else {
+          jumped = try_session_jump() || try_tray_jump() || try_discussion_jump();
         }
         if (!jumped && !ledger.notice().has_value()) {
           ledger.set_notice(item->id.value() + " has no linked session or tray yet");
@@ -1022,23 +1030,41 @@ bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& d
         sources_invalidated = true;
         redraw = true;
       }
-      if (item->linked_discussion_id.has_value() &&
-          is_valid_discussion_identifier(*item->linked_discussion_id)) {
+      auto try_discussion_jump = [&]() -> bool {
+        if (!item->linked_discussion_id.has_value() ||
+            !is_valid_discussion_identifier(*item->linked_discussion_id)) {
+          return false;
+        }
         if (open_discussion_in_ui(trays, dispatcher, agent, services,
                                   DiscussionId(*item->linked_discussion_id), channels)) {
           sources_invalidated = true;
           redraw = true;
           publish = true;
+          return true;
         }
-      } else if (item->linked_session_id.has_value() &&
-                 is_valid_agent_identifier(*item->linked_session_id)) {
+        return false;
+      };
+      auto try_session_jump = [&]() -> bool {
+        if (!item->linked_session_id.has_value() ||
+            !is_valid_agent_identifier(*item->linked_session_id)) {
+          return false;
+        }
+        bool const had_open_disc = services.discussion.manager.open_discussion_id().has_value();
+        services.discussion.manager.set_open_discussion(std::nullopt);
         FocusOrResumeResult const focused = focus_or_resume_session(
-            AgentSessionId(*item->linked_session_id), trays, agent, services, channels.view);
+            AgentSessionId(*item->linked_session_id), trays, agent, services, channels.view,
+            had_open_disc);
         sources_invalidated = focused.sources_invalidated || sources_invalidated;
         redraw = true;
         publish = true;
-      } else if (item->linked_tray_key.has_value()) {
+        return true;
+      };
+      auto try_tray_jump = [&]() -> bool {
+        if (!item->linked_tray_key.has_value()) {
+          return false;
+        }
         if (open_existing_tray_by_key(trays, *item->linked_tray_key, /*focus=*/true).has_value()) {
+          services.discussion.manager.set_open_discussion(std::nullopt);
           static_cast<void>(agent.runtime.acknowledge_focused_pane(
               trays.active_id().key(), trays.active_focused_pane_id(), current_agent_timestamp()));
           sources_invalidated = true;
@@ -1047,6 +1073,12 @@ bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& d
           ledger.set_notice("Linked tray is no longer available");
         }
         publish = true;
+        return true;
+      };
+      if (item->dispatch_mode == LedgerDispatchMode::MULTI_AGENT_DISCUSSION) {
+        static_cast<void>(try_discussion_jump() || try_session_jump() || try_tray_jump());
+      } else {
+        static_cast<void>(try_session_jump() || try_tray_jump() || try_discussion_jump());
       }
     }
   } else if (kind == "dispatch") {

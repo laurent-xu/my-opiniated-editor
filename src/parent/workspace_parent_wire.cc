@@ -182,6 +182,10 @@ std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
       .confirmed = proto.confirmed(),
       .direction = proto.direction(),
       .ledger_item_id = proto.ledger_item_id(),
+      .confirmation_generation = proto.confirmation_generation(),
+      .from_prose_byte_offset = proto.from_prose_byte_offset(),
+      .request_id = proto.request_id(),
+      .allow_replace_live_implementer = proto.allow_replace_live_implementer(),
   };
   action.participants.reserve(static_cast<std::size_t>(proto.participants_size()));
   for (std::string const& participant : proto.participants()) {
@@ -495,7 +499,12 @@ std::string sanitize_utf8_wire_text(std::string_view const raw, std::size_t cons
 }  // namespace
 
 std::optional<std::string> serialize_discussion_detail_event(
-    Discussion const& discussion, std::optional<std::size_t> const priority_rank) {
+    Discussion const& discussion, std::optional<std::size_t> const priority_rank,
+    bool const has_live_implementer) {
+  constexpr std::size_t MAX_DETAIL_NUDGES = 20U;
+  constexpr std::size_t MAX_DETAIL_NUDGE_BYTES = 4096U;
+  constexpr std::size_t MAX_DETAIL_HANDOFF_PREVIEW_BYTES = static_cast<std::size_t>(64U) * 1024U;
+
   discussion_wire::DiscussionDetailEvent envelope;
   envelope.set_event("discussionDetail");
   discussion_wire::DiscussionDetailPayload* const out = envelope.mutable_discussion();
@@ -554,7 +563,15 @@ std::optional<std::string> serialize_discussion_detail_event(
   if (discussion.approved_handoff_prompt.has_value()) {
     out->set_approved_handoff_prompt(*discussion.approved_handoff_prompt);
   }
-  out->set_handoff_prompt_preview(build_discussion_handoff_prompt(discussion));
+  out->set_handoff_prompt_preview(sanitize_utf8_wire_text(
+      build_discussion_handoff_prompt(discussion), MAX_DETAIL_HANDOFF_PREVIEW_BYTES));
+  std::optional<std::string> const handoff_ineligible =
+      discussion_handoff_ineligible_reason(discussion);
+  out->set_handoff_eligible(!handoff_ineligible.has_value());
+  if (handoff_ineligible.has_value()) {
+    out->set_handoff_ineligible_reason(*handoff_ineligible);
+  }
+  out->set_has_live_implementer(has_live_implementer);
   if (discussion.ledger_item_id.has_value()) {
     out->set_ledger_item_id(*discussion.ledger_item_id);
   }
@@ -619,10 +636,15 @@ std::optional<std::string> serialize_discussion_detail_event(
     }
   }
 
-  for (DiscussionUserNudge const& nudge : discussion.nudges) {
+  out->set_total_nudges(static_cast<std::uint32_t>(discussion.nudges.size()));
+  std::size_t const nudge_start = discussion.nudges.size() > MAX_DETAIL_NUDGES
+                                      ? discussion.nudges.size() - MAX_DETAIL_NUDGES
+                                      : 0U;
+  for (std::size_t idx = nudge_start; idx < discussion.nudges.size(); ++idx) {
+    DiscussionUserNudge const& nudge = discussion.nudges[idx];
     discussion_wire::DiscussionUserNudgeEvent* const entry = out->add_nudges();
     entry->set_sequence(nudge.sequence);
-    entry->set_message(nudge.message);
+    entry->set_message(sanitize_utf8_wire_text(nudge.message, MAX_DETAIL_NUDGE_BYTES));
     for (std::string const& dec_id : nudge.answered_decision_ids) {
       entry->add_answered_decision_ids(dec_id);
     }
@@ -639,13 +661,16 @@ std::optional<std::string> serialize_discussion_detail_event(
 }
 
 std::optional<std::string> serialize_discussion_transcript_page_event(
-    DiscussionTranscriptPage const& page) {
+    DiscussionTranscriptPage const& page, std::string_view const request_id) {
   discussion_wire::DiscussionTranscriptPageEvent message;
   message.set_event("discussionTranscriptPage");
   message.set_discussion_id(page.discussion_id.value());
+  message.set_request_id(std::string(request_id));
   message.set_total_turns(static_cast<std::uint32_t>(page.total_turns));
   message.set_from_index(static_cast<std::uint32_t>(page.from_index));
+  message.set_from_prose_byte_offset(static_cast<std::uint32_t>(page.from_prose_byte_offset));
   message.set_next_index(static_cast<std::uint32_t>(page.next_index));
+  message.set_next_prose_byte_offset(static_cast<std::uint32_t>(page.next_prose_byte_offset));
   message.set_has_more(page.has_more);
 
   for (DiscussionTranscriptPageTurn const& wrapped : page.turns) {
@@ -666,6 +691,8 @@ std::optional<std::string> serialize_discussion_transcript_page_event(
       out->set_hard_block_reason(*turn.hard_block_reason);
     }
     out->set_prose(turn.prose);
+    out->set_prose_byte_offset(static_cast<std::uint32_t>(wrapped.prose_byte_offset));
+    out->set_prose_total_bytes(static_cast<std::uint32_t>(wrapped.prose_total_bytes));
     out->set_prose_truncated(wrapped.prose_truncated);
     if (turn.brief.has_value()) {
       out->set_brief(*turn.brief);

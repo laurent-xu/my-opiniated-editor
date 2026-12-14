@@ -466,6 +466,34 @@ std::string build_discussion_handoff_prompt(Discussion const& discussion) {
   return out.str();
 }
 
+std::optional<std::string> discussion_handoff_ineligible_reason(Discussion const& discussion) {
+  if (discussion.state == AgentSessionState::ARCHIVED) {
+    return "Archived discussions cannot be handed off.";
+  }
+  if (discussion.state == AgentSessionState::WORKING || discussion.burst_in_progress) {
+    return "Wait for the active burst to finish before handing off.";
+  }
+  switch (discussion.resolution_status) {
+    case DiscussionResolutionStatus::VERIFIED:
+    case DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT:
+      break;
+    case DiscussionResolutionStatus::IN_PROGRESS:
+      return "Wait for the discussion to settle before handing off.";
+    case DiscussionResolutionStatus::UNVERIFIED_PENDING:
+      return "Wait for peer verification before handing off.";
+    case DiscussionResolutionStatus::NEEDS_USER_DECISION:
+      return "Answer the pending user decision(s) and settle before handing off.";
+    case DiscussionResolutionStatus::OPERATIONAL_FAILURE:
+      return "Resolve the operational failure before handing off.";
+    case DiscussionResolutionStatus::INTERRUPTED:
+      return "Resume and settle the interrupted discussion before handing off.";
+  }
+  if (base::trim_ascii_whitespace(discussion.current_brief).empty()) {
+    return "Discussion has no agreed brief to hand off.";
+  }
+  return std::nullopt;
+}
+
 DiscussionManager DiscussionManager::load(std::filesystem::path store_path,
                                           DiscussionProviderCommandConfig config,
                                           DiscussionTimestamp const now) {

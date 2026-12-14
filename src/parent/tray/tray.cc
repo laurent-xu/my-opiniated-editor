@@ -423,7 +423,7 @@ std::optional<std::filesystem::path> Tray::pane_working_directory(PaneId const p
       shell_cwd.has_value()) {
     return shell_cwd;
   }
-  if (!cwd.empty()) {
+  if (tray_id.kind() == TrayIdKind::WORKTREE && !cwd.empty()) {
     return cwd;
   }
   return std::nullopt;

@@ -120,7 +120,7 @@ TEST(WorkspaceParentWireTest, ParsesBrowserActionsAndIgnoresUnknownFields) {
   EXPECT_FALSE(parse_browser_discussion_action("{invalid").has_value());
 
   std::optional<BrowserDiscussionActionPayload> const disc = parse_browser_discussion_action(
-      R"({"action":"nudge","discussionId":"disc-1","message":"Keep simple","answeredDecisionIds":["u1"],"summaryRevision":7,"fromIndex":2,"maxTurns":5,"participants":["antigravity","codex"],"extra":true})");
+      R"({"action":"nudge","discussionId":"disc-1","message":"Keep simple","answeredDecisionIds":["u1"],"summaryRevision":7,"fromIndex":2,"fromProseByteOffset":512,"requestId":"req-9","confirmationGeneration":4,"allowReplaceLiveImplementer":true,"maxTurns":5,"participants":["antigravity","codex"],"extra":true})");
   if (!disc.has_value()) {
     FAIL() << "expected discussion action to parse";
     return;
@@ -131,6 +131,10 @@ TEST(WorkspaceParentWireTest, ParsesBrowserActionsAndIgnoresUnknownFields) {
   EXPECT_EQ(disc->answered_decision_ids, (std::vector<std::string>{"u1"}));
   EXPECT_EQ(disc->summary_revision, 7U);
   EXPECT_EQ(disc->from_index, 2U);
+  EXPECT_EQ(disc->from_prose_byte_offset, 512U);
+  EXPECT_EQ(disc->request_id, "req-9");
+  EXPECT_EQ(disc->confirmation_generation, 4U);
+  EXPECT_TRUE(disc->allow_replace_live_implementer);
   EXPECT_EQ(disc->max_turns, 5U);
   EXPECT_EQ(disc->participants, (std::vector<std::string>{"antigravity", "codex"}));
 }
@@ -254,7 +258,19 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
       },
       DiscussionTimestamp(1000));
   disc.current_brief = "Keep state outside project.";
+  disc.resolution_status = DiscussionResolutionStatus::VERIFIED;
+  disc.state = AgentSessionState::UNREAD_FINISHED;
+  disc.burst_in_progress = false;
   disc.last_failure_diagnostics = std::string("bad stderr \xff\xfe tail");
+  for (std::uint32_t seq = 1U; seq <= 25U; ++seq) {
+    disc.nudges.push_back(DiscussionUserNudge{
+        .sequence = seq,
+        .message = "Nudge " + std::to_string(seq),
+        .answered_decision_ids = {},
+        .created_at = DiscussionTimestamp(1000 + seq),
+        .addressed = true,
+    });
+  }
   DiscussionTurn turn;
   turn.turn_number = 1U;
   turn.burst_number = 1U;
@@ -274,22 +290,31 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   EXPECT_NE(open_json->find("\"event\":\"openDiscussion\""), std::string::npos);
   EXPECT_NE(open_json->find("\"discussionId\":\"disc-9\""), std::string::npos);
 
-  std::optional<std::string> const detail_json = serialize_discussion_detail_event(disc, 1U);
+  std::optional<std::string> const detail_json =
+      serialize_discussion_detail_event(disc, 1U, /*has_live_implementer=*/true);
   if (!detail_json.has_value()) {
     FAIL() << "expected discussion detail event JSON";
     return;
   }
   EXPECT_NE(detail_json->find("\"event\":\"discussionDetail\""), std::string::npos);
   EXPECT_NE(detail_json->find("\"handoffPromptPreview\""), std::string::npos);
+  EXPECT_NE(detail_json->find("\"handoffEligible\":true"), std::string::npos);
+  EXPECT_NE(detail_json->find("\"hasLiveImplementer\":true"), std::string::npos);
+  EXPECT_NE(detail_json->find("\"totalNudges\":25"), std::string::npos);
+  EXPECT_EQ(detail_json->find("\"Nudge 1\""), std::string::npos);
+  EXPECT_NE(detail_json->find("\"Nudge 25\""), std::string::npos);
   EXPECT_NE(detail_json->find("\"priorityRank\":1"), std::string::npos);
 
   DiscussionTranscriptPage const page = slice_discussion_transcript(disc);
-  std::optional<std::string> const page_json = serialize_discussion_transcript_page_event(page);
+  std::optional<std::string> const page_json =
+      serialize_discussion_transcript_page_event(page, "req-42");
   if (!page_json.has_value()) {
     FAIL() << "expected discussion transcript page event JSON";
     return;
   }
   EXPECT_NE(page_json->find("\"event\":\"discussionTranscriptPage\""), std::string::npos);
+  EXPECT_NE(page_json->find("\"requestId\":\"req-42\""), std::string::npos);
+  EXPECT_NE(page_json->find("\"proseTotalBytes\":14"), std::string::npos);
   EXPECT_NE(page_json->find("\"prose\":\"Proposal prose\""), std::string::npos);
 }
 

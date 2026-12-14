@@ -306,9 +306,11 @@ void send_open_discussion_event(std::optional<base::FileDescriptor> view_descrip
                                 DiscussionId const& discussion_id);
 void send_discussion_detail_event(std::optional<base::FileDescriptor> view_descriptor,
                                   Discussion const& discussion,
-                                  UnifiedQueueCoordinator const& queue);
+                                  UnifiedQueueCoordinator const& queue,
+                                  AgentSessionRuntime const& agent_runtime);
 void send_discussion_transcript_page_event(std::optional<base::FileDescriptor> view_descriptor,
-                                           DiscussionTranscriptPage const& page);
+                                           DiscussionTranscriptPage const& page,
+                                           std::string_view request_id = {});
 void broadcast_clipboard_change(WorkspaceServices& services,
                                 std::optional<base::FileDescriptor> view_descriptor,
                                 ClipboardEntry const& entry,
@@ -360,7 +362,7 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
 
 // Agent lifecycle, paste queues, and agent browser actions (workspace_parent_agent.cc).
 bool reconcile_closed_or_missing_panes(
-    TrayManager& trays, AgentContext& agent,
+    TrayManager& trays, AgentContext& agent, WorkspaceServices& services,
     std::optional<std::string_view> extra_removed_tray_key = std::nullopt);
 std::optional<AgentSessionLocation> resolve_pane_location(TrayManager const& trays,
                                                           WorkspaceServices const& services,
@@ -378,7 +380,8 @@ PaneSplitAxis auto_split_axis_for_pane(TrayManager const& trays, std::string_vie
                                        PaneId pane_id);
 FocusOrResumeResult focus_or_resume_session(AgentSessionId const& session_id, TrayManager& trays,
                                             AgentContext& agent, WorkspaceServices const& services,
-                                            std::optional<base::FileDescriptor> view_descriptor);
+                                            std::optional<base::FileDescriptor> view_descriptor,
+                                            bool force_acknowledge_if_focused = false);
 void process_pending_kills(TrayManager const& trays, AgentContext& agent);
 void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent);
 bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
@@ -414,7 +417,8 @@ bool poll_pending_tray_provisions(TrayManager& trays, ParentCommandDispatcher& d
                                   ParentChannels channels, bool browser_pane_view);
 
 // Multi-provider discussion handlers (workspace_parent_discussion.cc).
-std::filesystem::path resolve_active_workspace_directory(TrayManager const& trays);
+std::optional<std::filesystem::path> resolve_tray_workspace_directory(
+    TrayManager const& trays, std::optional<std::string_view> tray_key = std::nullopt);
 bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                            AgentContext& agent, WorkspaceServices& services, DiscussionId const& id,
                            ParentChannels channels);

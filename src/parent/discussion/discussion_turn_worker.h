@@ -37,6 +37,7 @@ class DiscussionTurnWorker {
   [[nodiscard]] bool start_turn(DiscussionTurnWorkerRequest request);
   void cancel(DiscussionId const& discussion_id);
   void cancel_all();
+  void shutdown_and_join();
 
   [[nodiscard]] base::FileDescriptor notification_descriptor() const noexcept {
     return notify_read.get();
@@ -56,7 +57,6 @@ class DiscussionTurnWorker {
   void notify_ready();
   void drain_notifications();
   void reap_finished_workers();
-  void shutdown_and_join();
 
   base::OwnedFileDescriptor notify_read;
   base::OwnedFileDescriptor notify_write;

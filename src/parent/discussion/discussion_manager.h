@@ -74,6 +74,8 @@ struct DiscussionTranscriptPage {
     Discussion const& discussion, DiscussionTranscriptPageRequest const& request = {});
 
 [[nodiscard]] std::string build_discussion_handoff_prompt(Discussion const& discussion);
+[[nodiscard]] std::optional<std::string> discussion_handoff_ineligible_reason(
+    Discussion const& discussion);
 
 struct DiscussionCreateOutcome {
   std::optional<DiscussionId> id = std::nullopt;
@@ -149,6 +151,11 @@ class DiscussionManager {
   [[nodiscard]] bool reopen_archived(DiscussionId const& id, DiscussionTimestamp now);
   [[nodiscard]] bool has_in_flight_worker(DiscussionId const& id) const {
     return worker->has_in_flight(id);
+  }
+  void shutdown() {
+    if (worker != nullptr) {
+      worker->shutdown_and_join();
+    }
   }
   [[nodiscard]] bool workspace_conflicts_with_store(
       std::filesystem::path const& workspace_path) const {

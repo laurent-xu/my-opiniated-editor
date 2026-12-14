@@ -225,18 +225,40 @@ bool PtyWebsocketHub::read_parent_status() {
     return read_count < 0 && errno == EINTR;
   }
 
-  parent_status_buffer.append(buffer.data(), static_cast<std::size_t>(read_count));
-  for (std::size_t newline = parent_status_buffer.find('\n'); newline != std::string::npos;
-       newline = parent_status_buffer.find('\n')) {
-    std::string status = parent_status_buffer.substr(0, newline);
-    parent_status_buffer.erase(0, newline + 1U);
-    if (!status.empty()) {
-      broadcast_parent_status(std::move(status));
+  std::string_view remaining(buffer.data(), static_cast<std::size_t>(read_count));
+  while (!remaining.empty()) {
+    if (discarding_oversized_status) {
+      std::size_t const newline = remaining.find('\n');
+      if (newline == std::string_view::npos) {
+        return true;
+      }
+      remaining.remove_prefix(newline + 1U);
+      discarding_oversized_status = false;
+      continue;
     }
-  }
-  if (parent_status_buffer.size() > MAX_PARENT_STATUS_BUFFER) {
-    std::cerr << "parent status message exceeded buffer limit\n";
-    parent_status_buffer.clear();
+    std::size_t const newline = remaining.find('\n');
+    if (newline != std::string_view::npos) {
+      if (parent_status_buffer.size() + newline > MAX_PARENT_STATUS_BUFFER) {
+        std::cerr << "parent status message exceeded buffer limit\n";
+        parent_status_buffer.clear();
+      } else {
+        parent_status_buffer.append(remaining.substr(0U, newline));
+        if (!parent_status_buffer.empty()) {
+          broadcast_parent_status(std::move(parent_status_buffer));
+          parent_status_buffer.clear();
+        }
+      }
+      remaining.remove_prefix(newline + 1U);
+      continue;
+    }
+    if (parent_status_buffer.size() + remaining.size() > MAX_PARENT_STATUS_BUFFER) {
+      std::cerr << "parent status message exceeded buffer limit\n";
+      parent_status_buffer.clear();
+      discarding_oversized_status = true;
+      return true;
+    }
+    parent_status_buffer.append(remaining);
+    remaining = {};
   }
   return true;
 }

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -15,6 +16,7 @@
 #include "src/parent/discussion/discussion_queue_projection.h"
 #include "src/parent/ledger/ledger_types.h"
 #include "src/parent/tray/tray_id_kind.h"
+#include "src/parent/tray/tray_number.h"
 #include "src/parent/workspace_parent_internal.h"
 #include "src/parent/workspace_parent_wire.h"
 
@@ -49,8 +51,24 @@ std::optional<DiscussionId> parse_discussion_id(std::string_view const raw) {
   return DiscussionId(std::string(raw));
 }
 
+std::optional<TrayNumber> parse_anonymous_discussion_tray_number(std::string_view const tray_key) {
+  constexpr std::string_view ANONYMOUS_PREFIX = "anonymous:";
+  if (!tray_key.starts_with(ANONYMOUS_PREFIX)) {
+    return std::nullopt;
+  }
+  std::string_view const digits = tray_key.substr(ANONYMOUS_PREFIX.size());
+  int value = 0;
+  std::from_chars_result const parsed =
+      std::from_chars(digits.data(), digits.data() + digits.size(), value);
+  if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size()) {
+    return std::nullopt;
+  }
+  return TrayNumber::from_int(value);
+}
+
 bool switch_to_discussion_handoff_tray(TrayManager& trays, std::string_view const tray_key) {
-  if (tray_key.empty() || tray_key == trays.active_id().key()) {
+  if (tray_key.empty() || tray_key == trays.active_id().key() ||
+      tray_key.starts_with("external:")) {
     return true;
   }
   if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(tray_key); snap.has_value()) {
@@ -61,11 +79,16 @@ bool switch_to_discussion_handoff_tray(TrayManager& trays, std::string_view cons
     }
     return true;
   }
+  if (std::optional<TrayNumber> const number = parse_anonymous_discussion_tray_number(tray_key);
+      number.has_value()) {
+    static_cast<void>(trays.switch_to(*number));
+    return true;
+  }
   constexpr std::string_view WORKTREE_PREFIX = "worktree:";
   if (tray_key.starts_with(WORKTREE_PREFIX)) {
     std::filesystem::path const root(tray_key.substr(WORKTREE_PREFIX.size()));
     std::error_code ec;
-    if (std::filesystem::exists(root, ec) && !ec) {
+    if (std::filesystem::is_directory(root, ec) && !ec) {
       try {
         static_cast<void>(trays.switch_to_worktree(root));
         return true;
@@ -79,17 +102,31 @@ bool switch_to_discussion_handoff_tray(TrayManager& trays, std::string_view cons
 
 }  // namespace
 
-std::filesystem::path resolve_active_workspace_directory(TrayManager const& trays) {
-  TrayId const active_id = trays.active_id();
-  if (active_id.kind() == TrayIdKind::WORKTREE) {
-    return active_id.worktree_root();
+std::optional<std::filesystem::path> resolve_tray_workspace_directory(
+    TrayManager const& trays, std::optional<std::string_view> const tray_key) {
+  std::string const effective_key = (tray_key.has_value() && !tray_key->empty())
+                                        ? std::string(*tray_key)
+                                        : trays.active_id().key();
+  if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(effective_key);
+      snap.has_value()) {
+    if (snap->id.kind() == TrayIdKind::WORKTREE) {
+      return snap->id.worktree_root();
+    }
+    if (std::optional<PaneId> const pane_id = trays.tray_focused_pane_id(effective_key);
+        pane_id.has_value()) {
+      return trays.pane_working_directory(effective_key, *pane_id);
+    }
+    return std::nullopt;
   }
-  if (std::optional<std::filesystem::path> const live =
-          trays.pane_working_directory(active_id.key(), trays.active_focused_pane_id());
-      live.has_value() && !live->empty()) {
-    return *live;
+  constexpr std::string_view WORKTREE_PREFIX = "worktree:";
+  if (effective_key.starts_with(WORKTREE_PREFIX)) {
+    std::filesystem::path root(effective_key.substr(WORKTREE_PREFIX.size()));
+    std::error_code ec;
+    if (std::filesystem::is_directory(root, ec) && !ec) {
+      return root;
+    }
   }
-  return trays.active_snapshot().working_directory;
+  return std::nullopt;
 }
 
 bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatcher,
@@ -118,7 +155,7 @@ bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatch
 
   services.discussion.manager.set_open_discussion(id);
   send_open_discussion_event(channels.view, id);
-  send_discussion_detail_event(channels.view, *existing, services.discussion.queue);
+  send_discussion_detail_event(channels.view, *existing, services.discussion.queue, agent.runtime);
   return true;
 }
 
@@ -138,7 +175,8 @@ bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher
     if (open_id.has_value() && *open_id == id) {
       if (Discussion const* const detail = services.discussion.manager.find(id);
           detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, services.discussion.queue);
+        send_discussion_detail_event(channels.view, *detail, services.discussion.queue,
+                                     agent.runtime);
       }
     }
   }
@@ -179,44 +217,67 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                snap.has_value()) {
       tray_label = snap->id.label();
     }
+    bool workspace_resolved_ok = true;
     if (workspace_input.empty()) {
-      workspace_input = resolve_active_workspace_directory(trays).string();
+      std::optional<std::filesystem::path> const resolved_tray_ws =
+          resolve_tray_workspace_directory(trays, std::string_view(tray_key));
+      if (!resolved_tray_ws.has_value() || resolved_tray_ws->empty()) {
+        manager.set_status_notice(
+            "Unable to determine live workspace directory for tray; enter an explicit workspace "
+            "path.");
+        publish = true;
+        workspace_resolved_ok = false;
+      } else {
+        workspace_input = resolved_tray_ws->string();
+      }
     }
 
-    DiscussionLocationResolution const loc_res = resolve_discussion_location(
-        {.tray_key = tray_key, .tray_label = tray_label, .workspace_path = workspace_input});
-    if (!loc_res.location.has_value()) {
-      manager.set_status_notice(loc_res.error.value_or("Invalid discussion workspace."));
-      publish = true;
-    } else {
-      std::vector<AgentProvider> const participants = parse_participants_list(action.participants);
-      std::optional<std::string> const ledger_id =
-          action.ledger_item_id.empty() ? std::nullopt
-                                        : std::optional<std::string>(action.ledger_item_id);
-      DiscussionCreateOutcome const created =
-          manager.create_and_start(action.topic, *loc_res.location, participants, now, ledger_id);
-      if (!created.id.has_value()) {
-        manager.set_status_notice(created.error.value_or("Failed to start discussion."));
+    std::optional<std::string> ledger_id;
+    bool ledger_valid = true;
+    if (!action.ledger_item_id.empty()) {
+      if (!is_valid_ledger_item_id(action.ledger_item_id)) {
+        manager.set_status_notice("Invalid ledger item ID.");
+        publish = true;
+        ledger_valid = false;
+      } else {
+        ledger_id = action.ledger_item_id;
+      }
+    }
+
+    if (workspace_resolved_ok && ledger_valid) {
+      DiscussionLocationResolution const loc_res = resolve_discussion_location(
+          {.tray_key = tray_key, .tray_label = tray_label, .workspace_path = workspace_input});
+      if (!loc_res.location.has_value()) {
+        manager.set_status_notice(loc_res.error.value_or("Invalid discussion workspace."));
         publish = true;
       } else {
-        if (ledger_id.has_value() && is_valid_ledger_item_id(*ledger_id)) {
-          static_cast<void>(services.ledger.manager.record_dispatch(
-              LedgerDispatchRecord{
-                  .id = LedgerItemId(*ledger_id),
-                  .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
-                  .provider = "discussion",
-                  .tray_key = loc_res.location->tray_key,
-                  .session_id = std::nullopt,
-                  .discussion_id = created.id->value(),
-              },
-              current_ledger_timestamp_ms()));
-          send_ledger_snapshot_event(channels.view, services.ledger.manager);
+        std::vector<AgentProvider> const participants =
+            parse_participants_list(action.participants);
+        DiscussionCreateOutcome const created =
+            manager.create_and_start(action.topic, *loc_res.location, participants, now, ledger_id);
+        if (!created.id.has_value()) {
+          manager.set_status_notice(created.error.value_or("Failed to start discussion."));
+          publish = true;
+        } else {
+          if (ledger_id.has_value()) {
+            static_cast<void>(services.ledger.manager.record_dispatch(
+                LedgerDispatchRecord{
+                    .id = LedgerItemId(*ledger_id),
+                    .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+                    .provider = "discussion",
+                    .tray_key = loc_res.location->tray_key,
+                    .session_id = std::nullopt,
+                    .discussion_id = created.id->value(),
+                },
+                current_ledger_timestamp_ms()));
+            send_ledger_snapshot_event(channels.view, services.ledger.manager);
+          }
+          static_cast<void>(
+              open_discussion_in_ui(trays, dispatcher, agent, services, *created.id, channels));
+          sources_invalidated = true;
+          redraw = true;
+          publish = true;
         }
-        static_cast<void>(
-            open_discussion_in_ui(trays, dispatcher, agent, services, *created.id, channels));
-        sources_invalidated = true;
-        redraw = true;
-        publish = true;
       }
     }
   } else if (kind == "open") {
@@ -241,7 +302,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     }
     if (target.has_value()) {
       if (Discussion const* const detail = manager.find(*target); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
       }
     }
   } else if (kind == "loadTranscript") {
@@ -252,11 +313,12 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
             *detail,
             DiscussionTranscriptPageRequest{
                 .from_index = action.from_index,
+                .from_prose_byte_offset = action.from_prose_byte_offset,
                 .max_turns = action.max_turns == 0U ? DEFAULT_DISCUSSION_TRANSCRIPT_PAGE_TURNS
                                                     : action.max_turns,
                 .max_bytes = MAX_DISCUSSION_TRANSCRIPT_PAGE_BYTES,
             });
-        send_discussion_transcript_page_event(channels.view, page);
+        send_discussion_transcript_page_event(channels.view, page, action.request_id);
       }
     }
   } else if (kind == "markSeen") {
@@ -265,7 +327,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       if (manager.mark_seen(*id, action.summary_revision, now)) {
         reload_agent_overlay_if_open(agent, services);
         if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-          send_discussion_detail_event(channels.view, *detail, queue);
+          send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
         }
         publish = true;
         redraw = agent.overlay != nullptr;
@@ -277,7 +339,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       if (manager.nudge(*id, action.message, action.answered_decision_ids, now)) {
         reload_agent_overlay_if_open(agent, services);
         if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-          send_discussion_detail_event(channels.view, *detail, queue);
+          send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
         }
         publish = true;
         redraw = agent.overlay != nullptr;
@@ -287,7 +349,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value() && manager.pause(*id)) {
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
       }
       publish = true;
     }
@@ -295,7 +357,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value() && manager.resume(*id, now)) {
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
       }
       publish = true;
     }
@@ -303,7 +365,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value() && manager.cancel_active_turn(*id, now)) {
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
       }
       publish = true;
     }
@@ -311,7 +373,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value() && manager.retry(*id, now)) {
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
       }
       publish = true;
     }
@@ -329,11 +391,26 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       publish = outcome != AgentArchiveOutcome::NOT_FOUND;
     }
   } else if (kind == "confirmArchive") {
-    if (manager.resolve_archive_confirmation(action.confirmed, now)) {
+    std::optional<DiscussionId> const expected_id = parse_discussion_id(action.discussion_id);
+    if (!expected_id.has_value() || action.confirmation_generation == 0U) {
+      if (manager.pending_archive_confirmation().has_value()) {
+        manager.set_status_notice("Archive confirmation requires matching discussion target.");
+        publish = true;
+      }
+    } else if (manager.resolve_archive_confirmation(
+                   DiscussionArchiveConfirmationInput{
+                       .confirmed = action.confirmed,
+                       .expected_id = expected_id,
+                       .expected_generation = action.confirmation_generation,
+                   },
+                   now)) {
       queue.sync_from_sources(agent.runtime, manager);
       reload_agent_overlay_if_open(agent, services);
       redraw = agent.overlay != nullptr;
       sources_invalidated = agent.overlay != nullptr;
+      publish = true;
+    } else if (manager.pending_archive_confirmation().has_value()) {
+      manager.set_status_notice("Archive confirmation ignored: pending discussion changed.");
       publish = true;
     }
   } else if (kind == "reopen") {
@@ -351,7 +428,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       if (queue.toggle_priority(key, agent.runtime, manager)) {
         reload_agent_overlay_if_open(agent, services, std::nullopt, id->value());
         if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-          send_discussion_detail_event(channels.view, *detail, queue);
+          send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
         }
         publish = true;
         redraw = agent.overlay != nullptr;
@@ -367,7 +444,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       if (queue.move_priority(key, dir, agent.runtime, manager)) {
         reload_agent_overlay_if_open(agent, services, std::nullopt, id->value());
         if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-          send_discussion_detail_event(channels.view, *detail, queue);
+          send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
         }
         publish = true;
         redraw = agent.overlay != nullptr;
@@ -378,26 +455,62 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value()) {
       Discussion const* const existing = manager.find(*id);
-      if (existing == nullptr || existing->state == AgentSessionState::ARCHIVED) {
+      if (existing == nullptr) {
         manager.set_status_notice("Discussion is not available for handoff.");
+        publish = true;
+      } else if (std::optional<std::string> const ineligible =
+                     discussion_handoff_ineligible_reason(*existing);
+                 ineligible.has_value()) {
+        manager.set_status_notice(*ineligible);
+        send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
+        publish = true;
+      } else if (action.summary_revision == 0U ||
+                 action.summary_revision != existing->summary_revision) {
+        manager.set_status_notice(
+            "Discussion summary changed since preview opened; refresh preview before handing off.");
+        send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
         publish = true;
       } else {
         Discussion const snapshot = *existing;
-        std::optional<AgentProvider> chosen = parse_discussion_provider(action.provider);
-        if (!chosen.has_value() && !snapshot.participants.empty()) {
-          chosen = snapshot.participants.back();
+        std::optional<AgentProvider> const chosen = parse_discussion_provider(action.provider);
+        bool has_live_implementer = false;
+        if (snapshot.bound_implementer_session_id.has_value()) {
+          if (AgentSession const* const bound =
+                  agent.runtime.find(*snapshot.bound_implementer_session_id);
+              bound != nullptr && bound->state != AgentSessionState::ARCHIVED &&
+              bound->state != AgentSessionState::CLOSED) {
+            has_live_implementer = true;
+          }
         }
+        std::error_code dir_error;
+        bool const workspace_ready =
+            !snapshot.location.workspace_path.empty() &&
+            std::filesystem::is_directory(snapshot.location.workspace_path, dir_error) &&
+            !dir_error;
+
         if (!chosen.has_value() ||
             std::ranges::find(snapshot.participants, *chosen) == snapshot.participants.end()) {
           manager.set_status_notice("Select one of the discussion participants as implementer.");
           publish = true;
+        } else if (base::trim_ascii_whitespace(action.prompt).empty()) {
+          manager.set_status_notice("Handoff prompt must not be empty.");
+          publish = true;
+        } else if (has_live_implementer && !action.allow_replace_live_implementer) {
+          manager.set_status_notice("Discussion already has a live implementer (" +
+                                    snapshot.bound_implementer_session_id->value() +
+                                    "); confirm replacement before launching a new one.");
+          send_discussion_detail_event(channels.view, snapshot, queue, agent.runtime);
+          publish = true;
+        } else if (!workspace_ready) {
+          manager.set_status_notice(
+              "Handoff blocked: frozen workspace directory no longer exists.");
+          publish = true;
+        } else if (!switch_to_discussion_handoff_tray(trays, snapshot.location.tray_key)) {
+          manager.set_status_notice("Handoff blocked: target tray '" + snapshot.location.tray_key +
+                                    "' is unavailable.");
+          publish = true;
         } else {
-          std::string approved_prompt = base::trim_ascii_whitespace(action.prompt);
-          if (approved_prompt.empty()) {
-            approved_prompt = build_discussion_handoff_prompt(snapshot);
-          }
-
-          static_cast<void>(switch_to_discussion_handoff_tray(trays, snapshot.location.tray_key));
+          std::string const& approved_prompt = action.prompt;
           std::string const launch_tray_key = trays.active_id().key();
 
           AgentLaunchProvenance provenance{
@@ -436,7 +549,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
               static_cast<void>(trays.focus_tray_pane(launched.tray_key, *launched.pane_id));
             }
             if (Discussion const* const updated = manager.find(snapshot.id); updated != nullptr) {
-              send_discussion_detail_event(channels.view, *updated, queue);
+              send_discussion_detail_event(channels.view, *updated, queue, agent.runtime);
             }
             manager.set_open_discussion(std::nullopt);
             manager.set_status_notice("Handed off to " +
@@ -498,9 +611,20 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
     return err;
   }
 
+  std::optional<std::string> valid_ledger_id;
+  if (request.ledger_item_id.has_value() && !request.ledger_item_id->empty()) {
+    if (!is_valid_ledger_item_id(*request.ledger_item_id)) {
+      TrayAgentSpawnResult err;
+      err.ok = false;
+      err.error = "Invalid ledger item ID.";
+      return err;
+    }
+    valid_ledger_id = request.ledger_item_id;
+  }
+
   DiscussionCreateOutcome const created = services.discussion.manager.create_and_start(
       std::move(topic), *loc_res.location, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-      current_discussion_timestamp(), request.ledger_item_id);
+      current_discussion_timestamp(), valid_ledger_id);
   if (!created.id.has_value()) {
     TrayAgentSpawnResult err;
     err.ok = false;
@@ -508,10 +632,10 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
     return err;
   }
 
-  if (request.ledger_item_id.has_value() && is_valid_ledger_item_id(*request.ledger_item_id)) {
+  if (valid_ledger_id.has_value()) {
     static_cast<void>(services.ledger.manager.record_dispatch(
         LedgerDispatchRecord{
-            .id = LedgerItemId(*request.ledger_item_id),
+            .id = LedgerItemId(*valid_ledger_id),
             .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
             .provider = "discussion",
             .tray_key = loc_res.location->tray_key,

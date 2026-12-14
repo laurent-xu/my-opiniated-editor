@@ -228,19 +228,53 @@ bool is_mobile_pane_visible(AgentContext const& agent, std::string_view const tr
          agent.mobile_visible_tray_key == tray_key && *agent.mobile_visible_pane == pane_id;
 }
 
+bool has_pty_control_chars(std::string_view const value) noexcept {
+  return std::ranges::any_of(value, [](char const c) noexcept {
+    auto const byte = static_cast<unsigned char>(c);
+    return byte < 0x20U || byte == 0x7FU;
+  });
+}
+
+std::vector<std::string> wrap_command_in_directory_if_needed(TrayManager const& trays,
+                                                             AgentSessionLocation const& loc,
+                                                             std::vector<std::string> command) {
+  if (loc.workspace_path.empty()) {
+    return command;
+  }
+  std::optional<std::filesystem::path> const live_cwd =
+      trays.pane_working_directory(loc.tray_key, loc.pane_id);
+  if (live_cwd.has_value() && *live_cwd == loc.workspace_path) {
+    return command;
+  }
+  std::vector<std::string> wrapped;
+  wrapped.reserve(command.size() + 5U);
+  wrapped.emplace_back("/bin/sh");
+  wrapped.emplace_back("-c");
+  wrapped.emplace_back(R"(cd -- "$1" && shift && exec "$@")");
+  wrapped.emplace_back("moe-cd");
+  wrapped.push_back(loc.workspace_path.string());
+  wrapped.insert(wrapped.end(), std::make_move_iterator(command.begin()),
+                 std::make_move_iterator(command.end()));
+  return wrapped;
+}
+
 }  // namespace
 
 bool reconcile_closed_or_missing_panes(
-    TrayManager& trays, AgentContext& agent,
+    TrayManager& trays, AgentContext& agent, WorkspaceServices& services,
     std::optional<std::string_view> const extra_removed_tray_key) {
   AgentSessionTimestamp const now = current_agent_timestamp();
+  DiscussionTimestamp const disc_now(now.milliseconds_since_epoch());
   bool changed = false;
   std::vector<std::string> const destroyed = trays.take_destroyed_tray_keys();
   for (std::string const& tray_key : destroyed) {
     changed = agent.runtime.archive_tray(tray_key, now) > 0U || changed;
+    changed = services.discussion.manager.archive_tray(tray_key, disc_now) > 0U || changed;
   }
   if (extra_removed_tray_key.has_value() && !extra_removed_tray_key->empty()) {
     changed = agent.runtime.archive_tray(*extra_removed_tray_key, now) > 0U || changed;
+    changed =
+        services.discussion.manager.archive_tray(*extra_removed_tray_key, disc_now) > 0U || changed;
   }
   std::size_t const reconciled_missing = agent.runtime.reconcile_missing_panes(
       [&trays](std::string_view const tray_key) {
@@ -253,7 +287,11 @@ bool reconcile_closed_or_missing_panes(
   std::erase_if(agent.pane_status_parsers, [&trays](auto const& entry) {
     return !trays.has_pane(entry.first.first, entry.first.second);
   });
-  return changed || reconciled_missing > 0U;
+  bool const any_changed = changed || reconciled_missing > 0U;
+  if (any_changed) {
+    services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+  }
+  return any_changed;
 }
 
 std::optional<AgentSessionLocation> resolve_pane_location(TrayManager const& trays,
@@ -361,7 +399,8 @@ PaneSplitAxis auto_split_axis_for_pane(TrayManager const& trays, std::string_vie
 
 FocusOrResumeResult focus_or_resume_session(
     AgentSessionId const& session_id, TrayManager& trays, AgentContext& agent,
-    WorkspaceServices const& services, std::optional<base::FileDescriptor> const view_descriptor) {
+    WorkspaceServices const& services, std::optional<base::FileDescriptor> const view_descriptor,
+    bool const force_acknowledge_if_focused) {
   AgentSession const* existing = agent.runtime.find(session_id);
   if (existing == nullptr) {
     return {};
@@ -392,7 +431,7 @@ FocusOrResumeResult focus_or_resume_session(
     bool const now_focused = session.location.tray_key == trays.active_id().key() &&
                              session.location.pane_id == trays.active_focused_pane_id();
     bool const acknowledged =
-        !was_already_focused && now_focused &&
+        (!was_already_focused || force_acknowledge_if_focused) && now_focused &&
         agent.runtime.acknowledge_focused_pane(session.location.tray_key, session.location.pane_id,
                                                current_agent_timestamp());
     return {.changed = focused || acknowledged, .sources_invalidated = false};
@@ -408,9 +447,15 @@ FocusOrResumeResult focus_or_resume_session(
   }
   if (!session.location.workspace_path.empty()) {
     std::error_code error;
-    if (!std::filesystem::exists(session.location.workspace_path, error)) {
+    if (!std::filesystem::is_directory(session.location.workspace_path, error) || error) {
       agent.runtime.mark_resume_failure(session_id, AgentResumeFailureReason::WORKSPACE_UNAVAILABLE,
                                         "Resume unavailable: workspace directory no longer exists");
+      return {.changed = true, .sources_invalidated = false};
+    }
+    if (has_pty_control_chars(session.location.workspace_path.string())) {
+      agent.runtime.mark_resume_failure(session_id, AgentResumeFailureReason::WORKSPACE_UNAVAILABLE,
+                                        "Resume unavailable: workspace path contains control "
+                                        "characters");
       return {.changed = true, .sources_invalidated = false};
     }
   }
@@ -478,13 +523,18 @@ FocusOrResumeResult focus_or_resume_session(
                                       "Resume failed: unable to locate destination pane");
     return {.changed = true, .sources_invalidated = sources_invalidated};
   }
+  if (!session.location.workspace_path.empty()) {
+    target->workspace_path = session.location.workspace_path;
+  }
 
   AgentResumePlan const plan =
       agent.runtime.prepare_resume(session_id, *target, *agent.event_channel);
   if (plan.error.has_value()) {
     return {.changed = true, .sources_invalidated = sources_invalidated};
   }
-  if (!trays.launch_command_in_pane(target->tray_key, target->pane_id, plan.command)) {
+  std::vector<std::string> const exec_command =
+      wrap_command_in_directory_if_needed(trays, *target, plan.command);
+  if (!trays.launch_command_in_pane(target->tray_key, target->pane_id, exec_command)) {
     agent.runtime.mark_resume_failure(session_id, AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED,
                                       "Resume failed: destination pane is busy");
     return {.changed = true, .sources_invalidated = sources_invalidated};
@@ -649,6 +699,17 @@ AgentLaunchResult launch_agent_in_tray(
     result.error = "Target tray is not open";
     return result;
   }
+  if (working_directory_override.has_value() && !working_directory_override->empty()) {
+    std::error_code dir_error;
+    if (!std::filesystem::is_directory(*working_directory_override, dir_error) || dir_error) {
+      result.error = "Workspace directory does not exist: " + working_directory_override->string();
+      return result;
+    }
+    if (has_pty_control_chars(working_directory_override->string())) {
+      result.error = "Workspace directory path contains unsafe control characters";
+      return result;
+    }
+  }
   AgentSessionTimestamp const now = current_agent_timestamp();
   PaneId target_pane = *maybe_target_pane;
   bool const stopping_archived_foreground =
@@ -689,22 +750,10 @@ AgentLaunchResult launch_agent_in_tray(
       provider, *loc, trays.pane_is_prompt_ready(target_tray_key, target_pane),
       *agent.event_channel, now, std::move(initial_prompt), std::move(provenance));
   if (plan.session_id.has_value()) {
-    std::vector<std::string> exec_command = plan.command;
-    if (working_directory_override.has_value() && !working_directory_override->empty()) {
-      std::optional<std::filesystem::path> const live_cwd =
-          trays.pane_working_directory(loc->tray_key, loc->pane_id);
-      if (!live_cwd.has_value() || *live_cwd != *working_directory_override) {
-        std::vector<std::string> wrapped;
-        wrapped.reserve(plan.command.size() + 5U);
-        wrapped.emplace_back("/bin/sh");
-        wrapped.emplace_back("-c");
-        wrapped.emplace_back(R"(cd -- "$1" && shift && exec "$@")");
-        wrapped.emplace_back("moe-cd");
-        wrapped.push_back(working_directory_override->string());
-        wrapped.insert(wrapped.end(), plan.command.begin(), plan.command.end());
-        exec_command = std::move(wrapped);
-      }
-    }
+    std::vector<std::string> const exec_command =
+        (working_directory_override.has_value() && !working_directory_override->empty())
+            ? wrap_command_in_directory_if_needed(trays, *loc, plan.command)
+            : plan.command;
     if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, exec_command)) {
       cleanup_prompt_file_from_command(plan.command);
       agent.runtime.rollback_launch(*plan.session_id);
@@ -900,7 +949,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
                    pane_target != nullptr) {
           services.discussion.manager.set_open_discussion(std::nullopt);
           FocusOrResumeResult const focused = focus_or_resume_session(
-              pane_target->session_id, trays, agent, services, channels.view);
+              pane_target->session_id, trays, agent, services, channels.view, open_disc.has_value());
           sources_invalidated = focused.sources_invalidated || sources_invalidated;
           redraw = true;
         }
@@ -1060,6 +1109,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     }
   } else if (kind == "focus") {
     if (std::optional<AgentSessionId> const id = resolve_target_session_id(); id.has_value()) {
+      bool const had_open_disc = services.discussion.manager.open_discussion_id().has_value();
       agent.runtime.cancel_archive_confirmation();
       services.discussion.manager.cancel_archive_confirmation();
       services.discussion.manager.set_open_discussion(std::nullopt);
@@ -1076,8 +1126,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         agent.overlay.reset();
         sources_invalidated = true;
       }
-      FocusOrResumeResult const focused =
-          focus_or_resume_session(*id, trays, agent, services, channels.view);
+      FocusOrResumeResult const focused = focus_or_resume_session(
+          *id, trays, agent, services, channels.view, had_open_disc);
       sources_invalidated = focused.sources_invalidated || sources_invalidated;
       publish = true;
       redraw = true;
@@ -1199,13 +1249,6 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         sources_invalidated = sources_invalidated || agent.overlay != nullptr;
       }
       publish = true;
-    } else if (services.discussion.manager.resolve_archive_confirmation(
-                   action.confirmed, current_discussion_timestamp())) {
-      services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
-      reload_agent_overlay_if_open(agent, services);
-      redraw = redraw || agent.overlay != nullptr;
-      sources_invalidated = sources_invalidated || agent.overlay != nullptr;
-      publish = true;
     }
   } else if (kind == "visibility") {
     agent.browser_document_visible = action.visible;
@@ -1285,7 +1328,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       publish = true;
     } else {
       bool const destroyed = trays.destroy_tray(*tray_id);
-      static_cast<void>(reconcile_closed_or_missing_panes(trays, agent));
+      static_cast<void>(reconcile_closed_or_missing_panes(trays, agent, services));
       reload_agent_overlay_if_open(agent, services);
       if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
           overlay != nullptr) {
@@ -1334,9 +1377,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       if (!remove_blocked) {
         bool const destroyed = trays.destroy_tray(*tray_id);
         std::string const removed_key = tray_id->key();
-        static_cast<void>(reconcile_closed_or_missing_panes(trays, agent, removed_key));
-        static_cast<void>(
-            services.discussion.manager.archive_tray(removed_key, current_discussion_timestamp()));
+        static_cast<void>(reconcile_closed_or_missing_panes(trays, agent, services, removed_key));
         services.known_worktrees_mtime.reset();
         refresh_known_worktrees_if_changed(services);
         reload_agent_overlay_if_open(agent, services);
