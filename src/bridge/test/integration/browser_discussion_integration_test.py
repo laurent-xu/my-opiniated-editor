@@ -458,15 +458,39 @@ sleep 30
             self.assertFalse(handoff_log.exists())
 
             # Valid handoff preserves exact multiline prompt with trailing newlines verbatim!
+            # Wait for the shell prompt after the preceding cd command to finish _moe_prompt_ready.
             custom_prompt = "CUSTOM HANDOFF PROMPT:\nimplement SQLite store\n\n"
-            client2.send_discussion_action(
-                {
-                    "action": "handoff",
-                    "discussionId": "disc-1",
-                    "summaryRevision": summary_rev,
-                    "provider": "codex",
-                    "prompt": custom_prompt,
-                }
+            handoff_res = None
+            for attempt in range(1, 21):
+                req_id = f"req-e2e-handoff-{attempt}"
+                client2.send_discussion_action(
+                    {
+                        "action": "handoff",
+                        "discussionId": "disc-1",
+                        "summaryRevision": summary_rev,
+                        "provider": "codex",
+                        "prompt": custom_prompt,
+                        "requestId": req_id,
+                    }
+                )
+                handoff_res = client2.read_ui_event_where(
+                    lambda e, rid=req_id: e.get("event") == "discussionHandoffResult"
+                    and e.get("requestId") == rid,
+                    "e2e handoff result",
+                    timeout_seconds=10.0,
+                )
+                if handoff_res.get("ok") is True:
+                    break
+                if (
+                    handoff_res.get("error")
+                    != "Pane is busy or shell prompt is not ready"
+                ):
+                    break
+                time.sleep(0.1)
+            self.assertIs(
+                handoff_res.get("ok"),
+                True,
+                f"expected valid handoff to succeed, got: {handoff_res!r}",
             )
             handoff_text = wait_for_file(handoff_log, timeout_seconds=12.0)
             self.assertIn(f"PWD={external_project}", handoff_text)
@@ -1899,11 +1923,14 @@ sleep 30
         )
 
         # Phase A: First bridge lifecycle (R4-H6 + R4-H2 + R4-H7 initial bind)
+        runtime_dir = (tmp_dir / "xdg-runtime").resolve()
+        runtime_dir.mkdir(parents=True, exist_ok=True)
         process = start_bridge(
             port,
             cwd=home_dir,
             extra_environment={
                 "HOME": str(home_dir),
+                "XDG_RUNTIME_DIR": str(runtime_dir),
                 "MOE_AGY_COMMAND": fake_agy,
                 "MOE_CODEX_COMMAND": fake_codex,
                 "MOE_TEST_VERIFIED_LAUNCH_PAUSE_FILE": str(live_pause),
@@ -2073,6 +2100,7 @@ sleep 30
             )
 
             # R4-H2 Live bridge claimed-ticket revocation on verified-launch timeout:
+            # Explicitly observe *.claimed before the parent deadline expires (Astra Section 6)!
             live_pause.write_text("hold\n", encoding="utf-8")
             client.send_discussion_action(
                 {
@@ -2083,6 +2111,18 @@ sleep 30
                     "prompt": "Must revoke on timeout",
                     "requestId": "req-r4-revoked",
                 }
+            )
+            verified_dir = runtime_dir / f"moe-verified-launch-{os.getuid()}"
+            claim_deadline = time.monotonic() + 5.0
+            saw_claimed = False
+            while time.monotonic() < claim_deadline:
+                if verified_dir.exists() and list(verified_dir.glob("*.claimed")):
+                    saw_claimed = True
+                    break
+                time.sleep(0.02)
+            self.assertTrue(
+                saw_claimed,
+                "live paused handoff must reach Phase 1 *.claimed before parent deadline expires",
             )
             revoked_evt = client.read_ui_event_where(
                 lambda e: e.get("event") == "discussionHandoffResult"
@@ -2403,6 +2443,493 @@ sleep 30
                 ),
                 "pending agent launch on anonymous:2 finishes once shell prompt becomes ready",
                 timeout_seconds=10.0,
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_round5_watcher_failures_and_closed_agent_inject_rejection(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r5-a-{port}"
+        home_dir = (tmp_dir / "fake-home").resolve()
+        project_dir = (tmp_dir / "r5-project").resolve()
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        parent_bin = runfile_path("src/parent/workspace_parent")
+
+        # 1. R5-H2 Direct test: helper dies after watcher readiness BEFORE Phase 2 commit.
+        # 0-byte EOF on exec_pipe MUST write exec_fail:... (NEVER false-positive "ok")!
+        kill_ticket = tmp_dir / "kill.ticket"
+        kill_claimed = tmp_dir / "kill.claimed"
+        kill_committed = tmp_dir / "kill.committed"
+        kill_status = tmp_dir / "kill.status"
+        kill_flag = tmp_dir / "kill.before.commit"
+        kill_marker = tmp_dir / "kill.provider.ran"
+        kill_ticket.write_text("launch\n", encoding="utf-8")
+        kill_flag.write_text("die\n", encoding="utf-8")
+
+        kill_proc = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(kill_ticket),
+                str(kill_claimed),
+                str(kill_committed),
+                str(kill_status),
+                str(project_dir),
+                "--",
+                "/bin/sh",
+                "-c",
+                f'printf ran > "{kill_marker}"',
+            ],
+            env={
+                **os.environ,
+                "MOE_TEST_VERIFIED_LAUNCH_KILL_BEFORE_COMMIT_FILE": str(kill_flag),
+            },
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(kill_proc.returncode, 99)
+        self.assertFalse(kill_committed.exists())
+        self.assertFalse(kill_marker.exists())
+        status_text = wait_for_file(kill_status, timeout_seconds=5.0).strip()
+        self.assertTrue(
+            status_text.startswith("exec_fail:"),
+            f"0-byte EOF before commit must emit exec_fail, got: {status_text!r}",
+        )
+
+        # 2. Live bridge: R5-H2 watcher publication failure -> WAITING_FOR_COMMITTED_STATUS
+        # timeout MUST fail closed (ok=False, zero bound implementer, zero phantom agent) AND
+        # R5-H1 server-side injectPrompt on a closed agent MUST be rejected with zero bytes
+        # reaching the underlying shell!
+        watcher_fail_flag = tmp_dir / "watcher-fail.flag"
+        closed_exit_flag = tmp_dir / "codex-closed-exit.flag"
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r5.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r5-1","status":"SUCCESS","response":"Proposal.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Round 5 watcher and inject safety.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Confirm\\",\\"recommendation\\":\\"Fail closed\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Safe\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r5.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Safe"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+if [ -f "{closed_exit_flag}" ]; then
+  printf '{{"session_id":"codex-r5-closed-99","hook_event_name":"Stop","prompt":"Done"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  exit 0
+fi
+sleep 30
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_TEST_VERIFIED_LAUNCH_WATCHER_FAIL_FILE": str(watcher_fail_flag),
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R5A_READY")
+            )
+            client.read_pane_output_until("R5A_READY", timeout_seconds=5.0)
+
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Round 5 watcher failure check",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled for watcher failure test",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # Arm watcher publication failure -> helper commits Phase 2, watcher skips writing
+            # status -> parent WAITING_FOR_COMMITTED_STATUS expires -> MUST emit ok=False!
+            watcher_fail_flag.write_text("drop-status\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Must not succeed without watcher status",
+                    "requestId": "req-r5-watcher-fail",
+                }
+            )
+            watcher_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r5-watcher-fail",
+                "watcher failure aborts handoff with ok=False",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(watcher_res.get("ok"), False)
+            watcher_fail_flag.unlink()
+
+            # Unconditional status observation: zero phantom agents & no bound implementer!
+            before_open = bool(settled.get("agentQueue", {}).get("sidePaneOpen", False))
+            client.send_agent_action({"action": "toggleSidePane"})
+            after_watcher = client.read_parent_status_where(
+                lambda s: bool(s.get("agentQueue", {}).get("sidePaneOpen", False))
+                != before_open,
+                "unconditional status after watcher failure",
+                timeout_seconds=6.0,
+            )
+            self.assertEqual(
+                [
+                    r
+                    for r in after_watcher.get("agentQueue", {}).get("sessions", [])
+                    if r.get("kind") != "discussion"
+                ],
+                [],
+            )
+            disc_row = next(
+                r
+                for r in after_watcher["agentQueue"]["sessions"]
+                if r.get("id") == "disc-1"
+            )
+            self.assertFalse(bool(disc_row.get("boundImplementerSessionId")))
+
+            # R5-H1 Live server-side check: launch a resumable Codex session that exits back to
+            # shell (remaining in registry as state="closed"), then send injectPrompt for that
+            # closed session -> MUST be rejected with zero bytes reaching the shell!
+            closed_exit_flag.write_text("exit\n", encoding="utf-8")
+            client.send_agent_action({"action": "launch", "provider": "codex"})
+            closed_status = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion"
+                    and r.get("provider") == "codex"
+                    and r.get("state") == "closed"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "codex session exits back to shell as closed",
+                timeout_seconds=12.0,
+            )
+            closed_agent = next(
+                r
+                for r in closed_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion" and r.get("state") == "closed"
+            )
+            closed_id = closed_agent["id"]
+            closed_pane_id = int(closed_agent["paneId"])
+            shell_leak_file = tmp_dir / "shell-leak.txt"
+
+            client.send_agent_action(
+                {
+                    "action": "injectPrompt",
+                    "sessionId": closed_id,
+                    "initialPrompt": f"printf leaked > {shell_leak_file}",
+                    "submit": True,
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: "closed"
+                in str(s.get("agentQueue", {}).get("notice", "")).lower(),
+                "server rejects injectPrompt for closed agent",
+                timeout_seconds=6.0,
+            )
+            # Run a real shell marker on that exact pane and verify the rejected prompt NEVER ran!
+            client.send_pane_input(
+                "anonymous:1",
+                closed_pane_id,
+                shell_marker_command("R5_AFTER_CLOSED_REJECT"),
+            )
+            client.read_pane_output_until("R5_AFTER_CLOSED_REJECT", timeout_seconds=5.0)
+            self.assertFalse(
+                shell_leak_file.exists(),
+                "R5-H1: rejected injectPrompt for closed agent MUST NEVER execute in shell",
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_round5_async_handoff_invalidation_and_tray_clear_cancels_pending_create(
+        self,
+    ):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r5-b-{port}"
+        home_dir = (tmp_dir / "fake-home").resolve()
+        project_dir = (tmp_dir / "r5-non-git").resolve()
+        git_project = (tmp_dir / "r5-git-tray2").resolve()
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        (git_project / ".git" / "objects").mkdir(parents=True, exist_ok=True)
+        (git_project / ".git" / "refs").mkdir(parents=True, exist_ok=True)
+        (git_project / ".git" / "HEAD").write_text(
+            "ref: refs/heads/main\n", encoding="utf-8"
+        )
+
+        git_probe_started = tmp_dir / "git-probe.started"
+        git_probe_release = tmp_dir / "git-probe.release"
+        slow_shell_arm = tmp_dir / "slow-shell.arm"
+        slow_shell_started = tmp_dir / "slow-shell.started"
+        slow_shell_release = tmp_dir / "slow-shell.release"
+        handoff_marker = tmp_dir / "obsolete-handoff.ran"
+
+        rc_gate = (
+            f'if [ -f "{slow_shell_arm}" ]; then\n'
+            f'  printf "started\\n" > "{slow_shell_started}"\n'
+            f'  while [ ! -f "{slow_shell_release}" ]; do\n'
+            f"    sleep 0.02\n"
+            f"  done\n"
+            f"fi\n"
+        )
+        (home_dir / ".bashrc").write_text(rc_gate, encoding="utf-8")
+        (home_dir / ".zshrc").write_text(rc_gate, encoding="utf-8")
+
+        fake_slow_git = write_executable_script(
+            tmp_dir / "fake-slow-git-r5.sh",
+            f"""#!/bin/sh
+printf 'started\\n' > "{git_probe_started}"
+while [ ! -f "{git_probe_release}" ]; do
+  sleep 0.02
+done
+printf 'true\\n'
+""",
+        )
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r5b.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r5b-1","status":"SUCCESS","response":"Proposal.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Async lifecycle brief.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Lifecycle\\",\\"recommendation\\":\\"Invalidate stale pending ops\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Consistent\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r5b.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Consistent"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+printf 'ran\\n' > "{handoff_marker}"
+sleep 30
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "ZDOTDIR": str(home_dir),
+                "MOE_DISCUSSION_GIT_EXECUTABLE": fake_slow_git,
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R5B_WARMUP")
+            )
+            client.read_pane_output_until("R5B_WARMUP", timeout_seconds=5.0)
+
+            # Part 1 (R5-H5): Create and settle disc-1 on anonymous:1. Make pane 1 busy so
+            # handoff splits a new pane whose shell startup blocks on slow_shell_arm
+            # (WAITING_FOR_PROMPT). While pending, nudge disc-1 -> MUST invalidate the pending
+            # handoff (ok=False) and NEVER launch or bind the obsolete implementer!
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "R5 async handoff invalidation",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled on anonymous:1",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # Occupy pane 1 with sleep 30 so handoff must auto-split a new pane, and arm slow rc!
+            client.send_pane_input(
+                "anonymous:1",
+                pane1_id,
+                b"printf 'PANE1_SLEEPING_R5\\n'; sleep 30\r",
+            )
+            client.read_pane_output_until("PANE1_SLEEPING_R5", timeout_seconds=5.0)
+            time.sleep(0.15)
+            slow_shell_arm.write_text("arm\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Obsolete prompt approved at rev 1",
+                    "requestId": "req-r5-stale-handoff",
+                }
+            )
+            wait_for_file(slow_shell_started, timeout_seconds=5.0)
+
+            # While handoff is actively held in WAITING_FOR_PROMPT, nudge disc-1!
+            client.send_discussion_action(
+                {
+                    "action": "nudge",
+                    "discussionId": "disc-1",
+                    "message": "Change architecture before handoff launches",
+                    "requestId": "req-r5-nudge-invalidates",
+                }
+            )
+            invalidated_handoff = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r5-stale-handoff",
+                "nudge invalidates pending WAITING_FOR_PROMPT handoff",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(invalidated_handoff.get("ok"), False)
+            slow_shell_arm.unlink()
+            slow_shell_release.write_text("go\n", encoding="utf-8")
+
+            # Wait for nudged disc-1 to settle at newer summaryRevision and confirm ZERO obsolete
+            # implementer ever ran or bound!
+            settled_after_nudge = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    and int(r.get("summaryRevision", 0)) > rev
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 resettles after nudge",
+                timeout_seconds=12.0,
+            )
+            time.sleep(0.3)
+            self.assertFalse(
+                handoff_marker.exists(),
+                "R5-H5: invalidated pending handoff must NEVER execute provider after shell becomes ready",
+            )
+            disc_after = next(
+                r
+                for r in settled_after_nudge["agentQueue"]["sessions"]
+                if r.get("id") == "disc-1"
+            )
+            self.assertFalse(bool(disc_after.get("boundImplementerSessionId")))
+
+            # Part 2 (R5-H6): Switch to anonymous:2, start discussion creation on git_project
+            # (blocks on slow Git probe), call clearTray on anonymous:2 BEFORE releasing probe ->
+            # releasing probe MUST NOT create a resurrected discussion for destroyed anonymous:2!
+            client.send_tray_switch(2)
+            client.read_parent_status_until({"trayKey": "anonymous:2"})
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Must cancel on clearTray during Git probe",
+                    "trayKey": "anonymous:2",
+                    "workspacePath": str(git_project),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            wait_for_file(git_probe_started, timeout_seconds=5.0)
+
+            client.send_agent_action({"action": "clearTray", "trayKey": "anonymous:2"})
+            client.read_parent_status_where(
+                lambda s: not any(
+                    t.get("key") == "anonymous:2" and t.get("live") is True
+                    for t in s.get("trays", [])
+                ),
+                "anonymous:2 cleared while Git probe held",
+                timeout_seconds=6.0,
+            )
+            git_probe_release.write_text("go\n", encoding="utf-8")
+            time.sleep(0.3)
+            before_side = bool(
+                settled_after_nudge.get("agentQueue", {}).get("sidePaneOpen", False)
+            )
+            client.send_agent_action({"action": "toggleSidePane"})
+            after_probe = client.read_parent_status_where(
+                lambda s: bool(s.get("agentQueue", {}).get("sidePaneOpen", False))
+                != before_side,
+                "unconditional status after releasing cancelled Git probe",
+                timeout_seconds=6.0,
+            )
+            self.assertEqual(
+                [
+                    r
+                    for r in after_probe.get("agentQueue", {}).get("sessions", [])
+                    if r.get("kind") == "discussion"
+                    and r.get("trayKey") == "anonymous:2"
+                ],
+                [],
+                "R5-H6: clearTray during held Git probe MUST cancel pending discussion creation",
             )
         finally:
             if client is not None:

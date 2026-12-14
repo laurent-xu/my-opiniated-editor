@@ -4035,6 +4035,548 @@ async function testDesktopAndMobileRound4Hardening() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 7. Round 5 hardening: R5-H1 mobile closed/interrupted/replaced agent safety,
+// R5-H3 immutable option tokens across reorder (desktop & mobile),
+// R5-H4 dedicated multi-page decision cursor (desktop & mobile),
+// R5-M5 minimal statusTruncated reconnect preserving structured drafts.
+// ---------------------------------------------------------------------------
+async function testDesktopAndMobileRound5Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+
+  // --- Part A: Desktop R5-H3 (option reorder) + R5-H4 (multi-page decision cursor) ---
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(
+        `${BROWSER_DISCUSSION_JS}\nwindow.__createDiscussionController = createDiscussionController;`,
+        env.ctx,
+      );
+      const sentDiscussion = [];
+      const controller = env.window.__createDiscussionController({
+        getActiveOverlay: () => "none",
+        getAgentQueue: () => ({ activeWorkspacePath: "/tmp/proj", activeWorkspaceIsGit: true }),
+        sendDiscussionAction: (payload) => {
+          sentDiscussion.push(payload);
+          return true;
+        },
+        sendAgentAction: () => true,
+        revealLedgerItem: () => {},
+        armPendingDesktopClaim: () => {},
+        focusActiveTerminal: () => {},
+        onPanelStateChange: () => {},
+      });
+
+      const bodyEl = env.document.getElementById("discussion-body");
+      const chipsEl = env.document.getElementById("discussion-composer-chips");
+      const noticeEl = env.document.getElementById("discussion-composer-notice");
+      const nudgeInput = env.document.getElementById("discussion-nudge-input");
+      const nudgeSendBtn = env.document.getElementById("discussion-nudge-send");
+
+      controller.openDiscussion("disc-1");
+
+      // R5-H3: Select "Keep" (index 0, token "tok-keep"), enter draft text, then reorder options!
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-1",
+              summaryRevision: 4,
+              batchedUserDecisions: [
+                {
+                  id: "u1",
+                  question: "Keep or delete legacy cache?",
+                  options: ["Keep", "Delete"],
+                  optionTokens: ["tok-keep", "tok-del"],
+                  recommendation: "Keep",
+                },
+              ],
+            }),
+          },
+        }),
+      );
+      findButtonByText(bodyEl, "Keep").click();
+      assert.equal(chipsEl.hidden, false);
+      assert.ok(chipsEl.textContent.includes("Keep"));
+      nudgeInput.value = "Preserve audit history";
+      nudgeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Next revision swaps options to ["Delete", "Keep"] with matching swapped optionTokens!
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-1",
+              summaryRevision: 5,
+              batchedUserDecisions: [
+                {
+                  id: "u1",
+                  question: "Keep or delete legacy cache?",
+                  options: ["Delete", "Keep"],
+                  optionTokens: ["tok-del", "tok-keep"],
+                  recommendation: "Delete",
+                },
+              ],
+            }),
+          },
+        }),
+      );
+      assert.equal(chipsEl.hidden, true, "R5-H3 desktop: reordered option must clear stale selection instead of morphing to Delete");
+      assert.ok(!chipsEl.textContent.includes("Delete"));
+      assert.equal(nudgeInput.value, "Preserve audit history", "R5-H3 desktop: text draft must be preserved");
+      assert.equal(noticeEl.hidden, false);
+      assert.ok(noticeEl.textContent.includes("Options changed for u1"));
+
+      // Reselect "Keep" (now index 1) -> outgoing payload carries immutable optionToken "tok-keep"!
+      findButtonByText(bodyEl, "Keep").click();
+      sentDiscussion.length = 0;
+      nudgeSendBtn.click();
+      const nudgeAction = sentDiscussion.find((a) => a.action === "nudge");
+      assert.ok(nudgeAction);
+      assertJsonEqual(nudgeAction.selectedOptions, [
+        { decisionId: "u1", optionIndex: 1, optionToken: "tok-keep" },
+      ]);
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: { event: "discussionNudgeResult", requestId: nudgeAction.requestId, discussionId: "disc-1", ok: true },
+        }),
+      );
+
+      // R5-H4: Compacted detail has 6 of 12 decisions with optionsTruncated: true; pages return 3 each.
+      const makeCompacted = (i) => ({
+        id: `u${i}`,
+        question: `Decision ${i}`,
+        options: [`OptA-${i}...`, `OptB-${i}...`],
+        optionTokens: [`ta-${i}`, `tb-${i}`],
+        optionsTruncated: true,
+      });
+      const makeFull = (i) => ({
+        id: `u${i}`,
+        question: `Decision ${i}`,
+        options: [`FullOptA-${i}`, `FullOptB-${i}`],
+        optionTokens: [`ta-${i}`, `tb-${i}`],
+        optionsTruncated: false,
+      });
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-1",
+              summaryRevision: 6,
+              decisionsTruncated: true,
+              totalBatchedUserDecisions: 12,
+              batchedUserDecisions: [1, 2, 3, 4, 5, 6].map(makeCompacted),
+            }),
+          },
+        }),
+      );
+
+      // Page 1: fromIndex 0 -> returns 1..3 with nextIndex 3, hasMore true.
+      sentDiscussion.length = 0;
+      findButtonByText(bodyEl, "Load full decisions").click();
+      const req1 = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(req1);
+      assert.equal(req1.fromIndex, 0);
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-1",
+            requestId: req1.requestId,
+            fromIndex: 0,
+            totalDecisions: 12,
+            nextIndex: 3,
+            hasMore: true,
+            decisions: [1, 2, 3].map(makeFull),
+          },
+        }),
+      );
+
+      // Page 2: MUST request fromIndex 3 (NOT 0 despite u4..u6 still having optionsTruncated: true!).
+      sentDiscussion.length = 0;
+      const moreBtn2 = bodyEl.querySelectorAll("button").find((b) => b.textContent.includes("Load more decisions"));
+      assert.ok(moreBtn2, "R5-H4 desktop: button must advance after page 1");
+      moreBtn2.click();
+      const req2 = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(req2);
+      assert.equal(req2.fromIndex, 3, "R5-H4 desktop: second page must use server nextIndex=3, not 0");
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-1",
+            requestId: req2.requestId,
+            fromIndex: 3,
+            totalDecisions: 12,
+            nextIndex: 6,
+            hasMore: true,
+            decisions: [4, 5, 6].map(makeFull),
+          },
+        }),
+      );
+
+      // Page 3: MUST request fromIndex 6 -> returns 7..12 with hasMore false -> button disappears!
+      sentDiscussion.length = 0;
+      const moreBtn3 = bodyEl.querySelectorAll("button").find((b) => b.textContent.includes("Load more decisions"));
+      assert.ok(moreBtn3);
+      moreBtn3.click();
+      const req3 = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(req3);
+      assert.equal(req3.fromIndex, 6, "R5-H4 desktop: third page must use server nextIndex=6");
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-1",
+            requestId: req3.requestId,
+            fromIndex: 6,
+            totalDecisions: 12,
+            nextIndex: 12,
+            hasMore: false,
+            decisions: [7, 8, 9, 10, 11, 12].map(makeFull),
+          },
+        }),
+      );
+      assert.ok(bodyEl.textContent.includes("FullOptB-12"), "all 12 decisions must render after multi-page pagination");
+      assert.equal(
+        bodyEl.querySelectorAll("button").some((b) => b.textContent.includes("Load more decisions") || b.textContent.includes("Load full decisions")),
+        false,
+        "load decisions button must disappear once hasMore is false",
+      );
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // --- Part B: Mobile R5-H1, R5-H3, R5-H4, R5-M5 ---
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      let ws = env.sockets[0];
+      ws.simulateOpen();
+
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const activeTitle = env.document.getElementById("mobile-active-title");
+      const noticeBar = env.document.getElementById("mobile-notice-bar");
+      const discBody = env.document.getElementById("mobile-discussion-body");
+      const chipsEl = env.document.getElementById("mobile-discussion-chips");
+
+      // R5-H1 Case 1: Codex agent-1 on pane 2 with draft -> agent-1 stays in queue as closed, pane 2 returns to shell!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      assert.ok(activeTitle.textContent.includes("Codex"));
+      composeInput.value = "only for agent-1";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "closed", stateLabel: "Closed" },
+            ],
+          },
+        }),
+      );
+      assert.equal(composeInput.value, "", "R5-H1: agent-1 draft must clear when agent-1 closes and pane returns to shell");
+      assert.ok(activeTitle.textContent.includes("Zsh"), `R5-H1: header must switch to shell (got: ${activeTitle.textContent})`);
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt").length,
+        0,
+        "R5-H1: closed agent-1 must NEVER receive injectPrompt after returning to shell",
+      );
+
+      // R5-H1 Case 2: Select agent-1 again as live, type draft, then agent-1 closes and Agy agent-2 takes pane 2!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      assert.ok(activeTitle.textContent.includes("Codex"));
+      composeInput.value = "only for agent-1";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-2" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "closed", stateLabel: "Closed" },
+              { kind: "agent", id: "agent-2", provider: "antigravity", providerLabel: "Agy", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      assert.equal(composeInput.value, "", "R5-H1: agent-1 draft must clear when replacement Agy agent-2 takes pane 2");
+      assert.ok(activeTitle.textContent.includes("Agy"), `R5-H1: header must switch to Agy (got: ${activeTitle.textContent})`);
+
+      // R5-H1 Case 3: Interrupted agent session MUST block both injectPrompt AND raw pane input!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true, agentSessionId: "agent-2" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-2", provider: "antigravity", providerLabel: "Agy", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "action", stateLabel: "Action", reason: "Interrupted" },
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 4, turnCount: 2 },
+              { kind: "discussion", id: "disc-2", topic: "Auth overhaul", state: "unread", stateLabel: "Unread", summaryRevision: 2, turnCount: 1 },
+            ],
+          },
+        }),
+      );
+      composeInput.value = "blocked interrupted prompt";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_PANE_INPUT || (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt")).length,
+        0,
+        "R5-H1: interrupted agent must block both injectPrompt and raw pane input",
+      );
+      assert.equal(composeInput.value, "blocked interrupted prompt");
+      assert.ok(noticeBar.textContent.includes("closed or interrupted"));
+
+      // R5-H3 + R5-H4 + R5-M5 on Mobile: open disc-1, select "Keep" with optionToken, test reorder,
+      // multi-page cursor, AND minimal statusTruncated reconnect!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 4,
+            batchedUserDecisions: [
+              {
+                id: "u1",
+                question: "Keep or delete legacy cache?",
+                options: ["Keep", "Delete"],
+                optionTokens: ["tok-keep", "tok-del"],
+                recommendation: "Keep",
+              },
+            ],
+          }),
+        }),
+      );
+      findButtonByText(discBody, "Keep").click();
+      composeInput.value = "Mobile audit note";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Reorder -> stale chip cleared, draft preserved!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 5,
+            batchedUserDecisions: [
+              {
+                id: "u1",
+                question: "Keep or delete legacy cache?",
+                options: ["Delete", "Keep"],
+                optionTokens: ["tok-del", "tok-keep"],
+                recommendation: "Delete",
+              },
+            ],
+          }),
+        }),
+      );
+      assert.equal(chipsEl.hidden, true, "R5-H3 mobile: reordered option must clear stale selection");
+      assert.equal(composeInput.value, "Mobile audit note", "R5-H3 mobile: draft must be preserved");
+      assert.ok(noticeBar.textContent.includes("Options changed for u1"));
+
+      // R5-H4 on Mobile: 6 of 12 decisions compacted -> multi-page cursor advances 0 -> 3 -> 6!
+      const makeCompacted = (i) => ({
+        id: `u${i}`,
+        question: `Decision ${i}`,
+        options: [`OptA-${i}...`, `OptB-${i}...`],
+        optionTokens: [`ta-${i}`, `tb-${i}`],
+        optionsTruncated: true,
+      });
+      const makeFull = (i) => ({
+        id: `u${i}`,
+        question: `Decision ${i}`,
+        options: [`FullOptA-${i}`, `FullOptB-${i}`],
+        optionTokens: [`ta-${i}`, `tb-${i}`],
+        optionsTruncated: false,
+      });
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 6,
+            decisionsTruncated: true,
+            totalBatchedUserDecisions: 12,
+            batchedUserDecisions: [1, 2, 3, 4, 5, 6].map(makeCompacted),
+          }),
+        }),
+      );
+      ws.sent.length = 0;
+      findButtonByText(discBody, "Load full decisions").click();
+      const mReq1 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mReq1);
+      assert.equal(mReq1.json.fromIndex, 0);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "disc-1",
+          requestId: mReq1.json.requestId,
+          fromIndex: 0,
+          totalDecisions: 12,
+          nextIndex: 3,
+          hasMore: true,
+          decisions: [1, 2, 3].map(makeFull),
+        }),
+      );
+      ws.sent.length = 0;
+      const mMore2 = discBody.querySelectorAll("button").find((b) => b.textContent.includes("Load more decisions"));
+      assert.ok(mMore2);
+      mMore2.click();
+      const mReq2 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mReq2);
+      assert.equal(mReq2.json.fromIndex, 3, "R5-H4 mobile: second page must request fromIndex=3, not 0");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "disc-1",
+          requestId: mReq2.json.requestId,
+          fromIndex: 3,
+          totalDecisions: 12,
+          nextIndex: 12,
+          hasMore: false,
+          decisions: [4, 5, 6, 7, 8, 9, 10, 11, 12].map(makeFull),
+        }),
+      );
+      assert.ok(discBody.textContent.includes("FullOptA-12"));
+
+      // Select FullOptA-1 on disc-1 + keep text draft, then test R5-M5 minimal statusTruncated reconnect!
+      findButtonByText(discBody, "FullOptA-1").click();
+      composeInput.value = "Survive minimal reconnect";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      assert.equal(chipsEl.hidden, false);
+
+      const prevCount = env.sockets.length;
+      ws.simulateClose();
+      for (let i = 0; i < 20 && env.sockets.length === prevCount; ++i) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      assert.ok(env.sockets.length > prevCount);
+      ws = env.sockets[env.sockets.length - 1];
+      ws.simulateOpen();
+
+      // Deliver minimal ParentStatusSerializer fallback (statusTruncated: true, NO agentQueue, NO panes)!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          commandMode: false,
+          trayKey: "",
+          trayLabel: "",
+          statusTruncated: true,
+          overlay: "none",
+          paneMode: "none",
+          paneSelectedNodes: 0,
+        }),
+      );
+      assert.equal(env.document.getElementById("mobile-discussion-view").hidden, false, "R5-M5: minimal statusTruncated must NOT evict disc-1");
+      assert.equal(chipsEl.hidden, false, "R5-M5: structured selection chip must survive minimal statusTruncated frame");
+      assert.equal(composeInput.value, "Survive minimal reconnect");
+
+      // Now deliver complete status with openDiscussionId: "disc-2" -> reconciles to disc-2!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [],
+          agentQueue: {
+            openDiscussionId: "disc-2",
+            sessionsTruncated: false,
+            sessions: [
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 6, turnCount: 2 },
+              { kind: "discussion", id: "disc-2", topic: "Auth overhaul", state: "unread", stateLabel: "Unread", summaryRevision: 2, turnCount: 1 },
+            ],
+          },
+        }),
+      );
+      assert.ok(activeTitle.textContent.includes("Auth overhaul"), "R5-M5: must reconcile to disc-2 on first complete status");
+
+      // Return to disc-1 -> BOTH text draft AND structured chip MUST survive!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      assert.equal(composeInput.value, "Survive minimal reconnect", "R5-M5: text draft must survive return to disc-1");
+      assert.equal(chipsEl.hidden, false, "R5-M5: structured selection chip must survive minimal reconnect + reconciliation");
+      assert.ok(chipsEl.textContent.includes("u1"));
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -4045,6 +4587,7 @@ async function main() {
   await testMobileRound2HandoffArchiveAndReconnect();
   await testDesktopAndMobileRound3Hardening();
   await testDesktopAndMobileRound4Hardening();
+  await testDesktopAndMobileRound5Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

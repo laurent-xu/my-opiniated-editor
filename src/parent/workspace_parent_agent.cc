@@ -804,7 +804,7 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
       if (dispatched.waiting_verified && dispatched.session_id.has_value() &&
           dispatched.verified_paths.has_value()) {
         pending.phase = PendingAgentLaunchPhase::WAITING_FOR_VERIFIED_LAUNCH;
-        pending.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        pending.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
         pending.launched_session_id = *dispatched.session_id;
         pending.plan_command = std::move(dispatched.plan_command);
         pending.verified_paths = std::move(dispatched.verified_paths);
@@ -1440,7 +1440,7 @@ AgentLaunchResult launch_agent_in_tray(
         .phase = PendingAgentLaunchPhase::WAITING_FOR_VERIFIED_LAUNCH,
         .tray_key = std::string(target_tray_key),
         .pane_id = target_pane,
-        .deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500),
+        .deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000),
         .provider = provider,
         .provenance = std::move(provenance),
         .working_directory_override = std::move(working_directory_override),
@@ -1597,8 +1597,9 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
           publish = true;
           redraw = true;
         } else {
+          services.discussion.manager.clear_status_notice();
           agent.runtime.set_status_notice(
-              "Cannot send prompt: agent session is no longer active on that pane");
+              "Cannot send prompt: agent session is closed or no longer active on that pane");
           publish = true;
         }
       }
