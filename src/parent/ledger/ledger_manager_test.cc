@@ -181,5 +181,50 @@ TEST(LedgerManagerTest, RejectsEmptyTitleAndHandlesSuggestedBranch) {
   EXPECT_NE(json->find("fix/my-custom-branch"), std::string::npos);
 }
 
+TEST(LedgerManagerTest, SupportsLongTitlesUpTo2400BytesWithUtf8SafeTruncation) {
+  std::filesystem::path const dir = unique_test_dir("long_title");
+  LedgerManager manager = LedgerManager::load_or_recover(dir);
+
+  std::string const within_limit(2000U, 'x');
+  LedgerMutationResult const kept = manager.add(
+      LedgerAddRequest{
+          .title = within_limit,
+          .details = {},
+          .repository_root = {},
+          .suggested_branch = {},
+          .tags = {},
+          .created_by = "user",
+      },
+      100);
+  ASSERT_TRUE(kept.ok);
+  if (!kept.item.has_value()) {
+    FAIL() << "expected ledger item with 2000-byte title";
+    return;
+  }
+  EXPECT_EQ(kept.item->title.size(), 2000U);
+  EXPECT_EQ(kept.item->title, within_limit);
+
+  std::string straddling(2399U, 'a');
+  straddling.append("\xC3\xA9");  // 2-byte UTF-8 sequence straddling byte 2400.
+  straddling.append("tail");
+  LedgerMutationResult const truncated = manager.add(
+      LedgerAddRequest{
+          .title = straddling,
+          .details = {},
+          .repository_root = {},
+          .suggested_branch = {},
+          .tags = {},
+          .created_by = "user",
+      },
+      200);
+  ASSERT_TRUE(truncated.ok);
+  if (!truncated.item.has_value()) {
+    FAIL() << "expected truncated ledger item";
+    return;
+  }
+  EXPECT_EQ(truncated.item->title.size(), 2399U);
+  EXPECT_EQ(truncated.item->title.find('\xC3'), std::string::npos);
+}
+
 }  // namespace
 }  // namespace moe::parent

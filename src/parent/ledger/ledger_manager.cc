@@ -23,11 +23,22 @@
 namespace moe::parent {
 namespace {
 
-constexpr std::size_t MAX_TITLE_BYTES = 240U;
+constexpr std::size_t MAX_TITLE_BYTES = 2400U;
 constexpr std::size_t MAX_DETAILS_BYTES = 65536U;
 constexpr std::size_t MAX_TAGS_PER_ITEM = 16U;
 constexpr std::size_t MAX_TAG_BYTES = 48U;
 constexpr std::size_t MAX_BRANCH_SLUG_BYTES = 48U;
+
+void truncate_utf8_in_place(std::string& value, std::size_t const max_bytes) {
+  if (value.size() <= max_bytes) {
+    return;
+  }
+  std::size_t limit = max_bytes;
+  while (limit > 0U && (static_cast<unsigned char>(value[limit]) & 0xC0U) == 0x80U) {
+    --limit;
+  }
+  value.resize(limit);
+}
 
 std::string normalize_single_line(std::string_view const input) {
   std::string const trimmed = base::trim_ascii_whitespace(std::string(input));
@@ -59,9 +70,7 @@ std::vector<std::string> normalize_tags(std::vector<std::string> const& raw_tags
     if (cleaned.empty()) {
       continue;
     }
-    if (cleaned.size() > MAX_TAG_BYTES) {
-      cleaned.resize(MAX_TAG_BYTES);
-    }
+    truncate_utf8_in_place(cleaned, MAX_TAG_BYTES);
     if (seen.insert(cleaned).second) {
       result.push_back(std::move(cleaned));
     }
@@ -315,9 +324,7 @@ LedgerMutationResult LedgerManager::add(LedgerAddRequest const& request,
   if (title.empty()) {
     return {.ok = false, .item = std::nullopt, .error = "Ledger item title must not be empty"};
   }
-  if (title.size() > MAX_TITLE_BYTES) {
-    title.resize(MAX_TITLE_BYTES);
-  }
+  truncate_utf8_in_place(title, MAX_TITLE_BYTES);
   std::string details = base::trim_ascii_whitespace(request.details);
   if (details.size() > MAX_DETAILS_BYTES) {
     return {.ok = false, .item = std::nullopt, .error = "Ledger item details exceed 64 KiB limit"};
@@ -377,9 +384,7 @@ LedgerMutationResult LedgerManager::update(LedgerUpdateRequest const& request,
     if (title.empty()) {
       return {.ok = false, .item = std::nullopt, .error = "Ledger item title must not be empty"};
     }
-    if (title.size() > MAX_TITLE_BYTES) {
-      title.resize(MAX_TITLE_BYTES);
-    }
+    truncate_utf8_in_place(title, MAX_TITLE_BYTES);
     it->title = std::move(title);
   }
   if (request.details.has_value()) {

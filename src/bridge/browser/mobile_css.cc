@@ -899,6 +899,7 @@ button:disabled {
   font-size: 13px;
   color: var(--text);
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .queue-card-reason {
