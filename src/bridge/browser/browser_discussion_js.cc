@@ -57,6 +57,7 @@ std::string browser_discussion_js() {
     ];
 
     const CLIENT_TAB_ID = Math.random().toString(36).slice(2, 10);
+    const defaultNudgeSendLabel = nudgeSendBtn ? nudgeSendBtn.textContent : "Send";
     let openId = null;
     let activeDetail = null;
     let selectedParticipantKey = PARTICIPANT_PRESETS[0].key;
@@ -64,6 +65,8 @@ std::string browser_discussion_js() {
     let handoffTarget = null;
     let handoffRequestCounter = 0;
     let pendingHandoffSubmission = null;
+    let nudgeRequestCounter = 0;
+    let pendingNudgeSubmission = null;
     let transcriptExpanded = false;
     let transcriptLoading = false;
     let transcriptRetryOnOpen = false;
@@ -537,6 +540,9 @@ std::string browser_discussion_js() {
       }
       if (activeDetail.statusDetail) {
         messages.push(activeDetail.statusDetail);
+      }
+      if (activeDetail.summaryTruncated) {
+        messages.push("Summary compacted for transport; open transcript for full detail");
       }
       const hasDiag = Boolean(activeDetail.lastFailureDiagnostics);
       if (messages.length === 0 && !hasDiag) {
@@ -1076,8 +1082,17 @@ std::string browser_discussion_js() {
       focusActiveTerminal();
     }
 
+    function syncNudgeSubmitState() {
+      if (!nudgeSendBtn) {
+        return;
+      }
+      const sending = pendingNudgeSubmission !== null;
+      nudgeSendBtn.disabled = sending;
+      nudgeSendBtn.textContent = sending ? "Sending..." : defaultNudgeSendLabel;
+    }
+
     function submitNudge() {
-      if (!openId || !nudgeInput) {
+      if (!openId || !nudgeInput || pendingNudgeSubmission !== null) {
         return;
       }
       if (!activeDetail || activeDetail.id !== openId) {
@@ -1095,30 +1110,27 @@ std::string browser_discussion_js() {
         }
         return;
       }
+      const requestId = `dnu-${CLIENT_TAB_ID}-${++nudgeRequestCounter}`;
       const sent = sendDiscussionAction({
         action: "nudge",
         discussionId: openId,
         message,
         answeredDecisionIds,
+        requestId,
       });
       if (sent !== true) {
         setComposerNotice("Disconnected \u2014 nudge not sent; your draft has been preserved.");
         return;
       }
-      nudgeInput.value = "";
-      draftsByDiscussionId.delete(openId);
-      for (const decId of answeredDecisionIds) {
-        selectedDecisions.delete(decId);
-      }
-      if (unansweredCustomIds.length > 0) {
-        setComposerNotice(
-          `Custom decision(s) ${unansweredCustomIds.join(", ")} stayed open \u2014 type an answer to close them.`,
-        );
-      } else {
-        setComposerNotice("");
-      }
-      renderComposerChips();
-      renderBody();
+      pendingNudgeSubmission = {
+        requestId,
+        discussionId: openId,
+        answeredDecisionIds,
+        unansweredCustomIds,
+        submittedDraft: nudgeInput.value,
+      };
+      setComposerNotice("");
+      syncNudgeSubmitState();
     }
 
     function renderParticipantButtons() {
@@ -1282,9 +1294,12 @@ std::string browser_discussion_js() {
         handoffReplaceCheckbox.checked = false;
       }
       if (handoffPromptInput) {
-        handoffPromptInput.value = preferFreshPreview
-          ? (detail.handoffPromptPreview || detail.approvedHandoffPrompt || "")
-          : (detail.approvedHandoffPrompt || detail.handoffPromptPreview || "");
+        const sameHandoffRev = Boolean(detail.approvedHandoffPrompt) &&
+          Number(detail.handoffSummaryRevision || 0) > 0 &&
+          Number(detail.handoffSummaryRevision || 0) === Number(detail.summaryRevision || 0);
+        handoffPromptInput.value = (!preferFreshPreview && sameHandoffRev)
+          ? detail.approvedHandoffPrompt
+          : (detail.handoffPromptPreview || "");
       }
       setHandoffError("");
       renderHandoffProviders();
@@ -1481,18 +1496,45 @@ std::string browser_discussion_js() {
         }
         return;
       }
+      if (detail.event === "discussionNudgeResult") {
+        if (!pendingNudgeSubmission || detail.requestId !== pendingNudgeSubmission.requestId) {
+          return;
+        }
+        const pending = pendingNudgeSubmission;
+        pendingNudgeSubmission = null;
+        syncNudgeSubmitState();
+        if (detail.ok) {
+          if (openId === pending.discussionId) {
+            if (nudgeInput && nudgeInput.value === pending.submittedDraft) {
+              nudgeInput.value = "";
+              draftsByDiscussionId.delete(pending.discussionId);
+            }
+            for (const decId of pending.answeredDecisionIds) {
+              selectedDecisions.delete(decId);
+            }
+            if (pending.unansweredCustomIds.length > 0) {
+              setComposerNotice(
+                `Custom decision(s) ${pending.unansweredCustomIds.join(", ")} stayed open \u2014 type an answer to close them.`,
+              );
+            } else {
+              setComposerNotice("");
+            }
+            renderComposerChips();
+            renderBody();
+          } else if (draftsByDiscussionId.get(pending.discussionId) === pending.submittedDraft) {
+            draftsByDiscussionId.delete(pending.discussionId);
+          }
+        } else if (openId === pending.discussionId) {
+          setComposerNotice(detail.error || "Nudge rejected by server; your draft has been preserved.");
+        }
+        return;
+      }
       if (detail.event === "discussionDetail" && detail.discussion) {
         const next = detail.discussion;
         if (handoffDialog && handoffDialog.open && handoffTarget &&
             handoffTarget.discussionId === next.id) {
           handoffTarget.latestDetail = next;
-          if (pendingHandoffSubmission && pendingHandoffSubmission.discussionId === next.id &&
-              next.boundImplementerSessionId &&
-              next.boundImplementerSessionId !== pendingHandoffSubmission.previousBoundSessionId) {
-            pendingHandoffSubmission = null;
-            handoffTarget = null;
-            handoffDialog.close();
-          } else if (Number(next.summaryRevision || 0) !== handoffTarget.summaryRevision) {
+          if (Number(next.summaryRevision || 0) !== handoffTarget.summaryRevision) {
             handoffTarget.stale = true;
             syncHandoffDialogState();
           }
@@ -1595,24 +1637,6 @@ std::string browser_discussion_js() {
         ? queue.openDiscussionId
         : null;
 
-      if (pendingHandoffSubmission) {
-        const handoffRow = Array.isArray(queue?.sessions)
-          ? queue.sessions.find((s) => s.kind === "discussion" &&
-              s.id === pendingHandoffSubmission.discussionId)
-          : null;
-        const confirmedBound = Boolean(
-          handoffRow && handoffRow.boundImplementerSessionId &&
-          handoffRow.boundImplementerSessionId !== pendingHandoffSubmission.previousBoundSessionId,
-        );
-        if (confirmedBound) {
-          pendingHandoffSubmission = null;
-          handoffTarget = null;
-          if (handoffDialog && handoffDialog.open) {
-            handoffDialog.close();
-          }
-        }
-      }
-
       if (serverOpenId !== null && serverOpenId !== openId) {
         openDiscussion(serverOpenId);
         return;
@@ -1648,6 +1672,16 @@ std::string browser_discussion_js() {
         pendingHandoffSubmission = null;
         setHandoffError("Disconnected before handoff confirmation; retry once reconnected.");
         syncHandoffDialogState();
+      }
+      if (pendingNudgeSubmission) {
+        const wasSame = openId === pendingNudgeSubmission.discussionId;
+        pendingNudgeSubmission = null;
+        syncNudgeSubmitState();
+        if (wasSame) {
+          setComposerNotice(
+            "Disconnected before nudge confirmation; your draft has been preserved.",
+          );
+        }
       }
     }
 

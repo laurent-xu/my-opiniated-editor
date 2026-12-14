@@ -100,6 +100,7 @@ std::string browser_client_js() {
   let paneSelectedNodes = 0;
   let agentQueue = null;
   let armedArchiveConfirm = null;
+  let lastUnresolvedArchiveKey = null;
   let clipboardStatus = null;
   let ledgerStatus = null;
   let latestRepositories = [];
@@ -265,7 +266,14 @@ std::string browser_client_js() {
     } else if (paneTextSelection.isActive()) {
       parts.push(paneTextSelection.statusText());
     } else if (agentQueue?.pendingArchiveSessionId) {
-      parts.push("Archive working agent? Y confirm; N or Esc cancel");
+      const label = armedArchiveConfirm && armedArchiveConfirm.kind === "agent"
+        ? armedArchiveConfirm.sessionId
+        : agentQueue.pendingArchiveSessionId;
+      parts.push(
+        armedArchiveConfirm?.replaced
+          ? `Archive target changed to agent ${label} \u2014 press Y twice to confirm; N or Esc cancel`
+          : `Archive working agent ${label}? Y confirm; N or Esc cancel`,
+      );
     } else if (agentQueue?.pendingArchiveDiscussionId) {
       const label = armedArchiveConfirm && armedArchiveConfirm.kind === "discussion"
         ? (armedArchiveConfirm.topic
@@ -357,6 +365,16 @@ std::string browser_client_js() {
     agentQueueToggleButton.setAttribute("aria-expanded", String(sidePaneOpen));
   }
 
+  function archiveTargetKey(target) {
+    if (!target) {
+      return null;
+    }
+    if (target.kind === "discussion") {
+      return `discussion:${target.discussionId}:${target.generation}`;
+    }
+    return `agent:${target.sessionId}:${target.generation}`;
+  }
+
   function renderAgentSidePane() {
     const isOpen = Boolean(agentQueue?.sidePaneOpen);
     workspaceBodyElement.classList.toggle("agent-side-pane-open", isOpen);
@@ -376,33 +394,48 @@ std::string browser_client_js() {
     const pendingDiscGen = Number(agentQueue?.pendingArchiveDiscussionGeneration || 0);
     const pendingDiscTopic = agentQueue?.pendingArchiveDiscussionTopic || "";
     const pendingAgentId = agentQueue?.pendingArchiveSessionId || "";
+    const pendingAgentGen = Number(agentQueue?.pendingArchiveSessionGeneration || 0);
     const hasPendingArchive = Boolean(pendingDiscId || pendingAgentId);
     if (!hasPendingArchive) {
+      if (armedArchiveConfirm !== null && !armedArchiveConfirm.submitted) {
+        lastUnresolvedArchiveKey = archiveTargetKey(armedArchiveConfirm);
+      }
       armedArchiveConfirm = null;
     } else if (pendingDiscId) {
+      const nextKey = `discussion:${pendingDiscId}:${pendingDiscGen}`;
       const sameTarget = armedArchiveConfirm !== null &&
-        armedArchiveConfirm.kind === "discussion" &&
-        armedArchiveConfirm.discussionId === pendingDiscId &&
-        armedArchiveConfirm.generation === pendingDiscGen;
+        archiveTargetKey(armedArchiveConfirm) === nextKey;
       if (!sameTarget) {
-        const replaced = armedArchiveConfirm !== null;
+        const replaced = (armedArchiveConfirm !== null &&
+            archiveTargetKey(armedArchiveConfirm) !== nextKey) ||
+          (armedArchiveConfirm === null && lastUnresolvedArchiveKey !== null &&
+            lastUnresolvedArchiveKey !== nextKey);
         armedArchiveConfirm = {
           kind: "discussion",
           discussionId: pendingDiscId,
           generation: pendingDiscGen,
           topic: pendingDiscTopic,
           replaced,
+          submitted: false,
         };
+      } else if (pendingDiscTopic && !armedArchiveConfirm.topic) {
+        armedArchiveConfirm.topic = pendingDiscTopic;
       }
     } else {
+      const nextKey = `agent:${pendingAgentId}:${pendingAgentGen}`;
       const sameTarget = armedArchiveConfirm !== null &&
-        armedArchiveConfirm.kind === "agent" &&
-        armedArchiveConfirm.sessionId === pendingAgentId;
+        archiveTargetKey(armedArchiveConfirm) === nextKey;
       if (!sameTarget) {
+        const replaced = (armedArchiveConfirm !== null &&
+            archiveTargetKey(armedArchiveConfirm) !== nextKey) ||
+          (armedArchiveConfirm === null && lastUnresolvedArchiveKey !== null &&
+            lastUnresolvedArchiveKey !== nextKey);
         armedArchiveConfirm = {
           kind: "agent",
           sessionId: pendingAgentId,
-          replaced: armedArchiveConfirm !== null,
+          generation: pendingAgentGen,
+          replaced,
+          submitted: false,
         };
       }
     }
@@ -415,6 +448,11 @@ std::string browser_client_js() {
         agentArchiveConfirmTextElement.textContent = armedArchiveConfirm.replaced
           ? `Archive target changed to ${label} \u2014 press Y again or click to confirm`
           : `Stop working discussion ${label} and archive?`;
+      } else if (armedArchiveConfirm && armedArchiveConfirm.kind === "agent") {
+        const label = armedArchiveConfirm.sessionId || "working agent";
+        agentArchiveConfirmTextElement.textContent = armedArchiveConfirm.replaced
+          ? `Archive target changed to agent ${label} \u2014 press Y again or click to confirm`
+          : `Stop working agent ${label} and archive?`;
       } else {
         agentArchiveConfirmTextElement.textContent = "Stop working agent and archive?";
       }
@@ -1609,6 +1647,9 @@ std::string browser_client_js() {
   }
 
   function sendAgentAction(payload) {
+    if (payload?.action === "archive" && armedArchiveConfirm === null) {
+      lastUnresolvedArchiveKey = null;
+    }
     sendCommand(BrowserToBridgeDiscriminator.AGENT_ACTION, JSON.stringify(payload));
   }
 
@@ -1625,6 +1666,9 @@ std::string browser_client_js() {
   }
 
   function sendDiscussionAction(payload) {
+    if (payload?.action === "archive" && armedArchiveConfirm === null) {
+      lastUnresolvedArchiveKey = null;
+    }
     return sendCommand(BrowserToBridgeDiscriminator.DISCUSSION_ACTION, JSON.stringify(payload));
   }
 
@@ -1844,10 +1888,11 @@ std::string browser_client_js() {
       return false;
     }
     if (confirmed && armedArchiveConfirm.replaced) {
-      // A second client replaced the pending confirmation while the user was looking at the old
-      // target: require explicit re-confirmation so a stray 'Y' or click cannot archive the
-      // replacement target accidentally.
+      // Another client cleared/replaced the pending confirmation while the user was looking at
+      // an earlier target: require explicit re-confirmation so a stray 'Y' or click cannot
+      // archive the replacement target accidentally.
       armedArchiveConfirm.replaced = false;
+      lastUnresolvedArchiveKey = archiveTargetKey(armedArchiveConfirm);
       if (agentArchiveConfirmTextElement && armedArchiveConfirm.kind === "discussion") {
         const label = armedArchiveConfirm.topic
           ? `"${armedArchiveConfirm.topic}" (${armedArchiveConfirm.discussionId})`
@@ -1855,13 +1900,16 @@ std::string browser_client_js() {
         agentArchiveConfirmTextElement.textContent =
           `Confirm archive of ${label}? Press Y again or click Stop & Archive.`;
       } else if (agentArchiveConfirmTextElement) {
+        const label = armedArchiveConfirm.sessionId || "working agent";
         agentArchiveConfirmTextElement.textContent =
-          "Confirm archive of working agent? Press Y again or click Stop & Archive.";
+          `Confirm archive of agent ${label}? Press Y again or click Stop & Archive.`;
       }
       renderStatus();
       return true;
     }
     const target = armedArchiveConfirm;
+    target.submitted = true;
+    lastUnresolvedArchiveKey = null;
     if (target.kind === "discussion") {
       sendDiscussionAction({
         action: "confirmArchive",
@@ -1870,7 +1918,12 @@ std::string browser_client_js() {
         confirmed,
       });
     } else {
-      sendAgentAction({ action: "confirmArchive", confirmed });
+      sendAgentAction({
+        action: "confirmArchive",
+        sessionId: target.sessionId,
+        confirmationGeneration: target.generation,
+        confirmed,
+      });
     }
     return true;
   }
@@ -2448,25 +2501,8 @@ std::string browser_client_js() {
       if (!event.repeat) {
         const decision = trayActionConfirmationFromKey(event);
         if (decision !== null) {
-          if (decision === "y" && armedArchiveConfirm.replaced) {
-            submitArmedArchiveConfirmation(true);
-            return { type: KeyActionType.CONSUME };
-          }
-          if (armedArchiveConfirm.kind === "discussion") {
-            return {
-              type: KeyActionType.DISCUSSION_ACTION,
-              payload: {
-                action: "confirmArchive",
-                discussionId: armedArchiveConfirm.discussionId,
-                confirmationGeneration: armedArchiveConfirm.generation,
-                confirmed: decision === "y",
-              },
-            };
-          }
-          return {
-            type: KeyActionType.AGENT_ACTION,
-            payload: { action: "confirmArchive", confirmed: decision === "y" },
-          };
+          submitArmedArchiveConfirmation(decision === "y");
+          return { type: KeyActionType.CONSUME };
         }
       }
       return { type: KeyActionType.CONSUME };
@@ -2650,28 +2686,9 @@ std::string browser_client_js() {
           event.preventDefault();
           return true;
         }
-        if (decision === "y" && armedArchiveConfirm.replaced) {
-          event.preventDefault();
-          submitArmedArchiveConfirmation(true, true);
-          return true;
-        }
-        return dispatchKeyAction(
-          event,
-          armedArchiveConfirm.kind === "discussion"
-            ? {
-              type: KeyActionType.DISCUSSION_ACTION,
-              payload: {
-                action: "confirmArchive",
-                discussionId: armedArchiveConfirm.discussionId,
-                confirmationGeneration: armedArchiveConfirm.generation,
-                confirmed: decision === "y",
-              },
-            }
-            : {
-              type: KeyActionType.AGENT_ACTION,
-              payload: { action: "confirmArchive", confirmed: decision === "y" },
-            },
-        );
+        event.preventDefault();
+        submitArmedArchiveConfirmation(decision === "y");
+        return true;
       }
     }
     if (focusInFileSearchPane() || discussionPanel.isOpen()) {
@@ -2723,6 +2740,10 @@ std::string browser_client_js() {
               paneTextSelection.exit();
             }
           } else {
+            if (armedArchiveConfirm !== null) {
+              armedArchiveConfirm.submitted = true;
+              lastUnresolvedArchiveKey = null;
+            }
             sendCommand(BrowserToBridgeDiscriminator.ESCAPE, "");
           }
         }

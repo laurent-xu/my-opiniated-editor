@@ -1108,18 +1108,34 @@ function testDesktopDiscussionControllerBehavior() {
     assert.equal(env.document.getElementById("discussion-composer-notice").hidden, false);
     assert.equal(env.document.getElementById("discussion-composer-chips").hidden, false);
 
-    // Connected submit emits exact structured lines without stale SQLite text.
+    // Connected submit emits exact structured lines with requestId and preserves draft until server confirms.
     allowSend = true;
     sentDiscussion.length = 0;
     nudgeSendBtn.click();
     assert.equal(sentDiscussion.length, 1);
+    const nudgeReq1 = sentDiscussion[0].requestId;
+    assert.ok(typeof nudgeReq1 === "string" && nudgeReq1.startsWith("dnu-"));
     assertJsonEqual(sentDiscussion[0], {
       action: "nudge",
       discussionId: "disc-1",
       message: "u1: JSONL\nu10: Flat\n\nKeep WAL mode",
       answeredDecisionIds: ["u1", "u10", "u2"],
+      requestId: nudgeReq1,
     });
+    assert.equal(nudgeInput.value, "Keep WAL mode", "draft must stay preserved until correlated discussionNudgeResult");
+    assert.equal(nudgeSendBtn.disabled, true);
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionNudgeResult",
+          requestId: nudgeReq1,
+          discussionId: "disc-1",
+          ok: true,
+        },
+      }),
+    );
     assert.equal(nudgeInput.value, "");
+    assert.equal(nudgeSendBtn.disabled, false);
     assert.equal(env.document.getElementById("discussion-composer-chips").hidden, true);
 
     // H7: Ineligible discussion disables "Hand off" button and cannot open dialog.
@@ -1343,8 +1359,12 @@ function testDesktopDiscussionControllerBehavior() {
     assert.equal(handoffPrompt.value, "Custom disc-2 prompt");
     assert.equal(handoffError.hidden, false);
 
-    // Re-submit and deliver server detail confirmation -> closes dialog.
+    // Re-submit: uncorrelated discussionDetail with competing binding MUST NOT close dialog;
+    // ONLY correlated discussionHandoffResult(ok=true) closes it!
+    sentDiscussion.length = 0;
     handoffSubmit.click();
+    const disc2HandoffReq = sentDiscussion[0].requestId;
+    assert.ok(typeof disc2HandoffReq === "string" && disc2HandoffReq.startsWith("dho-"));
     env.window.dispatchEvent(
       new FakeCustomEvent("moe-ui-event", {
         detail: {
@@ -1352,8 +1372,20 @@ function testDesktopDiscussionControllerBehavior() {
           discussion: makeDetail({
             id: "disc-2",
             summaryRevision: 9,
-            boundImplementerSessionId: "agent-new-7",
+            boundImplementerSessionId: "agent-competing-99",
           }),
+        },
+      }),
+    );
+    assert.equal(handoffDialog.open, true, "competing discussionDetail binding must not close pending handoff dialog");
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionHandoffResult",
+          requestId: disc2HandoffReq,
+          discussionId: "disc-2",
+          ok: true,
+          sessionId: "agent-new-7",
         },
       }),
     );
@@ -1791,7 +1823,7 @@ function testMobileDiscussionBehavior() {
     assert.equal(composeInput.value, "Ship it");
     assert.equal(env.document.getElementById("mobile-discussion-chips").hidden, false);
 
-    // Connected submit emits exact nudge without stale SQLite.
+    // Connected submit emits exact nudge with requestId and waits for server confirmation.
     ws.readyState = env.ctx.WebSocket.OPEN;
     ws.sent.length = 0;
     composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
@@ -1799,12 +1831,25 @@ function testMobileDiscussionBehavior() {
       (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
     );
     assert.equal(nudgeFrames.length, 1);
+    const mNudgeReq1 = nudgeFrames[0].json.requestId;
+    assert.ok(typeof mNudgeReq1 === "string" && mNudgeReq1.startsWith("mnu-"));
     assertJsonEqual(nudgeFrames[0].json, {
       action: "nudge",
       discussionId: "disc-1",
       message: "u1: JSONL\n\nShip it",
       answeredDecisionIds: ["u1", "u2"],
+      requestId: mNudgeReq1,
     });
+    assert.equal(composeInput.value, "Ship it");
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionNudgeResult",
+        requestId: mNudgeReq1,
+        discussionId: "disc-1",
+        ok: true,
+      }),
+    );
     assert.equal(composeInput.value, "");
 
     // M1 + M2: Mobile transcript correlation & lossless continuation.
@@ -1933,7 +1978,17 @@ function testMobileDiscussionBehavior() {
     );
     assert.equal(handoffSheet.hidden, false, "unrelated same-provider session must not complete mobile handoff");
 
-    // Authoritative boundImplementerSessionId completes handoff and selects agent-bound-99!
+    // Correlated discussionHandoffResult confirms agent-bound-99, and parent.status selects it!
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionHandoffResult",
+        requestId: mHandoff.json.requestId,
+        discussionId: "disc-1",
+        ok: true,
+        sessionId: "agent-bound-99",
+      }),
+    );
     ws.simulateFrame(
       BRIDGE_PARENT_STATUS,
       JSON.stringify({
@@ -2053,6 +2108,16 @@ function testDesktopRound2Hardening() {
     assert.equal(disc2Nudges.length, 1);
     assert.equal(disc2Nudges[0].discussionId, "disc-2");
     assert.equal(disc2Nudges[0].message, "Wait for load");
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionNudgeResult",
+          requestId: disc2Nudges[0].requestId,
+          discussionId: "disc-2",
+          ok: true,
+        },
+      }),
+    );
 
     // Returning to disc-1 restores disc-1's preserved draft!
     controller.openDiscussion("disc-1");
@@ -2083,12 +2148,24 @@ function testDesktopRound2Hardening() {
     nudgeSendBtn.click();
     const mixedNudges = sentDiscussion.filter((a) => a.action === "nudge");
     assert.equal(mixedNudges.length, 1);
+    const mixedReq = mixedNudges[0].requestId;
     assertJsonEqual(mixedNudges[0], {
       action: "nudge",
       discussionId: "disc-1",
       message: "u1: JSONL",
       answeredDecisionIds: ["u1"],
+      requestId: mixedReq,
     });
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionNudgeResult",
+          requestId: mixedReq,
+          discussionId: "disc-1",
+          ok: true,
+        },
+      }),
+    );
     assert.equal(env.document.getElementById("discussion-composer-chips").hidden, false, "unanswered u2 must stay selected");
     assert.ok(env.document.getElementById("discussion-composer-chips").textContent.includes("u2"));
 
@@ -2287,6 +2364,15 @@ function testMobileRound2Hardening() {
     );
     assert.equal(mDisc2Nudges.length, 1);
     assert.equal(mDisc2Nudges[0].json.discussionId, "disc-2");
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionNudgeResult",
+        requestId: mDisc2Nudges[0].json.requestId,
+        discussionId: "disc-2",
+        ok: true,
+      }),
+    );
 
     ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
     assert.equal(composeInput.value, "Mobile draft for disc-1");
@@ -2321,12 +2407,23 @@ function testMobileRound2Hardening() {
       (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
     );
     assert.equal(mMixed.length, 1);
+    const mMixedReq = mMixed[0].json.requestId;
     assertJsonEqual(mMixed[0].json, {
       action: "nudge",
       discussionId: "disc-1",
       message: "u1: JSONL",
       answeredDecisionIds: ["u1"],
+      requestId: mMixedReq,
     });
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionNudgeResult",
+        requestId: mMixedReq,
+        discussionId: "disc-1",
+        ok: true,
+      }),
+    );
     assert.equal(env.document.getElementById("mobile-discussion-chips").hidden, false);
     assert.ok(env.document.getElementById("mobile-discussion-chips").textContent.includes("u2"));
 
