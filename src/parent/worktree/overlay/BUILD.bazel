@@ -69,6 +69,7 @@ cc_library(
         "//src/parent/tray:tray_contracts",
         "//src/parent/tray:tray_identity",
         "//src/parent/worktree:worktree_candidate_finder",
+        "//src/parent/worktree:worktree_display_name",
         "//src/parent/worktree/provision:worktree_provisioner",
         "//src/parent/worktree/registration:repository_root_state",
         "//src/parent/worktree/registration:worktree_repository_registrar",

@@ -417,7 +417,8 @@ std::string serialize_parent_status(ParentStatus const& status) {
   output.append(R"(,"trayKey":)");
   append_json_string(output, status.active_tray.key());
   output.append(R"(,"trayLabel":)");
-  append_json_string(output, status.active_tray.label());
+  append_json_string(output, status.active_tray_label.has_value() ? *status.active_tray_label
+                                                                  : status.active_tray.label());
   output.append(R"(,"overlay":)");
   append_json_string(output, overlay_name(status.overlay));
   if (status.worktree_overlay_start_row.has_value()) {
@@ -556,6 +557,20 @@ std::string serialize_parent_status(ParentStatus const& status) {
       append_json_string(output, status.repositories[index]);
     }
     output.push_back(']');
+  }
+  if (!status.repository_nicknames.empty()) {
+    output.append(R"(,"repositoryNicknames":{)");
+    bool first = true;
+    for (auto const& [repo_root, nickname] : status.repository_nicknames) {
+      if (!first) {
+        output.push_back(',');
+      }
+      first = false;
+      append_json_string(output, repo_root);
+      output.push_back(':');
+      append_json_string(output, nickname);
+    }
+    output.push_back('}');
   }
   if (status.tray_operation.has_value()) {
     TrayOperationStatus const& op = *status.tray_operation;

@@ -27,6 +27,7 @@ TEST(TrayPreviewRendererTest, FormatsAnonymousTrayTitle) {
       .tray_id = moe::parent::TrayId::anonymous(required_tray_number(7)),
       .origin = {.row = 2, .column = 3},
       .size = {.rows = 1, .cols = 24},
+      .display_label = {},
   };
 
   std::string const output = moe::parent::render_tray_preview(preview, nullptr);
@@ -41,6 +42,7 @@ TEST(TrayPreviewRendererTest, CanRenderHeaderWithoutAnsiTrayContent) {
       .tray_id = moe::parent::TrayId::anonymous(required_tray_number(2)),
       .origin = {.row = 1, .column = 2},
       .size = {.rows = 3, .cols = 24},
+      .display_label = {},
   };
 
   std::string const output = moe::parent::render_tray_preview_header(preview);
@@ -54,6 +56,7 @@ TEST(TrayPreviewRendererTest, FormatsWorktreeTrayTitle) {
       .tray_id = moe::parent::TrayId::worktree(std::filesystem::path("/repos/editor")),
       .origin = {.row = 0, .column = 0},
       .size = {.rows = 1, .cols = 24},
+      .display_label = {},
   };
 
   std::string const output = moe::parent::render_tray_preview(preview, nullptr);
@@ -61,11 +64,26 @@ TEST(TrayPreviewRendererTest, FormatsWorktreeTrayTitle) {
   EXPECT_NE(output.find("Preview: /repos/editor  "), std::string::npos);
 }
 
+TEST(TrayPreviewRendererTest, PrefersExplicitDisplayLabelForWorktreeTitle) {
+  moe::parent::TrayPreviewRequest const preview{
+      .tray_id = moe::parent::TrayId::worktree(std::filesystem::path("/repos/editor/feat-name")),
+      .origin = {.row = 0, .column = 0},
+      .size = {.rows = 1, .cols = 28},
+      .display_label = "moe:feat/name",
+  };
+
+  std::string const output = moe::parent::render_tray_preview(preview, nullptr);
+
+  EXPECT_NE(output.find("Preview: moe:feat/name      "), std::string::npos);
+  EXPECT_EQ(output.find("/repos/editor"), std::string::npos);
+}
+
 TEST(TrayPreviewRendererTest, TruncatesTitleFromTheLeft) {
   moe::parent::TrayPreviewRequest const preview{
       .tray_id = moe::parent::TrayId::worktree(std::filesystem::path("/repos/feature/branch")),
       .origin = {.row = 0, .column = 0},
       .size = {.rows = 1, .cols = 18},
+      .display_label = {},
   };
 
   std::string const output = moe::parent::render_tray_preview(preview, nullptr);
@@ -79,6 +97,7 @@ TEST(TrayPreviewRendererTest, PreservesControlStateForZeroHeightPreview) {
       .tray_id = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
       .origin = {.row = 4, .column = 2},
       .size = {.rows = 0, .cols = 10},
+      .display_label = {},
   };
 
   EXPECT_EQ(moe::parent::render_tray_preview(preview, nullptr),
@@ -90,6 +109,7 @@ TEST(TrayPreviewRendererTest, OmitsHeaderForZeroWidthPreview) {
       .tray_id = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
       .origin = {.row = 4, .column = 2},
       .size = {.rows = 2, .cols = 0},
+      .display_label = {},
   };
 
   EXPECT_EQ(moe::parent::render_tray_preview(preview, nullptr),
@@ -102,6 +122,7 @@ TEST(TrayPreviewRendererTest, RendersUnstartedTrayAsDarkBlankRegion) {
       .tray_id = moe::parent::TrayId::anonymous(required_tray_number(2)),
       .origin = {.row = 1, .column = 2},
       .size = {.rows = 3, .cols = 24},
+      .display_label = {},
   };
 
   std::string const output = moe::parent::render_tray_preview(preview, nullptr);
@@ -115,6 +136,7 @@ TEST(TrayPreviewRendererTest, ComposesContentBeforeHeader) {
       .tray_id = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
       .origin = {.row = 1, .column = 2},
       .size = {.rows = 2, .cols = 24},
+      .display_label = {},
   };
 
   std::string const output = moe::parent::render_tray_preview(preview, nullptr);

@@ -40,6 +40,7 @@ TEST(ParentStatusTest, SerializesAnonymousTrayStatus) {
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
 
   EXPECT_EQ(
@@ -58,6 +59,7 @@ TEST(ParentStatusTest, EscapesWorktreeStatusStrings) {
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
 
   EXPECT_EQ(
@@ -89,6 +91,7 @@ TEST(ParentStatusTest, SerializesEveryPaneModeName) {
         .trays = {},
         .panes = {},
         .repositories = {},
+        .repository_nicknames = {},
     };
     std::string const serialized = moe::parent::serialize_parent_status(status);
     EXPECT_NE(serialized.find("\"paneMode\":\"" + std::string(test_case.name) + "\""),
@@ -113,6 +116,7 @@ TEST(ParentStatusTest, SerializesBrowserPaneViewAsAnNAryTree) {
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
 
   std::string const serialized =
@@ -144,6 +148,7 @@ TEST(ParentStatusTest, SerializesLivePanePreviewGeometryAndLayout) {
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
 
   std::string const serialized =
@@ -210,6 +215,7 @@ TEST(ParentStatusTest, MapsMovePreviewSourceAndTargetNodesIntoRenderedLayout) {
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
 
   std::string const serialized =
@@ -291,6 +297,7 @@ TEST(ParentStatusTest, SerializesAgentQueueSidePaneAndSessions) {
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
 
   std::string const serialized = moe::parent::serialize_parent_status(status);
@@ -317,6 +324,7 @@ TEST(ParentStatusTest, SerializesPaneViewTrayKeyOverrideWhenPreviewingAnotherTra
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
   moe::parent::PaneLayout const layout = moe::parent::PaneLayout::single(pane_id(5));
   std::optional<moe::parent::PaneSelection> const no_selection;
@@ -362,6 +370,7 @@ TEST(ParentStatusTest, SerializesAvailableTraysList) {
           },
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
 
   std::string const serialized = moe::parent::serialize_parent_status(status);
@@ -402,6 +411,7 @@ TEST(ParentStatusTest, SerializesLivePanesList) {
               },
           },
       .repositories = {},
+      .repository_nicknames = {},
   };
 
   std::string const serialized = moe::parent::serialize_parent_status(status);
@@ -422,6 +432,7 @@ TEST(ParentStatusTest, SerializesHostResourcesWhenPresent) {
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
       .host_resources =
           moe::parent::HostResourcesStatus{
               .cpu_percent = moe::parent::UsagePercent::from_int(37),
@@ -441,6 +452,7 @@ TEST(ParentStatusTest, SerializesHostResourcesWhenPresent) {
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
       .host_resources =
           moe::parent::HostResourcesStatus{
               .cpu_percent = std::nullopt,
@@ -482,6 +494,7 @@ TEST(ParentStatusTest, SerializesRepositoriesTrayFlagsAndTrayOperation) {
           },
       .panes = {},
       .repositories = {"/tmp/repo", "/tmp/other"},
+      .repository_nicknames = {},
       .tray_operation =
           moe::parent::TrayOperationStatus{
               .state = "running",
@@ -532,6 +545,7 @@ TEST(ParentStatusTest, SerializesLedgerPickerOverlayAndStatus) {
       .trays = {},
       .panes = {},
       .repositories = {},
+      .repository_nicknames = {},
   };
 
   std::string const serialized = moe::parent::serialize_parent_status(status);
@@ -540,6 +554,28 @@ TEST(ParentStatusTest, SerializesLedgerPickerOverlayAndStatus) {
       serialized.find(
           R"("ledger":{"open":false,"counts":{"open":3,"inProgress":1,"done":2,"archived":4},"revision":9,"pickerView":"active","notice":"Marked ldg-1 Done"})"),
       std::string::npos)
+      << serialized;
+}
+
+TEST(ParentStatusTest, SerializesCustomActiveTrayLabelAndRepositoryNicknames) {
+  moe::parent::ParentStatus const status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::worktree(std::filesystem::path("/repos/editor/feat-x")),
+      .active_tray_label = std::string("moe:feat/x"),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .trays = {},
+      .panes = {},
+      .repositories = {"/repos/editor", "/repos/other"},
+      .repository_nicknames = {{"/repos/editor", "moe"}},
+  };
+
+  std::string const serialized = moe::parent::serialize_parent_status(status);
+  EXPECT_NE(serialized.find(R"("trayKey":"worktree:/repos/editor/feat-x")"), std::string::npos)
+      << serialized;
+  EXPECT_NE(serialized.find(R"("trayLabel":"moe:feat/x")"), std::string::npos) << serialized;
+  EXPECT_NE(serialized.find(R"("repositoryNicknames":{"/repos/editor":"moe"})"), std::string::npos)
       << serialized;
 }
 

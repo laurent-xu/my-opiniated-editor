@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iterator>
+#include <map>
 #include <ranges>
 #include <set>
 #include <stdexcept>
@@ -39,10 +40,11 @@ constexpr unsigned char BACKSPACE = 0x7F;
 constexpr std::string_view TERMINAL_FOCUS_IN = "\x1b[I";
 constexpr std::string_view TERMINAL_FOCUS_OUT = "\x1b[O";
 constexpr int DIALOG_HEIGHT = 7;
-constexpr std::array<std::string_view, 3> MODE_LABELS{
+constexpr std::array<std::string_view, 4> MODE_LABELS{
     "Worktrees",
     "Add worktree",
     "Add repository",
+    "Repositories",
 };
 
 std::string position_cursor(int const row, int const column) {
@@ -256,9 +258,24 @@ bool WorktreeManagementOverlay::refresh_process_state() {
       tray_to_open = switch_candidate_tray_ids[*selected_index];
       workflow_state.error_message(Mode::SWITCH_WORKTREE).clear();
     } else if (workflow_state.mode() == Mode::ADD_WORKTREE) {
-      selected_repository = *selected;
+      if (!selected_index.has_value() || *selected_index >= repositories.size()) {
+        workflow_state.error_message(Mode::ADD_WORKTREE) = "Selected repository is unavailable";
+        return true;
+      }
+      selected_repository = repositories[*selected_index];
       workflow_state.error_message(Mode::ADD_WORKTREE).clear();
       workflow_state.set_current_stage(Stage::WORKTREE_BRANCH);
+    } else if (workflow_state.mode() == Mode::MANAGE_REPOSITORIES) {
+      if (!selected_index.has_value() || *selected_index >= repositories.size()) {
+        workflow_state.error_message(Mode::MANAGE_REPOSITORIES) =
+            "Selected repository is unavailable";
+        return true;
+      }
+      managed_repository = repositories[*selected_index];
+      workflow_state.manage_repository_nickname_field().set_value(
+          display_index.repository_nickname(*managed_repository).value_or(""));
+      workflow_state.error_message(Mode::MANAGE_REPOSITORIES).clear();
+      workflow_state.set_current_stage(Stage::MANAGE_REPOSITORY_NICKNAME);
     }
     return true;
   }
@@ -267,11 +284,15 @@ bool WorktreeManagementOverlay::refresh_process_state() {
     return false;
   }
   workflow_state.set_current_stage(Stage::RESULT);
-  if (helper_process->result_succeeded() && workflow_state.mode() == Mode::ADD_WORKTREE) {
-    if (!pending_worktree_path.has_value()) {
-      throw std::logic_error("successful worktree provision is missing its path");
+  if (helper_process->result_succeeded()) {
+    registry_mutated = true;
+    load_repositories();
+    if (workflow_state.mode() == Mode::ADD_WORKTREE) {
+      if (!pending_worktree_path.has_value()) {
+        throw std::logic_error("successful worktree provision is missing its path");
+      }
+      tray_to_open = TrayId::worktree(pending_worktree_path.value());
     }
-    tray_to_open = TrayId::worktree(pending_worktree_path.value());
   }
   return true;
 }
@@ -293,6 +314,10 @@ std::optional<base::FileDescriptor> WorktreeManagementOverlay::process_file_desc
 
 bool WorktreeManagementOverlay::take_full_redraw_request() noexcept {
   return std::exchange(full_redraw_requested, false);
+}
+
+bool WorktreeManagementOverlay::take_registry_mutated() noexcept {
+  return std::exchange(registry_mutated, false);
 }
 
 int WorktreeManagementOverlay::opaque_region_start_row() const noexcept {
@@ -322,6 +347,9 @@ std::optional<TrayPreviewRequest> WorktreeManagementOverlay::preview_request() c
       .tray_id = switch_candidate_tray_ids[*index],
       .origin = TerminalPosition{.row = 0, .column = 0},
       .size = available_region,
+      .display_label = *index < switch_candidate_preview_labels.size()
+                           ? switch_candidate_preview_labels[*index]
+                           : std::string{},
   };
 }
 
@@ -381,6 +409,14 @@ void WorktreeManagementOverlay::set_picker_action_error(std::string message) {
 }
 
 void WorktreeManagementOverlay::refresh_worktree_picker() {
+  if (workflow_state.mode() == Mode::MANAGE_REPOSITORIES &&
+      workflow_state.current_stage() == Stage::MANAGE_REPOSITORIES_PICKER) {
+    load_repositories();
+    picker = nullptr;
+    start_repository_picker();
+    full_redraw_requested = true;
+    return;
+  }
   if (workflow_state.mode() != Mode::SWITCH_WORKTREE) {
     return;
   }
@@ -416,16 +452,21 @@ std::optional<std::filesystem::path> WorktreeManagementOverlay::selected_reposit
 void WorktreeManagementOverlay::load_repositories() {
   repositories.clear();
   workflow_state.error_message(Mode::ADD_WORKTREE).clear();
+  workflow_state.error_message(Mode::MANAGE_REPOSITORIES).clear();
   try {
     persistence::WorktreeRegistry const registry = WorktreeRegistryStore(registry_path).load();
+    display_index = WorktreeDisplayIndex::build(registry);
     for (persistence::Repository const& repository : registry.repositories()) {
       repositories.emplace_back(repository.root_path());
     }
     if (repositories.empty()) {
       workflow_state.error_message(Mode::ADD_WORKTREE) = "No registered repositories";
+      workflow_state.error_message(Mode::MANAGE_REPOSITORIES) = "No registered repositories";
     }
   } catch (std::exception const& error) {
+    display_index = WorktreeDisplayIndex{};
     workflow_state.error_message(Mode::ADD_WORKTREE) = error.what();
+    workflow_state.error_message(Mode::MANAGE_REPOSITORIES) = error.what();
   }
 }
 
@@ -448,8 +489,11 @@ bool WorktreeManagementOverlay::cycle_mode(ModeDirection const direction) {
     if (workflow_state.mode() == Mode::ADD_WORKTREE) {
       selected_repository.reset();
       pending_worktree_path.reset();
-    } else {
+    } else if (workflow_state.mode() == Mode::ADD_REPOSITORY) {
       repository_root.reset();
+      pending_clone_url.reset();
+    } else if (workflow_state.mode() == Mode::MANAGE_REPOSITORIES) {
+      managed_repository.reset();
     }
     helper_process->clear();
     workflow_state.reset();
@@ -457,7 +501,8 @@ bool WorktreeManagementOverlay::cycle_mode(ModeDirection const direction) {
   tray_action_confirmation.reset();
   picker_action_error.clear();
   workflow_state.cycle_mode(direction);
-  if (workflow_state.current_stage() == Stage::WORKTREE_REPOSITORY) {
+  if (workflow_state.current_stage() == Stage::WORKTREE_REPOSITORY ||
+      workflow_state.current_stage() == Stage::MANAGE_REPOSITORIES_PICKER) {
     load_repositories();
   }
   activate_mode();
@@ -472,21 +517,32 @@ void WorktreeManagementOverlay::activate_mode() {
   input_control_sequence_parameters.clear();
   if (workflow_state.mode() == Mode::SWITCH_WORKTREE) {
     start_switch_worktree_picker();
-  } else if (workflow_state.mode() == Mode::ADD_WORKTREE &&
-             workflow_state.current_stage() == Stage::WORKTREE_REPOSITORY) {
+  } else if ((workflow_state.mode() == Mode::ADD_WORKTREE &&
+              workflow_state.current_stage() == Stage::WORKTREE_REPOSITORY) ||
+             (workflow_state.mode() == Mode::MANAGE_REPOSITORIES &&
+              workflow_state.current_stage() == Stage::MANAGE_REPOSITORIES_PICKER)) {
     start_repository_picker();
   }
 }
 
 void WorktreeManagementOverlay::start_switch_worktree_picker() {
   try {
-    std::vector<std::filesystem::path> const available =
-        WorktreeCandidateFinder(git_executable).find_available(registry_path);
-    std::set<std::filesystem::path> const available_paths(available.begin(), available.end());
+    std::vector<AvailableWorktree> const available =
+        WorktreeCandidateFinder(git_executable).find_available_details(registry_path);
+    std::set<std::filesystem::path> available_paths;
+    std::map<std::filesystem::path, std::string> branch_map;
+    for (AvailableWorktree const& entry : available) {
+      available_paths.insert(entry.path);
+      if (entry.branch.has_value() && !entry.branch->empty()) {
+        branch_map.emplace(entry.path, *entry.branch);
+      }
+    }
     persistence::WorktreeRegistry const registry = WorktreeRegistryStore(registry_path).load();
+    display_index = WorktreeDisplayIndex::build(registry, std::move(branch_map));
 
     struct SwitchCandidate {
       std::filesystem::path label;
+      std::string preview_label;
       TrayId tray_id;
       bool available;
       std::size_t access_rank;
@@ -507,8 +563,10 @@ void WorktreeManagementOverlay::start_switch_worktree_picker() {
         bool const is_available = available_paths.contains(path);
         TrayId tray_id = TrayId::worktree(path);
         std::size_t const rank = access_rank_for(tray_id);
+        std::string const display_label = display_index.format_worktree_label(path);
         switch_candidates.push_back(SwitchCandidate{
-            .label = is_available ? path.string() : path.string() + " [unavailable]",
+            .label = is_available ? display_label : display_label + " [unavailable]",
+            .preview_label = display_label,
             .tray_id = std::move(tray_id),
             .available = is_available,
             .access_rank = rank,
@@ -525,6 +583,7 @@ void WorktreeManagementOverlay::start_switch_worktree_picker() {
       label.append(number).append("  /anonymous/").append(number);
       switch_candidates.push_back(SwitchCandidate{
           .label = std::move(label),
+          .preview_label = "/anonymous/" + number,
           .tray_id = tray_id,
           .available = true,
           .access_rank = index,
@@ -536,11 +595,14 @@ void WorktreeManagementOverlay::start_switch_worktree_picker() {
     candidates.reserve(switch_candidates.size());
     switch_candidate_tray_ids.clear();
     switch_candidate_tray_ids.reserve(switch_candidates.size());
+    switch_candidate_preview_labels.clear();
+    switch_candidate_preview_labels.reserve(switch_candidates.size());
     switch_candidate_available.clear();
     switch_candidate_available.reserve(switch_candidates.size());
     for (SwitchCandidate& candidate : switch_candidates) {
       candidates.push_back(std::move(candidate.label));
       switch_candidate_tray_ids.push_back(std::move(candidate.tray_id));
+      switch_candidate_preview_labels.push_back(std::move(candidate.preview_label));
       switch_candidate_available.push_back(candidate.available);
     }
     if (candidates.empty()) {
@@ -563,15 +625,20 @@ void WorktreeManagementOverlay::start_switch_worktree_picker() {
 
 void WorktreeManagementOverlay::start_repository_picker() {
   if (repositories.empty()) {
-    workflow_state.error_message(Mode::ADD_WORKTREE) = "No registered repositories";
+    workflow_state.active_error_message() = "No registered repositories";
     return;
   }
   try {
-    workflow_state.error_message(Mode::ADD_WORKTREE).clear();
-    picker = PathPickerOverlay::start(fzf_executable, repositories, "Repository> ",
+    workflow_state.active_error_message().clear();
+    std::vector<std::filesystem::path> display_candidates;
+    display_candidates.reserve(repositories.size());
+    for (std::filesystem::path const& repository : repositories) {
+      display_candidates.emplace_back(display_index.format_repository_picker_line(repository));
+    }
+    picker = PathPickerOverlay::start(fzf_executable, display_candidates, "Repository> ",
                                       dialog_terminal_size());
   } catch (std::exception const& error) {
-    workflow_state.error_message(Mode::ADD_WORKTREE) = error.what();
+    workflow_state.active_error_message() = error.what();
   }
 }
 
@@ -648,7 +715,7 @@ std::string WorktreeManagementOverlay::picker_action_output() const {
     std::string const target =
         tray_id.kind() == TrayIdKind::ANONYMOUS
             ? "/anonymous/" + std::to_string(tray_id.anonymous_number().value())
-            : tray_id.worktree_root().string();
+            : display_index.format_worktree_label(tray_id.worktree_root());
     std::string_view const prefix =
         tray_action_confirmation->kind == TrayActionKind::CLEAR ? "Clear " : "Remove ";
     constexpr std::string_view SUFFIX = "? [y/N]";
@@ -735,16 +802,17 @@ std::string WorktreeManagementOverlay::dialog_redraw_output() const {
     if (height > 5) {
       lines[5] = "Enter: reopen selector | Tab: next mode";
     }
-  } else if (stage == Stage::WORKTREE_REPOSITORY) {
+  } else if (stage == Stage::WORKTREE_REPOSITORY || stage == Stage::MANAGE_REPOSITORIES_PICKER) {
     if (height > 1) {
-      lines[1] = workflow_state.error_message(Mode::ADD_WORKTREE);
+      lines[1] = workflow_state.active_error_message();
     }
     if (height > 6) {
       lines[6] = "Enter: reopen selector | Tab: next mode";
     }
   } else if (stage == Stage::WORKTREE_BRANCH) {
     if (height > 1 && selected_repository.has_value()) {
-      lines[1] = visible_tail(selected_repository->string(), width);
+      lines[1] =
+          visible_tail(display_index.format_repository_picker_line(*selected_repository), width);
     }
     if (height > 2) {
       lines[2] = workflow_state.error_message(Mode::ADD_WORKTREE);
@@ -758,21 +826,46 @@ std::string WorktreeManagementOverlay::dialog_redraw_output() const {
     if (height > 6) {
       lines[6] = "Enter: continue | Tab / Shift+Tab: change section";
     }
-  } else if (stage == Stage::REPOSITORY_ROOT || stage == Stage::REPOSITORY_CLONE_URL) {
-    if (height > 1 && stage == Stage::REPOSITORY_CLONE_URL && repository_root.has_value()) {
+  } else if (stage == Stage::REPOSITORY_ROOT || stage == Stage::REPOSITORY_CLONE_URL ||
+             stage == Stage::REPOSITORY_NICKNAME) {
+    if (height > 1 && stage != Stage::REPOSITORY_ROOT && repository_root.has_value()) {
       lines[1] = visible_tail(repository_root->string(), width);
     }
     if (height > 2) {
       lines[2] = workflow_state.error_message(Mode::ADD_REPOSITORY);
     }
     if (height > 4) {
-      lines[4] = stage == Stage::REPOSITORY_ROOT ? "Repository root:" : "Clone URL:";
+      if (stage == Stage::REPOSITORY_ROOT) {
+        lines[4] = "Repository root:";
+      } else if (stage == Stage::REPOSITORY_CLONE_URL) {
+        lines[4] = "Clone URL:";
+      } else {
+        lines[4] = "Nickname (optional):";
+      }
     }
     if (height > 5 && workflow_state.active_text_field() != nullptr) {
       lines[5] = displayed_input(*workflow_state.active_text_field());
     }
     if (height > 6) {
-      lines[6] = "Enter: continue | Tab / Shift+Tab: change section";
+      lines[6] = stage == Stage::REPOSITORY_NICKNAME
+                     ? "Enter: register | Tab / Shift+Tab: change section"
+                     : "Enter: continue | Tab / Shift+Tab: change section";
+    }
+  } else if (stage == Stage::MANAGE_REPOSITORY_NICKNAME) {
+    if (height > 1 && managed_repository.has_value()) {
+      lines[1] = visible_tail(managed_repository->string(), width);
+    }
+    if (height > 2) {
+      lines[2] = workflow_state.error_message(Mode::MANAGE_REPOSITORIES);
+    }
+    if (height > 4) {
+      lines[4] = "Nickname (empty to clear):";
+    }
+    if (height > 5 && workflow_state.active_text_field() != nullptr) {
+      lines[5] = displayed_input(*workflow_state.active_text_field());
+    }
+    if (height > 6) {
+      lines[6] = "Enter: save | Tab / Shift+Tab: change section";
     }
   } else {
     std::vector<std::string> const& transcript_lines = helper_process->transcript_lines();
@@ -899,6 +992,15 @@ void WorktreeManagementOverlay::submit_input() {
     case Stage::REPOSITORY_CLONE_URL:
       submit_clone_url();
       break;
+    case Stage::REPOSITORY_NICKNAME:
+      submit_repository_nickname();
+      break;
+    case Stage::MANAGE_REPOSITORIES_PICKER:
+      submit_manage_repositories_picker();
+      break;
+    case Stage::MANAGE_REPOSITORY_NICKNAME:
+      submit_manage_repository_nickname();
+      break;
     default:
       break;
   }
@@ -931,14 +1033,22 @@ void WorktreeManagementOverlay::submit_worktree_branch() {
 
 void WorktreeManagementOverlay::submit_repository_root() {
   try {
-    repository_root = resolved_path(workflow_state.repository_root_field(), "repository root");
-    RepositoryRootState const state = inspect_repository_root(*repository_root);
+    std::filesystem::path const next_root =
+        resolved_path(workflow_state.repository_root_field(), "repository root");
+    RepositoryRootState const state = inspect_repository_root(next_root);
+    bool const root_changed = !repository_root.has_value() || *repository_root != next_root;
+    repository_root = next_root;
+    pending_clone_url.reset();
+    if (root_changed) {
+      workflow_state.repository_nickname_field().set_value(
+          display_index.repository_nickname(*repository_root).value_or(""));
+    }
     workflow_state.error_message(Mode::ADD_REPOSITORY).clear();
     if (state == RepositoryRootState::EMPTY) {
       workflow_state.set_current_stage(Stage::REPOSITORY_CLONE_URL);
       return;
     }
-    start_registration(std::nullopt);
+    workflow_state.set_current_stage(Stage::REPOSITORY_NICKNAME);
   } catch (std::exception const& error) {
     workflow_state.error_message(Mode::ADD_REPOSITORY) = error.what();
   }
@@ -951,15 +1061,65 @@ void WorktreeManagementOverlay::submit_clone_url() {
     workflow_state.error_message(Mode::ADD_REPOSITORY) = "Clone URL must not be empty";
     return;
   }
+  pending_clone_url = clone_url;
   workflow_state.error_message(Mode::ADD_REPOSITORY).clear();
+  workflow_state.set_current_stage(Stage::REPOSITORY_NICKNAME);
+}
+
+void WorktreeManagementOverlay::submit_repository_nickname() {
+  if (!repository_root.has_value()) {
+    workflow_state.error_message(Mode::ADD_REPOSITORY) = "Repository root is missing";
+    return;
+  }
   try {
-    start_registration(clone_url);
+    std::string const nickname = WorktreeRegistryStore::normalize_nickname(
+        workflow_state.repository_nickname_field().value());
+    if (!nickname.empty()) {
+      if (std::optional<std::filesystem::path> const owner =
+              display_index.find_repository_by_nickname(nickname);
+          owner.has_value() && *owner != *repository_root) {
+        throw std::invalid_argument("duplicate repository nickname: " + nickname);
+      }
+    }
+    workflow_state.repository_nickname_field().set_value(nickname);
+    workflow_state.error_message(Mode::ADD_REPOSITORY).clear();
+    std::optional<std::string> nickname_argument;
+    if (!nickname.empty() || display_index.repository_nickname(*repository_root).has_value()) {
+      nickname_argument = nickname;
+    }
+    start_registration(pending_clone_url, std::move(nickname_argument));
   } catch (std::exception const& error) {
     workflow_state.error_message(Mode::ADD_REPOSITORY) = error.what();
   }
 }
 
-void WorktreeManagementOverlay::start_registration(std::optional<std::string> clone_url) {
+void WorktreeManagementOverlay::submit_manage_repositories_picker() {
+  load_repositories();
+  start_repository_picker();
+}
+
+void WorktreeManagementOverlay::submit_manage_repository_nickname() {
+  if (!managed_repository.has_value()) {
+    workflow_state.error_message(Mode::MANAGE_REPOSITORIES) = "Selected repository is missing";
+    return;
+  }
+  try {
+    WorktreeRegistryStore(registry_path)
+        .set_repository_nickname(*managed_repository,
+                                 workflow_state.manage_repository_nickname_field().value());
+    registry_mutated = true;
+    managed_repository.reset();
+    workflow_state.reset();
+    load_repositories();
+    start_repository_picker();
+    full_redraw_requested = true;
+  } catch (std::exception const& error) {
+    workflow_state.error_message(Mode::MANAGE_REPOSITORIES) = error.what();
+  }
+}
+
+void WorktreeManagementOverlay::start_registration(std::optional<std::string> clone_url,
+                                                   std::optional<std::string> nickname) {
   if (!repository_root.has_value()) {
     throw std::logic_error("repository root is missing");
   }
@@ -971,6 +1131,10 @@ void WorktreeManagementOverlay::start_registration(std::optional<std::string> cl
   };
   if (clone_url.has_value()) {
     command.push_back(*clone_url);
+  }
+  if (nickname.has_value()) {
+    command.emplace_back("--nickname");
+    command.push_back(*nickname);
   }
 
   helper_process->start(command, working_directory, size);

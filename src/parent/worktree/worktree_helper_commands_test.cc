@@ -33,7 +33,25 @@ TEST(WorktreeHelperCommandsTest, RepositoryRegistrationRejectsInvalidArgumentCou
   EXPECT_TRUE(output.str().empty());
   EXPECT_EQ(error_output.str(),
             "usage: workspace_parent --register-worktree-repository "
-            "<registry-path> <repository-root> [clone-url]\n");
+            "<registry-path> <repository-root> [clone-url] [--nickname <name>]\n");
+}
+
+TEST(WorktreeHelperCommandsTest, RepositoryRegistrationRejectsMissingNicknameValue) {
+  std::vector<std::string> storage{
+      "workspace_parent", "--register-worktree-repository", "/tmp/worktrees.pb", "/tmp/repository",
+      "--nickname",
+  };
+  std::vector<char*> const arguments = mutable_arguments(storage);
+  std::ostringstream output;
+  std::ostringstream error_output;
+
+  EXPECT_EQ(moe::parent::run_worktree_repository_registration_command(
+                arguments, {.standard_output = output, .error_output = error_output}),
+            2);
+  EXPECT_TRUE(output.str().empty());
+  EXPECT_EQ(error_output.str(),
+            "usage: workspace_parent --register-worktree-repository "
+            "<registry-path> <repository-root> [clone-url] [--nickname <name>]\n");
 }
 
 TEST(WorktreeHelperCommandsTest, WorktreeProvisionRejectsInvalidArgumentCount) {

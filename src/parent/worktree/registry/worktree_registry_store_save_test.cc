@@ -66,4 +66,38 @@ TEST(WorktreeRegistryStoreTest, AtomicSaveLeavesNoTemporaryFile) {
   EXPECT_EQ(entries.front(), registry_path.filename());
 }
 
+TEST(WorktreeRegistryStoreTest, NormalizesAndUpdatesRepositoryNicknames) {
+  std::filesystem::path const registry_path = test_registry_path("nicknames");
+  std::filesystem::path const test_root = registry_path.parent_path();
+  std::filesystem::path const repository_a = test_root / "repository-a";
+  std::filesystem::path const repository_b = test_root / "repository-b";
+  std::filesystem::create_directories(repository_a);
+  std::filesystem::create_directories(repository_b);
+
+  WorktreeRegistry registry = WorktreeRegistryStore::empty_registry();
+  add_repository(registry, repository_a, {})->set_nickname("  moe  ");
+  add_repository(registry, repository_b, {});
+
+  WorktreeRegistryStore const store(registry_path);
+  store.save(registry);
+  WorktreeRegistry loaded = store.load();
+  ASSERT_EQ(loaded.repositories_size(), 2);
+  EXPECT_EQ(loaded.repositories(0).nickname(), "moe");
+  EXPECT_TRUE(loaded.repositories(1).nickname().empty());
+
+  store.set_repository_nickname(repository_b, "  nix  ");
+  loaded = store.load();
+  EXPECT_EQ(loaded.repositories(1).nickname(), "nix");
+
+  EXPECT_THROW(store.set_repository_nickname(repository_b, "moe"), std::invalid_argument);
+  EXPECT_THROW(store.set_repository_nickname(repository_b, "bad\nname"), std::invalid_argument);
+  EXPECT_THROW(store.set_repository_nickname(test_root / "missing", "other"),
+               std::invalid_argument);
+
+  store.set_repository_nickname(repository_a, "   ");
+  loaded = store.load();
+  EXPECT_TRUE(loaded.repositories(0).nickname().empty());
+  EXPECT_EQ(loaded.repositories(1).nickname(), "nix");
+}
+
 }  // namespace

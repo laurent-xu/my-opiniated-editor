@@ -25,8 +25,10 @@
 #include "src/parent/tray/tray_manager.h"
 #include "src/parent/workspace_parent_internal.h"
 #include "src/parent/workspace_parent_wire.h"
+#include "src/parent/worktree/overlay/worktree_management_overlay.h"
 #include "src/parent/worktree/overlay/worktree_overlay_process.h"
 #include "src/parent/worktree/provision/worktree_provisioner.h"
+#include "src/parent/worktree/registry/worktree_registry_store.h"
 
 namespace moe::parent {
 namespace {
@@ -160,6 +162,7 @@ std::optional<std::string> open_existing_tray_by_key(TrayManager& trays,
 }
 
 std::string build_agent_provenance_label(TrayManager const& trays,
+                                         WorkspaceServices const& services,
                                          TrayAgentSpawnRequest const& request) {
   if (request.from_agent) {
     std::string label;
@@ -175,10 +178,7 @@ std::string build_agent_provenance_label(TrayManager const& trays,
     if (!request.caller_tray_key.empty()) {
       if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(request.caller_tray_key);
           snap.has_value()) {
-        std::string tray_name = snap->id.label();
-        if (snap->id.kind() == TrayIdKind::WORKTREE) {
-          tray_name = snap->id.worktree_root().filename().string();
-        }
+        std::string const tray_name = format_tray_display_name(snap->id, services);
         if (!tray_name.empty()) {
           label += " (" + tray_name + ")";
         }
@@ -257,14 +257,22 @@ void reload_ledger_overlay_if_open(WorkspaceServices& services,
     return;
   }
   LedgerPickerView const view = services.ledger.overlay->view();
-  services.ledger.overlay->reload(view, build_ledger_picker_rows(services.ledger.manager, view),
-                                  keep_id, ledger_preview_command(services));
+  services.ledger.overlay->reload(
+      view,
+      build_ledger_picker_rows(services.ledger.manager, view,
+                               services.worktree_display.repository_nicknames()),
+      keep_id, ledger_preview_command(services));
 }
 
 std::optional<std::filesystem::path> resolve_registered_repository_root(
     WorkspaceServices const& services, std::filesystem::path const& candidate) {
   if (candidate.empty()) {
     return std::nullopt;
+  }
+  if (std::optional<std::filesystem::path> const by_nickname =
+          services.worktree_display.find_repository_by_nickname(candidate.string());
+      by_nickname.has_value()) {
+    return by_nickname;
   }
   std::error_code error;
   std::filesystem::path const normalized = std::filesystem::weakly_canonical(candidate, error);
@@ -336,7 +344,7 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
     }
   }
 
-  std::string const provenance_label = build_agent_provenance_label(trays, request);
+  std::string const provenance_label = build_agent_provenance_label(trays, services, request);
   AgentLaunchProvenance const provenance{
       .spawned_by =
           provenance_label.empty() ? std::nullopt : std::optional<std::string>(provenance_label),
@@ -548,7 +556,7 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
         "Spawned " + std::string(agent_provider_display_name(*launch_provider)) + " in ";
     if (std::optional<TraySnapshot> const snap = trays.tray_snapshot(*resolved_tray_key);
         snap.has_value()) {
-      notice += snap->id.label();
+      notice += format_tray_display_name(snap->id, services);
     } else {
       notice += *resolved_tray_key;
     }
@@ -608,10 +616,11 @@ bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& d
       trays.clear_active_worktree_management_overlay();
       static_cast<void>(ledger.reload_if_changed());
       ledger.clear_notice();
-      services.ledger.overlay =
-          LedgerOverlay::start(services.ledger.fzf_executable, LedgerPickerView::ACTIVE,
-                               build_ledger_picker_rows(ledger, LedgerPickerView::ACTIVE), size,
-                               std::nullopt, ledger_preview_command(services));
+      services.ledger.overlay = LedgerOverlay::start(
+          services.ledger.fzf_executable, LedgerPickerView::ACTIVE,
+          build_ledger_picker_rows(ledger, LedgerPickerView::ACTIVE,
+                                   services.worktree_display.repository_nicknames()),
+          size, std::nullopt, ledger_preview_command(services));
       send_snapshot = true;
     }
     publish = true;
@@ -670,7 +679,7 @@ bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& d
             is_valid_agent_identifier(*item->linked_session_id)) {
           services.ledger.overlay.reset();
           static_cast<void>(focus_or_resume_session(AgentSessionId(*item->linked_session_id), trays,
-                                                    agent, channels.view));
+                                                    agent, services, channels.view));
           sources_invalidated = true;
           redraw = true;
           jumped = true;
@@ -860,7 +869,7 @@ bool handle_ledger_browser_action(TrayManager& trays, ParentCommandDispatcher& d
       if (item->linked_session_id.has_value() &&
           is_valid_agent_identifier(*item->linked_session_id)) {
         FocusOrResumeResult const focused = focus_or_resume_session(
-            AgentSessionId(*item->linked_session_id), trays, agent, channels.view);
+            AgentSessionId(*item->linked_session_id), trays, agent, services, channels.view);
         sources_invalidated = focused.sources_invalidated || sources_invalidated;
         redraw = true;
         publish = true;
@@ -1044,6 +1053,8 @@ IpcJsonResult handle_list_workspace_ipc(TrayManager const& trays,
                                         WorkspaceServices const& services) {
   std::string out = R"({"activeTrayKey":)";
   append_json_string(out, trays.active_id().key());
+  out.append(R"(,"activeTrayLabel":)");
+  append_json_string(out, format_tray_display_name(trays.active_id(), services));
   out.append(R"(,"repositories":[)");
   for (std::size_t idx = 0U; idx < services.known_repositories.size(); ++idx) {
     if (idx > 0U) {
@@ -1051,10 +1062,27 @@ IpcJsonResult handle_list_workspace_ipc(TrayManager const& trays,
     }
     append_json_string(out, services.known_repositories[idx].string());
   }
-  out.append(R"(],"trays":[)");
+  out.push_back(']');
+  std::map<std::string, std::string> const nicknames =
+      services.worktree_display.repository_nicknames();
+  if (!nicknames.empty()) {
+    out.append(R"(,"repositoryNicknames":{)");
+    bool first_nick = true;
+    for (auto const& [repo_root, nickname] : nicknames) {
+      if (!first_nick) {
+        out.push_back(',');
+      }
+      first_nick = false;
+      append_json_string(out, repo_root);
+      out.push_back(':');
+      append_json_string(out, nickname);
+    }
+    out.push_back('}');
+  }
+  out.append(R"(,"trays":[)");
   struct TrayListEntry {
-    std::string_view key;
-    std::string_view label;
+    std::string key;
+    std::string label;
     std::string_view kind;
     bool live = false;
     bool active = false;
@@ -1062,7 +1090,7 @@ IpcJsonResult handle_list_workspace_ipc(TrayManager const& trays,
   std::set<std::string> seen;
   bool first = true;
   auto append_tray = [&](TrayListEntry const& entry) {
-    if (!seen.insert(std::string(entry.key)).second) {
+    if (!seen.insert(entry.key).second) {
       return;
     }
     if (!first) {
@@ -1085,7 +1113,7 @@ IpcJsonResult handle_list_workspace_ipc(TrayManager const& trays,
   for (TraySnapshot const& snap : trays.tray_snapshots()) {
     append_tray(TrayListEntry{
         .key = snap.id.key(),
-        .label = snap.id.label(),
+        .label = format_tray_display_name(snap.id, services),
         .kind = snap.id.kind() == TrayIdKind::WORKTREE ? "worktree" : "anonymous",
         .live = true,
         .active = snap.id == active_id,
@@ -1095,7 +1123,7 @@ IpcJsonResult handle_list_workspace_ipc(TrayManager const& trays,
     TrayId const id = TrayId::worktree(wt);
     append_tray(TrayListEntry{
         .key = id.key(),
-        .label = id.label(),
+        .label = format_tray_display_name(id, services),
         .kind = "worktree",
         .live = false,
         .active = id == active_id,
@@ -1140,6 +1168,49 @@ IpcJsonResult handle_spawn_agent_ipc(TrayManager& trays, ParentCommandDispatcher
       .json = serialize_spawn_result_json(result),
       .error = result.error,
   };
+}
+
+IpcJsonResult handle_set_repository_nickname_ipc(TrayManager& trays, AgentContext& agent,
+                                                 WorkspaceServices& services,
+                                                 RepositoryNicknameIpcRequest const& request,
+                                                 bool& status_dirty) {
+  if (services.worktree_registry_path.empty()) {
+    return {.ok = false, .json = {}, .error = "Worktree registry is unavailable"};
+  }
+  refresh_known_worktrees_if_changed(services);
+  std::string const raw_repo = base::trim_ascii_whitespace(request.repository_root);
+  if (raw_repo.empty()) {
+    return {.ok = false, .json = {}, .error = "Repository path or nickname is required"};
+  }
+  std::optional<std::filesystem::path> const resolved =
+      resolve_registered_repository_root(services, std::filesystem::path(raw_repo));
+  if (!resolved.has_value()) {
+    return {.ok = false, .json = {}, .error = "Repository is not registered: " + raw_repo};
+  }
+  try {
+    std::string const normalized_nickname =
+        WorktreeRegistryStore::normalize_nickname(request.nickname);
+    WorktreeRegistryStore(services.worktree_registry_path)
+        .set_repository_nickname(*resolved, normalized_nickname);
+    services.known_worktrees_mtime.reset();
+    refresh_known_worktrees_if_changed(services);
+    static_cast<void>(sync_agent_session_tray_labels(agent, services));
+    reload_agent_overlay_if_open(agent);
+    reload_ledger_overlay_if_open(services);
+    if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+        overlay != nullptr) {
+      overlay->refresh_worktree_picker();
+    }
+    status_dirty = true;
+    std::string json = R"({"rootPath":)";
+    append_json_string(json, resolved->string());
+    json.append(R"(,"nickname":)");
+    append_json_string(json, normalized_nickname);
+    json.push_back('}');
+    return {.ok = true, .json = std::move(json), .error = {}};
+  } catch (std::exception const& error) {
+    return {.ok = false, .json = {}, .error = error.what()};
+  }
 }
 
 }  // namespace moe::parent

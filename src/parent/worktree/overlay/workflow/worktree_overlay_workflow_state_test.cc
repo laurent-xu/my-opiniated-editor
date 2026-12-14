@@ -23,6 +23,10 @@ TEST(WorktreeOverlayWorkflowStateTest, StartsInWorktreePickerWithInitialFormStag
   state.cycle_mode(Direction::NEXT);
   EXPECT_EQ(state.mode(), WorktreeOverlayMode::ADD_REPOSITORY);
   EXPECT_EQ(state.current_stage(), WorktreeOverlayStage::REPOSITORY_ROOT);
+
+  state.cycle_mode(Direction::NEXT);
+  EXPECT_EQ(state.mode(), WorktreeOverlayMode::MANAGE_REPOSITORIES);
+  EXPECT_EQ(state.current_stage(), WorktreeOverlayStage::MANAGE_REPOSITORIES_PICKER);
 }
 
 TEST(WorktreeOverlayWorkflowStateTest, CyclingPreservesFormState) {
@@ -33,6 +37,7 @@ TEST(WorktreeOverlayWorkflowStateTest, CyclingPreservesFormState) {
   state.error_message(WorktreeOverlayMode::SWITCH_WORKTREE) = "switch error";
   state.error_message(WorktreeOverlayMode::ADD_WORKTREE) = "worktree error";
   state.error_message(WorktreeOverlayMode::ADD_REPOSITORY) = "repository error";
+  state.error_message(WorktreeOverlayMode::MANAGE_REPOSITORIES) = "manage error";
 
   state.cycle_mode(Direction::NEXT);
 
@@ -44,8 +49,20 @@ TEST(WorktreeOverlayWorkflowStateTest, CyclingPreservesFormState) {
   state.clone_url_field().set_value("draft-url");
 
   state.cycle_mode(Direction::NEXT);
+  EXPECT_EQ(state.mode(), WorktreeOverlayMode::MANAGE_REPOSITORIES);
+  EXPECT_EQ(state.active_error_message(), "manage error");
+  state.set_current_stage(WorktreeOverlayStage::MANAGE_REPOSITORY_NICKNAME);
+  state.manage_repository_nickname_field().set_value("moe");
+
+  state.cycle_mode(Direction::NEXT);
   EXPECT_EQ(state.mode(), WorktreeOverlayMode::SWITCH_WORKTREE);
   EXPECT_EQ(state.active_error_message(), "switch error");
+
+  state.cycle_mode(Direction::PREVIOUS);
+  EXPECT_EQ(state.mode(), WorktreeOverlayMode::MANAGE_REPOSITORIES);
+  EXPECT_EQ(state.current_stage(), WorktreeOverlayStage::MANAGE_REPOSITORY_NICKNAME);
+  EXPECT_EQ(state.manage_repository_nickname_field().value(), "moe");
+
   state.cycle_mode(Direction::PREVIOUS);
   EXPECT_EQ(state.current_stage(), WorktreeOverlayStage::REPOSITORY_CLONE_URL);
   EXPECT_EQ(state.repository_root_field().value(), "/tmp/project.git");
@@ -62,6 +79,8 @@ TEST(WorktreeOverlayWorkflowStateTest, CyclingPreservesFormState) {
 TEST(WorktreeOverlayWorkflowStateTest, CyclesBackwardThroughEveryModeAndWraps) {
   WorktreeOverlayWorkflowState state;
 
+  state.cycle_mode(Direction::PREVIOUS);
+  EXPECT_EQ(state.mode(), WorktreeOverlayMode::MANAGE_REPOSITORIES);
   state.cycle_mode(Direction::PREVIOUS);
   EXPECT_EQ(state.mode(), WorktreeOverlayMode::ADD_REPOSITORY);
   state.cycle_mode(Direction::PREVIOUS);

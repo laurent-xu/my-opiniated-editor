@@ -354,6 +354,16 @@ std::optional<IpcJsonResult> send_spawn_agent_ipc(SpawnAgentIpcRequest const& re
   return send_json_rpc(req, 10);
 }
 
+std::optional<IpcJsonResult> send_set_repository_nickname_ipc(
+    RepositoryNicknameIpcRequest const& request) {
+  ipc_wire::IpcEnvelope req;
+  req.set_op("set_repository_nickname");
+  req.set_req_id(1U);
+  req.set_repository_root(request.repository_root);
+  req.set_nickname(request.nickname);
+  return send_json_rpc(req, 5);
+}
+
 int run_editor_bridge_command() {
   std::optional<base::OwnedFileDescriptor> sock = connect_workspace_socket();
   if (!sock.has_value()) {

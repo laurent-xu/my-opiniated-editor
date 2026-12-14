@@ -22,5 +22,7 @@ int run_editor_bridge_command();
 [[nodiscard]] std::optional<IpcJsonResult> send_list_workspace_ipc();
 [[nodiscard]] std::optional<IpcJsonResult> send_spawn_agent_ipc(
     SpawnAgentIpcRequest const& request);
+[[nodiscard]] std::optional<IpcJsonResult> send_set_repository_nickname_ipc(
+    RepositoryNicknameIpcRequest const& request);
 
 }  // namespace moe::parent

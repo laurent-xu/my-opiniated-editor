@@ -42,6 +42,7 @@
 #include "src/parent/worktree/overlay/worktree_management_overlay.h"
 #include "src/parent/worktree/overlay/worktree_overlay_process.h"
 #include "src/parent/worktree/provision/worktree_provisioner.h"
+#include "src/parent/worktree/registry/worktree_registry_store.h"
 #include "src/parent/worktree/removal/worktree_removal_request.h"
 #include "src/parent/worktree/removal/worktree_remover.h"
 
@@ -256,6 +257,7 @@ bool reconcile_closed_or_missing_panes(
 }
 
 std::optional<AgentSessionLocation> resolve_pane_location(TrayManager const& trays,
+                                                          WorkspaceServices const& services,
                                                           std::string_view const tray_key,
                                                           PaneId const pane_id) {
   if (!trays.has_pane(tray_key, pane_id)) {
@@ -267,7 +269,7 @@ std::optional<AgentSessionLocation> resolve_pane_location(TrayManager const& tra
   }
   return AgentSessionLocation{
       .tray_key = snapshot->id.key(),
-      .tray_label = snapshot->id.label(),
+      .tray_label = format_tray_display_name(snapshot->id, services),
       .workspace_path = snapshot->working_directory,
       .pane_id = pane_id,
   };
@@ -316,25 +318,27 @@ bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneI
   return trays.pane_is_prompt_ready(tray_id.key(), pane_id);
 }
 
-bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent) {
+bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
+                                 WorkspaceServices const& services) {
   bool any_state_changed = false;
   AgentSessionTimestamp const event_now = current_agent_timestamp();
   for (std::string const& message : agent.event_channel->read_messages()) {
     AgentProviderEventRouteResult const routed = agent.runtime.handle_provider_event(
-        message, AgentProviderEventRouteContext{
-                     .received_at = event_now,
-                     // Completions enter Unread on desktop until acknowledged, but clear
-                     // immediately if the mobile app is actively focused on that pane.
-                     .is_pane_visible =
-                         [&agent](std::string_view const tray_key, PaneId const pane_id) {
-                           return is_mobile_pane_visible(agent, tray_key, pane_id);
-                         },
-                     .resolve_pane_location =
-                         [&trays](std::string_view const tray_key, PaneId const pane_id) {
-                           return resolve_pane_location(trays, tray_key, pane_id);
-                         },
-                     .allocate_session_id = {},
-                 });
+        message,
+        AgentProviderEventRouteContext{
+            .received_at = event_now,
+            // Completions enter Unread on desktop until acknowledged, but clear
+            // immediately if the mobile app is actively focused on that pane.
+            .is_pane_visible =
+                [&agent](std::string_view const tray_key, PaneId const pane_id) {
+                  return is_mobile_pane_visible(agent, tray_key, pane_id);
+                },
+            .resolve_pane_location =
+                [&trays, &services](std::string_view const tray_key, PaneId const pane_id) {
+                  return resolve_pane_location(trays, services, tray_key, pane_id);
+                },
+            .allocate_session_id = {},
+        });
     any_state_changed = routed.state_changed || any_state_changed;
   }
   return any_state_changed;
@@ -351,7 +355,7 @@ PaneSplitAxis auto_split_axis_for_pane(TrayManager const& trays, std::string_vie
 
 FocusOrResumeResult focus_or_resume_session(
     AgentSessionId const& session_id, TrayManager& trays, AgentContext& agent,
-    std::optional<base::FileDescriptor> const view_descriptor) {
+    WorkspaceServices const& services, std::optional<base::FileDescriptor> const view_descriptor) {
   AgentSession const* existing = agent.runtime.find(session_id);
   if (existing == nullptr) {
     return {};
@@ -415,7 +419,8 @@ FocusOrResumeResult focus_or_resume_session(
       pane_available_for_resume(trays, agent, session.location.tray_key, session.location.pane_id,
                                 session_id)) {
     static_cast<void>(trays.focus_tray_pane(session.location.tray_key, session.location.pane_id));
-    target = resolve_pane_location(trays, session.location.tray_key, session.location.pane_id);
+    target =
+        resolve_pane_location(trays, services, session.location.tray_key, session.location.pane_id);
   } else {
     if (std::optional<TraySnapshot> const tray_snap =
             trays.tray_snapshot(session.location.tray_key);
@@ -458,7 +463,8 @@ FocusOrResumeResult focus_or_resume_session(
       static_cast<void>(
           wait_for_pane_prompt_ready(trays, trays.active_id(), new_pane, view_descriptor));
     }
-    target = resolve_pane_location(trays, trays.active_id().key(), trays.active_focused_pane_id());
+    target = resolve_pane_location(trays, services, trays.active_id().key(),
+                                   trays.active_focused_pane_id());
   }
 
   if (!target.has_value()) {
@@ -664,7 +670,7 @@ AgentLaunchResult launch_agent_in_tray(
     static_cast<void>(wait_for_pane_prompt_ready(trays, tray_snap->id, target_pane, channels.view));
   }
   std::optional<AgentSessionLocation> const loc =
-      resolve_pane_location(trays, target_tray_key, target_pane);
+      resolve_pane_location(trays, services, target_tray_key, target_pane);
   if (!loc.has_value()) {
     result.error = "Unable to resolve destination pane";
     return result;
@@ -835,7 +841,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
           agent.runtime.quick_jump(trays.active_id().key(), trays.active_focused_pane_id());
       if (target.has_value()) {
         FocusOrResumeResult const focused =
-            focus_or_resume_session(target->id, trays, agent, channels.view);
+            focus_or_resume_session(target->id, trays, agent, services, channels.view);
         sources_invalidated = focused.sources_invalidated || sources_invalidated;
         redraw = true;
       }
@@ -882,7 +888,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         }
         if (switched_ok) {
           if (resolved_quoted.has_value() && action.initial_prompt.empty()) {
-            send_open_prompt_composer_event(channels.view, *provider, trays.active_id(),
+            send_open_prompt_composer_event(channels.view, *provider, trays.active_id(), services,
                                             *resolved_quoted);
           } else {
             std::optional<std::string> prompt =
@@ -1007,7 +1013,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         agent.overlay.reset();
         sources_invalidated = true;
       }
-      FocusOrResumeResult const focused = focus_or_resume_session(*id, trays, agent, channels.view);
+      FocusOrResumeResult const focused =
+          focus_or_resume_session(*id, trays, agent, services, channels.view);
       sources_invalidated = focused.sources_invalidated || sources_invalidated;
       publish = true;
       redraw = true;
@@ -1157,7 +1164,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
           overlay != nullptr) {
         overlay->refresh_worktree_picker();
       }
-      agent.runtime.set_status_notice("Cleared " + tray_id->label());
+      agent.runtime.set_status_notice("Cleared " + format_tray_display_name(*tray_id, services));
       sources_invalidated = destroyed || sources_invalidated;
       redraw = true;
       publish = true;
@@ -1208,7 +1215,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
             overlay != nullptr) {
           overlay->refresh_worktree_picker();
         }
-        agent.runtime.set_status_notice(post_purge_error.value_or("Deleted " + tray_id->label()));
+        agent.runtime.set_status_notice(
+            post_purge_error.value_or("Deleted " + format_tray_display_name(*tray_id, services)));
         sources_invalidated = destroyed || sources_invalidated;
         redraw = true;
       }
@@ -1245,6 +1253,37 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       }
       sources_invalidated = spawned.sources_invalidated || sources_invalidated;
       redraw = spawned.redraw || redraw;
+    }
+    publish = true;
+  } else if (kind == "setRepositoryNickname") {
+    std::string const repo_root_str = base::trim_ascii_whitespace(action.repository_root);
+    std::string const raw_nickname = base::trim_ascii_whitespace(action.nickname);
+    if (repo_root_str.empty()) {
+      agent.runtime.set_status_notice("Select a repository first");
+    } else if (services.worktree_registry_path.empty()) {
+      agent.runtime.set_status_notice("Worktree registry is unavailable");
+    } else {
+      try {
+        WorktreeRegistryStore(services.worktree_registry_path)
+            .set_repository_nickname(std::filesystem::path(repo_root_str), raw_nickname);
+        services.known_worktrees_mtime.reset();
+        refresh_known_worktrees_if_changed(services);
+        static_cast<void>(sync_agent_session_tray_labels(agent, services));
+        reload_agent_overlay_if_open(agent);
+        reload_ledger_overlay_if_open(services);
+        if (WorktreeManagementOverlay* const overlay = trays.active_worktree_management_overlay();
+            overlay != nullptr) {
+          overlay->refresh_worktree_picker();
+          redraw = true;
+        }
+        std::string const repo_name =
+            services.worktree_display.format_repository_name(std::filesystem::path(repo_root_str));
+        agent.runtime.set_status_notice(raw_nickname.empty()
+                                            ? ("Cleared nickname for " + repo_name)
+                                            : ("Set repository nickname to " + raw_nickname));
+      } catch (std::exception const& error) {
+        agent.runtime.set_status_notice("Nickname update failed: " + std::string(error.what()));
+      }
     }
     publish = true;
   }
@@ -1325,6 +1364,7 @@ bool poll_pending_tray_provisions(TrayManager& trays, ParentCommandDispatcher& d
 
     services.known_worktrees_mtime.reset();
     refresh_known_worktrees_if_changed(services);
+    static_cast<void>(sync_agent_session_tray_labels(agent, services));
     if (focus_on_complete) {
       agent.runtime.cancel_archive_confirmation();
       dispatcher.cancel_pending_pane_close();
@@ -1372,7 +1412,7 @@ bool poll_pending_tray_provisions(TrayManager& trays, ParentCommandDispatcher& d
         if (launched.launched && !focus_on_complete) {
           std::string notice = "Spawned " +
                                std::string(agent_provider_display_name(*launch_provider)) + " in " +
-                               branch;
+                               format_tray_display_name(opened_tray->id, services);
           if (provenance.spawned_by.has_value()) {
             notice += " (via " + *provenance.spawned_by + ")";
           }

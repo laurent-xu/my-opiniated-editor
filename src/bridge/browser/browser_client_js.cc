@@ -100,6 +100,7 @@ std::string browser_client_js() {
   let clipboardStatus = null;
   let ledgerStatus = null;
   let latestRepositories = [];
+  let latestRepositoryNicknames = {};
   let latestTrays = [];
   let hostResources = { cpuPercent: null, memoryPercent: null };
   let clipboardExtensionConnected = false;
@@ -320,7 +321,12 @@ std::string browser_client_js() {
       parts.push("Hold Esc + W Worktrees; Q Queue; C Clipboard; T Select; Y/P Copy/Paste");
     }
     statusElement.textContent = parts.join(" | ");
-    statusElement.title = statusElement.textContent;
+    const activeWorktreePath = activeTrayKey.startsWith("worktree:")
+      ? activeTrayKey.slice("worktree:".length)
+      : "";
+    statusElement.title = activeWorktreePath
+      ? `${activeWorktreePath} | ${statusElement.textContent}`
+      : statusElement.textContent;
 
     const actionCount = counts?.action || 0;
     const unreadCount = counts?.unread || 0;
@@ -449,6 +455,9 @@ std::string browser_client_js() {
         const location = document.createElement("span");
         location.className = "agent-row-location";
         location.textContent = `${session.trayLabel} · pane ${session.paneId}`;
+        if (typeof session.trayKey === "string" && session.trayKey.startsWith("worktree:")) {
+          location.title = session.trayKey.slice("worktree:".length);
+        }
 
         const actions = document.createElement("div");
         actions.className = "agent-row-actions";
@@ -1267,6 +1276,10 @@ std::string browser_client_js() {
     if (Array.isArray(status.repositories)) {
       latestRepositories = status.repositories;
     }
+    latestRepositoryNicknames =
+      status.repositoryNicknames && typeof status.repositoryNicknames === "object"
+        ? status.repositoryNicknames
+        : {};
     if (Array.isArray(status.trays)) {
       latestTrays = status.trays;
     }
@@ -1496,6 +1509,7 @@ std::string browser_client_js() {
     workspaceBodyElement,
     getActiveTray: () => ({ key: activeTrayKey, label: activeTrayLabel }),
     getRepositories: () => latestRepositories,
+    getRepositoryNicknames: () => latestRepositoryNicknames,
     getTrays: () => latestTrays,
     sendLedgerAction,
     armPendingDesktopClaim,

@@ -8,6 +8,7 @@ sys.path.append(os.path.dirname(__file__))
 
 from bridge_test_support import (
     WebSocketClient,
+    fetch_text,
     free_loopback_port,
     register_worktree_repository,
     runfile_path,
@@ -106,7 +107,7 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
             expected = {
                 "commandMode": True,
                 "trayKey": f"worktree:{worktree}",
-                "trayLabel": f"worktree {worktree}",
+                "trayLabel": f"{repository.name}:main",
             }
             first_client.read_parent_status_until(expected)
             second_client.read_parent_status_until(expected)
@@ -325,8 +326,8 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
                 logged[0],
                 [
                     "Esc+1  /anonymous/1",
-                    str(first_worktree),
-                    str(second_worktree),
+                    f"{repository.name}:alpha",
+                    f"{repository.name}:beta",
                 ],
             )
             self.assertEqual(
@@ -334,10 +335,143 @@ class TrayWorkflowsIntegrationTest(unittest.TestCase):
                 [
                     "Esc+1  /anonymous/1",
                     "Esc+2  /anonymous/2",
-                    str(second_worktree),
-                    str(first_worktree),
+                    f"{repository.name}:beta",
+                    f"{repository.name}:alpha",
                 ],
             )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_repository_nickname_updates_tray_labels_via_browser_and_cli(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"nickname-e2e-{port}"
+        repository = tmp_dir / "my-opiniated-editor"
+        worktree = repository / "feat-tray-name"
+        (repository / ".bare").mkdir(parents=True)
+        (repository / ".git").write_text("gitdir: ./.bare\n", encoding="utf-8")
+        worktree.mkdir()
+        (worktree / ".git").touch()
+        repository = repository.resolve()
+        worktree = worktree.resolve()
+        porcelain = (
+            f"worktree {repository / '.bare'}\n"
+            "HEAD 111\n"
+            "bare\n\n"
+            f"worktree {worktree}\n"
+            "HEAD 222\n"
+            "branch refs/heads/feat/tray-name\n\n"
+        )
+        register_worktree_repository(port, repository, porcelain)
+        process = start_bridge(
+            port,
+            extra_environment={
+                "MOE_GIT_EXECUTABLE": runfile_path("test/fixtures/fake_git"),
+                "MOE_FAKE_GIT_WORKTREE_LIST": porcelain,
+            },
+        )
+
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            worktree_key = f"worktree:{worktree}"
+            client.send_agent_action({"action": "openTray", "trayKey": worktree_key})
+            initial = client.read_parent_status_until(
+                {
+                    "trayKey": worktree_key,
+                    "trayLabel": "my-opiniated-editor:feat/tray-name",
+                }
+            )
+            self.assertNotIn("repositoryNicknames", initial)
+
+            client.send_agent_action(
+                {
+                    "action": "setRepositoryNickname",
+                    "repositoryRoot": str(repository),
+                    "nickname": "moe",
+                }
+            )
+            nicknamed = client.read_parent_status_where(
+                lambda status: status.get("trayLabel") == "moe:feat/tray-name"
+                and (status.get("repositoryNicknames") or {}).get(str(repository))
+                == "moe",
+                "setRepositoryNickname updates trayLabel and repositoryNicknames",
+            )
+            self.assertTrue(
+                any(
+                    tray.get("key") == worktree_key
+                    and tray.get("label") == "moe:feat/tray-name"
+                    for tray in nicknamed.get("trays", [])
+                )
+            )
+            self.assertTrue(
+                any(
+                    pane.get("trayKey") == worktree_key
+                    and pane.get("trayLabel") == "moe:feat/tray-name"
+                    for pane in nicknamed.get("panes", [])
+                )
+            )
+
+            client.open_worktree_manager()
+            client.read_parent_status_until({"overlay": "worktreeManagement"})
+            picker_output = client.read_terminal_output_until("moe:feat/tray-name")
+            self.assertIn("moe:feat/tray-name", picker_output)
+            client.send_escape()
+            client.read_parent_status_until({"overlay": "none"})
+
+            # Verify live IPC via `moe repo` and `moe trays` inside the tray shell.
+            repo_list_path = tmp_dir / "repo-list.json"
+            trays_list_path = tmp_dir / "trays-list.json"
+            client.send_terminal_input(
+                (
+                    f'moe repo list --json > "{repo_list_path}" && '
+                    f"moe repo nickname moe editor && "
+                    f'moe trays --json > "{trays_list_path}"\n'
+                ).encode()
+            )
+            client.send_shell_marker("__moe_repo_cli_done__")
+            client.read_pane_output_until("__moe_repo_cli_done__")
+
+            live_status = json.loads(fetch_text(port, "/api/status"))
+            self.assertEqual(live_status.get("trayLabel"), "editor:feat/tray-name")
+            self.assertEqual(
+                live_status.get("repositoryNicknames"), {str(repository): "editor"}
+            )
+
+            repos_json = json.loads(repo_list_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                repos_json,
+                {
+                    "repositories": [
+                        {
+                            "rootPath": str(repository),
+                            "nickname": "moe",
+                            "worktreeCount": 1,
+                        }
+                    ]
+                },
+            )
+            trays_json = json.loads(trays_list_path.read_text(encoding="utf-8"))
+            self.assertTrue(
+                any(
+                    tray.get("key") == worktree_key
+                    and tray.get("label") == "editor:feat/tray-name"
+                    for tray in trays_json.get("trays", [])
+                )
+            )
+
+            client.send_terminal_input(b"moe repo nickname editor --clear\n")
+            cleared = client.read_parent_status_where(
+                lambda status: status.get("trayLabel")
+                == "my-opiniated-editor:feat/tray-name"
+                and not status.get("repositoryNicknames"),
+                "moe repo nickname --clear broadcasts reverted trayLabel",
+            )
+            self.assertEqual(cleared["trayLabel"], "my-opiniated-editor:feat/tray-name")
         finally:
             if client is not None:
                 client.close()

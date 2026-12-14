@@ -398,7 +398,8 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
         continue;
       }
       if (op == "ledger_list" || op == "ledger_add" || op == "ledger_update" ||
-          op == "ledger_delete" || op == "list_workspace" || op == "spawn_agent") {
+          op == "ledger_delete" || op == "list_workspace" || op == "spawn_agent" ||
+          op == "set_repository_nickname") {
         IpcJsonResult result{.ok = false, .json = {}, .error = "Operation not supported"};
         if (op == "ledger_list" && callbacks.on_ledger_list) {
           LedgerListIpcRequest req;
@@ -469,6 +470,12 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
               .caller_spawn_depth = msg.spawn_depth(),
           };
           result = callbacks.on_spawn_agent(req);
+        } else if (op == "set_repository_nickname" && callbacks.on_set_repository_nickname) {
+          RepositoryNicknameIpcRequest req{
+              .repository_root = msg.has_repository_root() ? msg.repository_root() : std::string{},
+              .nickname = msg.has_nickname() ? msg.nickname() : std::string{},
+          };
+          result = callbacks.on_set_repository_nickname(req);
         }
         ipc_wire::IpcEnvelope reply;
         reply.set_op("reply");

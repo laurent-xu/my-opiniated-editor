@@ -12,11 +12,14 @@
 namespace moe::parent {
 namespace {
 
-std::string preview_target(TrayId const& id) {
-  if (id.kind() == TrayIdKind::ANONYMOUS) {
-    return "/anonymous/" + std::to_string(id.anonymous_number().value());
+std::string preview_target(TrayPreviewRequest const& preview) {
+  if (!preview.display_label.empty()) {
+    return preview.display_label;
   }
-  return id.worktree_root().string();
+  if (preview.tray_id.kind() == TrayIdKind::ANONYMOUS) {
+    return "/anonymous/" + std::to_string(preview.tray_id.anonymous_number().value());
+  }
+  return preview.tray_id.worktree_root().string();
 }
 
 }  // namespace
@@ -28,7 +31,7 @@ std::string render_tray_preview_header(TrayPreviewRequest const& preview) {
   }
 
   constexpr std::string_view PREFIX = "Preview: ";
-  std::string const target = preview_target(preview.tray_id);
+  std::string const target = preview_target(preview);
   std::string title(PREFIX);
   if (title.size() + target.size() <= width) {
     title += target;
@@ -58,6 +61,7 @@ TrayPreviewRequest content_preview_for(TrayPreviewRequest const& preview) {
               .rows = std::max(preview.size.rows - 1, 0),
               .cols = preview.size.cols,
           },
+      .display_label = preview.display_label,
   };
 }
 

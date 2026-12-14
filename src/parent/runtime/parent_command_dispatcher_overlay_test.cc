@@ -20,10 +20,11 @@ namespace {
 using moe::parent::test_support::command_dispatcher_test_config;
 using moe::parent::test_support::COMMAND_DISPATCHER_TEST_SIZE;
 
-constexpr std::array<std::string_view, 3> MODE_LABELS{
+constexpr std::array<std::string_view, 4> MODE_LABELS{
     "Worktrees",
     "Add worktree",
     "Add repository",
+    "Repositories",
 };
 
 TEST(ParentCommandDispatcherOverlayTest, NavigationReachesOverlayWithoutCommandMode) {

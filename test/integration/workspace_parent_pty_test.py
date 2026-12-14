@@ -179,6 +179,8 @@ class WorkspaceParentPtyTest(unittest.TestCase):
             master_fd,
             repository_with_typo.encode() + b"\x1b[D\x1b[D\x1b[Dt\r",
         )
+        read_until(master_fd, "Nickname (optional):")
+        os.write(master_fd, b"\r")
         result = read_until(master_fd, "Completed")
         self.assertIn("Repository registered", result)
 
@@ -211,6 +213,8 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         os.write(master_fd, repository.encode() + b"\r")
         read_until(master_fd, "Clone URL:")
         os.write(master_fd, b"ssh://example.invalid/repository.git\r")
+        read_until(master_fd, "Nickname (optional):")
+        os.write(master_fd, b"\r")
         result = read_until(master_fd, "Completed")
         self.assertIn("Repository registered", result)
 
@@ -241,6 +245,8 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         switch_worktree_overlay_to_repository_mode(master_fd)
         read_until(master_fd, "Repository root:")
         os.write(master_fd, repository.encode() + b"\r")
+        read_until(master_fd, "Nickname (optional):")
+        os.write(master_fd, b"\r")
         read_until(master_fd, "Completed")
         os.write(master_fd, b"\x18w")
         read_until(master_fd, "\x1b[H\x1b[2J")
@@ -354,6 +360,8 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         switch_worktree_overlay_to_repository_mode(master_fd)
         read_until(master_fd, "Repository root:")
         os.write(master_fd, repository.encode() + b"\r")
+        read_until(master_fd, "Nickname (optional):")
+        os.write(master_fd, b"\r")
         read_until(master_fd, "Completed")
         os.write(master_fd, b"\x18w")
         read_until(master_fd, "\x1b[H\x1b[2J")
@@ -368,7 +376,8 @@ class WorkspaceParentPtyTest(unittest.TestCase):
                 json.loads(line) for line in candidate_log.read().splitlines() if line
             ]
         self.assertEqual(
-            candidates[-1], ["Esc+1  /anonymous/1", feature_worktree, main_worktree]
+            candidates[-1],
+            ["Esc+1  /anonymous/1", "repository:feature", "repository:main"],
         )
         os.write(master_fd, b"\x1b[B\x1b[B\r")
         read_until(master_fd, "\x1b[H\x1b[2J")
@@ -381,7 +390,7 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         read_until(master_fd, "__moe_worktree_exported__")
         os.write(master_fd, b"\x18w")
         worktree_picker = read_until(master_fd, "Worktree> ")
-        self.assertIn("repository/main", worktree_picker)
+        self.assertIn("repository:main", worktree_picker)
         self.assertIn("export MOE_WORKTREE_TRAY_MARKER=reused", worktree_picker)
         with open(
             environment["MOE_FAKE_FZF_CANDIDATES_LOG"], encoding="utf-8"
@@ -390,7 +399,8 @@ class WorkspaceParentPtyTest(unittest.TestCase):
                 json.loads(line) for line in candidate_log.read().splitlines() if line
             ]
         self.assertEqual(
-            candidates[-1], [main_worktree, "Esc+1  /anonymous/1", feature_worktree]
+            candidates[-1],
+            ["repository:main", "Esc+1  /anonymous/1", "repository:feature"],
         )
         os.write(master_fd, b"\x18w")
         read_until(master_fd, "\x1b[H\x1b[2J")
@@ -409,14 +419,14 @@ class WorkspaceParentPtyTest(unittest.TestCase):
                 json.loads(line) for line in candidate_log.read().splitlines() if line
             ]
         self.assertEqual(
-            candidates[-1], ["Esc+1  /anonymous/1", main_worktree, feature_worktree]
+            candidates[-1],
+            ["Esc+1  /anonymous/1", "repository:main", "repository:feature"],
         )
         os.write(master_fd, b"\x1b[B")
         focused_preview = read_until(
             master_fd, "export MOE_WORKTREE_TRAY_MARKER=reused"
         )
-        self.assertIn("Preview: ...", focused_preview)
-        self.assertIn("repository/main", focused_preview)
+        self.assertIn("Preview: repository:main", focused_preview)
         os.write(master_fd, b"\r")
         read_until(master_fd, "\x1b[H\x1b[2J")
         os.write(

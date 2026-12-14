@@ -53,4 +53,5 @@ message BrowserAgentAction {
   string repository_root = 16;
   string branch = 17;
   string ledger_item_id = 18;
+  string nickname = 19;
 }

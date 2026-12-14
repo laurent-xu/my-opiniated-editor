@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -39,8 +40,9 @@ struct LedgerPickerRow {
   std::string display_line;
 };
 
-[[nodiscard]] std::vector<LedgerPickerRow> build_ledger_picker_rows(LedgerManager const& manager,
-                                                                    LedgerPickerView view);
+[[nodiscard]] std::vector<LedgerPickerRow> build_ledger_picker_rows(
+    LedgerManager const& manager, LedgerPickerView view,
+    std::map<std::string, std::string> const& repository_nicknames = {});
 
 int run_ledger_preview_command(std::filesystem::path const& store_directory,
                                std::string_view item_id);

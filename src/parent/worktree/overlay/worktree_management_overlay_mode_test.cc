@@ -58,11 +58,20 @@ TEST(WorktreeManagementOverlayTest, CyclesThreeModesAndPreservesRepositoryInput)
   ASSERT_NE(overlay->redraw_output().find("> partial-clone-url"), std::string::npos);
   overlay->write_input("\t");
   EXPECT_TRUE(overlay->redraw_output().starts_with(
+      moe::parent::render_overlay_footer(worktree_overlay_mode_labels(), 3, size)));
+  EXPECT_NE(overlay->redraw_output().find("No registered repositories"), std::string::npos);
+  overlay->write_input("\t");
+  EXPECT_TRUE(overlay->redraw_output().starts_with(
       moe::parent::render_overlay_footer(worktree_overlay_mode_labels(), 0, size)));
-  overlay->write_input("\x1b[Z");
+  overlay->write_input("\x1b[Z\x1b[Z");
   std::string const restored_clone_form = overlay->redraw_output();
   EXPECT_NE(restored_clone_form.find("Clone URL:"), std::string::npos);
   EXPECT_NE(restored_clone_form.find("> partial-clone-url"), std::string::npos);
+
+  overlay->write_input("\rmoe");
+  std::string const nickname_form = overlay->redraw_output();
+  EXPECT_NE(nickname_form.find("Nickname (optional):"), std::string::npos);
+  EXPECT_NE(nickname_form.find("> moe"), std::string::npos);
 }
 
 TEST(WorktreeManagementOverlayTest, PreservesSs3ArrowSequencesInTextFields) {

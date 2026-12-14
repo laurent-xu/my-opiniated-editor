@@ -334,7 +334,8 @@ bool handle_clipboard_browser_action(TrayManager& trays, ParentCommandDispatcher
           static_cast<void>(open_tray_selector_for_agent(trays, dispatcher, agent, services,
                                                          *provider, std::move(quoted), size));
         } else {
-          send_open_prompt_composer_event(channels.view, *provider, trays.active_id(), quoted);
+          send_open_prompt_composer_event(channels.view, *provider, trays.active_id(), services,
+                                          quoted);
         }
         publish = true;
         redraw = true;

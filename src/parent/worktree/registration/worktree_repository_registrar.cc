@@ -82,7 +82,8 @@ void write_git_pointer(std::filesystem::path const& root) {
 
 void merge_repository(persistence::WorktreeRegistry& registry,
                       std::filesystem::path const& repository_root,
-                      std::vector<std::filesystem::path> const& discovered_worktrees) {
+                      std::vector<std::filesystem::path> const& discovered_worktrees,
+                      std::optional<std::string> const& nickname) {
   persistence::Repository* destination = nullptr;
   for (persistence::Repository& repository : *registry.mutable_repositories()) {
     if (repository.root_path() == repository_root.string()) {
@@ -93,6 +94,9 @@ void merge_repository(persistence::WorktreeRegistry& registry,
   if (destination == nullptr) {
     destination = registry.add_repositories();
     destination->set_root_path(repository_root.string());
+  }
+  if (nickname.has_value()) {
+    destination->set_nickname(*nickname);
   }
 
   std::set<std::string> worktree_paths;
@@ -170,6 +174,17 @@ void WorktreeRepositoryRegistrar::register_repository(RepositoryRegistrationRequ
       normalized_absolute_path(request.repository_root, "repository root");
   WorktreeRegistryStore const store(request.registry_path);
   persistence::WorktreeRegistry registry = store.load();
+  std::optional<std::string> normalized_nickname;
+  if (request.nickname.has_value()) {
+    normalized_nickname = WorktreeRegistryStore::normalize_nickname(*request.nickname);
+    if (!normalized_nickname->empty()) {
+      for (persistence::Repository const& existing : registry.repositories()) {
+        if (existing.root_path() != root.string() && existing.nickname() == *normalized_nickname) {
+          throw std::invalid_argument("duplicate repository nickname: " + *normalized_nickname);
+        }
+      }
+    }
+  }
   RepositoryRootState state = inspect_repository_root(root);
   bool cloned = false;
   bool created_root = false;
@@ -262,7 +277,8 @@ void WorktreeRepositoryRegistrar::register_repository(RepositoryRegistrationRequ
                             "list", "--porcelain", "-z"},
                            process::StandardOutputMode::CAPTURE);
   require_success(worktree_list, "list repository worktrees");
-  merge_repository(registry, root, available_git_worktree_paths(worktree_list.standard_output));
+  merge_repository(registry, root, available_git_worktree_paths(worktree_list.standard_output),
+                   normalized_nickname);
 
   try {
     store.save(registry);

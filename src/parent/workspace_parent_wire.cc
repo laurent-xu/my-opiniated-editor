@@ -99,6 +99,7 @@ std::optional<BrowserAgentActionPayload> parse_browser_agent_action(
       .repository_root = proto.repository_root(),
       .branch = proto.branch(),
       .ledger_item_id = proto.ledger_item_id(),
+      .nickname = proto.nickname(),
   };
   action.panes.reserve(static_cast<std::size_t>(proto.panes_size()));
   for (std::uint64_t const pane : proto.panes()) {
@@ -139,15 +140,16 @@ std::optional<BrowserLedgerActionPayload> parse_browser_ledger_action(
   return action;
 }
 
-std::optional<std::string> serialize_open_prompt_composer_event(AgentProvider const provider,
-                                                                TrayId const& tray_id,
-                                                                QuotedPromptContext const& quoted) {
+std::optional<std::string> serialize_open_prompt_composer_event(
+    AgentProvider const provider, TrayId const& tray_id, QuotedPromptContext const& quoted,
+    std::optional<std::string_view> const tray_label) {
   view_wire::PromptComposerEvent message;
   message.set_event("openPromptComposer");
   message.set_mode("newAgent");
   message.set_provider(std::string(agent_provider_wire_name(provider)));
   message.set_tray_key(tray_id.key());
-  message.set_tray_label(tray_id.label());
+  message.set_tray_label(tray_label.has_value() && !tray_label->empty() ? std::string(*tray_label)
+                                                                        : tray_id.label());
   message.set_text(quoted.text);
   message.set_source_label(quoted.source_label);
   message.set_language(quoted.language);

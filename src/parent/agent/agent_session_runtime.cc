@@ -741,4 +741,13 @@ void AgentSessionRuntime::set_status_notice(std::string text) { notice = std::mo
 
 void AgentSessionRuntime::clear_status_notice() noexcept { notice.reset(); }
 
+std::size_t AgentSessionRuntime::update_tray_labels(
+    std::function<std::string(std::string_view tray_key)> const& label_for_tray_key) {
+  std::size_t const updated = registry.update_tray_labels(label_for_tray_key);
+  if (updated > 0U) {
+    persist();
+  }
+  return updated;
+}
+
 }  // namespace moe::parent

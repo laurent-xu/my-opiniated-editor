@@ -95,6 +95,10 @@ std::string mobile_js() {
   const trayConfirmNoBtn = document.getElementById("mobile-tray-confirm-no");
   const traysControlsEl = document.getElementById("mobile-trays-controls");
   const traysFilterInput = document.getElementById("mobile-trays-filter");
+  const repoNicknamesToggleBtn = document.getElementById("mobile-repo-nicknames-toggle");
+  const repoNicknamesPanelEl = document.getElementById("mobile-repo-nicknames-panel");
+  const repoNicknamesListEl = document.getElementById("mobile-repo-nicknames-list");
+  const repoNicknamesEmptyEl = document.getElementById("mobile-repo-nicknames-empty");
   const trayCreateToggleBtn = document.getElementById("mobile-tray-create-toggle");
   const trayCreatePanelEl = document.getElementById("mobile-tray-create-panel");
   const trayCreateRepoSelect = document.getElementById("mobile-tray-create-repo");
@@ -168,10 +172,12 @@ std::string mobile_js() {
   let selectedTrayKey = "";
   let newSheetTrayMode = "existing";
   let trayCreatePanelOpen = false;
+  let repoNicknamesPanelOpen = false;
   let pendingTrayConfirm = null;
   let lastTrayCreateReposSig = null;
   let lastNewTrayReposSig = null;
   let lastLedgerAddReposSig = null;
+  let lastRepoNicknamesPanelSig = null;
   let ledgerItems = [];
   let ledgerStatusFilter = "open";
   let ledgerAddPanelOpen = false;
@@ -515,6 +521,16 @@ std::string mobile_js() {
     return latestStatus?.repositories || [];
   }
 
+  function repositoryNicknamesMap() {
+    const map = latestStatus?.repositoryNicknames;
+    return map && typeof map === "object" ? map : {};
+  }
+
+  function repoNicknamesSig(repos) {
+    const nicknames = repositoryNicknamesMap();
+    return repos.map((repo) => `${repo}=${nicknames[repo] || ""}`).join("\0");
+  }
+
   function activeTrayOperation() {
     return latestStatus?.trayOperation || null;
   }
@@ -539,6 +555,9 @@ std::string mobile_js() {
     if (tray.kind !== "worktree") {
       return tray.label || tray.key;
     }
+    if (typeof tray.label === "string" && tray.label.length > 0 && !tray.label.startsWith("worktree ")) {
+      return tray.label;
+    }
     const path = trayWorktreePath(tray);
     const parts = path.split("/").filter(Boolean);
     if (parts.length >= 2) {
@@ -550,6 +569,14 @@ std::string mobile_js() {
   function repoBaseName(repoPath) {
     const parts = String(repoPath || "").split("/").filter(Boolean);
     return parts.length > 0 ? parts[parts.length - 1] : String(repoPath || "");
+  }
+
+  function repoDisplayName(repoPath) {
+    const nicknames = repositoryNicknamesMap();
+    const nick = repoPath && typeof nicknames[repoPath] === "string"
+      ? nicknames[repoPath].trim()
+      : "";
+    return nick || repoBaseName(repoPath);
   }
 
   function preferredDefaultRepo(repos) {
@@ -569,7 +596,7 @@ std::string mobile_js() {
 
   function syncRepoSelect(selectEl, prevSig) {
     const repos = repositoriesList();
-    const sig = repos.join("\0");
+    const sig = repoNicknamesSig(repos);
     if (sig === prevSig) {
       return sig;
     }
@@ -578,7 +605,7 @@ std::string mobile_js() {
     for (const repo of repos) {
       const opt = document.createElement("option");
       opt.value = repo;
-      opt.textContent = `${repoBaseName(repo)} (${repo})`;
+      opt.textContent = `${repoDisplayName(repo)} (${repo})`;
       selectEl.append(opt);
     }
     if (previousValue && repos.includes(previousValue)) {
@@ -597,8 +624,7 @@ std::string mobile_js() {
       previewEl.textContent = "";
       return;
     }
-    const dirName = branch.replace(/\//g, "-");
-    previewEl.textContent = `Worktree: ${repoBaseName(repo)}/${dirName}`;
+    previewEl.textContent = `Tray: ${repoDisplayName(repo)}:${branch}`;
     previewEl.hidden = false;
   }
 
@@ -1093,6 +1119,93 @@ std::string mobile_js() {
     updateBranchPreview(trayCreateRepoSelect, trayCreateBranchInput, trayCreatePreviewEl);
   }
 
+  function syncRepoNicknamesPanel() {
+    if (!repoNicknamesPanelEl || !repoNicknamesToggleBtn) {
+      return;
+    }
+    repoNicknamesPanelEl.hidden = !repoNicknamesPanelOpen;
+    repoNicknamesToggleBtn.textContent = repoNicknamesPanelOpen ? "Hide" : "Nicknames";
+    if (!repoNicknamesPanelOpen) {
+      return;
+    }
+    const repos = repositoriesList();
+    const nicknames = repositoryNicknamesMap();
+    const sig = repoNicknamesSig(repos);
+    if (repoNicknamesEmptyEl) {
+      repoNicknamesEmptyEl.hidden = repos.length > 0;
+    }
+    if (sig === lastRepoNicknamesPanelSig) {
+      return;
+    }
+    lastRepoNicknamesPanelSig = sig;
+    if (!repoNicknamesListEl) {
+      return;
+    }
+    repoNicknamesListEl.replaceChildren();
+    for (const repo of repos) {
+      const currentNick = typeof nicknames[repo] === "string" ? nicknames[repo] : "";
+      const row = document.createElement("div");
+      row.className = "repo-nickname-row";
+
+      const pathEl = document.createElement("div");
+      pathEl.className = "repo-nickname-path";
+      pathEl.textContent = repo;
+      row.append(pathEl);
+
+      const controls = document.createElement("div");
+      controls.className = "repo-nickname-controls";
+
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "text-input";
+      input.value = currentNick;
+      input.placeholder = repoBaseName(repo);
+      input.autocomplete = "off";
+      input.autocapitalize = "off";
+      input.spellcheck = false;
+
+      const saveNickname = () => {
+        const trimmed = (input.value || "").trim();
+        sendAgentAction({
+          action: "setRepositoryNickname",
+          repositoryRoot: repo,
+          nickname: trimmed,
+        });
+      };
+
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          saveNickname();
+        }
+      });
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "btn-primary btn-sm";
+      saveBtn.textContent = "Save";
+      saveBtn.addEventListener("click", saveNickname);
+
+      controls.append(input, saveBtn);
+      if (currentNick) {
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "btn-ghost btn-sm";
+        clearBtn.textContent = "Clear";
+        clearBtn.addEventListener("click", () => {
+          sendAgentAction({
+            action: "setRepositoryNickname",
+            repositoryRoot: repo,
+            nickname: "",
+          });
+        });
+        controls.append(clearBtn);
+      }
+      row.append(controls);
+      repoNicknamesListEl.append(row);
+    }
+  }
+
   function openTrayFromList(tray) {
     if (!tray || tray.available === false) {
       showNotice("Tray is unavailable; delete it to clean up.");
@@ -1127,6 +1240,7 @@ std::string mobile_js() {
     }
 
     syncTrayCreateForm();
+    syncRepoNicknamesPanel();
     renderTrayConfirm();
 
     queueListEl.replaceChildren();
@@ -1280,7 +1394,7 @@ std::string mobile_js() {
       return;
     }
     const repos = repositoriesList();
-    const sig = repos.join("\0");
+    const sig = repoNicknamesSig(repos);
     if (sig !== lastLedgerAddReposSig) {
       lastLedgerAddReposSig = sig;
       const previous = ledgerAddRepoSelect.value;
@@ -1292,7 +1406,7 @@ std::string mobile_js() {
       for (const repo of repos) {
         const opt = document.createElement("option");
         opt.value = repo;
-        opt.textContent = `${repoBaseName(repo)} (${repo})`;
+        opt.textContent = `${repoDisplayName(repo)} (${repo})`;
         ledgerAddRepoSelect.append(opt);
       }
       if (previous && repos.includes(previous)) {
@@ -1410,7 +1524,7 @@ std::string mobile_js() {
       if (item.repositoryRoot) {
         const repoPill = document.createElement("span");
         repoPill.className = "pill pill-shell";
-        repoPill.textContent = repoBaseName(item.repositoryRoot);
+        repoPill.textContent = repoDisplayName(item.repositoryRoot);
         badges.append(repoPill);
       }
 
@@ -3080,9 +3194,24 @@ std::string mobile_js() {
       renderTraysTab();
     }
   });
+  if (repoNicknamesToggleBtn) {
+    repoNicknamesToggleBtn.addEventListener("click", () => {
+      repoNicknamesPanelOpen = !repoNicknamesPanelOpen;
+      if (repoNicknamesPanelOpen) {
+        trayCreatePanelOpen = false;
+        lastRepoNicknamesPanelSig = null;
+      }
+      syncTrayCreateForm();
+      syncRepoNicknamesPanel();
+    });
+  }
   trayCreateToggleBtn.addEventListener("click", () => {
     trayCreatePanelOpen = !trayCreatePanelOpen;
+    if (trayCreatePanelOpen) {
+      repoNicknamesPanelOpen = false;
+    }
     syncTrayCreateForm();
+    syncRepoNicknamesPanel();
     if (trayCreatePanelOpen && repositoriesList().length > 0) {
       trayCreateBranchInput.focus();
     }
@@ -3245,6 +3374,8 @@ std::string mobile_js() {
     }
 
     const targetTrayKey = selectedTrayKey || latestStatus?.trayKey || "anonymous:1";
+    const targetTray = traysList().find((t) => t.key === targetTrayKey);
+    const targetTrayDisplay = targetTray ? trayShortLabel(targetTray) : targetTrayKey;
     if (selectedProvider === "zsh") {
       pendingLaunchBaselineIds = null;
       pendingLaunchProvider = null;
@@ -3277,7 +3408,7 @@ std::string mobile_js() {
       }
       initialPromptInput.value = "";
       newSheet.hidden = true;
-      showNotice(`Starting Zsh in ${targetTrayKey}...`);
+      showNotice(`Starting Zsh in ${targetTrayDisplay}...`);
       reportVisibility();
       return;
     }
@@ -3310,7 +3441,7 @@ std::string mobile_js() {
     }
     initialPromptInput.value = "";
     newSheet.hidden = true;
-    showNotice(`Starting ${selectedProvider} in ${targetTrayKey}...`);
+    showNotice(`Starting ${selectedProvider} in ${targetTrayDisplay}...`);
     reportVisibility();
   });
 

@@ -98,6 +98,7 @@ cc_library(
         "//src/parent/worktree/removal:worktree_removal_request",
         "//src/parent/worktree/removal:worktree_remover",
         "//src/parent/worktree:worktree_candidate_finder",
+        "//src/parent/worktree:worktree_display_name",
         "//src/parent/worktree:worktree_helper_commands",
         "//src/parent/worktree/registry:worktree_registry_store",
         "@protobuf//src/google/protobuf/json",

@@ -166,8 +166,10 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
                                                                         : LedgerPickerView::ACTIVE;
         static_cast<void>(services.ledger.manager.reload_if_changed());
         services.ledger.overlay->reload(
-            next_view, build_ledger_picker_rows(services.ledger.manager, next_view), std::nullopt,
-            ledger_preview_command(services));
+            next_view,
+            build_ledger_picker_rows(services.ledger.manager, next_view,
+                                     services.worktree_display.repository_nicknames()),
+            std::nullopt, ledger_preview_command(services));
         publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
         status_published = true;
         redraw_active_surface(trays, agent, services, browser_pane_view);

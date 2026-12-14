@@ -10,6 +10,7 @@ message WorktreeRegistry {
 message Repository {
   string root_path = 1;
   repeated Worktree worktrees = 2;
+  string nickname = 3;
 }
 
 message Worktree {

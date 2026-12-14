@@ -16,17 +16,21 @@ WorktreeOverlayMode cycled_mode(WorktreeOverlayMode const mode,
         case WorktreeOverlayMode::ADD_WORKTREE:
           return WorktreeOverlayMode::ADD_REPOSITORY;
         case WorktreeOverlayMode::ADD_REPOSITORY:
+          return WorktreeOverlayMode::MANAGE_REPOSITORIES;
+        case WorktreeOverlayMode::MANAGE_REPOSITORIES:
           return WorktreeOverlayMode::SWITCH_WORKTREE;
       }
       break;
     case WorktreeOverlayModeDirection::PREVIOUS:
       switch (mode) {
         case WorktreeOverlayMode::SWITCH_WORKTREE:
-          return WorktreeOverlayMode::ADD_REPOSITORY;
+          return WorktreeOverlayMode::MANAGE_REPOSITORIES;
         case WorktreeOverlayMode::ADD_WORKTREE:
           return WorktreeOverlayMode::SWITCH_WORKTREE;
         case WorktreeOverlayMode::ADD_REPOSITORY:
           return WorktreeOverlayMode::ADD_WORKTREE;
+        case WorktreeOverlayMode::MANAGE_REPOSITORIES:
+          return WorktreeOverlayMode::ADD_REPOSITORY;
       }
       break;
   }
@@ -45,6 +49,8 @@ WorktreeOverlayStage WorktreeOverlayWorkflowState::current_stage() const noexcep
       return worktree_stage;
     case WorktreeOverlayMode::ADD_REPOSITORY:
       return repository_stage;
+    case WorktreeOverlayMode::MANAGE_REPOSITORIES:
+      return manage_repositories_stage;
   }
   return WorktreeOverlayStage::SWITCH_WORKTREE;
 }
@@ -56,6 +62,10 @@ void WorktreeOverlayWorkflowState::set_current_stage(WorktreeOverlayStage const 
   }
   if (active_mode == WorktreeOverlayMode::ADD_REPOSITORY) {
     repository_stage = stage;
+    return;
+  }
+  if (active_mode == WorktreeOverlayMode::MANAGE_REPOSITORIES) {
+    manage_repositories_stage = stage;
     return;
   }
   throw std::logic_error("switch-worktree mode does not have a mutable stage");
@@ -75,7 +85,13 @@ void WorktreeOverlayWorkflowState::reset() noexcept {
       repository_stage = WorktreeOverlayStage::REPOSITORY_ROOT;
       repository_root.clear();
       clone_url.clear();
+      repository_nickname.clear();
       repository_error.clear();
+      break;
+    case WorktreeOverlayMode::MANAGE_REPOSITORIES:
+      manage_repositories_stage = WorktreeOverlayStage::MANAGE_REPOSITORIES_PICKER;
+      manage_repository_nickname.clear();
+      manage_repositories_error.clear();
       break;
   }
 }
@@ -93,6 +109,10 @@ TerminalTextField* WorktreeOverlayWorkflowState::active_text_field() noexcept {
       return &repository_root;
     case WorktreeOverlayStage::REPOSITORY_CLONE_URL:
       return &clone_url;
+    case WorktreeOverlayStage::REPOSITORY_NICKNAME:
+      return &repository_nickname;
+    case WorktreeOverlayStage::MANAGE_REPOSITORY_NICKNAME:
+      return &manage_repository_nickname;
     default:
       return nullptr;
   }
@@ -106,6 +126,10 @@ TerminalTextField const* WorktreeOverlayWorkflowState::active_text_field() const
       return &repository_root;
     case WorktreeOverlayStage::REPOSITORY_CLONE_URL:
       return &clone_url;
+    case WorktreeOverlayStage::REPOSITORY_NICKNAME:
+      return &repository_nickname;
+    case WorktreeOverlayStage::MANAGE_REPOSITORY_NICKNAME:
+      return &manage_repository_nickname;
     default:
       return nullptr;
   }
@@ -131,6 +155,23 @@ TerminalTextField const& WorktreeOverlayWorkflowState::clone_url_field() const n
   return clone_url;
 }
 
+TerminalTextField& WorktreeOverlayWorkflowState::repository_nickname_field() noexcept {
+  return repository_nickname;
+}
+
+TerminalTextField const& WorktreeOverlayWorkflowState::repository_nickname_field() const noexcept {
+  return repository_nickname;
+}
+
+TerminalTextField& WorktreeOverlayWorkflowState::manage_repository_nickname_field() noexcept {
+  return manage_repository_nickname;
+}
+
+TerminalTextField const& WorktreeOverlayWorkflowState::manage_repository_nickname_field()
+    const noexcept {
+  return manage_repository_nickname;
+}
+
 std::string& WorktreeOverlayWorkflowState::active_error_message() noexcept {
   return error_message(active_mode);
 }
@@ -147,6 +188,8 @@ std::string& WorktreeOverlayWorkflowState::error_message(WorktreeOverlayMode con
       return worktree_error;
     case WorktreeOverlayMode::ADD_REPOSITORY:
       return repository_error;
+    case WorktreeOverlayMode::MANAGE_REPOSITORIES:
+      return manage_repositories_error;
   }
   return switch_worktree_error;
 }
@@ -160,6 +203,8 @@ std::string const& WorktreeOverlayWorkflowState::error_message(
       return worktree_error;
     case WorktreeOverlayMode::ADD_REPOSITORY:
       return repository_error;
+    case WorktreeOverlayMode::MANAGE_REPOSITORIES:
+      return manage_repositories_error;
   }
   return switch_worktree_error;
 }

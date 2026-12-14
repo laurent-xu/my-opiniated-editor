@@ -128,6 +128,8 @@ class AgentSessionRuntime {
           pane_has_foreground_process,
       AgentSessionTimestamp now, std::int64_t launch_grace_ms = AGENT_PROCESS_LAUNCH_GRACE_MS);
   [[nodiscard]] std::size_t run_periodic_maintenance(AgentSessionTimestamp now);
+  [[nodiscard]] std::size_t update_tray_labels(
+      std::function<std::string(std::string_view tray_key)> const& label_for_tray_key);
 
   [[nodiscard]] AgentResumePlan prepare_resume(AgentSessionId const& id,
                                                AgentSessionLocation const& target_location,

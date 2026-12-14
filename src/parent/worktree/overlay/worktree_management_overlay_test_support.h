@@ -9,7 +9,7 @@
 
 namespace moe::parent::test_support {
 
-std::array<std::string_view, 3> const& worktree_overlay_mode_labels();
+std::array<std::string_view, 4> const& worktree_overlay_mode_labels();
 
 void save_empty_worktree_registry(std::filesystem::path const& registry_path);
 

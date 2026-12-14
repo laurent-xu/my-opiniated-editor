@@ -8,15 +8,16 @@
 namespace moe::parent::test_support {
 namespace {
 
-constexpr std::array<std::string_view, 3> MODE_LABELS{
+constexpr std::array<std::string_view, 4> MODE_LABELS{
     "Worktrees",
     "Add worktree",
     "Add repository",
+    "Repositories",
 };
 
 }  // namespace
 
-std::array<std::string_view, 3> const& worktree_overlay_mode_labels() { return MODE_LABELS; }
+std::array<std::string_view, 4> const& worktree_overlay_mode_labels() { return MODE_LABELS; }
 
 void save_empty_worktree_registry(std::filesystem::path const& registry_path) {
   WorktreeRegistryStore(registry_path).save(WorktreeRegistryStore::empty_registry());

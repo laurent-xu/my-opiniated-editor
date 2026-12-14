@@ -88,6 +88,11 @@ struct SpawnAgentIpcRequest {
   std::uint32_t caller_spawn_depth = 0U;
 };
 
+struct RepositoryNicknameIpcRequest {
+  std::string repository_root;
+  std::string nickname;
+};
+
 struct WorkspaceIpcCallbacks {
   std::function<bool(std::string_view text, std::string_view source,
                      std::optional<EditorPaneIdentity> const& sender)>
@@ -102,6 +107,8 @@ struct WorkspaceIpcCallbacks {
   std::function<IpcJsonResult(std::string_view item_id)> on_ledger_delete;
   std::function<IpcJsonResult()> on_list_workspace;
   std::function<IpcJsonResult(SpawnAgentIpcRequest const& request)> on_spawn_agent;
+  std::function<IpcJsonResult(RepositoryNicknameIpcRequest const& request)>
+      on_set_repository_nickname;
 };
 
 struct WorkspaceIpcPollEntry {

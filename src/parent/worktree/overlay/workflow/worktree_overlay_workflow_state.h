@@ -26,6 +26,10 @@ class WorktreeOverlayWorkflowState {
   [[nodiscard]] TerminalTextField const& repository_root_field() const noexcept;
   [[nodiscard]] TerminalTextField& clone_url_field() noexcept;
   [[nodiscard]] TerminalTextField const& clone_url_field() const noexcept;
+  [[nodiscard]] TerminalTextField& repository_nickname_field() noexcept;
+  [[nodiscard]] TerminalTextField const& repository_nickname_field() const noexcept;
+  [[nodiscard]] TerminalTextField& manage_repository_nickname_field() noexcept;
+  [[nodiscard]] TerminalTextField const& manage_repository_nickname_field() const noexcept;
 
   [[nodiscard]] std::string& active_error_message() noexcept;
   [[nodiscard]] std::string const& active_error_message() const noexcept;
@@ -36,12 +40,16 @@ class WorktreeOverlayWorkflowState {
   WorktreeOverlayMode active_mode = WorktreeOverlayMode::SWITCH_WORKTREE;
   WorktreeOverlayStage worktree_stage = WorktreeOverlayStage::WORKTREE_REPOSITORY;
   WorktreeOverlayStage repository_stage = WorktreeOverlayStage::REPOSITORY_ROOT;
+  WorktreeOverlayStage manage_repositories_stage = WorktreeOverlayStage::MANAGE_REPOSITORIES_PICKER;
   TerminalTextField branch;
   TerminalTextField repository_root;
   TerminalTextField clone_url;
+  TerminalTextField repository_nickname;
+  TerminalTextField manage_repository_nickname;
   std::string switch_worktree_error;
   std::string worktree_error;
   std::string repository_error;
+  std::string manage_repositories_error;
 };
 
 }  // namespace moe::parent

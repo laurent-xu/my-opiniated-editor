@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -118,6 +119,7 @@ struct LivePaneStatus {
 struct ParentStatus {
   bool command_mode;
   TrayId active_tray;
+  std::optional<std::string> active_tray_label = std::nullopt;
   ParentOverlayKind overlay;
   std::optional<int> worktree_overlay_start_row = std::nullopt;
   std::optional<WorktreeOverlayControls> worktree_overlay_controls = std::nullopt;
@@ -131,6 +133,7 @@ struct ParentStatus {
   std::vector<TrayChoiceStatus> trays;
   std::vector<LivePaneStatus> panes;
   std::vector<std::string> repositories;
+  std::map<std::string, std::string> repository_nicknames;
   std::optional<TrayOperationStatus> tray_operation = std::nullopt;
   std::optional<HostResourcesStatus> host_resources = std::nullopt;
 };

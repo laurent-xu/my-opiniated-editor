@@ -45,6 +45,7 @@
 #include "src/parent/tray/tray_manager.h"
 #include "src/parent/workspace_parent_wire.h"
 #include "src/parent/worktree/overlay/worktree_overlay_process.h"
+#include "src/parent/worktree/worktree_display_name.h"
 
 namespace moe::parent {
 
@@ -132,6 +133,8 @@ struct WorkspaceServices {
   std::vector<std::filesystem::path> known_repositories;
   std::vector<std::filesystem::path> known_worktrees;
   std::vector<std::filesystem::path> tracked_worktrees;
+  WorktreeDisplayIndex worktree_display;
+  std::map<std::filesystem::path, std::string> known_live_worktree_branches;
   std::vector<PendingTrayProvision> pending_tray_provisions;
   HostResourceSampler host_resources;
 };
@@ -264,6 +267,7 @@ std::string configured_editor_executable();
 
 void send_open_prompt_composer_event(std::optional<base::FileDescriptor> view_descriptor,
                                      AgentProvider provider, TrayId const& tray_id,
+                                     WorkspaceServices const& services,
                                      QuotedPromptContext const& quoted);
 void send_open_existing_session_composer_event(std::optional<base::FileDescriptor> view_descriptor,
                                                AgentSession const& session,
@@ -294,7 +298,11 @@ void broadcast_clipboard_change(WorkspaceServices& services,
                                 ClipboardEntry const& entry,
                                 ClipboardBroadcastOptions const& options);
 
+std::string format_tray_display_name(TrayId const& tray_id, WorkspaceServices const& services);
+bool sync_agent_session_tray_labels(AgentContext& agent, WorkspaceServices const& services);
 bool refresh_known_worktrees_if_changed(WorkspaceServices& services);
+bool refresh_live_worktree_branches_if_changed(TrayManager const& trays,
+                                               WorkspaceServices& services);
 void publish_parent_status(TrayManager const& trays, ParentCommandDispatcher const& dispatcher,
                            AgentContext const& agent, WorkspaceServices const& services,
                            std::optional<base::FileDescriptor> status_descriptor);
@@ -304,7 +312,7 @@ void maybe_redraw_agent_picker_preview(TrayManager const& trays, AgentContext& a
 void redraw_active_surface(TrayManager const& trays, AgentContext const& agent,
                            WorkspaceServices const& services, bool browser_pane_view);
 void redraw_overlay_if_active(TrayManager& trays, ParentCommandDispatcher const& command_dispatcher,
-                              AgentContext const& agent, WorkspaceServices const& services,
+                              AgentContext& agent, WorkspaceServices& services,
                               std::optional<base::FileDescriptor> status_descriptor,
                               bool browser_pane_view, bool status_published);
 TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
@@ -339,17 +347,19 @@ bool reconcile_closed_or_missing_panes(
     TrayManager& trays, AgentContext& agent,
     std::optional<std::string_view> extra_removed_tray_key = std::nullopt);
 std::optional<AgentSessionLocation> resolve_pane_location(TrayManager const& trays,
+                                                          WorkspaceServices const& services,
                                                           std::string_view tray_key,
                                                           PaneId pane_id);
 void reload_agent_overlay_if_open(AgentContext& agent,
                                   std::optional<AgentSessionId> const& keep_id = std::nullopt);
 bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneId pane_id,
                                 std::optional<base::FileDescriptor> view_descriptor);
-bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent);
+bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
+                                 WorkspaceServices const& services);
 PaneSplitAxis auto_split_axis_for_pane(TrayManager const& trays, std::string_view tray_key,
                                        PaneId pane_id);
 FocusOrResumeResult focus_or_resume_session(AgentSessionId const& session_id, TrayManager& trays,
-                                            AgentContext& agent,
+                                            AgentContext& agent, WorkspaceServices const& services,
                                             std::optional<base::FileDescriptor> view_descriptor);
 void process_pending_kills(TrayManager const& trays, AgentContext& agent);
 void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent);
@@ -416,6 +426,10 @@ IpcJsonResult handle_spawn_agent_ipc(TrayManager& trays, ParentCommandDispatcher
                                      AgentContext& agent, WorkspaceServices& services,
                                      SpawnAgentIpcRequest const& request, base::TerminalSize size,
                                      ParentChannels channels, bool& status_dirty);
+IpcJsonResult handle_set_repository_nickname_ipc(TrayManager& trays, AgentContext& agent,
+                                                 WorkspaceServices& services,
+                                                 RepositoryNicknameIpcRequest const& request,
+                                                 bool& status_dirty);
 
 // Standalone CLI commands (workspace_parent_cli.cc).
 int run_ledger_cli_command(std::span<char*> arguments);

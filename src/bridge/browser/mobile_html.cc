@@ -147,7 +147,13 @@ std::string mobile_html() {
         <div id="mobile-trays-controls" class="trays-controls" hidden>
           <div class="trays-toolbar">
             <input id="mobile-trays-filter" type="search" class="text-input" placeholder="Filter trays or worktrees..." autocomplete="off">
+            <button id="mobile-repo-nicknames-toggle" type="button" class="btn-secondary btn-sm">Nicknames</button>
             <button id="mobile-tray-create-toggle" type="button" class="btn-primary btn-sm">+ New Tray</button>
+          </div>
+          <div id="mobile-repo-nicknames-panel" class="tray-create-panel" hidden>
+            <p class="sheet-sub">Give repositories short nicknames shown as nickname:branch.</p>
+            <div id="mobile-repo-nicknames-list" class="repo-nicknames-list"></div>
+            <p id="mobile-repo-nicknames-empty" class="notify-help" hidden>No registered repositories yet. Add a repository from desktop (Esc+W -&gt; Add repository).</p>
           </div>
           <div id="mobile-tray-create-panel" class="tray-create-panel" hidden>
             <div class="field-group">

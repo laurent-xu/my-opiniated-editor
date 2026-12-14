@@ -72,7 +72,7 @@ class BridgeConfigurationIntegrationTest(unittest.TestCase):
                 and status["worktreeOverlayStartRow"] > 12,
                 "worktree overlay opens wide enough for unwrapped paths",
             )
-            worktree_suffix = f"{repository.name}/topic"
+            worktree_suffix = f"{repository.name}:topic"
             first_output = first_client.read_terminal_output_until(worktree_suffix)
             self.assertIn(worktree_suffix, first_output)
 

@@ -63,6 +63,7 @@ struct BrowserAgentActionPayload {
   std::string repository_root;
   std::string branch;
   std::string ledger_item_id;
+  std::string nickname;
 };
 
 struct BrowserLedgerActionPayload {
@@ -94,9 +95,9 @@ std::optional<BrowserAgentActionPayload> parse_browser_agent_action(std::string_
 
 std::optional<BrowserLedgerActionPayload> parse_browser_ledger_action(std::string_view payload);
 
-std::optional<std::string> serialize_open_prompt_composer_event(AgentProvider provider,
-                                                                TrayId const& tray_id,
-                                                                QuotedPromptContext const& quoted);
+std::optional<std::string> serialize_open_prompt_composer_event(
+    AgentProvider provider, TrayId const& tray_id, QuotedPromptContext const& quoted,
+    std::optional<std::string_view> tray_label = std::nullopt);
 
 std::optional<std::string> serialize_open_existing_session_composer_event(
     AgentSession const& session, QuotedPromptContext const& quoted, bool resuming = false);

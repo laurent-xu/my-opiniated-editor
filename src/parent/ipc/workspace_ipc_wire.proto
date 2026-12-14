@@ -6,7 +6,7 @@ message IpcEnvelope {
   // "clipboard_copy", "clipboard_paste", "clipboard_updated", "register_editor",
   // "get_visual_selection", "open_tab", "register_cli_agent",
   // "ledger_list", "ledger_add", "ledger_update", "ledger_delete",
-  // "list_workspace", "spawn_agent", "reply"
+  // "list_workspace", "spawn_agent", "set_repository_nickname", "reply"
   string op = 1;
   uint64 req_id = 2;
   bool ok = 3;
@@ -40,4 +40,5 @@ message IpcEnvelope {
   string prompt = 29;
   bool focus = 30;
   uint32 spawn_depth = 31;
+  optional string nickname = 32;
 }

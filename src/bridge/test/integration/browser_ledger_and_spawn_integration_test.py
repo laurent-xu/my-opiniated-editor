@@ -535,6 +535,7 @@ sleep 30
             self.assertEqual(toggled_open["ledger"]["counts"]["done"], 0)
 
             # 4. Enter closes picker and emits openLedgerDispatch UI event for the selected item.
+            client.read_terminal_output_until("Ledger (All)> ")
             client.send_worktree_overlay_navigation("enter")
             dispatch_event = client.read_ui_event_where(
                 lambda e: e.get("event") == "openLedgerDispatch",

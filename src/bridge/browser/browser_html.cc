@@ -199,7 +199,7 @@ std::string browser_html() {
             <section class="shortcut-group" aria-labelledby="shortcuts-worktrees">
               <h3 id="shortcuts-worktrees">Worktrees Overlay</h3>
               <dl>
-                <dt><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></dt><dd>Switch Worktrees, Add worktree, and Add repository</dd>
+                <dt><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></dt><dd>Switch Worktrees, Add worktree, Add repository, and Repositories</dd>
                 <dt><kbd>Up</kbd> / <kbd>Down</kbd>, <kbd>Enter</kbd></dt><dd>Navigate picker, open tray, or submit form</dd>
                 <dt><kbd>Esc+C</kbd> / <kbd>Esc+D</kbd></dt><dd>Clear live tray / remove worktree from disk and registry</dd>
                 <dt><kbd>Y</kbd> / <kbd>N</kbd> / <kbd>Enter</kbd></dt><dd>Confirm (Y) or cancel (N, Enter, Esc) clear or remove</dd>

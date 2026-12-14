@@ -208,6 +208,19 @@ bool AgentSessionRegistry::relocate(AgentSessionId const& id,
   return true;
 }
 
+std::size_t AgentSessionRegistry::update_tray_labels(
+    std::function<std::string(std::string_view tray_key)> const& label_for_tray_key) {
+  std::size_t updated = 0U;
+  for (auto& [id, session] : sessions) {
+    std::string next_label = label_for_tray_key(session.location.tray_key);
+    if (!next_label.empty() && session.location.tray_label != next_label) {
+      session.location.tray_label = std::move(next_label);
+      ++updated;
+    }
+  }
+  return updated;
+}
+
 bool AgentSessionRegistry::discard_unidentified_launch(AgentSessionId const& id) {
   auto const iterator = sessions.find(id);
   if (iterator == sessions.end() || iterator->second.provider_session_id.has_value()) {

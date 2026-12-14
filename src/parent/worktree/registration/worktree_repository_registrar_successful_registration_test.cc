@@ -77,4 +77,41 @@ TEST_F(WorktreeRepositoryRegistrarTest, CreatesBareRootWithoutInitialWorktree) {
   EXPECT_NE(invocations.find("\"fetch\", \"origin\""), std::string::npos);
 }
 
+TEST_F(WorktreeRepositoryRegistrarTest, RegistersRepositoryWithOptionalNicknameAndPreservesIt) {
+  std::filesystem::path const repository = root / "nicknamed-repository";
+  std::filesystem::create_directories(repository / ".bare");
+  write_git_pointer(repository);
+
+  std::string const porcelain =
+      "worktree " + (repository / ".bare").string() + "\nHEAD 111\nbare\n\n";
+  ASSERT_EQ(::setenv("MOE_FAKE_GIT_WORKTREE_LIST", porcelain.c_str(), 1), 0);
+
+  std::ostringstream progress;
+  registrar.register_repository(
+      RepositoryRegistrationRequest{
+          .repository_root = repository,
+          .clone_url = std::nullopt,
+          .registry_path = registry_path,
+          .nickname = std::string("  moe  "),
+      },
+      progress);
+
+  WorktreeRegistry registry = WorktreeRegistryStore(registry_path).load();
+  ASSERT_EQ(registry.repositories_size(), 1);
+  EXPECT_EQ(registry.repositories(0).nickname(), "moe");
+
+  // Re-registering without specifying a nickname keeps the existing nickname.
+  registrar.register_repository(
+      RepositoryRegistrationRequest{
+          .repository_root = repository,
+          .clone_url = std::nullopt,
+          .registry_path = registry_path,
+          .nickname = std::nullopt,
+      },
+      progress);
+  registry = WorktreeRegistryStore(registry_path).load();
+  ASSERT_EQ(registry.repositories_size(), 1);
+  EXPECT_EQ(registry.repositories(0).nickname(), "moe");
+}
+
 }  // namespace

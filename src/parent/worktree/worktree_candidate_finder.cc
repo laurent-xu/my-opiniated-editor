@@ -1,8 +1,8 @@
 #include "src/parent/worktree/worktree_candidate_finder.h"
 
-#include <algorithm>
 #include <filesystem>
-#include <set>
+#include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -28,6 +28,22 @@ bool has_git_marker(std::filesystem::path const& worktree) {
   return error == std::error_code{} && exists;
 }
 
+std::optional<std::filesystem::path> normalized_existing_directory(
+    std::filesystem::path const& path) {
+  if (path.empty() || !path.is_absolute()) {
+    return std::nullopt;
+  }
+  std::error_code error;
+  std::filesystem::path normalized = std::filesystem::weakly_canonical(path, error);
+  if (error != std::error_code{}) {
+    return std::nullopt;
+  }
+  if (!is_existing_directory(normalized)) {
+    return std::nullopt;
+  }
+  return normalized;
+}
+
 }  // namespace
 
 WorktreeCandidateFinder::WorktreeCandidateFinder(std::string executable)
@@ -39,8 +55,19 @@ WorktreeCandidateFinder::WorktreeCandidateFinder(std::string executable)
 
 std::vector<std::filesystem::path> WorktreeCandidateFinder::find_available(
     std::filesystem::path const& registry_path) const {
+  std::vector<AvailableWorktree> const detailed = find_available_details(registry_path);
+  std::vector<std::filesystem::path> paths;
+  paths.reserve(detailed.size());
+  for (AvailableWorktree const& entry : detailed) {
+    paths.push_back(entry.path);
+  }
+  return paths;
+}
+
+std::vector<AvailableWorktree> WorktreeCandidateFinder::find_available_details(
+    std::filesystem::path const& registry_path) const {
   persistence::WorktreeRegistry const registry = WorktreeRegistryStore(registry_path).load();
-  std::set<std::filesystem::path> candidates;
+  std::map<std::filesystem::path, AvailableWorktree> candidates;
 
   for (persistence::Repository const& repository : registry.repositories()) {
     std::filesystem::path const repository_root(repository.root_path());
@@ -57,18 +84,38 @@ std::vector<std::filesystem::path> WorktreeCandidateFinder::find_available(
       continue;
     }
 
-    std::vector<std::filesystem::path> const live_paths =
-        available_git_worktree_paths(result.standard_output);
-    std::set<std::filesystem::path> const live_worktrees(live_paths.begin(), live_paths.end());
+    std::map<std::filesystem::path, std::optional<std::string>> live_worktrees;
+    for (GitWorktreeListEntry const& entry : parse_git_worktree_list(result.standard_output)) {
+      if (entry.bare || entry.prunable) {
+        continue;
+      }
+      if (std::optional<std::filesystem::path> const normalized =
+              normalized_existing_directory(entry.path);
+          normalized.has_value()) {
+        live_worktrees.emplace(*normalized, entry.branch);
+      }
+    }
+
     for (persistence::Worktree const& tracked : repository.worktrees()) {
       std::filesystem::path const tracked_path(tracked.path());
-      if (live_worktrees.contains(tracked_path) && has_git_marker(tracked_path)) {
-        candidates.insert(tracked_path);
+      auto const live_it = live_worktrees.find(tracked_path);
+      if (live_it != live_worktrees.end() && has_git_marker(tracked_path)) {
+        candidates.try_emplace(tracked_path, AvailableWorktree{
+                                                 .path = tracked_path,
+                                                 .repository_root = repository_root,
+                                                 .repository_nickname = repository.nickname(),
+                                                 .branch = live_it->second,
+                                             });
       }
     }
   }
 
-  return {candidates.begin(), candidates.end()};
+  std::vector<AvailableWorktree> output;
+  output.reserve(candidates.size());
+  for (auto& [path, candidate] : candidates) {
+    output.push_back(std::move(candidate));
+  }
+  return output;
 }
 
 }  // namespace moe::parent

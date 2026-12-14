@@ -59,6 +59,16 @@ TEST(WorkspaceParentWireTest, ParsesBrowserActionsAndIgnoresUnknownFields) {
   EXPECT_EQ(create_tray->initial_prompt, "hello");
   EXPECT_EQ(create_tray->ledger_item_id, "ldg-7");
 
+  std::optional<BrowserAgentActionPayload> const set_nickname = parse_browser_agent_action(
+      R"({"action":"setRepositoryNickname","repositoryRoot":"/tmp/repo","nickname":"moe"})");
+  if (!set_nickname.has_value()) {
+    FAIL() << "expected setRepositoryNickname action to parse";
+    return;
+  }
+  EXPECT_EQ(set_nickname->action, "setRepositoryNickname");
+  EXPECT_EQ(set_nickname->repository_root, "/tmp/repo");
+  EXPECT_EQ(set_nickname->nickname, "moe");
+
   std::optional<BrowserLedgerActionPayload> const ledger = parse_browser_ledger_action(
       R"({"action":"dispatch","itemId":"ldg-3","dispatchMode":"single","provider":"codex","trayMode":"new","repositoryRoot":"/tmp/repo","branch":"feat/idea","initialPrompt":"Build it","tags":["ui","cli"],"focus":true,"unknownField":123})");
   if (!ledger.has_value()) {

@@ -395,6 +395,23 @@ TEST(WorkspaceIpcChannelTest, HandlesLedgerAndSpawnAgentRpcs) {
   }
   EXPECT_EQ(captured_spawn.caller_pane_id->value(), 3U);
   EXPECT_EQ(captured_spawn.caller_spawn_depth, 0U);
+
+  RepositoryNicknameIpcRequest captured_nick;
+  bool nick_done = false;
+  callbacks.on_set_repository_nickname = [&](RepositoryNicknameIpcRequest const& req) {
+    captured_nick = req;
+    nick_done = true;
+    return IpcJsonResult{
+        .ok = true, .json = R"({"rootPath":"/repo","nickname":"moe"})", .error = {}};
+  };
+  ipc_wire::IpcEnvelope const nick_reply = send_and_read(
+      R"({"op":"set_repository_nickname","reqId":3,"repositoryRoot":"/repo","nickname":"moe"})"
+      "\n",
+      nick_done);
+  EXPECT_TRUE(nick_reply.ok());
+  EXPECT_EQ(captured_nick.repository_root, "/repo");
+  EXPECT_EQ(captured_nick.nickname, "moe");
+  EXPECT_EQ(nick_reply.text(), R"({"rootPath":"/repo","nickname":"moe"})");
 }
 
 }  // namespace

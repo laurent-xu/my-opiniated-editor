@@ -15,6 +15,7 @@ cc_library(
         "//src/parent/runtime:__pkg__",
         "//src/parent/status:__pkg__",
         "//src/parent/tray/test:__pkg__",
+        "//src/parent/worktree:__pkg__",
         "//src/parent/worktree/overlay:__pkg__",
     ],
 )

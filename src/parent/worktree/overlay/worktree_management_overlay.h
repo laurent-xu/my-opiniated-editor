@@ -19,6 +19,7 @@
 #include "src/parent/worktree/overlay/terminal_text_field.h"
 #include "src/parent/worktree/overlay/workflow/worktree_overlay_mode_direction.h"
 #include "src/parent/worktree/overlay/workflow/worktree_overlay_workflow_state.h"
+#include "src/parent/worktree/worktree_display_name.h"
 
 namespace moe::parent {
 
@@ -45,6 +46,7 @@ class WorktreeManagementOverlay : public Overlay {
   [[nodiscard]] std::optional<base::FileDescriptor> process_file_descriptor() const override;
   [[nodiscard]] std::string redraw_output() const override;
   [[nodiscard]] bool take_full_redraw_request() noexcept;
+  [[nodiscard]] bool take_registry_mutated() noexcept;
   [[nodiscard]] int opaque_region_start_row() const noexcept;
   [[nodiscard]] std::optional<TrayId> take_tray_to_open();
   [[nodiscard]] std::optional<TrayPreviewRequest> preview_request() const;
@@ -92,7 +94,11 @@ class WorktreeManagementOverlay : public Overlay {
   void submit_worktree_branch();
   void submit_repository_root();
   void submit_clone_url();
-  void start_registration(std::optional<std::string> clone_url);
+  void submit_repository_nickname();
+  void submit_manage_repositories_picker();
+  void submit_manage_repository_nickname();
+  void start_registration(std::optional<std::string> clone_url,
+                          std::optional<std::string> nickname);
   void start_worktree_provision();
   [[nodiscard]] std::filesystem::path resolved_path(TerminalTextField const& field,
                                                     std::string const& description) const;
@@ -108,12 +114,16 @@ class WorktreeManagementOverlay : public Overlay {
   std::string mode_switch_sequence;
   InputSequenceState input_sequence_state = InputSequenceState::NORMAL;
   std::string input_control_sequence_parameters;
+  WorktreeDisplayIndex display_index;
   std::vector<std::filesystem::path> repositories;
   std::vector<TrayId> session_tray_ids;
   std::vector<TrayId> switch_candidate_tray_ids;
+  std::vector<std::string> switch_candidate_preview_labels;
   std::vector<bool> switch_candidate_available;
   std::optional<std::filesystem::path> selected_repository;
+  std::optional<std::filesystem::path> managed_repository;
   std::optional<std::filesystem::path> repository_root;
+  std::optional<std::string> pending_clone_url;
   std::optional<std::filesystem::path> pending_worktree_path;
   std::optional<TrayId> tray_to_open;
   std::optional<TrayActionRequest> tray_action_confirmation;
@@ -121,6 +131,7 @@ class WorktreeManagementOverlay : public Overlay {
   std::unique_ptr<PathPickerOverlay> picker;
   std::unique_ptr<WorktreeOverlayProcess> helper_process;
   bool full_redraw_requested = false;
+  bool registry_mutated = false;
 };
 
 }  // namespace moe::parent

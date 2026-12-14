@@ -8,6 +8,7 @@ std::string browser_ledger_js() {
     workspaceBodyElement,
     getActiveTray,
     getRepositories,
+    getRepositoryNicknames,
     getTrays,
     sendLedgerAction,
     armPendingDesktopClaim,
@@ -73,6 +74,16 @@ std::string browser_ledger_js() {
       return parts.length > 0 ? parts[parts.length - 1] : String(repoPath || "");
     }
 
+    function repoDisplayName(repoPath) {
+      const nicknames = typeof getRepositoryNicknames === "function"
+        ? (getRepositoryNicknames() || {})
+        : {};
+      const nick = repoPath && typeof nicknames[repoPath] === "string"
+        ? nicknames[repoPath].trim()
+        : "";
+      return nick || repoBaseName(repoPath);
+    }
+
     function activeTrayRepoRoot() {
       const trayKey = getActiveTray()?.key || "";
       if (!trayKey.startsWith("worktree:")) {
@@ -123,13 +134,13 @@ std::string browser_ledger_js() {
         seen.add(repo);
         const opt = document.createElement("option");
         opt.value = repo;
-        opt.textContent = `${repoBaseName(repo)} (${repo})`;
+        opt.textContent = `${repoDisplayName(repo)} (${repo})`;
         selectEl.append(opt);
       }
       if (current && !seen.has(current)) {
         const extra = document.createElement("option");
         extra.value = current;
-        extra.textContent = `${repoBaseName(current)} (${current})`;
+        extra.textContent = `${repoDisplayName(current)} (${current})`;
         selectEl.append(extra);
       }
       if (current !== undefined && current !== null) {
@@ -315,6 +326,7 @@ std::string browser_ledger_js() {
           item.details,
           item.createdBy,
           item.repositoryRoot,
+          item.repositoryRoot ? repoDisplayName(item.repositoryRoot) : "",
           item.suggestedBranch,
           tagsText,
         ].join(" ").toLowerCase();
@@ -331,7 +343,7 @@ std::string browser_ledger_js() {
         ledgerRepoScopeButton.classList.toggle("active", repoScopeCurrent);
         ledgerRepoScopeButton.setAttribute("aria-pressed", String(repoScopeCurrent));
         ledgerRepoScopeButton.textContent = repoScopeCurrent
-          ? (activeRepo ? repoBaseName(activeRepo) : "This Repo")
+          ? (activeRepo ? repoDisplayName(activeRepo) : "This Repo")
           : "All Repos";
       }
       for (const btn of ledgerStatusTabs.querySelectorAll("button[data-status]")) {
@@ -384,7 +396,7 @@ std::string browser_ledger_js() {
         if (item.repositoryRoot) {
           const repoBadge = document.createElement("span");
           repoBadge.className = "ledger-repo-badge";
-          repoBadge.textContent = repoBaseName(item.repositoryRoot);
+          repoBadge.textContent = repoDisplayName(item.repositoryRoot);
           repoBadge.title = item.repositoryRoot;
           badges.append(repoBadge);
         }
@@ -424,12 +436,20 @@ std::string browser_ledger_js() {
             linkParts.push(item.dispatchedProvider);
           }
           if (item.linkedTrayKey) {
-            linkParts.push(item.linkedTrayKey.replace(/^worktree:/, ""));
+            const trays = Array.isArray(getTrays()) ? getTrays() : [];
+            const matchedTray = trays.find((tray) => tray && tray.key === item.linkedTrayKey);
+            linkParts.push(
+              (matchedTray && matchedTray.label)
+                ? matchedTray.label
+                : item.linkedTrayKey.replace(/^worktree:/, ""),
+            );
           }
           const linkLabel = document.createElement("span");
           linkLabel.className = "ledger-card-link-text";
           linkLabel.textContent = linkParts.join(" \u00b7 ");
-          linkLabel.title = linkLabel.textContent;
+          linkLabel.title = item.linkedTrayKey
+            ? item.linkedTrayKey.replace(/^worktree:/, "")
+            : linkLabel.textContent;
           linkRow.append(linkLabel);
 
           const jumpBtn = document.createElement("button");

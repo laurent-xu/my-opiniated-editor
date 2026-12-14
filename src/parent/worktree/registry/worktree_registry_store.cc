@@ -11,10 +11,12 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
 
+#include "src/base/ascii_whitespace.h"
 #include "src/base/file_descriptor.h"
 #include "src/base/owned_file_descriptor.h"
 
@@ -25,6 +27,7 @@ constexpr char const* STATE_DIRECTORY_ENVIRONMENT = "MOE_STATE_DIRECTORY";
 
 struct NormalizedRepository {
   std::string root_path;
+  std::string nickname;
   std::vector<std::string> worktree_paths;
 };
 
@@ -60,6 +63,7 @@ persistence::WorktreeRegistry normalize_registry(persistence::WorktreeRegistry c
   }
 
   std::set<std::string> repository_roots;
+  std::set<std::string> repository_nicknames;
   std::set<std::string> worktree_paths;
   std::vector<NormalizedRepository> repositories;
   repositories.reserve(static_cast<std::size_t>(registry.repositories_size()));
@@ -68,6 +72,10 @@ persistence::WorktreeRegistry normalize_registry(persistence::WorktreeRegistry c
     std::string const root_path = absolute_path(repository.root_path(), "repository root").string();
     if (!repository_roots.insert(root_path).second) {
       throw std::invalid_argument("duplicate repository root: " + root_path);
+    }
+    std::string const nickname = WorktreeRegistryStore::normalize_nickname(repository.nickname());
+    if (!nickname.empty() && !repository_nicknames.insert(nickname).second) {
+      throw std::invalid_argument("duplicate repository nickname: " + nickname);
     }
 
     std::vector<std::string> repository_worktree_paths;
@@ -83,6 +91,7 @@ persistence::WorktreeRegistry normalize_registry(persistence::WorktreeRegistry c
 
     repositories.push_back(NormalizedRepository{
         .root_path = root_path,
+        .nickname = nickname,
         .worktree_paths = std::move(repository_worktree_paths),
     });
   }
@@ -94,6 +103,9 @@ persistence::WorktreeRegistry normalize_registry(persistence::WorktreeRegistry c
   for (NormalizedRepository const& repository : repositories) {
     persistence::Repository* output_repository = normalized.add_repositories();
     output_repository->set_root_path(repository.root_path);
+    if (!repository.nickname.empty()) {
+      output_repository->set_nickname(repository.nickname);
+    }
     for (std::string const& worktree_path : repository.worktree_paths) {
       output_repository->add_worktrees()->set_path(worktree_path);
     }
@@ -211,6 +223,16 @@ persistence::WorktreeRegistry WorktreeRegistryStore::empty_registry() {
   return registry;
 }
 
+std::string WorktreeRegistryStore::normalize_nickname(std::string_view const nickname) {
+  std::string trimmed = base::trim_ascii_whitespace(std::string(nickname));
+  for (unsigned char const byte : trimmed) {
+    if (byte < 0x20U || byte == 0x7FU) {
+      throw std::invalid_argument("repository nickname must not contain control characters");
+    }
+  }
+  return trimmed;
+}
+
 std::filesystem::path const& WorktreeRegistryStore::path() const noexcept { return registry_path; }
 
 persistence::WorktreeRegistry WorktreeRegistryStore::load() const {
@@ -280,6 +302,26 @@ void WorktreeRegistryStore::save(persistence::WorktreeRegistry const& registry) 
     }
     throw;
   }
+}
+
+void WorktreeRegistryStore::set_repository_nickname(std::filesystem::path const& repository_root,
+                                                    std::string_view const nickname) const {
+  std::string const normalized_root = absolute_path(repository_root, "repository root").string();
+  std::string const normalized_nickname = normalize_nickname(nickname);
+
+  persistence::WorktreeRegistry registry = load();
+  persistence::Repository* target = nullptr;
+  for (persistence::Repository& repository : *registry.mutable_repositories()) {
+    if (repository.root_path() == normalized_root) {
+      target = &repository;
+      break;
+    }
+  }
+  if (target == nullptr) {
+    throw std::invalid_argument("repository is not registered: " + normalized_root);
+  }
+  target->set_nickname(normalized_nickname);
+  save(registry);
 }
 
 }  // namespace moe::parent

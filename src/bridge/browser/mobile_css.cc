@@ -884,6 +884,44 @@ button:disabled {
   gap: 8px;
 }
 
+.repo-nicknames-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 220px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.repo-nickname-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.repo-nickname-path {
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.repo-nickname-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.repo-nickname-controls .text-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 7px 10px;
+  font-size: 14px;
+}
+
+.repo-nickname-controls button {
+  flex: 0 0 auto;
+}
+
 .queue-card-sub {
   font-size: 11px;
   color: var(--muted);

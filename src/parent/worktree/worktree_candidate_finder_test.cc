@@ -33,6 +33,7 @@ TEST(WorktreeCandidateFinderTest, ReturnsOnlyLiveAvailableTrackedWorktrees) {
       moe::parent::WorktreeRegistryStore::empty_registry();
   moe::parent::persistence::Repository* const entry = registry.add_repositories();
   entry->set_root_path(std::filesystem::weakly_canonical(repository).string());
+  entry->set_nickname("repo-nick");
   entry->add_worktrees()->set_path(std::filesystem::weakly_canonical(available).string());
   entry->add_worktrees()->set_path(std::filesystem::weakly_canonical(prunable).string());
   entry->add_worktrees()->set_path(std::filesystem::weakly_canonical(missing).string());
@@ -60,6 +61,14 @@ TEST(WorktreeCandidateFinderTest, ReturnsOnlyLiveAvailableTrackedWorktrees) {
 
   ASSERT_EQ(candidates.size(), 1U);
   EXPECT_EQ(candidates.front(), std::filesystem::weakly_canonical(available));
+
+  std::vector<moe::parent::AvailableWorktree> const detailed =
+      finder.find_available_details(registry_path);
+  ASSERT_EQ(detailed.size(), 1U);
+  EXPECT_EQ(detailed.front().path, std::filesystem::weakly_canonical(available));
+  EXPECT_EQ(detailed.front().repository_root, std::filesystem::weakly_canonical(repository));
+  EXPECT_EQ(detailed.front().repository_nickname, "repo-nick");
+  EXPECT_EQ(detailed.front().branch, std::optional<std::string>("main"));
 }
 
 }  // namespace

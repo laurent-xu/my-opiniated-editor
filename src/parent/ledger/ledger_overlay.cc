@@ -35,7 +35,8 @@ std::size_t index_for_item(std::vector<LedgerPickerRow> const& rows,
   return 0U;
 }
 
-std::string format_picker_line(LedgerItem const& item) {
+std::string format_picker_line(LedgerItem const& item,
+                               std::map<std::string, std::string> const& repository_nicknames) {
   std::string line;
   line.append(item.id.value());
   line.append("  [");
@@ -47,7 +48,13 @@ std::string format_picker_line(LedgerItem const& item) {
     line.push_back(')');
   }
   if (!item.repository_root.empty()) {
-    std::string const repo_name = std::filesystem::path(item.repository_root).filename().string();
+    std::string repo_name;
+    if (auto const nick = repository_nicknames.find(item.repository_root);
+        nick != repository_nicknames.end() && !nick->second.empty()) {
+      repo_name = nick->second;
+    } else {
+      repo_name = std::filesystem::path(item.repository_root).filename().string();
+    }
     if (!repo_name.empty()) {
       line.append(" [");
       line.append(repo_name);
@@ -65,8 +72,9 @@ std::string format_picker_line(LedgerItem const& item) {
 
 }  // namespace
 
-std::vector<LedgerPickerRow> build_ledger_picker_rows(LedgerManager const& manager,
-                                                      LedgerPickerView const view) {
+std::vector<LedgerPickerRow> build_ledger_picker_rows(
+    LedgerManager const& manager, LedgerPickerView const view,
+    std::map<std::string, std::string> const& repository_nicknames) {
   std::vector<LedgerPickerRow> rows;
   for (LedgerItem const& item : manager.items()) {
     if (view == LedgerPickerView::ACTIVE && item.status != LedgerItemStatus::OPEN &&
@@ -75,7 +83,7 @@ std::vector<LedgerPickerRow> build_ledger_picker_rows(LedgerManager const& manag
     }
     rows.push_back(LedgerPickerRow{
         .id = item.id,
-        .display_line = format_picker_line(item),
+        .display_line = format_picker_line(item, repository_nicknames),
     });
   }
   return rows;

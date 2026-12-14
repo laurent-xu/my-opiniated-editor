@@ -33,6 +33,34 @@ cc_library(
 )
 
 cc_library(
+    name = "worktree_display_name",
+    srcs = ["worktree_display_name.cc"],
+    hdrs = ["worktree_display_name.h"],
+    visibility = [
+        "//src/parent:__pkg__",
+        "//src/parent/worktree/overlay:__pkg__",
+    ],
+    deps = [
+        "//src/base:ascii_whitespace",
+        "//src/parent/tray:tray_identity",
+        "//src/parent/worktree/registry:worktree_registry_cc_proto",
+    ],
+)
+
+cc_test(
+    name = "worktree_display_name_test",
+    srcs = ["worktree_display_name_test.cc"],
+    deps = [
+        ":worktree_display_name",
+        "//src/parent/test/support:test_paths",
+        "//src/parent/tray:tray_identity",
+        "//src/parent/worktree/registry:worktree_registry_store",
+        "@googletest//:gtest_main",
+    ],
+    tags = ["unit"],
+)
+
+cc_library(
     name = "worktree_candidate_finder",
     srcs = ["worktree_candidate_finder.cc"],
     hdrs = ["worktree_candidate_finder.h"],

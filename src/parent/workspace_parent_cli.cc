@@ -1,3 +1,4 @@
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -7,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -27,6 +29,7 @@
 #include "src/parent/pane/pane_id.h"
 #include "src/parent/workspace_parent_internal.h"
 #include "src/parent/worktree/registry/worktree_registry_store.h"
+#include "src/parent/worktree/worktree_display_name.h"
 
 namespace moe::parent {
 namespace {
@@ -86,6 +89,113 @@ std::optional<std::string> detect_registered_repository_root(std::filesystem::pa
     return std::nullopt;
   }
   return std::nullopt;
+}
+
+std::optional<std::string> resolve_registered_repo_input(std::string_view const raw_input) {
+  std::string const trimmed = base::trim_ascii_whitespace(std::string(raw_input));
+  if (trimmed.empty()) {
+    return std::nullopt;
+  }
+  try {
+    persistence::WorktreeRegistry const registry =
+        WorktreeRegistryStore(WorktreeRegistryStore::default_registry_path()).load();
+    WorktreeDisplayIndex const display = WorktreeDisplayIndex::build(registry);
+    if (std::optional<std::filesystem::path> const by_nick =
+            display.find_repository_by_nickname(trimmed);
+        by_nick.has_value()) {
+      return by_nick->string();
+    }
+    std::filesystem::path candidate(trimmed);
+    if (candidate.is_relative()) {
+      std::error_code cwd_error;
+      std::filesystem::path const cwd = std::filesystem::current_path(cwd_error);
+      if (cwd_error == std::error_code{} && !cwd.empty()) {
+        candidate = cwd / candidate;
+      }
+    }
+    std::error_code canon_error;
+    std::filesystem::path const canonical =
+        std::filesystem::weakly_canonical(candidate, canon_error);
+    std::filesystem::path const& resolved =
+        canon_error == std::error_code{} ? canonical : candidate;
+    for (persistence::Repository const& repo : registry.repositories()) {
+      std::filesystem::path const root(repo.root_path());
+      if (is_path_within(resolved, root)) {
+        return root.string();
+      }
+      for (persistence::Worktree const& wt : repo.worktrees()) {
+        if (is_path_within(resolved, std::filesystem::path(wt.path()))) {
+          return root.string();
+        }
+      }
+    }
+  } catch (std::exception const&) {
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+std::string resolve_cli_repo_argument(std::string_view const raw) {
+  if (std::optional<std::string> resolved = resolve_registered_repo_input(raw);
+      resolved.has_value()) {
+    return *resolved;
+  }
+  return std::string(raw);
+}
+
+std::string format_repo_short_label(std::string_view const repository_root) {
+  if (repository_root.empty()) {
+    return {};
+  }
+  try {
+    persistence::WorktreeRegistry const registry =
+        WorktreeRegistryStore(WorktreeRegistryStore::default_registry_path()).load();
+    WorktreeDisplayIndex const display = WorktreeDisplayIndex::build(registry);
+    return display.format_repository_name(std::filesystem::path(repository_root));
+  } catch (std::exception const&) {
+    return std::filesystem::path(repository_root).filename().string();
+  }
+}
+
+void append_cli_json_string(std::string& output, std::string_view const value) {
+  constexpr std::array<char, 16> HEX_DIGITS = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                               '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
+  output.push_back('"');
+  for (unsigned char const byte : value) {
+    switch (byte) {
+      case '"':
+        output.append("\\\"");
+        break;
+      case '\\':
+        output.append("\\\\");
+        break;
+      case '\b':
+        output.append("\\b");
+        break;
+      case '\f':
+        output.append("\\f");
+        break;
+      case '\n':
+        output.append("\\n");
+        break;
+      case '\r':
+        output.append("\\r");
+        break;
+      case '\t':
+        output.append("\\t");
+        break;
+      default:
+        if (byte < 0x20U) {
+          output.append("\\u00");
+          output.push_back(HEX_DIGITS[byte >> 4U]);
+          output.push_back(HEX_DIGITS[byte & 0x0FU]);
+        } else {
+          output.push_back(static_cast<char>(byte));
+        }
+        break;
+    }
+  }
+  output.push_back('"');
 }
 
 std::string detect_repository_root_from_cwd() {
@@ -185,11 +295,21 @@ void print_spawn_usage(std::ostream& out) {
          "            [--ledger-id <ldg-id>] [--focus] [--json]\n";
 }
 
+void print_repo_usage(std::ostream& out) {
+  out << "usage:\n"
+         "  moe repo list [--json]\n"
+         "  moe repo nickname [--repo <path-or-nickname> | --this-repo] <nickname> [--json]\n"
+         "  moe repo nickname [<repo-path-or-nickname>] <nickname> [--json]\n"
+         "  moe repo nickname [--repo <path-or-nickname> | --this-repo] --clear [--json]\n";
+}
+
 void print_moe_usage(std::ostream& out) {
-  out << "usage: moe <ledger|spawn|trays|help> [args...]\n\n";
+  out << "usage: moe <ledger|spawn|trays|repo|help> [args...]\n\n";
   print_ledger_usage(out);
   out << '\n';
   print_spawn_usage(out);
+  out << '\n';
+  print_repo_usage(out);
   out << "\n  moe trays [--json]\n";
 }
 
@@ -199,7 +319,7 @@ void print_ledger_item_human(ledger_wire::LedgerItemWire const& item, bool const
     std::cout << " (by " << item.created_by() << ")";
   }
   if (!item.repository_root().empty()) {
-    std::cout << " [" << std::filesystem::path(item.repository_root()).filename().string() << "]";
+    std::cout << " [" << format_repo_short_label(item.repository_root()) << "]";
   }
   std::cout << '\n';
   if (!verbose) {
@@ -302,7 +422,7 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
         if (!val.has_value()) {
           return 2;
         }
-        req.repository_root = std::string(*val);
+        req.repository_root = resolve_cli_repo_argument(*val);
         repo_explicit = true;
       } else if (arg == "--global") {
         global_scope = true;
@@ -418,7 +538,7 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
         if (!val.has_value()) {
           return 2;
         }
-        req.repository_root = std::string(*val);
+        req.repository_root = resolve_cli_repo_argument(*val);
       } else if (arg == "--this-repo") {
         std::string const detected = detect_repository_root_from_cwd();
         if (!detected.empty()) {
@@ -574,7 +694,7 @@ int run_ledger_subcommands(std::span<std::string_view const> const args) {
         if (!val.has_value()) {
           return 2;
         }
-        req.repository_root = std::string(*val);
+        req.repository_root = resolve_cli_repo_argument(*val);
       } else if (arg == "--global") {
         req.repository_root = std::string{};
       } else if (arg == "--branch") {
@@ -734,7 +854,7 @@ int run_spawn_subcommand(std::span<std::string_view const> const args) {
       if (!val.has_value()) {
         return 2;
       }
-      req.repository_root = std::string(*val);
+      req.repository_root = resolve_cli_repo_argument(*val);
     } else if (arg == "--branch" || arg == "-b") {
       auto val = require_value(i, arg);
       if (!val.has_value()) {
@@ -829,6 +949,188 @@ int run_spawn_subcommand(std::span<std::string_view const> const args) {
   return 0;
 }
 
+int run_repo_subcommands(std::span<std::string_view const> const args) {
+  if (args.empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+    print_repo_usage(std::cout);
+    return 0;
+  }
+  std::string_view const subcmd = args[0];
+  std::span<std::string_view const> const rest = args.subspan(1U);
+
+  auto require_value = [&](std::size_t& idx,
+                           std::string_view const flag) -> std::optional<std::string_view> {
+    if (idx + 1U >= rest.size()) {
+      std::cerr << "moe repo: missing value for " << flag << '\n';
+      return std::nullopt;
+    }
+    ++idx;
+    return rest[idx];
+  };
+
+  if (subcmd == "list" || subcmd == "ls") {
+    bool json_output = false;
+    for (std::string_view const arg : rest) {
+      if (arg == "--json") {
+        json_output = true;
+      } else if (arg == "--help" || arg == "-h") {
+        print_repo_usage(std::cout);
+        return 0;
+      } else {
+        std::cerr << "moe repo list: unknown argument: " << arg << '\n';
+        return 2;
+      }
+    }
+    try {
+      persistence::WorktreeRegistry const registry =
+          WorktreeRegistryStore(WorktreeRegistryStore::default_registry_path()).load();
+      if (json_output) {
+        std::string out = R"({"repositories":[)";
+        for (int idx = 0; idx < registry.repositories_size(); ++idx) {
+          if (idx > 0) {
+            out.push_back(',');
+          }
+          persistence::Repository const& repo = registry.repositories(idx);
+          out.append(R"({"rootPath":)");
+          append_cli_json_string(out, repo.root_path());
+          out.append(R"(,"nickname":)");
+          append_cli_json_string(out, repo.nickname());
+          out.append(R"(,"worktreeCount":)");
+          out.append(std::to_string(repo.worktrees_size()));
+          out.push_back('}');
+        }
+        out.append("]}");
+        std::cout << out << '\n';
+        return 0;
+      }
+      if (registry.repositories().empty()) {
+        std::cout << "(no registered repositories)\n";
+        return 0;
+      }
+      for (persistence::Repository const& repo : registry.repositories()) {
+        std::cout << (repo.nickname().empty() ? "-" : repo.nickname()) << "  " << repo.root_path()
+                  << '\n';
+      }
+      return 0;
+    } catch (std::exception const& err) {
+      std::cerr << "moe repo list: " << err.what() << '\n';
+      return 1;
+    }
+  }
+
+  if (subcmd == "nickname" || subcmd == "nick" || subcmd == "rename") {
+    std::string repo_arg;
+    bool this_repo = false;
+    bool clear_nickname = false;
+    bool json_output = false;
+    std::vector<std::string> positional;
+    for (std::size_t i = 0U; i < rest.size(); ++i) {
+      std::string_view const arg = rest[i];
+      if (arg == "--repo") {
+        auto val = require_value(i, arg);
+        if (!val.has_value()) {
+          return 2;
+        }
+        repo_arg = std::string(*val);
+      } else if (arg == "--this-repo") {
+        this_repo = true;
+      } else if (arg == "--clear") {
+        clear_nickname = true;
+      } else if (arg == "--json") {
+        json_output = true;
+      } else if (arg == "--help" || arg == "-h") {
+        print_repo_usage(std::cout);
+        return 0;
+      } else if (!arg.starts_with('-')) {
+        positional.emplace_back(arg);
+      } else {
+        std::cerr << "moe repo nickname: unknown flag: " << arg << '\n';
+        return 2;
+      }
+    }
+
+    std::string nickname;
+    if (clear_nickname) {
+      if (repo_arg.empty() && !this_repo && positional.size() == 1U) {
+        repo_arg = positional[0];
+      } else if (!positional.empty()) {
+        std::cerr << "moe repo nickname: unexpected argument with --clear\n";
+        return 2;
+      }
+    } else if (!repo_arg.empty() || this_repo) {
+      if (positional.size() != 1U) {
+        std::cerr << "moe repo nickname: nickname is required (or pass --clear)\n";
+        return 2;
+      }
+      nickname = positional[0];
+    } else if (positional.size() == 1U) {
+      nickname = positional[0];
+    } else if (positional.size() == 2U) {
+      repo_arg = positional[0];
+      nickname = positional[1];
+    } else {
+      std::cerr << "moe repo nickname: expected [<repo>] <nickname> or --clear\n";
+      print_repo_usage(std::cerr);
+      return 2;
+    }
+
+    if (repo_arg.empty()) {
+      repo_arg = detect_repository_root_from_cwd();
+    } else {
+      repo_arg = resolve_cli_repo_argument(repo_arg);
+    }
+    if (repo_arg.empty()) {
+      std::cerr << "moe repo nickname: could not detect repository from cwd; pass --repo <path>\n";
+      return 1;
+    }
+
+    RepositoryNicknameIpcRequest const req{
+        .repository_root = repo_arg,
+        .nickname = nickname,
+    };
+    if (std::optional<IpcJsonResult> const ipc = send_set_repository_nickname_ipc(req);
+        ipc.has_value()) {
+      if (!ipc->ok) {
+        std::cerr << "moe repo nickname: " << ipc->error << '\n';
+        return 1;
+      }
+      if (json_output) {
+        std::cout << ipc->json << '\n';
+      } else if (clear_nickname) {
+        std::cout << "Cleared nickname for " << repo_arg << '\n';
+      } else {
+        std::cout << nickname << "  " << repo_arg << '\n';
+      }
+      return 0;
+    }
+
+    try {
+      WorktreeRegistryStore const store(WorktreeRegistryStore::default_registry_path());
+      std::string const normalized_nickname = WorktreeRegistryStore::normalize_nickname(nickname);
+      store.set_repository_nickname(std::filesystem::path(repo_arg), normalized_nickname);
+      if (json_output) {
+        std::string json = R"({"rootPath":)";
+        append_cli_json_string(json, repo_arg);
+        json.append(R"(,"nickname":)");
+        append_cli_json_string(json, normalized_nickname);
+        json.push_back('}');
+        std::cout << json << '\n';
+      } else if (normalized_nickname.empty()) {
+        std::cout << "Cleared nickname for " << repo_arg << '\n';
+      } else {
+        std::cout << normalized_nickname << "  " << repo_arg << '\n';
+      }
+      return 0;
+    } catch (std::exception const& err) {
+      std::cerr << "moe repo nickname: " << err.what() << '\n';
+      return 1;
+    }
+  }
+
+  std::cerr << "moe repo: unknown subcommand: " << subcmd << '\n';
+  print_repo_usage(std::cerr);
+  return 2;
+}
+
 int run_trays_subcommand(std::span<std::string_view const> const args) {
   for (std::string_view const arg : args) {
     if (arg == "--help" || arg == "-h") {
@@ -900,6 +1202,9 @@ int run_moe_cli_command(std::span<char*> const arguments) {
   }
   if (args[0] == "trays") {
     return run_trays_subcommand(rest);
+  }
+  if (args[0] == "repo" || args[0] == "repos") {
+    return run_repo_subcommands(rest);
   }
   std::cerr << "moe: unknown subcommand: " << args[0] << '\n';
   print_moe_usage(std::cerr);

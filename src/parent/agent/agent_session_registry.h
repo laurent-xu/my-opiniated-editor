@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -28,6 +30,8 @@ class AgentSessionRegistry {
                                                 ProviderSessionId const& provider_session_id);
   [[nodiscard]] bool update_prompt_snippet(AgentSessionId const& id, std::string_view raw_prompt);
   [[nodiscard]] bool relocate(AgentSessionId const& id, AgentSessionLocation const& location);
+  [[nodiscard]] std::size_t update_tray_labels(
+      std::function<std::string(std::string_view tray_key)> const& label_for_tray_key);
   [[nodiscard]] bool discard_unidentified_launch(AgentSessionId const& id);
 
   [[nodiscard]] bool turn_started(AgentSessionId const& id, AgentSessionTimestamp now);
