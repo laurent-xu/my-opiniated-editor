@@ -1015,12 +1015,32 @@ std::string read_proc_exe_basename(pid_t const child) {
   return std::filesystem::path(resolved).filename().string();
 }
 
+std::string read_proc_cmdline_argv0_basename(pid_t const child) {
+  std::string const proc_path = "/proc/" + std::to_string(child) + "/cmdline";
+  int const fd = ::open(proc_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return {};
+  }
+  std::array<char, 512> buf{};
+  ssize_t const n = ::read(fd, buf.data(), buf.size() - 1U);
+  ::close(fd);
+  if (n <= 0) {
+    return {};
+  }
+  std::string_view raw(buf.data(), static_cast<std::size_t>(n));
+  if (std::size_t const nul = raw.find('\0'); nul != std::string_view::npos) {
+    raw = raw.substr(0U, nul);
+  }
+  return std::filesystem::path(raw).filename().string();
+}
+
 TraceExecTargetKind classify_traced_exec_target(pid_t const child) {
   std::string const exe_name = read_proc_exe_basename(child);
-  if (is_env_executable_name(exe_name)) {
+  std::string const argv0_name = read_proc_cmdline_argv0_basename(child);
+  if (is_env_executable_name(exe_name) || is_env_executable_name(argv0_name)) {
     return TraceExecTargetKind::ENV_WRAPPER;
   }
-  if (is_shell_executable_name(exe_name)) {
+  if (is_shell_executable_name(exe_name) || is_shell_executable_name(argv0_name)) {
     return TraceExecTargetKind::SHELL_WRAPPER;
   }
   return TraceExecTargetKind::DIRECT_BINARY;

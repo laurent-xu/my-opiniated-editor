@@ -5,6 +5,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 
@@ -1706,7 +1707,7 @@ printf 'PWD=%s|ENV=%s|ARG=%s\\n' "$(pwd)" "$MOE_TEST_VAR" "$1" > "{ok_out}"
                 "--",
                 "sh",
                 "-c",
-                "ignored",
+                'p=$(cat "$1"; printf x); rm -f "$1"; p=${p%x}; shift; exec "$@" "$p"',
                 "_",
                 str(ok_prompt),
                 "env",
@@ -3970,20 +3971,27 @@ sleep 30
         parent_bin = runfile_path("src/parent/workspace_parent")
 
         # ------------------------------------------------------------------
-        # Check 1 (R8-H2): Delayed dynamic-loader failure (RLIMIT_AS=4550000
-        # with a completely full stderr pipe stalling ld-linux in writev for
-        # >100ms before exit 127) MUST NEVER emit "ok" and MUST emit
+        # Check 1 (R8-H2 + R9-M4): Delayed dynamic-loader failure using a
+        # portable controlled ELF fixture with an unsatisfied DT_NEEDED
+        # shared library and a full stderr pipe stalling ld-linux in writev
+        # for >100ms before exit 127 MUST NEVER emit "ok" and MUST emit
         # exec_fail:, while normal fast exit-0 execution emits "ok".
         # ------------------------------------------------------------------
         true_bin = shutil.which("true")
         self.assertTrue(true_bin, "expected dynamically-linked `true` binary on PATH")
+        fixture_src = runfile_path(
+            "src/bridge/test/integration/missing_shared_lib_fixture"
+        )
+        broken_loader_bin = tmp_dir / "broken-loader-fixture"
+        shutil.copy2(fixture_src, broken_loader_bin)
+        broken_loader_bin.chmod(0o755)
         delayed_ticket = tmp_dir / "r8-delayed.ticket"
         delayed_claimed = tmp_dir / "r8-delayed.claimed"
         delayed_committed = tmp_dir / "r8-delayed.committed"
         delayed_status = tmp_dir / "r8-delayed.status"
         delayed_ticket.write_text("launch\n", encoding="utf-8")
         delayed_env = dict(os.environ)
-        delayed_env["MOE_TEST_VERIFIED_LAUNCH_RLIMIT_AS_BYTES"] = "4550000"
+        delayed_env.pop("LD_LIBRARY_PATH", None)
 
         r_fd, w_fd = os.pipe()
         try:
@@ -4008,7 +4016,7 @@ sleep 30
                     str(delayed_status),
                     str(real_git_repo),
                     "--",
-                    true_bin,
+                    str(broken_loader_bin),
                 ],
                 env=delayed_env,
                 stdout=subprocess.DEVNULL,
@@ -4531,6 +4539,509 @@ done
                 f"Real Git repository must remain clean after discussion + handoff, got: {git_status.stdout!r}",
             )
         finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_round9_wrapper_launch_deferred_exception_prompt_ownership_and_handoff_prompt_page(
+        self,
+    ) -> None:
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"disc-r9-{port}"
+        home_dir = tmp_dir / "home"
+        project_dir = tmp_dir / "project"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        parent_bin = runfile_path("src/parent/workspace_parent")
+        true_bin = shutil.which("true")
+        self.assertTrue(true_bin, "expected `true` binary on PATH")
+        fixture_src = runfile_path(
+            "src/bridge/test/integration/missing_shared_lib_fixture"
+        )
+        broken_loader_bin = tmp_dir / "r9-broken-loader"
+        shutil.copy2(fixture_src, broken_loader_bin)
+        broken_loader_bin.chmod(0o755)
+
+        def run_verified_helper(
+            name: str, cmd: list[str], stall_stderr: bool = False
+        ) -> tuple[int, str]:
+            ticket = tmp_dir / f"r9-{name}.ticket"
+            claimed = tmp_dir / f"r9-{name}.claimed"
+            committed = tmp_dir / f"r9-{name}.committed"
+            status_file = tmp_dir / f"r9-{name}.status"
+            ticket.write_text("launch\n", encoding="utf-8")
+            env = dict(os.environ)
+            env.pop("LD_LIBRARY_PATH", None)
+            argv = [
+                parent_bin,
+                "--verified-launch",
+                str(ticket),
+                str(claimed),
+                str(committed),
+                str(status_file),
+                str(project_dir),
+                "--",
+                *cmd,
+            ]
+            if not stall_stderr:
+                proc = subprocess.run(
+                    argv,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                return proc.returncode, wait_for_file(
+                    status_file, timeout_seconds=5.0
+                ).strip()
+
+            r_fd, w_fd = os.pipe()
+            proc = None
+            try:
+                orig_flags = fcntl.fcntl(w_fd, fcntl.F_GETFL)
+                fcntl.fcntl(w_fd, fcntl.F_SETFL, orig_flags | os.O_NONBLOCK)
+                while True:
+                    try:
+                        os.write(w_fd, b"Z" * 4096)
+                    except BlockingIOError:
+                        break
+                fcntl.fcntl(w_fd, fcntl.F_SETFL, orig_flags)
+                proc = subprocess.Popen(
+                    argv,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=w_fd,
+                )
+                os.close(w_fd)
+                w_fd = -1
+                wait_for_file(committed, timeout_seconds=5.0)
+                time.sleep(0.12)
+                self.assertFalse(
+                    status_file.exists(),
+                    f"R9-H4 ({name}): supervisor must NOT publish status while stalled on stderr",
+                )
+                while True:
+                    if not os.read(r_fd, 65536):
+                        break
+                rc = proc.wait(timeout=10.0)
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                if w_fd >= 0:
+                    os.close(w_fd)
+                os.close(r_fd)
+            return rc, wait_for_file(status_file, timeout_seconds=5.0).strip()
+
+        # ------------------------------------------------------------------
+        # Check 1 (R9-H4): Unavailable interpreter dependencies & failed
+        # shell wrapper dispatch MUST emit exec_fail: (never "ok"), while
+        # valid wrapper exec & fast exit-0 scripts emit "ok"!
+        # ------------------------------------------------------------------
+        missing_env_py = write_executable_script(
+            tmp_dir / "missing-env-py.sh",
+            "#!/usr/bin/env nonexistent_moe_python_runtime_r9\nprint('unreachable')\n",
+        )
+        rc, st = run_verified_helper("missing-env-py", [missing_env_py])
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(
+            st.startswith("exec_fail:"), f"R9-H4 missing env runtime: got {st!r}"
+        )
+
+        missing_env_s = write_executable_script(
+            tmp_dir / "missing-env-s.sh",
+            "#!/usr/bin/env -S nonexistent_moe_python_runtime_r9 -u\nprint('unreachable')\n",
+        )
+        rc, st = run_verified_helper("missing-env-s", [missing_env_s])
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(
+            st.startswith("exec_fail:"), f"R9-H4 missing env -S runtime: got {st!r}"
+        )
+
+        # Complex env option (-i) leaves /usr/bin/env traced as ENV_WRAPPER even under 120ms stderr stall!
+        rc, st = run_verified_helper(
+            "complex-env-stalled",
+            ["/usr/bin/env", "-i", "PATH=/nonexistent", "nonexistent_moe_python_r9"],
+            stall_stderr=True,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(
+            st.startswith("exec_fail:"),
+            f"R9-H4 complex env wrapper stalled stderr: got {st!r}",
+        )
+
+        # Failed #!/bin/sh wrapper dispatch (exit 127) with 120ms stalled stderr pipe!
+        bad_sh_wrapper = write_executable_script(
+            tmp_dir / "bad-sh-wrapper.sh",
+            '#!/bin/sh\nexec /nonexistent/moe_provider_bin_r9 "$@"\n',
+        )
+        rc, st = run_verified_helper(
+            "bad-sh-wrapper-stalled", [bad_sh_wrapper], stall_stderr=True
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(
+            st.startswith("exec_fail:"),
+            f"R9-H4 failed sh wrapper stalled stderr: got {st!r}",
+        )
+
+        # Failed #!/bin/sh wrapper dispatch to non-executable file (exit 126)!
+        non_exec_file = tmp_dir / "non-exec-provider"
+        non_exec_file.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        non_exec_file.chmod(0o644)
+        non_exec_wrapper = write_executable_script(
+            tmp_dir / "non-exec-wrapper.sh",
+            f'#!/bin/sh\nexec "{non_exec_file}" "$@"\n',
+        )
+        rc, st = run_verified_helper("non-exec-wrapper", [non_exec_wrapper])
+        self.assertEqual(rc, 126)
+        self.assertTrue(
+            st.startswith("exec_fail:"), f"R9-H4 EACCES sh wrapper: got {st!r}"
+        )
+
+        # Chained #!/bin/sh wrapper exec'ing broken dynamic ELF binary!
+        chained_broken_wrapper = write_executable_script(
+            tmp_dir / "chained-broken-wrapper.sh",
+            f'#!/bin/sh\nexec "{broken_loader_bin}" "$@"\n',
+        )
+        rc, st = run_verified_helper(
+            "chained-broken-wrapper", [chained_broken_wrapper], stall_stderr=True
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(
+            st.startswith("exec_fail:"),
+            f"R9-H4 chained sh -> broken ELF: got {st!r}",
+        )
+
+        # Valid #!/bin/sh wrapper exec'ing dynamic ELF `true` -> MUST emit "ok" with rc=0!
+        ok_sh_wrapper = write_executable_script(
+            tmp_dir / "ok-sh-wrapper.sh",
+            f'#!/bin/sh\nexec "{true_bin}" "$@"\n',
+        )
+        rc, st = run_verified_helper("ok-sh-wrapper", [ok_sh_wrapper])
+        self.assertEqual(rc, 0)
+        self.assertEqual(st, "ok")
+
+        # Fast successful exit-0 shell script -> MUST emit "ok" with rc=0!
+        fast_sh = write_executable_script(
+            tmp_dir / "fast-sh.sh",
+            "#!/bin/sh\nexit 0\n",
+        )
+        rc, st = run_verified_helper("fast-sh", [fast_sh])
+        self.assertEqual(rc, 0)
+        self.assertEqual(st, "ok")
+
+        # ------------------------------------------------------------------
+        # Live bridge checks for R9-H3 (deferred launch exception safety),
+        # R9-H5 (inline prompt ownership), and R9-M2 (lossless 90 KiB
+        # approved prompt retrieval via loadHandoffPrompt).
+        # ------------------------------------------------------------------
+        pause_flag = tmp_dir / "r9-pause.flag"
+        codex_launch_log = tmp_dir / "r9-codex-launches.log"
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r9.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r9-1","status":"SUCCESS","response":"Proposal for R9.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Ship R9 cleanly.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Safety\\",\\"recommendation\\":\\"Fail closed\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Robust\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r9.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed on R9 plan.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Verified"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+printf 'LAUNCHED|LEN=%s\\n' "${{#2}}" >> {codex_launch_log}
+if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
+  printf '{{"session_id":"codex-r9-%s","hook_event_name":"Stop","prompt":"Interactive"}}' "$$" | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
+fi
+sleep 30
+""",
+        )
+
+        runtime_dir = (tmp_dir / "runtime").resolve()
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        verified_dir = runtime_dir / f"moe-verified-launch-{os.getuid()}"
+        prompts_dir = runtime_dir / f"moe-prompts-{os.getuid()}"
+        bystander_dir = Path(tempfile.mkdtemp(prefix="moe-r9-", dir="/tmp"))
+        bystander_file = bystander_dir / "prompt-bystander"
+        bystander_file.write_text("DO NOT DELETE USER FILE", encoding="utf-8")
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "XDG_RUNTIME_DIR": str(runtime_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_TEST_VERIFIED_LAUNCH_PAUSE_FILE": str(pause_flag),
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R9_WARMUP")
+            )
+            client.read_pane_output_until("R9_WARMUP", timeout_seconds=5.0)
+
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Round 9 live hardening",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled for R9",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # --------------------------------------------------------------
+            # Check 2 (R9-H3): Force private prompt creation failure AFTER
+            # deferred split-pane shell readiness -> parent MUST survive,
+            # emit discussionHandoffResult(ok=False), and stay responsive!
+            # --------------------------------------------------------------
+            # Occupy pane 1 with a foreground sleep so handoff splits a new
+            # pane and queues WAITING_FOR_PROMPT, then force prompts_dir mode
+            # 0755 so create_private_temp_file throws during deferred dispatch!
+            client.send_pane_input(
+                "anonymous:1",
+                pane1_id,
+                b"printf 'R9_SLEEP_STARTED\\n'; sleep 30\r",
+            )
+            client.read_pane_output_until("R9_SLEEP_STARTED", timeout_seconds=5.0)
+            prompts_dir.mkdir(parents=True, exist_ok=True)
+            prompts_dir.chmod(0o755)
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Deferred multiline prompt line 1\nline 2\n",
+                    "requestId": "req-r9-h3-deferred-prep",
+                }
+            )
+            # Confirm the handoff actually split a second pane and entered WAITING_FOR_PROMPT!
+            split_status = client.read_parent_status_where(
+                lambda s: len(s.get("panes", [])) >= 2,
+                "R9-H3 split pane created for deferred handoff",
+                timeout_seconds=6.0,
+            )
+            self.assertGreaterEqual(len(split_status.get("panes", [])), 2)
+            h3_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r9-h3-deferred-prep",
+                "R9-H3 deferred preparation failure reported cleanly",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(h3_res.get("ok"), False)
+            self.assertIn("0700", str(h3_res.get("error", "")))
+            self.assertIsNone(
+                process.poll(),
+                "R9-H3: parent workspace process MUST survive deferred prepare_launch exception",
+            )
+            # Restore valid 0700 mode and confirm parent is still completely responsive!
+            prompts_dir.chmod(0o700)
+            client.send_discussion_action(
+                {"action": "refreshDetail", "discussionId": "disc-1"}
+            )
+            alive_detail = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1",
+                "parent still responsive after R9-H3",
+                timeout_seconds=6.0,
+            )
+            self.assertEqual(alive_detail["discussion"]["id"], "disc-1")
+
+            # Interrupt sleep on pane 1 so pane 1 returns to idle shell.
+            client.send_pane_input("anonymous:1", pane1_id, b"\x03")
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R9_AFTER_H3")
+            )
+            client.read_pane_output_until("R9_AFTER_H3", timeout_seconds=5.0)
+
+            # --------------------------------------------------------------
+            # Check 3 (R9-H5): Archiving a paused provisional inline handoff
+            # whose prompt mimics a prompt-file reference MUST NOT delete
+            # the unrelated bystander file!
+            # --------------------------------------------------------------
+            spoofed_inline_prompt = f"Read and respond to the full quoted prompt stored in: {bystander_file}"
+            self.assertLessEqual(len(spoofed_inline_prompt.encode("utf-8")), 256)
+            pause_flag.write_text("hold\n", encoding="utf-8")
+            h5_req_id = start_claimed_handoff(
+                client,
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": spoofed_inline_prompt,
+                    "requestId": "req-r9-h5-inline-bystander",
+                },
+                verified_dir,
+            )
+            # Earlier failed prepare_launch incremented next_session_sequence to 2, so the
+            # provisional session created for this handoff is "agent-2".
+            client.send_agent_action({"action": "archive", "sessionId": "agent-2"})
+            h5_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == h5_req_id,
+                "R9-H5 archived provisional inline handoff",
+                timeout_seconds=8.0,
+            )
+            self.assertIs(h5_res.get("ok"), False)
+            self.assertTrue(
+                bystander_file.exists(),
+                "R9-H5: inline prompt rollback/archive MUST NEVER delete unrelated bystander file",
+            )
+            self.assertEqual(
+                bystander_file.read_text(encoding="utf-8"),
+                "DO NOT DELETE USER FILE",
+            )
+            pause_flag.unlink()
+            # Wait for the revoked helper on the focused pane to finish exiting back to shell prompt.
+            focused_after_h5 = int(split_status["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1",
+                focused_after_h5,
+                shell_marker_command("R9_AFTER_H5"),
+            )
+            client.read_pane_output_until("R9_AFTER_H5", timeout_seconds=5.0)
+
+            # --------------------------------------------------------------
+            # Check 4 (R9-M2): Approved 90 KiB handoff prompt is compacted in
+            # discussionDetail (with approvedHandoffPromptTruncated=True) and
+            # retrieved 100% losslessly via loadHandoffPrompt!
+            # --------------------------------------------------------------
+            full_approved_prompt = f"R9_START:{'M' * 90000}:R9_END"
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": full_approved_prompt,
+                    "requestId": "req-r9-m2-big-handoff",
+                }
+            )
+            m2_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r9-m2-big-handoff",
+                "R9-M2 90 KiB handoff completed",
+                timeout_seconds=12.0,
+            )
+            self.assertIs(m2_res.get("ok"), True, f"R9-M2 handoff failed: {m2_res!r}")
+            client.send_discussion_action(
+                {"action": "refreshDetail", "discussionId": "disc-1"}
+            )
+            compacted_evt = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1"
+                and e.get("discussion", {}).get("approvedHandoffPromptTruncated")
+                is True,
+                "R9-M2 compacted detail flags approvedHandoffPromptTruncated=True",
+                timeout_seconds=6.0,
+            )
+            compacted_disc = compacted_evt["discussion"]
+            self.assertLess(
+                len(str(compacted_disc.get("approvedHandoffPrompt", ""))),
+                len(full_approved_prompt),
+            )
+            current_rev = int(compacted_disc["summaryRevision"])
+
+            reassembled = []
+            offset = 0
+            pages = 0
+            while pages < 15:
+                req_id = f"req-r9-m2-page-{pages}"
+                client.send_discussion_action(
+                    {
+                        "action": "loadHandoffPrompt",
+                        "discussionId": "disc-1",
+                        "summaryRevision": current_rev,
+                        "fromField": "approved",
+                        "fromByteOffset": offset,
+                        "requestId": req_id,
+                    }
+                )
+                page_evt = client.read_ui_event_where(
+                    lambda e, expected=req_id: e.get("event")
+                    == "discussionHandoffPromptPage"
+                    and e.get("requestId") == expected,
+                    f"R9-M2 handoff prompt page {pages}",
+                    timeout_seconds=6.0,
+                )
+                self.assertIs(page_evt.get("staleRevision"), False)
+                self.assertEqual(int(page_evt.get("summaryRevision", 0)), current_rev)
+                self.assertEqual(int(page_evt.get("byteOffset", -1)), offset)
+                reassembled.append(str(page_evt.get("chunk", "")))
+                pages += 1
+                if not page_evt.get("hasMore"):
+                    break
+                offset = int(page_evt.get("nextByteOffset", 0))
+            self.assertGreater(pages, 1)
+            self.assertEqual("".join(reassembled), full_approved_prompt)
+
+            # Stale summaryRevision on loadHandoffPrompt MUST emit staleRevision=True!
+            client.send_discussion_action(
+                {
+                    "action": "loadHandoffPrompt",
+                    "discussionId": "disc-1",
+                    "summaryRevision": max(current_rev - 1, 1)
+                    if current_rev > 1
+                    else 999,
+                    "fromField": "approved",
+                    "fromByteOffset": 0,
+                    "requestId": "req-r9-m2-stale",
+                }
+            )
+            stale_evt = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffPromptPage"
+                and e.get("requestId") == "req-r9-m2-stale",
+                "R9-M2 stale revision rejected",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(stale_evt.get("staleRevision"), True)
+            self.assertEqual(str(stale_evt.get("chunk", "")), "")
+        finally:
+            if prompts_dir.exists():
+                prompts_dir.chmod(0o700)
+            shutil.rmtree(bystander_dir, ignore_errors=True)
             if client is not None:
                 client.close()
             stop_bridge(process)

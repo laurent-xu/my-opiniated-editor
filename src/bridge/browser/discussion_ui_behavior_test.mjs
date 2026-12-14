@@ -7016,6 +7016,772 @@ async function testDesktopAndMobileRound8Hardening() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 13. Round 9 Hardening Regressions (R9-H1, R9-H2, R9-M1, R9-M2)
+// ---------------------------------------------------------------------------
+async function testDesktopAndMobileRound9Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+
+  // --- Part A: Desktop R9-H2 (cross-revision/clamped/token-mismatched continuation) + R9-M2 (compacted approved prompt) ---
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(
+        `${BROWSER_DISCUSSION_JS}\nwindow.__createDiscussionController = createDiscussionController;`,
+        env.ctx,
+      );
+      const sentDiscussion = [];
+      const controller = env.window.__createDiscussionController({
+        getActiveOverlay: () => "none",
+        getAgentQueue: () => ({ activeWorkspacePath: "/tmp/proj", activeWorkspaceIsGit: true }),
+        sendDiscussionAction: (action) => {
+          sentDiscussion.push(action);
+          return true;
+        },
+        armPendingDesktopClaim: () => {},
+        focusActiveTerminal: () => {},
+        onPanelStateChange: () => {},
+      });
+
+      const body = env.document.getElementById("discussion-body");
+      const chips = env.document.getElementById("discussion-composer-chips");
+      controller.openDiscussion("disc-r9");
+      env.window.dispatchEvent(
+        new FakeEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-r9",
+              summaryRevision: 5,
+              state: "needs_action",
+              decisionsTruncated: true,
+              totalBatchedUserDecisions: 1,
+              batchedUserDecisions: [
+                {
+                  id: "u",
+                  question: "Choose rollout?",
+                  options: ["KEEP..."],
+                  optionTokens: ["dac9a27928f04d9f"],
+                  optionsElided: true,
+                  optionsTruncated: true,
+                  recommendation: "KEEP...",
+                },
+              ],
+            }),
+          },
+        }),
+      );
+
+      // Step 1: Load page 1 (partial KEEP prefix, 60905 bytes of 70000).
+      sentDiscussion.length = 0;
+      const loadBtn1 = body.querySelectorAll("button").find((b) => b.textContent.includes("Load full decisions"));
+      assert.ok(loadBtn1, "R9-H2 desktop: expected Load full decisions button");
+      loadBtn1.click();
+      const decReq1 = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(decReq1, "R9-H2 desktop: expected loadDecisions action");
+      assert.equal(decReq1.summaryRevision, 5, "R9-H2 desktop: loadDecisions must carry authoritative summaryRevision");
+
+      const keepPrefix = `KEEP${"A".repeat(60901)}`;
+      env.window.dispatchEvent(
+        new FakeEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-r9",
+            requestId: decReq1.requestId,
+            summaryRevision: 5,
+            fromIndex: 0,
+            fromOptionIndex: 0,
+            fromField: "",
+            fromByteOffset: 0,
+            totalDecisions: 1,
+            nextIndex: 0,
+            nextOptionIndex: 0,
+            nextField: "option",
+            nextByteOffset: 60905,
+            hasMore: true,
+            decisions: [
+              {
+                id: "u",
+                question: "Choose rollout?",
+                options: [keepPrefix],
+                optionTokens: ["dac9a27928f04d9f"],
+                optionStartIndex: 0,
+                totalOptions: 1,
+                optionByteOffset: 0,
+                optionTotalBytes: 70000,
+                optionsTruncated: true,
+                recommendation: "KEEP",
+              },
+            ],
+          },
+        }),
+      );
+      const partialKeepBtn = body.querySelectorAll("button").find((b) => b.textContent.startsWith("KEEP"));
+      assert.ok(partialKeepBtn && partialKeepBtn.disabled, "R9-H2 desktop: partial KEEP prefix must remain disabled");
+
+      // Step 2: Request continuation -> simulate mutated DROP replacement with clamped offset & different token!
+      sentDiscussion.length = 0;
+      const moreBtn = body.querySelectorAll("button").find((b) => b.textContent.includes("Load remaining decision text"));
+      assert.ok(moreBtn, "R9-H2 desktop: expected Load remaining decision text button");
+      moreBtn.click();
+      const decReq2 = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(decReq2 && decReq2.fromByteOffset === 60905 && decReq2.summaryRevision === 5);
+
+      sentDiscussion.length = 0;
+      env.window.dispatchEvent(
+        new FakeEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-r9",
+            requestId: decReq2.requestId,
+            summaryRevision: 5,
+            fromIndex: 0,
+            fromOptionIndex: 0,
+            fromField: "option",
+            fromByteOffset: 60905,
+            totalDecisions: 1,
+            nextIndex: 1,
+            nextOptionIndex: 0,
+            nextField: "",
+            nextByteOffset: 0,
+            hasMore: false,
+            decisions: [
+              {
+                id: "u",
+                question: "Choose rollout?",
+                options: [""],
+                optionTokens: ["f3062ed5516c2552"],
+                optionStartIndex: 0,
+                totalOptions: 1,
+                optionByteOffset: 4,
+                optionTotalBytes: 4,
+                optionsTruncated: false,
+              },
+            ],
+          },
+        }),
+      );
+      const afterMismatchBtns = body.querySelectorAll("button").filter((b) => b.textContent.startsWith("KEEP"));
+      assert.equal(
+        afterMismatchBtns.filter((b) => !b.disabled).length,
+        0,
+        "R9-H2 desktop: KEEP prefix MUST NOT become enabled with DROP's token after clamped/mismatched continuation",
+      );
+      assert.ok(
+        sentDiscussion.some((a) => a.action === "refreshDetail" && a.discussionId === "disc-r9"),
+        "R9-H2 desktop: inconsistent continuation must trigger refreshDetail",
+      );
+      assert.equal(chips.hidden, true);
+
+      // Step 3: Stale revision response (staleRevision: true) MUST also reject cleanly and trigger refreshDetail!
+      sentDiscussion.length = 0;
+      const loadBtnStale = body.querySelectorAll("button").find((b) => b.textContent.includes("Load full decisions"));
+      assert.ok(loadBtnStale);
+      loadBtnStale.click();
+      const decReqStale = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(decReqStale);
+      sentDiscussion.length = 0;
+      env.window.dispatchEvent(
+        new FakeEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-r9",
+            requestId: decReqStale.requestId,
+            summaryRevision: 6,
+            staleRevision: true,
+            totalDecisions: 1,
+            hasMore: false,
+            decisions: [],
+          },
+        }),
+      );
+      assert.ok(
+        sentDiscussion.some((a) => a.action === "refreshDetail" && a.discussionId === "disc-r9"),
+        "R9-H2 desktop: staleRevision page must trigger refreshDetail",
+      );
+
+      // R9-M2 Desktop: Reopening handoff dialog on matching-revision compacted approved prompt disables Submit,
+      // fetches complete 90 KiB prompt via loadHandoffPrompt across chunks, and only then submits complete prompt!
+      const chunk1 = `FULL_APPROVED_START:${"X".repeat(45000)}`;
+      const chunk2 = `${"Y".repeat(45000)}:FULL_APPROVED_END`;
+      const fullApproved = `${chunk1}${chunk2}`;
+      env.window.dispatchEvent(
+        new FakeEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-r9",
+              summaryRevision: 9,
+              handoffSummaryRevision: 9,
+              state: "unread_finished",
+              resolutionStatus: "verified",
+              handoffEligible: true,
+              currentBrief: "Ready brief",
+              approvedHandoffPrompt: chunk1.slice(0, 4096),
+              approvedHandoffPromptTruncated: true,
+              handoffPromptPreview: "Short preview",
+              batchedUserDecisions: [],
+            }),
+          },
+        }),
+      );
+      sentDiscussion.length = 0;
+      const handoffBtn = findButtonByText(env.document.getElementById("discussion-header-actions"), "Hand off");
+      assert.ok(handoffBtn && !handoffBtn.disabled);
+      handoffBtn.click();
+
+      const handoffSubmit = env.document.getElementById("discussion-handoff-submit");
+      const handoffPrompt = env.document.getElementById("discussion-handoff-prompt");
+      assert.equal(handoffSubmit.disabled, true, "R9-M2 desktop: Submit MUST be disabled while loading full approved prompt");
+      assert.ok(handoffSubmit.textContent.includes("Loading"), "R9-M2 desktop: Submit must show loading status");
+      assert.equal(handoffPrompt.value, "", "R9-M2 desktop: truncated 4 KiB prefix must not be silently prefilled as complete");
+      const hpReq1 = sentDiscussion.find((a) => a.action === "loadHandoffPrompt");
+      assert.ok(hpReq1 && hpReq1.fromField === "approved" && hpReq1.summaryRevision === 9 && hpReq1.fromByteOffset === 0);
+
+      // Clicking Submit while loading emits ZERO handoff actions!
+      handoffSubmit.click();
+      assert.equal(sentDiscussion.filter((a) => a.action === "handoff").length, 0);
+
+      // Deliver chunk 1 -> automatically requests chunk 2, Submit remains disabled!
+      sentDiscussion.length = 0;
+      env.window.dispatchEvent(
+        new FakeEvent("moe-ui-event", {
+          detail: {
+            event: "discussionHandoffPromptPage",
+            discussionId: "disc-r9",
+            requestId: hpReq1.requestId,
+            summaryRevision: 9,
+            staleRevision: false,
+            field: "approved",
+            byteOffset: 0,
+            totalBytes: fullApproved.length,
+            chunk: chunk1,
+            hasMore: true,
+            nextByteOffset: chunk1.length,
+          },
+        }),
+      );
+      assert.equal(handoffSubmit.disabled, true, "R9-M2 desktop: Submit must remain disabled until final chunk arrives");
+      const hpReq2 = sentDiscussion.find((a) => a.action === "loadHandoffPrompt");
+      assert.ok(hpReq2 && hpReq2.fromByteOffset === chunk1.length);
+
+      // Deliver chunk 2 -> full 90 KiB prompt populates editor and enables Submit!
+      sentDiscussion.length = 0;
+      env.window.dispatchEvent(
+        new FakeEvent("moe-ui-event", {
+          detail: {
+            event: "discussionHandoffPromptPage",
+            discussionId: "disc-r9",
+            requestId: hpReq2.requestId,
+            summaryRevision: 9,
+            staleRevision: false,
+            field: "approved",
+            byteOffset: chunk1.length,
+            totalBytes: fullApproved.length,
+            chunk: chunk2,
+            hasMore: false,
+            nextByteOffset: fullApproved.length,
+          },
+        }),
+      );
+      assert.equal(handoffSubmit.disabled, false, "R9-M2 desktop: Submit enables once full prompt completes");
+      assert.equal(handoffPrompt.value, fullApproved, "R9-M2 desktop: editor must hold exact complete 90 KiB approved prompt");
+      handoffSubmit.click();
+      const handoffAct = sentDiscussion.find((a) => a.action === "handoff");
+      assert.ok(handoffAct, "R9-M2 desktop: expected handoff action after full prompt loaded");
+      assert.equal(handoffAct.prompt, fullApproved, "R9-M2 desktop: submitted handoff must carry full 90 KiB prompt");
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // --- Part B: Mobile R9-H1 (Variants A, B, C), R9-H2, R9-M1 (both orderings), R9-M2 ---
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      let ws = env.sockets[0];
+      ws.simulateOpen();
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const discBody = env.document.getElementById("mobile-discussion-body");
+      const chipsEl = env.document.getElementById("mobile-discussion-chips");
+
+      const countAnyOutboundWrite = () => env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_PANE_INPUT ||
+          (f.kind === BROWSER_AGENT_ACTION && (f.json?.action === "injectPrompt" || f.json?.action === "sendInput")) ||
+          (f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge"),
+      ).length;
+
+      // Seed workspace with shell pane 2, agent a1 on pane 3, and discussions d1 + d2.
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: false, activeTray: true, agentSessionId: "a1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "d1", topic: "Topic D1", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+              { kind: "discussion", id: "d2", topic: "Topic D2", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+            ],
+          },
+        }),
+      );
+
+      // R9-H1 Variant A: Save draft on d2 -> select shell pane 2 -> pane 2 disappears ->
+      // broadcast openDiscussion(d2) + detail -> Send MUST emit ZERO nudges/writes!
+      selectMobileQueueItem(env, "Topic D2");
+      composeInput.value = "private d2 draft";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      selectMobileQueueItem(env, "pane 2", "mobile-tab-panes");
+      composeInput.value = "pane 2 shell draft";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Remove pane 2 via authoritative status.
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "3" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: true, activeTray: true, agentSessionId: "a1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "d1", topic: "Topic D1", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+              { kind: "discussion", id: "d2", topic: "Topic D2", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+            ],
+          },
+        }),
+      );
+      assert.equal(composeInput.value, "", "R9-H1 Variant A: composer must be empty after pane 2 disappears");
+
+      // Broadcast openDiscussion(d2) + detail WITHOUT explicit local selection!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "d2" }));
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "discussionDetail", discussion: makeDetail({ id: "d2", topic: "Topic D2", summaryRevision: 1 }) }),
+      );
+      assert.equal(composeInput.value, "", "R9-H1 Variant A: broadcast openDiscussion(d2) must NOT restore private d2 draft");
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(countAnyOutboundWrite(), 0, "R9-H1 Variant A: Send after disappearance + broadcast MUST emit ZERO nudges/writes");
+
+      // Explicit local selection of d2 via Queue DOES restore the safely preserved private d2 draft!
+      selectMobileQueueItem(env, "Topic D2");
+      assert.equal(composeInput.value, "private d2 draft", "R9-H1 Variant A: explicit selection restores parked d2 draft");
+
+      // R9-H1 Variant B: Explicitly select d1 + type draft -> disconnect + reconnect ->
+      // authoritative status has openDiscussionId="d2" with d1 absent -> Send MUST emit ZERO nudges!
+      selectMobileQueueItem(env, "Topic D1");
+      composeInput.value = "d1 draft before disconnect";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      const prevSockB = env.sockets.length;
+      ws.simulateClose();
+      for (let i = 0; i < 20 && env.sockets.length === prevSockB; ++i) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      assert.ok(env.sockets.length > prevSockB);
+      ws = env.sockets[env.sockets.length - 1];
+      ws.simulateOpen();
+
+      // R9-H1 Variant C: Before fresh authority arrives (and after minimal statusTruncated: true),
+      // submitting a discussion nudge MUST be blocked by mobileAuthorityPending!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "",
+          trayLabel: "",
+          statusTruncated: true,
+        }),
+      );
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        countAnyOutboundWrite(),
+        0,
+        "R9-H1 Variant C: discussion nudge MUST be blocked while mobileAuthorityPending is true",
+      );
+
+      // Now deliver authoritative status with openDiscussionId="d2" and d1 ABSENT!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "3" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: true, activeTray: true, agentSessionId: "a1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "d2",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "d2", topic: "Topic D2", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+            ],
+          },
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "discussionDetail", discussion: makeDetail({ id: "d2", topic: "Topic D2", summaryRevision: 1 }) }),
+      );
+      assert.equal(composeInput.value, "", "R9-H1 Variant B: reconnect with missing d1 must NOT restore d2's saved draft");
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(countAnyOutboundWrite(), 0, "R9-H1 Variant B: Send after missing-d1 reconnect MUST emit ZERO nudges");
+
+      // R9-H2 Mobile: Cross-revision / clamped continuation MUST NOT enable KEEP with DROP's token!
+      selectMobileQueueItem(env, "Topic D2");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "d2",
+            topic: "Topic D2",
+            summaryRevision: 5,
+            state: "needs_action",
+            decisionsTruncated: true,
+            totalBatchedUserDecisions: 1,
+            batchedUserDecisions: [
+              {
+                id: "u",
+                question: "Choose rollout?",
+                options: ["KEEP..."],
+                optionTokens: ["dac9a27928f04d9f"],
+                optionsElided: true,
+                optionsTruncated: true,
+                recommendation: "KEEP...",
+              },
+            ],
+          }),
+        }),
+      );
+      ws.sent.length = 0;
+      const mLoad1 = discBody.querySelectorAll("button").find((b) => b.textContent.includes("Load full decisions"));
+      assert.ok(mLoad1);
+      mLoad1.click();
+      const mDecReq1 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mDecReq1 && mDecReq1.json.summaryRevision === 5, "R9-H2 mobile: loadDecisions must include summaryRevision");
+
+      const mKeepPrefix = `KEEP${"A".repeat(60901)}`;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "d2",
+          requestId: mDecReq1.json.requestId,
+          summaryRevision: 5,
+          fromIndex: 0,
+          fromOptionIndex: 0,
+          fromField: "",
+          fromByteOffset: 0,
+          totalDecisions: 1,
+          nextIndex: 0,
+          nextOptionIndex: 0,
+          nextField: "option",
+          nextByteOffset: 60905,
+          hasMore: true,
+          decisions: [
+            {
+              id: "u",
+              question: "Choose rollout?",
+              options: [mKeepPrefix],
+              optionTokens: ["dac9a27928f04d9f"],
+              optionStartIndex: 0,
+              totalOptions: 1,
+              optionByteOffset: 0,
+              optionTotalBytes: 70000,
+              optionsTruncated: true,
+              recommendation: "KEEP",
+            },
+          ],
+        }),
+      );
+      const mKeepPartial = discBody.querySelectorAll("button").find((b) => b.textContent.startsWith("KEEP"));
+      assert.ok(mKeepPartial && mKeepPartial.disabled, "R9-H2 mobile: partial KEEP option must be disabled");
+
+      ws.sent.length = 0;
+      const mLoad2 = discBody.querySelectorAll("button").find((b) => b.textContent.includes("Load remaining decision text"));
+      assert.ok(mLoad2, "R9-H2 mobile: expected Load remaining decision text button");
+      mLoad2.click();
+      const mDecReq2 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mDecReq2 && mDecReq2.json.fromByteOffset === 60905 && mDecReq2.json.summaryRevision === 5);
+
+      ws.sent.length = 0;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "d2",
+          requestId: mDecReq2.json.requestId,
+          summaryRevision: 5,
+          fromIndex: 0,
+          fromOptionIndex: 0,
+          fromField: "option",
+          fromByteOffset: 60905,
+          totalDecisions: 1,
+          nextIndex: 1,
+          nextOptionIndex: 0,
+          nextField: "",
+          nextByteOffset: 0,
+          hasMore: false,
+          decisions: [
+            {
+              id: "u",
+              question: "Choose rollout?",
+              options: [""],
+              optionTokens: ["f3062ed5516c2552"],
+              optionStartIndex: 0,
+              totalOptions: 1,
+              optionByteOffset: 4,
+              optionTotalBytes: 4,
+              optionsTruncated: false,
+            },
+          ],
+        }),
+      );
+      const mAfterBtns = discBody.querySelectorAll("button").filter((b) => b.textContent.startsWith("KEEP"));
+      assert.equal(mAfterBtns.filter((b) => !b.disabled).length, 0, "R9-H2 mobile: KEEP prefix MUST NOT enable with DROP token");
+      assert.ok(
+        env.decodedFrames(ws).some((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "refreshDetail" && f.json?.discussionId === "d2"),
+        "R9-H2 mobile: inconsistent continuation must trigger refreshDetail",
+      );
+      assert.equal(chipsEl.hidden, true);
+
+      // R9-M2 Mobile: Reopening compacted approved handoff prompt disables Submit, streams full 90 KiB prompt
+      // via loadHandoffPrompt, and submits the complete 90 KiB prompt!
+      const mChunk1 = `M_APPROVED_START:${"M".repeat(45000)}`;
+      const mChunk2 = `${"N".repeat(45000)}:M_APPROVED_END`;
+      const mFullApproved = `${mChunk1}${mChunk2}`;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "d2",
+            topic: "Topic D2",
+            summaryRevision: 9,
+            handoffSummaryRevision: 9,
+            state: "unread_finished",
+            resolutionStatus: "verified",
+            handoffEligible: true,
+            currentBrief: "Mobile ready brief",
+            approvedHandoffPrompt: mChunk1.slice(0, 4096),
+            approvedHandoffPromptTruncated: true,
+            handoffPromptPreview: "Short mobile preview",
+            batchedUserDecisions: [],
+          }),
+        }),
+      );
+      ws.sent.length = 0;
+      const mHandoffOpenBtn = findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off");
+      assert.ok(mHandoffOpenBtn && !mHandoffOpenBtn.disabled);
+      mHandoffOpenBtn.click();
+
+      const mHandoffSubmit = env.document.getElementById("mobile-handoff-submit-btn");
+      const mHandoffPrompt = env.document.getElementById("mobile-handoff-prompt");
+      assert.equal(mHandoffSubmit.disabled, true, "R9-M2 mobile: Submit must be disabled while loading full prompt");
+      assert.equal(mHandoffPrompt.value, "", "R9-M2 mobile: truncated prefix must not populate editor as complete");
+      const mHpReq1 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadHandoffPrompt");
+      assert.ok(mHpReq1 && mHpReq1.json.fromField === "approved" && mHpReq1.json.summaryRevision === 9);
+
+      ws.sent.length = 0;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffPromptPage",
+          discussionId: "d2",
+          requestId: mHpReq1.json.requestId,
+          summaryRevision: 9,
+          staleRevision: false,
+          field: "approved",
+          byteOffset: 0,
+          totalBytes: mFullApproved.length,
+          chunk: mChunk1,
+          hasMore: true,
+          nextByteOffset: mChunk1.length,
+        }),
+      );
+      assert.equal(mHandoffSubmit.disabled, true);
+      const mHpReq2 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadHandoffPrompt");
+      assert.ok(mHpReq2 && mHpReq2.json.fromByteOffset === mChunk1.length);
+
+      ws.sent.length = 0;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffPromptPage",
+          discussionId: "d2",
+          requestId: mHpReq2.json.requestId,
+          summaryRevision: 9,
+          staleRevision: false,
+          field: "approved",
+          byteOffset: mChunk1.length,
+          totalBytes: mFullApproved.length,
+          chunk: mChunk2,
+          hasMore: false,
+          nextByteOffset: mFullApproved.length,
+        }),
+      );
+      assert.equal(mHandoffSubmit.disabled, false);
+      assert.equal(mHandoffPrompt.value, mFullApproved);
+
+      // R9-M1 Mobile (Ordering 1: session row ALREADY present when late result arrives):
+      // Start handoff on d2 -> authoritative openDiscussionId: "" -> broadcast openDiscussion("d2") ->
+      // late discussionHandoffResult(ok=true, sessionId="a1") MUST NOT redirect to a1!
+      ws.sent.length = 0;
+      mHandoffSubmit.click();
+      const mHoAct1 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff");
+      assert.ok(mHoAct1 && mHoAct1.json.prompt === mFullApproved, "R9-M2 mobile: handoff must send complete 90 KiB prompt");
+
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "3" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: true, activeTray: true, agentSessionId: "a1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "d2", topic: "Topic D2", state: "unread_finished", stateLabel: "Unread", summaryRevision: 9 },
+            ],
+          },
+        }),
+      );
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "d2" }));
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          requestId: mHoAct1.json.requestId,
+          discussionId: "d2",
+          ok: true,
+          sessionId: "a1",
+        }),
+      );
+      assert.equal(
+        env.document.getElementById("mobile-discussion-view").hidden,
+        false,
+        "R9-M1 mobile (session-before-result): authoritative close + same-discussion reopen must NOT redirect to a1",
+      );
+      ws.sent.length = 0;
+      composeInput.value = "";
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(countAnyOutboundWrite(), 0, "R9-M1 mobile (session-before-result): pressing Send must emit ZERO agent input");
+
+      // R9-M1 Mobile (Ordering 2: result arrives BEFORE session row a-new arrives!):
+      selectMobileQueueItem(env, "Topic D2");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "d2",
+            topic: "Topic D2",
+            summaryRevision: 10,
+            state: "unread_finished",
+            resolutionStatus: "verified",
+            handoffEligible: true,
+            currentBrief: "Mobile ready brief",
+            handoffPromptPreview: "Fresh rev 10 prompt",
+          }),
+        }),
+      );
+      findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off").click();
+      ws.sent.length = 0;
+      mHandoffSubmit.click();
+      const mHoAct2 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff");
+      assert.ok(mHoAct2);
+
+      // Authoritative close -> broadcast same-discussion reopen -> late result for a-new -> status introducing a-new!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "3" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: true, activeTray: true, agentSessionId: "a1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "d2", topic: "Topic D2", state: "unread_finished", stateLabel: "Unread", summaryRevision: 10 },
+            ],
+          },
+        }),
+      );
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "d2" }));
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          requestId: mHoAct2.json.requestId,
+          discussionId: "d2",
+          ok: true,
+          sessionId: "a-new",
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "4" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: false, activeTray: true, agentSessionId: "a1" },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "4", busy: true, focused: true, activeTray: true, agentSessionId: "a-new" },
+          ],
+          agentQueue: {
+            openDiscussionId: "d2",
+            sessions: [
+              { kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+              { kind: "agent", id: "a-new", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "4", state: "working", stateLabel: "Working" },
+              { kind: "discussion", id: "d2", topic: "Topic D2", state: "unread_finished", stateLabel: "Unread", summaryRevision: 10 },
+            ],
+          },
+        }),
+      );
+      assert.equal(
+        env.document.getElementById("mobile-discussion-view").hidden,
+        false,
+        "R9-M1 mobile (result-before-session): authoritative close + same-discussion reopen must NOT redirect when a-new arrives",
+      );
+      ws.sent.length = 0;
+      composeInput.value = "";
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(countAnyOutboundWrite(), 0, "R9-M1 mobile (result-before-session): pressing Send must emit ZERO agent input");
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -7030,6 +7796,7 @@ async function main() {
   await testDesktopAndMobileRound6Hardening();
   await testDesktopAndMobileRound7Hardening();
   await testDesktopAndMobileRound8Hardening();
+  await testDesktopAndMobileRound9Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

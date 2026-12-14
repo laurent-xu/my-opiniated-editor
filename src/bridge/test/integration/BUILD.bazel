@@ -98,10 +98,33 @@ py_test(
     deps = BRIDGE_TEST_DEPS,
 )
 
+cc_binary(
+    name = "libmoe_missing_test_dep.so",
+    srcs = ["missing_shared_lib_dep.cc"],
+    linkopts = ["-Wl,-soname,libmoe_missing_test_dep.so"],
+    linkshared = True,
+    visibility = ["//visibility:private"],
+)
+
+cc_import(
+    name = "missing_shared_lib_dep",
+    shared_library = ":libmoe_missing_test_dep.so",
+    visibility = ["//visibility:private"],
+)
+
+cc_binary(
+    name = "missing_shared_lib_fixture",
+    srcs = ["missing_shared_lib_fixture.cc"],
+    linkopts = ["-Wl,--no-as-needed"],
+    visibility = ["//visibility:private"],
+    deps = [":missing_shared_lib_dep"],
+)
+
 py_test(
     name = "browser_discussion_integration_test",
     srcs = ["browser_discussion_integration_test.py"],
     size = BRIDGE_TEST_SIZE,
+    data = [":missing_shared_lib_fixture"],
     tags = BRIDGE_TEST_TAGS,
     visibility = BRIDGE_SUITE_VISIBILITY,
     deps = BRIDGE_TEST_DEPS,
