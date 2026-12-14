@@ -65,6 +65,8 @@ std::string browser_discussion_js() {
     let handoffTarget = null;
     let handoffRequestCounter = 0;
     let pendingHandoffSubmission = null;
+    let handoffPromptRequestCounter = 0;
+    let pendingHandoffPromptLoad = null;
     let nudgeRequestCounter = 0;
     let pendingNudgeSubmission = null;
     let transcriptExpanded = false;
@@ -143,16 +145,30 @@ std::string browser_discussion_js() {
       const qTotalBytes = Number(incomingDec.questionTotalBytes || 0);
       const rTotalBytes = Number(incomingDec.recommendationTotalBytes || 0);
 
+      let inconsistent = false;
       let mergedQuestion = existingDec ? (existingDec.question || "") : "";
       if (qOffset > 0 && incomingDec.question) {
-        mergedQuestion = `${mergedQuestion}${incomingDec.question}`;
+        if (!existingDec || qOffset !== utf8ByteLength(mergedQuestion)) {
+          inconsistent = true;
+        } else {
+          mergedQuestion = `${mergedQuestion}${incomingDec.question}`;
+        }
       } else if (incomingDec.question) {
-        mergedQuestion = incomingDec.question;
+        if (optStart > 0 && existingDec && existingDec.question &&
+            incomingDec.question !== existingDec.question) {
+          inconsistent = true;
+        } else {
+          mergedQuestion = incomingDec.question;
+        }
       }
 
       let mergedRec = existingDec ? (existingDec.recommendation || "") : "";
       if (rOffset > 0 && incomingDec.recommendation) {
-        mergedRec = `${mergedRec}${incomingDec.recommendation}`;
+        if (!existingDec || rOffset !== utf8ByteLength(mergedRec)) {
+          inconsistent = true;
+        } else {
+          mergedRec = `${mergedRec}${incomingDec.recommendation}`;
+        }
       } else if (incomingDec.recommendation) {
         mergedRec = incomingDec.recommendation;
       }
@@ -168,14 +184,28 @@ std::string browser_discussion_js() {
         : [];
 
       if (optByteOffset > 0 && incomingOpts.length > 0) {
-        mergedOpts[optStart] = `${mergedOpts[optStart] || ""}${incomingOpts[0] || ""}`;
-        if (typeof incomingTokens[0] === "string" && incomingTokens[0]) {
-          mergedTokens[optStart] = incomingTokens[0];
-        }
-        if (optTotalBytes > 0 && (optByteOffset + utf8ByteLength(incomingOpts[0])) < optTotalBytes) {
+        const existingOpt = mergedOpts[optStart] || "";
+        const existingToken = typeof mergedTokens[optStart] === "string"
+          ? mergedTokens[optStart]
+          : "";
+        const incomingToken = typeof incomingTokens[0] === "string" ? incomingTokens[0] : "";
+        const contiguousOffset = existingDec !== null &&
+          optByteOffset === utf8ByteLength(existingOpt);
+        const tokenMatches = Boolean(incomingToken) &&
+          (!existingToken || existingToken === incomingToken);
+        if (!contiguousOffset || !tokenMatches) {
+          inconsistent = true;
+          mergedOpts[optStart] = "";
+          mergedTokens[optStart] = "";
           partialOpts.add(optStart);
         } else {
-          partialOpts.delete(optStart);
+          mergedOpts[optStart] = `${existingOpt}${incomingOpts[0] || ""}`;
+          mergedTokens[optStart] = incomingToken;
+          if (optTotalBytes > 0 && (optByteOffset + utf8ByteLength(incomingOpts[0])) < optTotalBytes) {
+            partialOpts.add(optStart);
+          } else {
+            partialOpts.delete(optStart);
+          }
         }
       } else if (incomingOpts.length > 0) {
         if (optStart === 0 && !existingDec) {
@@ -198,13 +228,17 @@ std::string browser_discussion_js() {
       const effectiveTotal = Math.max(totalOpts, mergedOpts.length);
       const qIncomplete = qTotalBytes > 0 && (qOffset + utf8ByteLength(incomingDec.question)) < qTotalBytes;
       const rIncomplete = rTotalBytes > 0 && (rOffset + utf8ByteLength(incomingDec.recommendation)) < rTotalBytes;
-      const textTruncated = Boolean(incomingDec.textTruncated) || qIncomplete || rIncomplete;
-      const loadedFromDecisionsPage = Boolean(fromDecisionsPage) ||
-        Boolean(existingDec && existingDec.loadedFromDecisionsPage);
-      const optionsElided = fromDecisionsPage
+      const textTruncated = inconsistent || Boolean(incomingDec.textTruncated) || qIncomplete || rIncomplete;
+      const loadedFromDecisionsPage = inconsistent
         ? false
-        : (Boolean(incomingDec.optionsElided) || Boolean(existingDec && existingDec.optionsElided));
-      const optsTruncated = Boolean(incomingDec.optionsTruncated) ||
+        : (Boolean(fromDecisionsPage) || Boolean(existingDec && existingDec.loadedFromDecisionsPage));
+      const optionsElided = inconsistent
+        ? true
+        : (fromDecisionsPage
+            ? false
+            : (Boolean(incomingDec.optionsElided) || Boolean(existingDec && existingDec.optionsElided)));
+      const optsTruncated = inconsistent ||
+        Boolean(incomingDec.optionsTruncated) ||
         optionsElided ||
         partialOpts.size > 0 ||
         mergedOpts.length < effectiveTotal;
@@ -222,6 +256,7 @@ std::string browser_discussion_js() {
         optionsElided,
         optionsTruncated: optsTruncated,
         loadedFromDecisionsPage,
+        _inconsistent: inconsistent,
       };
     }
 
@@ -543,6 +578,7 @@ std::string browser_discussion_js() {
       const actionPayload = {
         action: "loadDecisions",
         discussionId: openId,
+        summaryRevision: pendingDecisionsRequest.summaryRevision,
         fromIndex,
         maxTurns: 10,
         requestId,
@@ -1720,15 +1756,59 @@ std::string browser_discussion_js() {
       }
       if (handoffSubmitBtn) {
         const submitting = pendingHandoffSubmission !== null;
-        handoffSubmitBtn.disabled = handoffTarget.stale || submitting;
-        handoffSubmitBtn.textContent = submitting ? "Launching..." : "Launch Implementer";
+        const loadingPrompt = Boolean(handoffTarget.promptLoading);
+        const incompletePrompt = Boolean(handoffTarget.promptIncomplete);
+        handoffSubmitBtn.disabled = handoffTarget.stale || loadingPrompt || incompletePrompt || submitting;
+        handoffSubmitBtn.textContent = loadingPrompt
+          ? "Loading full prompt..."
+          : (submitting ? "Launching..." : "Launch Implementer");
+      }
+      if (handoffPromptInput) {
+        handoffPromptInput.disabled = Boolean(handoffTarget.promptLoading);
+      }
+    }
+
+    function requestHandoffPromptPage(discussionId, summaryRevision, field, byteOffset = 0, existingChunks = []) {
+      const requestId = `dhp-${CLIENT_TAB_ID}-${++handoffPromptRequestCounter}`;
+      pendingHandoffPromptLoad = {
+        requestId,
+        discussionId,
+        summaryRevision: Number(summaryRevision || 0),
+        field,
+        chunks: existingChunks,
+        nextByteOffset: Number(byteOffset || 0),
+      };
+      const sent = sendDiscussionAction({
+        action: "loadHandoffPrompt",
+        discussionId,
+        summaryRevision: Number(summaryRevision || 0),
+        fromField: field,
+        fromByteOffset: Number(byteOffset || 0),
+        requestId,
+      });
+      if (sent !== true) {
+        pendingHandoffPromptLoad = null;
+        if (handoffTarget && handoffTarget.discussionId === discussionId) {
+          handoffTarget.promptLoading = false;
+          handoffTarget.promptIncomplete = true;
+          setHandoffError("Disconnected while loading complete prompt; click Refresh Preview once reconnected.");
+          syncHandoffDialogState();
+        }
       }
     }
 
     function bindHandoffTargetFromDetail(detail, preferFreshPreview = false) {
+      pendingHandoffPromptLoad = null;
       const participants = Array.isArray(detail.participants)
         ? detail.participants.map((p) => ({ wire: p.wire, label: p.label || p.wire }))
         : [];
+      const sameHandoffRev = Number(detail.handoffSummaryRevision || 0) > 0 &&
+        Number(detail.handoffSummaryRevision || 0) === Number(detail.summaryRevision || 0) &&
+        (Boolean(detail.approvedHandoffPrompt) || Boolean(detail.approvedHandoffPromptTruncated));
+      const useApproved = !preferFreshPreview && sameHandoffRev;
+      const needsFullLoad = useApproved
+        ? Boolean(detail.approvedHandoffPromptTruncated)
+        : Boolean(detail.handoffPromptPreviewTruncated);
       handoffTarget = {
         discussionId: detail.id,
         topic: detail.topic || detail.id,
@@ -1739,6 +1819,8 @@ std::string browser_discussion_js() {
         hasLiveImplementer: Boolean(detail.hasLiveImplementer),
         boundImplementerSessionId: detail.boundImplementerSessionId || null,
         stale: false,
+        promptLoading: needsFullLoad,
+        promptIncomplete: needsFullLoad,
         latestDetail: detail,
       };
       const defaultProvider = detail.boundImplementerProvider &&
@@ -1750,16 +1832,26 @@ std::string browser_discussion_js() {
         handoffReplaceCheckbox.checked = false;
       }
       if (handoffPromptInput) {
-        const sameHandoffRev = Boolean(detail.approvedHandoffPrompt) &&
-          Number(detail.handoffSummaryRevision || 0) > 0 &&
-          Number(detail.handoffSummaryRevision || 0) === Number(detail.summaryRevision || 0);
-        handoffPromptInput.value = (!preferFreshPreview && sameHandoffRev)
-          ? detail.approvedHandoffPrompt
-          : (detail.handoffPromptPreview || "");
+        handoffPromptInput.value = needsFullLoad
+          ? ""
+          : (useApproved ? (detail.approvedHandoffPrompt || "") : (detail.handoffPromptPreview || ""));
       }
-      setHandoffError("");
+      setHandoffError(
+        needsFullLoad
+          ? "Complete handoff prompt was compacted in summary; loading full prompt..."
+          : "",
+      );
       renderHandoffProviders();
       syncHandoffDialogState();
+      if (needsFullLoad) {
+        requestHandoffPromptPage(
+          detail.id,
+          Number(detail.summaryRevision || 0),
+          useApproved ? "approved" : "preview",
+          0,
+          [],
+        );
+      }
     }
 
     function openHandoffDialog(detail) {
@@ -1795,6 +1887,10 @@ std::string browser_discussion_js() {
       }
       if (handoffTarget.stale) {
         setHandoffError("Summary changed since preview opened; click Refresh Preview first.");
+        return;
+      }
+      if (handoffTarget.promptLoading || handoffTarget.promptIncomplete) {
+        setHandoffError("Full handoff prompt is still loading or incomplete; wait or click Refresh Preview.");
         return;
       }
       if (!handoffTarget.participants.some((p) => p.wire === handoffSelectedProvider)) {
@@ -1905,6 +2001,7 @@ std::string browser_discussion_js() {
     if (handoffCancelBtn) {
       handoffCancelBtn.addEventListener("click", () => {
         pendingHandoffSubmission = null;
+        pendingHandoffPromptLoad = null;
         handoffTarget = null;
         handoffDialog?.close();
       });
@@ -1921,6 +2018,7 @@ std::string browser_discussion_js() {
       });
       handoffDialog.addEventListener("close", () => {
         pendingHandoffSubmission = null;
+        pendingHandoffPromptLoad = null;
         handoffTarget = null;
         if (!isOpen()) {
           focusActiveTerminal();
@@ -2121,18 +2219,110 @@ std::string browser_discussion_js() {
         renderAll();
         return;
       }
+      if (detail.event === "discussionHandoffPromptPage" && detail.discussionId) {
+        if (!pendingHandoffPromptLoad ||
+            detail.discussionId !== pendingHandoffPromptLoad.discussionId ||
+            detail.requestId !== pendingHandoffPromptLoad.requestId) {
+          return;
+        }
+        const pendingLoad = pendingHandoffPromptLoad;
+        const pageRev = Number(detail.summaryRevision || 0);
+        const pageOffset = Number(detail.byteOffset || 0);
+        const pageField = String(detail.field || "");
+        if (detail.staleRevision ||
+            (pageRev > 0 && pendingLoad.summaryRevision > 0 && pageRev !== pendingLoad.summaryRevision) ||
+            pageField !== pendingLoad.field ||
+            pageOffset !== pendingLoad.nextByteOffset) {
+          pendingHandoffPromptLoad = null;
+          if (handoffTarget && handoffTarget.discussionId === pendingLoad.discussionId) {
+            handoffTarget.promptLoading = false;
+            handoffTarget.promptIncomplete = true;
+            handoffTarget.stale = true;
+            setHandoffError("Discussion changed while loading full prompt; click Refresh Preview.");
+            syncHandoffDialogState();
+          }
+          sendDiscussionAction({ action: "refreshDetail", discussionId: pendingLoad.discussionId });
+          return;
+        }
+        const chunkText = typeof detail.chunk === "string" ? detail.chunk : "";
+        const nextChunks = pendingLoad.chunks.concat([chunkText]);
+        const nextOff = Number(detail.nextByteOffset || (pageOffset + utf8ByteLength(chunkText)));
+        if (detail.hasMore) {
+          if (nextOff <= pageOffset) {
+            pendingHandoffPromptLoad = null;
+            if (handoffTarget && handoffTarget.discussionId === pendingLoad.discussionId) {
+              handoffTarget.promptLoading = false;
+              handoffTarget.promptIncomplete = true;
+              setHandoffError("Unable to load complete handoff prompt; click Refresh Preview.");
+              syncHandoffDialogState();
+            }
+            return;
+          }
+          requestHandoffPromptPage(
+            pendingLoad.discussionId,
+            pendingLoad.summaryRevision,
+            pendingLoad.field,
+            nextOff,
+            nextChunks,
+          );
+          return;
+        }
+        pendingHandoffPromptLoad = null;
+        if (handoffTarget &&
+            handoffTarget.discussionId === pendingLoad.discussionId &&
+            handoffTarget.summaryRevision === pendingLoad.summaryRevision) {
+          const fullPrompt = nextChunks.join("");
+          handoffTarget.promptLoading = false;
+          handoffTarget.promptIncomplete = false;
+          if (handoffPromptInput) {
+            handoffPromptInput.value = fullPrompt;
+          }
+          setHandoffError("");
+          syncHandoffDialogState();
+        }
+        return;
+      }
       if (detail.event === "discussionDecisionsPage" && detail.discussionId) {
         const fromIdx = Number(detail.fromIndex ?? 0);
         const fromOptIdx = Number(detail.fromOptionIndex ?? 0);
         const fromField = String(detail.fromField ?? "");
         const fromByteOffset = Number(detail.fromByteOffset ?? 0);
         if (!pendingDecisionsRequest || detail.discussionId !== openId ||
-            detail.requestId !== pendingDecisionsRequest.requestId ||
-            fromIdx !== pendingDecisionsRequest.fromIndex ||
-            fromOptIdx !== pendingDecisionsRequest.fromOptionIndex ||
-            fromField !== String(pendingDecisionsRequest.fromField || "") ||
-            fromByteOffset !== Number(pendingDecisionsRequest.fromByteOffset || 0) ||
-            (activeDetail && Number(activeDetail.summaryRevision || 0) !== pendingDecisionsRequest.summaryRevision)) {
+            detail.requestId !== pendingDecisionsRequest.requestId) {
+          return;
+        }
+        const expectedReq = pendingDecisionsRequest;
+        const pageRev = Number(detail.summaryRevision || 0);
+        const cursorMismatch = fromIdx !== expectedReq.fromIndex ||
+          fromOptIdx !== expectedReq.fromOptionIndex ||
+          fromField !== String(expectedReq.fromField || "") ||
+          fromByteOffset !== Number(expectedReq.fromByteOffset || 0);
+        const revisionMismatch = Boolean(detail.staleRevision) ||
+          cursorMismatch ||
+          (pageRev > 0 && expectedReq.summaryRevision > 0 && pageRev !== expectedReq.summaryRevision) ||
+          (activeDetail && Number(activeDetail.summaryRevision || 0) !== expectedReq.summaryRevision);
+        if (revisionMismatch) {
+          pendingDecisionsRequest = null;
+          decisionsLoading = false;
+          resetDecisionsPagination(openId, 0);
+          if (activeDetail && activeDetail.id === detail.discussionId) {
+            activeDetail = {
+              ...activeDetail,
+              decisionsTruncated: true,
+              batchedUserDecisions: (Array.isArray(activeDetail.batchedUserDecisions)
+                ? activeDetail.batchedUserDecisions
+                : []).map((d) => ({
+                  ...d,
+                  optionsElided: true,
+                  optionsTruncated: true,
+                  textTruncated: true,
+                  loadedFromDecisionsPage: false,
+                })),
+            };
+          }
+          setComposerNotice("Decision options changed while loading \u2014 refreshing...", openId);
+          sendDiscussionAction({ action: "refreshDetail", discussionId: openId });
+          renderBody();
           return;
         }
         pendingDecisionsRequest = null;
@@ -2145,14 +2335,30 @@ std::string browser_discussion_js() {
           const serverNextByteOffset = Number(detail.nextByteOffset ?? 0);
           const totalDecisions = Number(detail.totalDecisions ?? activeDetail.totalBatchedUserDecisions ?? incoming.length);
           const mergedIncoming = [];
+          let anyInconsistent = false;
           for (let offset = 0; offset < incoming.length; ++offset) {
             const dec = incoming[offset];
             if (!dec || !dec.id) {
               continue;
             }
+            if (offset === 0 && expectedReq.fromByteOffset > 0) {
+              if ((expectedReq.fromField === "option" &&
+                   Number(dec.optionByteOffset || 0) !== expectedReq.fromByteOffset) ||
+                  (expectedReq.fromField === "question" &&
+                   Number(dec.questionByteOffset || 0) !== expectedReq.fromByteOffset) ||
+                  (expectedReq.fromField === "recommendation" &&
+                   Number(dec.recommendationByteOffset || 0) !== expectedReq.fromByteOffset)) {
+                anyInconsistent = true;
+                break;
+              }
+            }
             const serverIdx = fromIdx + offset;
             const prevDec = decisionsPagination.fullById.get(dec.id) || null;
             const merged = mergeDecisionOptions(prevDec, dec, true);
+            if (merged._inconsistent) {
+              anyInconsistent = true;
+              break;
+            }
             decisionsPagination.fullById.set(dec.id, merged);
             decisionsPagination.orderByIndex.set(serverIdx, dec.id);
             const decisionComplete = !merged.optionsElided && !merged.optionsTruncated && !merged.textTruncated &&
@@ -2163,6 +2369,27 @@ std::string browser_discussion_js() {
               decisionsPagination.coveredIndices.add(serverIdx);
             }
             mergedIncoming.push(merged);
+          }
+          if (anyInconsistent) {
+            resetDecisionsPagination(activeDetail.id, 0);
+            activeDetail = {
+              ...activeDetail,
+              decisionsTruncated: true,
+              batchedUserDecisions: (Array.isArray(activeDetail.batchedUserDecisions)
+                ? activeDetail.batchedUserDecisions
+                : []).map((d) => ({
+                  ...d,
+                  optionsElided: true,
+                  optionsTruncated: true,
+                  textTruncated: true,
+                  loadedFromDecisionsPage: false,
+                })),
+            };
+            setComposerNotice("Decision options changed while loading \u2014 refreshing...", activeDetail.id);
+            sendDiscussionAction({ action: "refreshDetail", discussionId: activeDetail.id });
+            renderComposerChips();
+            renderBody();
+            return;
           }
           decisionsPagination.discussionId = activeDetail.id;
           decisionsPagination.summaryRevision = Number(activeDetail.summaryRevision || 0);
@@ -2338,6 +2565,15 @@ std::string browser_discussion_js() {
       pendingTranscriptRequest = null;
       decisionsLoading = false;
       pendingDecisionsRequest = null;
+      if (pendingHandoffPromptLoad !== null) {
+        pendingHandoffPromptLoad = null;
+        if (handoffTarget && handoffTarget.promptLoading) {
+          handoffTarget.promptLoading = false;
+          handoffTarget.promptIncomplete = true;
+          setHandoffError("Disconnected while loading complete prompt; click Refresh Preview once reconnected.");
+          syncHandoffDialogState();
+        }
+      }
       lastAckedRevisionById.clear();
       if (pendingHandoffSubmission) {
         pendingHandoffSubmission = null;

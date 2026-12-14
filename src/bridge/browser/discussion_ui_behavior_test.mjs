@@ -1005,6 +1005,15 @@ function findButtonByText(root, text) {
   return root.querySelectorAll("button").find((b) => b.textContent.trim() === text) || null;
 }
 
+function selectMobileQueueItem(env, textSubstring, tabId = "mobile-tab-agents") {
+  env.document.getElementById("mobile-queue-btn").click();
+  env.document.getElementById(tabId).click();
+  const list = env.document.getElementById("mobile-queue-list");
+  const card = list.children.find((el) => el.textContent.includes(textSubstring));
+  assert.ok(card, `expected mobile queue card containing "${textSubstring}"`);
+  card.click();
+}
+
 function assertJsonEqual(actual, expected, message) {
   assert.deepEqual(JSON.parse(JSON.stringify(actual)), expected, message);
 }
@@ -2381,7 +2390,10 @@ function testMobileRound2Hardening() {
       }),
     );
 
+    // R9-H1: Broadcast openDiscussion keeps composer empty; explicit local selection restores saved draft!
     ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+    assert.equal(composeInput.value, "", "broadcast openDiscussion must not auto-restore saved draft");
+    selectMobileQueueItem(env, "Storage engine");
     assert.equal(composeInput.value, "Mobile draft for disc-1");
     composeInput.value = "";
     composeInput.dispatchEvent(new FakeEvent("input"));
@@ -3218,7 +3230,7 @@ async function testDesktopAndMobileRound3Hardening() {
       assert.equal(composeInput.value, "", "shell draft must NEVER leak into newly attached agent-3");
 
       // (d) Discussion draft must NOT leak when disc-1 is archived and mobile auto-switches to agent-3!
-      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      selectMobileQueueItem(env, "Storage engine");
       composeInput.value = "Nudge draft for disc-1";
       composeInput.dispatchEvent(new FakeEvent("input"));
       ws.simulateFrame(
@@ -3261,7 +3273,11 @@ async function testDesktopAndMobileRound3Hardening() {
           },
         }),
       );
+      // R9-H1: Broadcast openDiscussion preserves invalidation barrier & keeps composer empty;
+      // explicit local selection via Queue restores the saved draft!
       ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      assert.equal(composeInput.value, "", "broadcast openDiscussion after disappearance must keep composer empty");
+      selectMobileQueueItem(env, "Storage engine");
       assert.equal(composeInput.value, "Nudge draft for disc-1");
       ws.simulateFrame(
         BRIDGE_PARENT_STATUS,
@@ -3316,7 +3332,11 @@ async function testDesktopAndMobileRound3Hardening() {
       );
       assert.equal(composeInput.value, "", "disc-1 draft must stay isolated when reconciling to disc-2");
       // Return to disc-1 for remaining R3 assertions.
+      // R9-H1: Broadcast openDiscussion preserves invalidation barrier & keeps composer empty;
+      // explicit local selection via Queue restores the saved draft!
       ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      assert.equal(composeInput.value, "", "broadcast openDiscussion after disappearance must keep composer empty");
+      selectMobileQueueItem(env, "Storage engine");
       assert.equal(composeInput.value, "Nudge draft for disc-1");
 
       // R3-M2 & R3-M5 on mobile: summaryTruncated banner + historical approvedHandoffPrompt ignored on newer rev!
@@ -3998,7 +4018,9 @@ async function testDesktopAndMobileRound4Hardening() {
         }),
       );
       ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
-      assert.equal(composeInput.value, "Retryable mobile nudge", "mobile disc-1 draft must restore");
+      assert.equal(composeInput.value, "", "broadcast openDiscussion must not auto-restore disc-1 draft");
+      selectMobileQueueItem(env, "Storage engine");
+      assert.equal(composeInput.value, "Retryable mobile nudge", "mobile disc-1 draft must restore on explicit selection");
       assert.equal(chipsEl.hidden, false, "mobile disc-1 decision chip must survive switch and rejection");
       assert.ok(noticeBar.textContent.includes("Mobile persist failed for disc-1"));
 
@@ -4632,8 +4654,8 @@ async function testDesktopAndMobileRound5Hardening() {
       );
       assert.ok(activeTitle.textContent.includes("Auth overhaul"), "R5-M5: must reconcile to disc-2 on first complete status");
 
-      // Return to disc-1 -> BOTH text draft AND structured chip MUST survive!
-      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      // Return explicitly to disc-1 via Queue -> BOTH text draft AND structured chip MUST survive!
+      selectMobileQueueItem(env, "Storage engine");
       assert.equal(composeInput.value, "Survive minimal reconnect", "R5-M5: text draft must survive return to disc-1");
       assert.equal(chipsEl.hidden, false, "R5-M5: structured selection chip must survive minimal reconnect + reconciliation");
       assert.ok(chipsEl.textContent.includes("u1"));
@@ -5387,6 +5409,8 @@ async function testDesktopAndMobileRound6Hardening() {
       );
 
       // R6-H4 on Mobile: Multi-page option continuation merges all options & submits option index 3!
+      // Explicitly select disc-2 via Queue so the earlier R6-H1 invalidation barrier is cleared.
+      selectMobileQueueItem(env, "New selection");
       ws.simulateFrame(
         BRIDGE_UI_EVENT,
         JSON.stringify({
