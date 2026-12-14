@@ -715,8 +715,20 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
               break;
             }
             if (sel.option_index >= dec_it->options.size()) {
+              send_discussion_detail_event(channels.view, *target_disc, queue, agent.runtime);
               emit_nudge_error("Selected option index for decision '" + sel.decision_id +
                                "' is invalid.");
+              options_valid = false;
+              break;
+            }
+            // R5-H3: Verify immutable option token against the exact full option text so an
+            // option reorder or revision change NEVER silently submits a different choice!
+            std::string const expected_token =
+                discussion_option_token(dec_it->options[sel.option_index]);
+            if (sel.option_token.empty() || sel.option_token != expected_token) {
+              send_discussion_detail_event(channels.view, *target_disc, queue, agent.runtime);
+              emit_nudge_error("Selected option for decision '" + sel.decision_id +
+                               "' changed; please reselect.");
               options_valid = false;
               break;
             }

@@ -1171,6 +1171,13 @@ int run_workspace_parent() {
     if (process_pending_pane_pastes(*trays, agent, clipboard)) {
       publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
     }
+    if (trays->destroy_exited_trays()) {
+      if (reconcile_closed_or_missing_panes(*trays, agent, services)) {
+        reload_agent_overlay_if_open(agent, services);
+      }
+      publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
+      redraw_active_surface(*trays, agent, services, browser_pane_view);
+    }
     process_pending_delayed_writes(*trays, agent);
     static_cast<void>(poll_pending_discussion_creates(*trays, command_dispatcher, agent, services,
                                                       channels, browser_pane_view));
@@ -1180,14 +1187,6 @@ int run_workspace_parent() {
         services.ledger.overlay == nullptr && services.search_editor_overlay == nullptr &&
         services.search_history_overlay == nullptr) {
       maybe_redraw_agent_picker_preview(*trays, agent, /*force=*/false);
-    }
-
-    if (trays->destroy_exited_trays()) {
-      if (reconcile_closed_or_missing_panes(*trays, agent, services)) {
-        reload_agent_overlay_if_open(agent, services);
-      }
-      publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
-      redraw_active_surface(*trays, agent, services, browser_pane_view);
     }
 
     auto const steady_now = std::chrono::steady_clock::now();

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "google/protobuf/json/json.h"
+#include "src/base/sha256.h"
 #include "src/parent/agent/provider_event_wire.pb.h"
 #include "src/parent/clipboard/clipboard_wire.pb.h"
 #include "src/parent/discussion/discussion_reducer.h"
@@ -203,6 +204,7 @@ std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
     action.selected_options.push_back(BrowserDiscussionSelectedOptionPayload{
         .decision_id = opt.decision_id(),
         .option_index = opt.option_index(),
+        .option_token = opt.option_token(),
     });
   }
   return action;
@@ -377,6 +379,10 @@ std::optional<std::string> serialize_open_ledger_dispatch_event(std::string_view
   message.set_event("openLedgerDispatch");
   message.set_item_id(std::string(item_id));
   return serialize_ui_proto(message);
+}
+
+std::string discussion_option_token(std::string_view const full_option_text) {
+  return base::sha256_hex(full_option_text).substr(0U, 16U);
 }
 
 std::optional<std::string> serialize_open_discussion_event(DiscussionId const& discussion_id) {
@@ -669,6 +675,7 @@ std::optional<std::string> serialize_discussion_detail_event(
     entry->set_question(dec.question);
     for (std::string const& opt : dec.options) {
       entry->add_options(opt);
+      entry->add_option_tokens(discussion_option_token(opt));
     }
     entry->set_recommendation(dec.recommendation);
   }
@@ -887,6 +894,7 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
     entry->set_question(sanitize_utf8_wire_text(dec.question, dec.question.size()));
     for (std::string const& opt : dec.options) {
       entry->add_options(sanitize_utf8_wire_text(opt, opt.size()));
+      entry->add_option_tokens(discussion_option_token(opt));
     }
     entry->set_recommendation(
         sanitize_utf8_wire_text(dec.recommendation, dec.recommendation.size()));
@@ -906,7 +914,8 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
     }
 
     // Even a single decision exceeded clamped_max_bytes: compact its text using middle-elision
-    // while keeping exact option indices intact so server-side selection still resolves verbatim!
+    // while keeping exact option indices and immutable option_tokens intact, then shed trailing
+    // options/fields if needed so the serialized frame NEVER violates clamped_max_bytes (R5-H4).
     entry->set_question(sanitize_utf8_wire_text(entry->question(), 1024U));
     entry->set_recommendation(sanitize_utf8_wire_text(entry->recommendation(), 512U));
     std::size_t opt_cap = 2048U;
@@ -922,6 +931,30 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
         break;
       }
       opt_cap /= 2U;
+    }
+    while (entry->options_size() > 0 && (!probe.has_value() || probe->size() > clamped_max_bytes)) {
+      int const drop_count = std::max(1, entry->options_size() / 2);
+      int const keep_count = entry->options_size() - drop_count;
+      entry->mutable_options()->DeleteSubrange(keep_count, drop_count);
+      if (entry->option_tokens_size() > keep_count) {
+        entry->mutable_option_tokens()->DeleteSubrange(keep_count,
+                                                       entry->option_tokens_size() - keep_count);
+      }
+      entry->set_options_truncated(true);
+      probe = serialize_ui_proto(message);
+    }
+    if (!probe.has_value() || probe->size() > clamped_max_bytes) {
+      entry->set_question(sanitize_utf8_wire_text(entry->question(), 128U));
+      entry->set_recommendation(sanitize_utf8_wire_text(entry->recommendation(), 64U));
+      probe = serialize_ui_proto(message);
+    }
+    if (!probe.has_value() || probe->size() > clamped_max_bytes) {
+      entry->clear_question();
+      entry->clear_recommendation();
+      probe = serialize_ui_proto(message);
+    }
+    if (!probe.has_value() || probe->size() > clamped_max_bytes) {
+      message.clear_decisions();
     }
     next = idx + 1U;
     break;

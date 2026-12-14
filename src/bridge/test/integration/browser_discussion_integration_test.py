@@ -1962,14 +1962,24 @@ sleep 30
                 dec_page["decisions"][0]["options"], [full_opt_1, full_opt_2]
             )
             self.assertFalse(bool(dec_page["decisions"][0].get("optionsTruncated")))
+            opt_tokens = dec_page["decisions"][0].get("optionTokens", [])
+            self.assertEqual(len(opt_tokens), 2)
+            self.assertNotEqual(opt_tokens[0], opt_tokens[1])
 
-            # R4-H6: Invalid optionIndex rejected with correlated discussionNudgeResult(ok=False).
+            # R4-H6 + R5-H3: Invalid optionIndex or mismatched/missing optionToken rejected with
+            # correlated discussionNudgeResult(ok=False) leaving u1 open!
             client.send_discussion_action(
                 {
                     "action": "nudge",
                     "discussionId": "disc-1",
                     "message": "",
-                    "selectedOptions": [{"decisionId": "u1", "optionIndex": 99}],
+                    "selectedOptions": [
+                        {
+                            "decisionId": "u1",
+                            "optionIndex": 99,
+                            "optionToken": opt_tokens[1],
+                        }
+                    ],
                     "requestId": "req-r4-bad-opt",
                 }
             )
@@ -1981,13 +1991,43 @@ sleep 30
             )
             self.assertIs(bad_opt.get("ok"), False)
 
-            # R4-H6: Valid selectedOptions resolves FULL untruncated option text server-side!
             client.send_discussion_action(
                 {
                     "action": "nudge",
                     "discussionId": "disc-1",
                     "message": "",
-                    "selectedOptions": [{"decisionId": "u1", "optionIndex": 1}],
+                    "selectedOptions": [
+                        {
+                            "decisionId": "u1",
+                            "optionIndex": 1,
+                            "optionToken": opt_tokens[0],
+                        }
+                    ],
+                    "requestId": "req-r5-stale-token",
+                }
+            )
+            stale_tok = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionNudgeResult"
+                and e.get("requestId") == "req-r5-stale-token",
+                "mismatched optionToken rejected",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(stale_tok.get("ok"), False)
+            self.assertIn("changed", str(stale_tok.get("error", "")))
+
+            # R4-H6 + R5-H3: Valid selectedOptions with matching optionToken resolves FULL text!
+            client.send_discussion_action(
+                {
+                    "action": "nudge",
+                    "discussionId": "disc-1",
+                    "message": "",
+                    "selectedOptions": [
+                        {
+                            "decisionId": "u1",
+                            "optionIndex": 1,
+                            "optionToken": opt_tokens[1],
+                        }
+                    ],
                     "requestId": "req-r4-good-opt",
                 }
             )

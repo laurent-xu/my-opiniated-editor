@@ -117,6 +117,7 @@ message ClaudeJsonEnvelopeWire {
 message BrowserDiscussionSelectedOption {
   string decision_id = 1;
   uint32 option_index = 2;
+  string option_token = 3;
 }
 
 message BrowserDiscussionAction {
@@ -190,6 +191,7 @@ message DiscussionUserDecisionEvent {
   repeated string options = 3;
   string recommendation = 4;
   bool options_truncated = 5;
+  repeated string option_tokens = 6;
 }
 
 message DiscussionUserNudgeEvent {

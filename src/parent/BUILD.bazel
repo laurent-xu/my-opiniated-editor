@@ -3,6 +3,7 @@ cc_library(
     srcs = ["workspace_parent_wire.cc"],
     hdrs = ["workspace_parent_wire.h"],
     deps = [
+        "//src/base:sha256",
         "//src/base:terminal_size",
         "//src/parent/agent:agent_session",
         "//src/parent/agent:provider_event_wire_cc_proto",
@@ -56,6 +57,7 @@ cc_library(
         "//src/base:file_descriptor",
         "//src/base:private_temp_file",
         "//src/base:process_id",
+        "//src/base:sha256",
         "//src/base:terminal_size",
         "//src/parent/agent:agent_picker_preview",
         "//src/parent/agent:agent_provider_event_channel",

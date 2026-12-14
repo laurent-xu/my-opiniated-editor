@@ -102,6 +102,7 @@ struct BrowserLedgerActionPayload {
 struct BrowserDiscussionSelectedOptionPayload {
   std::string decision_id;
   std::uint32_t option_index = 0U;
+  std::string option_token;
 };
 
 struct BrowserDiscussionActionPayload {
@@ -174,6 +175,8 @@ std::optional<std::string> serialize_clipboard_sync_payload(ClipboardEntry const
 std::optional<std::string> serialize_open_ledger_dispatch_event(std::string_view item_id);
 
 std::optional<std::string> serialize_open_discussion_event(DiscussionId const& discussion_id);
+
+std::string discussion_option_token(std::string_view full_option_text);
 
 std::optional<std::string> serialize_discussion_detail_event(
     Discussion const& discussion, std::optional<std::size_t> priority_rank = std::nullopt,

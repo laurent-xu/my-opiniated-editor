@@ -210,10 +210,60 @@ std::string mobile_js() {
   let mobileDecisionsLoading = false;
   let mobileDecisionsRequestCounter = 0;
   let pendingMobileDecisionsRequest = null;
+  let mobileDecisionsPagination = {
+    discussionId: null,
+    summaryRevision: 0,
+    nextIndex: 0,
+    hasMore: false,
+    loadedCount: 0,
+  };
   const selectedDecisionsByDiscussionId = new Map();
   const mobileDiscussionNoticeById = new Map();
   const mobileDraftsByTarget = new Map();
   const lastAckedDiscussionRev = new Map();
+
+  function resetMobileDecisionsPagination(discussionId, summaryRevision = 0) {
+    mobileDecisionsPagination = {
+      discussionId: discussionId || null,
+      summaryRevision: Number(summaryRevision || 0),
+      nextIndex: 0,
+      hasMore: false,
+      loadedCount: 0,
+    };
+  }
+
+  function reconcileMobileSelectedDecisionOption(selectedDecisions, id, entry, matched) {
+    if (!entry || !Number.isInteger(entry.optionIndex) || entry.optionIndex < 0) {
+      return false;
+    }
+    const opts = Array.isArray(matched.options) ? matched.options : [];
+    const tokens = Array.isArray(matched.optionTokens) ? matched.optionTokens : [];
+    if (entry.optionIndex >= opts.length) {
+      selectedDecisions.delete(id);
+      return true;
+    }
+    const nextToken = typeof tokens[entry.optionIndex] === "string"
+      ? tokens[entry.optionIndex]
+      : "";
+    const prevToken = typeof entry.optionToken === "string" ? entry.optionToken : "";
+    if (prevToken || nextToken) {
+      if (prevToken !== nextToken) {
+        selectedDecisions.delete(id);
+        return true;
+      }
+    } else if (!entry.wasTruncated && entry.label && entry.label !== opts[entry.optionIndex]) {
+      selectedDecisions.delete(id);
+      return true;
+    }
+    entry.label = opts[entry.optionIndex];
+    entry.optionToken = nextToken;
+    entry.wasTruncated = Boolean(matched.optionsTruncated);
+    return false;
+  }
+
+  function isIncompleteQueueStatus(status) {
+    return Boolean(status?.statusTruncated || !status?.agentQueue || status.agentQueue.sessionsTruncated);
+  }
   let selectedDiscussionParticipants = "antigravity,codex";
   let mobileHandoffProvider = "";
   let mobileHandoffTarget = null;
@@ -474,8 +524,33 @@ std::string mobile_js() {
     }
   }
 
+  function isLiveAgentSessionForPane(session, pane) {
+    if (!session || session.kind === "discussion") {
+      return false;
+    }
+    if (session.state === "closed" || session.state === "archived") {
+      return false;
+    }
+    if (session.state === "action" &&
+        String(session.reason || "").toLowerCase().includes("interrupt")) {
+      return false;
+    }
+    if (pane && pane.agentSessionId !== session.id) {
+      return false;
+    }
+    return true;
+  }
+
   function isSyncingAgentPaneTarget(target) {
     return Boolean(target && !target.session && target.pane && target.pane.agentSessionId);
+  }
+
+  function isInactiveAgentTarget(target) {
+    return Boolean(target && target.inactiveAgent);
+  }
+
+  function isNonWritableAgentTarget(target) {
+    return isSyncingAgentPaneTarget(target) || isInactiveAgentTarget(target);
   }
 
   function defaultRawModeForTarget(target) {
@@ -483,7 +558,7 @@ std::string mobile_js() {
   }
 
   function desiredRawModeForTarget(target) {
-    if (!target || isSyncingAgentPaneTarget(target)) {
+    if (!target || isNonWritableAgentTarget(target)) {
       return false;
     }
     const key = paneMapKey(target.trayKey, target.paneId);
@@ -580,7 +655,7 @@ std::string mobile_js() {
     };
     syncTerminalInputMode(record);
     terminal.onData((data) => {
-      if (activeMountedKey === record.key && !isSyncingAgentPaneTarget(activePaneTarget()) &&
+      if (activeMountedKey === record.key && !isNonWritableAgentTarget(activePaneTarget()) &&
           (rawKeyboardMode || data.startsWith("\x1b[<"))) {
         sendPaneInput(record.trayKey, record.paneId, data);
       }
@@ -749,21 +824,27 @@ std::string mobile_js() {
   function activePaneTarget() {
     const session = activeSession();
     if (session && session.trayKey && session.paneId) {
+      const pane = findPane(session.trayKey, session.paneId);
+      const live = isLiveAgentSessionForPane(session, pane);
       return {
         trayKey: session.trayKey,
         paneId: String(session.paneId),
         session,
-        pane: findPane(session.trayKey, session.paneId),
+        pane,
+        inactiveAgent: !live,
       };
     }
     if (selectedPaneRef) {
       const pane = findPane(selectedPaneRef.trayKey, selectedPaneRef.paneId);
       if (pane) {
+        const linked = pane.agentSessionId ? findSession(pane.agentSessionId) : null;
+        const live = linked ? isLiveAgentSessionForPane(linked, pane) : false;
         return {
           trayKey: pane.trayKey,
           paneId: String(pane.paneId),
-          session: pane.agentSessionId ? findSession(pane.agentSessionId) : null,
+          session: linked,
           pane,
+          inactiveAgent: Boolean(linked && !live),
         };
       }
     }
@@ -981,7 +1062,11 @@ std::string mobile_js() {
     const unansweredCustomIds = [];
     for (const [decId, entry] of decisionMap.entries()) {
       if (entry && Number.isInteger(entry.optionIndex) && entry.optionIndex >= 0) {
-        selectedOptions.push({ decisionId: decId, optionIndex: entry.optionIndex });
+        const selectedOpt = { decisionId: decId, optionIndex: entry.optionIndex };
+        if (typeof entry.optionToken === "string" && entry.optionToken.length > 0) {
+          selectedOpt.optionToken = entry.optionToken;
+        }
+        selectedOptions.push(selectedOpt);
         answeredDecisionIds.push(decId);
       } else if (trimmedFreeText.length > 0) {
         answeredDecisionIds.push(decId);
@@ -1452,9 +1537,13 @@ std::string mobile_js() {
     const decisions = Array.isArray(detail.batchedUserDecisions) ? detail.batchedUserDecisions : [];
     const totalDecisions = Number(detail.totalBatchedUserDecisions || decisions.length);
     const hasTruncatedOptions = decisions.some((d) => Boolean(d.optionsTruncated));
-    const needsFullDecisions = Boolean(detail.decisionsTruncated) ||
-      hasTruncatedOptions ||
-      totalDecisions > decisions.length;
+    const decPageActive = mobileDecisionsPagination.discussionId === detail.id &&
+      mobileDecisionsPagination.loadedCount > 0;
+    const needsFullDecisions = decPageActive
+      ? Boolean(mobileDecisionsPagination.hasMore)
+      : (Boolean(detail.decisionsTruncated) ||
+         hasTruncatedOptions ||
+         totalDecisions > decisions.length);
     if (decisions.length > 0 || totalDecisions > 0) {
       const selectedDecisions = mobileDecisionsMapFor(detail.id);
       const decCard = document.createElement("div");
@@ -1480,8 +1569,10 @@ std::string mobile_js() {
         const opts = document.createElement("div");
         opts.className = "m-disc-options";
         const optionList = Array.isArray(dec.options) ? dec.options : [];
+        const optionTokens = Array.isArray(dec.optionTokens) ? dec.optionTokens : [];
         for (let optIdx = 0; optIdx < optionList.length; ++optIdx) {
           const opt = optionList[optIdx];
+          const optToken = typeof optionTokens[optIdx] === "string" ? optionTokens[optIdx] : "";
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "m-disc-opt-btn";
@@ -1494,7 +1585,12 @@ std::string mobile_js() {
             if (existing && existing.optionIndex === optIdx) {
               selectedDecisions.delete(dec.id);
             } else {
-              selectedDecisions.set(dec.id, { optionIndex: optIdx, label: opt });
+              selectedDecisions.set(dec.id, {
+                optionIndex: optIdx,
+                optionToken: optToken,
+                label: opt,
+                wasTruncated: Boolean(dec.optionsTruncated),
+              });
             }
             mobileDiscussionNoticeById.delete(detail.id);
             renderMobileDiscussionChips();
@@ -1530,13 +1626,18 @@ std::string mobile_js() {
         loadDecBtn.type = "button";
         loadDecBtn.className = "btn-secondary btn-sm";
         loadDecBtn.disabled = mobileDecisionsLoading;
+        const nextCursor = decPageActive
+          ? mobileDecisionsPagination.nextIndex
+          : (hasTruncatedOptions ? 0 : decisions.length);
         loadDecBtn.textContent = mobileDecisionsLoading
           ? "Loading decisions..."
-          : (hasTruncatedOptions
-              ? "Load full decisions"
-              : `Load more decisions (${decisions.length}/${totalDecisions})`);
+          : (decPageActive
+              ? `Load more decisions (${mobileDecisionsPagination.nextIndex}/${totalDecisions})`
+              : (hasTruncatedOptions
+                  ? "Load full decisions"
+                  : `Load more decisions (${decisions.length}/${totalDecisions})`));
         loadDecBtn.addEventListener("click", () => {
-          requestMobileDecisionsPage(hasTruncatedOptions ? 0 : decisions.length);
+          requestMobileDecisionsPage(nextCursor);
         });
         decCard.append(loadDecBtn);
       }
@@ -1669,6 +1770,7 @@ std::string mobile_js() {
       pendingMobileTranscriptRequest = null;
       mobileDecisionsLoading = false;
       pendingMobileDecisionsRequest = null;
+      resetMobileDecisionsPagination(discussionId, 0);
       pendingDiscussionScrollTurn = null;
       highlightedDiscussionTurn = null;
       discussionTranscriptState = {
@@ -1949,7 +2051,12 @@ std::string mobile_js() {
     }
     const session = target?.session || null;
     if (session) {
-      activeTitleEl.textContent = `${session.providerLabel || session.provider} \u00b7 ${session.trayLabel}`;
+      if (isInactiveAgentTarget(target)) {
+        activeTitleEl.textContent =
+          `${session.providerLabel || session.provider} (${session.stateLabel || session.state}) \u00b7 ${session.trayLabel}`;
+      } else {
+        activeTitleEl.textContent = `${session.providerLabel || session.provider} \u00b7 ${session.trayLabel}`;
+      }
       const subParts = [session.stateLabel || session.state];
       if (session.reason) {
         subParts.push(session.reason);
@@ -1958,7 +2065,9 @@ std::string mobile_js() {
         subParts.push(connectionState);
       }
       activeSubEl.textContent = subParts.join(" \u00b7 ");
-      composeInput.placeholder = "Message agent...";
+      composeInput.placeholder = isInactiveAgentTarget(target)
+        ? "Session inactive \u2014 resume to send..."
+        : "Message agent...";
     } else if (isSyncingAgentPaneTarget(target)) {
       const pane = target.pane;
       activeTitleEl.textContent = `Agent syncing \u00b7 ${pane.trayLabel}`;
@@ -3216,8 +3325,28 @@ std::string mobile_js() {
   function applyParentStatus(status) {
     const prevAutoDraftKey = currentMobileDraftKey();
     saveCurrentMobileDraft();
-    latestStatus = status;
-    syncArmedMobileArchive(status);
+    const statusIncomplete = Boolean(status?.statusTruncated || !status?.agentQueue);
+    const queueIncomplete = isIncompleteQueueStatus(status);
+    if (statusIncomplete && latestStatus) {
+      latestStatus = {
+        ...latestStatus,
+        ...status,
+        agentQueue: status.agentQueue || latestStatus.agentQueue,
+        panes: Array.isArray(status.panes) ? status.panes : latestStatus.panes,
+        trays: Array.isArray(status.trays) ? status.trays : latestStatus.trays,
+        repositories: Array.isArray(status.repositories)
+          ? status.repositories
+          : latestStatus.repositories,
+        trayOperation: status.trayOperation !== undefined
+          ? status.trayOperation
+          : latestStatus.trayOperation,
+      };
+    } else {
+      latestStatus = status;
+    }
+    if (!statusIncomplete) {
+      syncArmedMobileArchive(status);
+    }
     if (status.hostResources) {
       applyHostResources(status.hostResources);
     }
@@ -3288,7 +3417,7 @@ std::string mobile_js() {
       selectSession(confirmedId, false, { skipSaveDraft: true });
     }
 
-    if (mobileReconnectSyncPending) {
+    if (mobileReconnectSyncPending && !statusIncomplete) {
       const serverOpenDisc = typeof status.agentQueue?.openDiscussionId === "string" &&
           status.agentQueue.openDiscussionId.length > 0
         ? status.agentQueue.openDiscussionId
@@ -3298,15 +3427,15 @@ std::string mobile_js() {
         if (findDiscussion(serverOpenDisc)) {
           mobileReconnectSyncPending = false;
           selectDiscussion(serverOpenDisc, false, { skipSaveDraft: true });
-        } else if (!status.agentQueue?.sessionsTruncated) {
+        } else if (!queueIncomplete) {
           mobileReconnectSyncPending = false;
         }
-      } else if (!status.agentQueue?.sessionsTruncated) {
+      } else if (!queueIncomplete) {
         mobileReconnectSyncPending = false;
       }
     }
 
-    if (selectedDiscussionId !== null) {
+    if (selectedDiscussionId !== null && !statusIncomplete) {
       const discRow = findDiscussion(selectedDiscussionId);
       if (discRow) {
         selectedDiscussionSeenInStatus = true;
@@ -3316,7 +3445,7 @@ std::string mobile_js() {
              discRow.state !== activeDiscussionDetail.state)) {
           sendDiscussionAction({ action: "refreshDetail", discussionId: selectedDiscussionId });
         }
-      } else if ((!status.agentQueue?.sessionsTruncated && selectedDiscussionSeenInStatus) ||
+      } else if ((!queueIncomplete && selectedDiscussionSeenInStatus) ||
                  (activeDiscussionDetail && activeDiscussionDetail.id === selectedDiscussionId &&
                   activeDiscussionDetail.state === "archived")) {
         const removedDiscId = selectedDiscussionId;
@@ -3338,50 +3467,69 @@ std::string mobile_js() {
       }
     }
 
-    if (selectedSessionId && !findSession(selectedSessionId)) {
-      const attachedToSelectedPane = Boolean(
-        selectedPaneRef &&
-        findPane(selectedPaneRef.trayKey, selectedPaneRef.paneId)?.agentSessionId ===
-          selectedSessionId,
-      );
-      if (!attachedToSelectedPane) {
-        selectedSessionId = null;
+    if (!statusIncomplete) {
+      if (selectedSessionId) {
+        const curSession = findSession(selectedSessionId);
+        const curPane = curSession
+          ? findPane(curSession.trayKey, curSession.paneId)
+          : (selectedPaneRef ? findPane(selectedPaneRef.trayKey, selectedPaneRef.paneId) : null);
+        const sessionDeadOrDetached =
+          (curSession && (curSession.state === "closed" || curSession.state === "archived")) ||
+          (curPane && curPane.agentSessionId !== selectedSessionId) ||
+          (!curSession && !(curPane && curPane.agentSessionId === selectedSessionId));
+        if (sessionDeadOrDetached) {
+          if (curPane && curPane.agentSessionId && curPane.agentSessionId !== selectedSessionId) {
+            selectedSessionId = curPane.agentSessionId;
+            selectedPaneRef = { trayKey: curPane.trayKey, paneId: String(curPane.paneId) };
+          } else if (curPane && !curPane.agentSessionId) {
+            selectedSessionId = null;
+            selectedPaneRef = { trayKey: curPane.trayKey, paneId: String(curPane.paneId) };
+          } else if (!curSession || curSession.state === "closed" ||
+                     curSession.state === "archived") {
+            selectedSessionId = null;
+            if (!curPane) {
+              selectedPaneRef = null;
+            }
+          }
+        }
       }
-    }
-    if (selectedPaneRef && !findPane(selectedPaneRef.trayKey, selectedPaneRef.paneId)) {
-      selectedPaneRef = null;
-    }
-    if (!selectedSessionId && !selectedDiscussionId && selectedPaneRef) {
-      const pane = findPane(selectedPaneRef.trayKey, selectedPaneRef.paneId);
-      if (pane && pane.agentSessionId) {
-        selectedSessionId = pane.agentSessionId;
+      if (selectedPaneRef && !findPane(selectedPaneRef.trayKey, selectedPaneRef.paneId)) {
+        selectedPaneRef = null;
       }
-    }
+      if (!selectedSessionId && !selectedDiscussionId && selectedPaneRef) {
+        const pane = findPane(selectedPaneRef.trayKey, selectedPaneRef.paneId);
+        if (pane && pane.agentSessionId) {
+          selectedSessionId = pane.agentSessionId;
+        }
+      }
 
-    if (!selectedSessionId && !selectedDiscussionId && !selectedPaneRef &&
-        queueSheet.hidden && newSheet.hidden) {
-      const serverOpenDisc = typeof status.agentQueue?.openDiscussionId === "string" &&
-          status.agentQueue.openDiscussionId.length > 0
-        ? status.agentQueue.openDiscussionId
-        : null;
-      const agentSessions = sessions.filter((s) => s.kind !== "discussion");
-      if (serverOpenDisc && findDiscussion(serverOpenDisc)) {
-        selectDiscussion(serverOpenDisc, false, { skipSaveDraft: true });
-      } else if (agentSessions.length > 0) {
-        // Auto-select the top-priority session if the user opened /m directly with active agents.
-        const focused = agentSessions.find(
-          (s) => s.trayKey === status.trayKey && String(s.paneId) === String(status.paneView?.focusedPane),
+      if (!selectedSessionId && !selectedDiscussionId && !selectedPaneRef &&
+          queueSheet.hidden && newSheet.hidden) {
+        const serverOpenDisc = typeof status.agentQueue?.openDiscussionId === "string" &&
+            status.agentQueue.openDiscussionId.length > 0
+          ? status.agentQueue.openDiscussionId
+          : null;
+        const agentSessions = sessions.filter(
+          (s) => s.kind !== "discussion" && s.state !== "closed" && s.state !== "archived",
         );
-        const chosen = focused || agentSessions[0];
-        selectedSessionId = chosen.id;
-        selectedPaneRef = { trayKey: chosen.trayKey, paneId: String(chosen.paneId) };
-      } else if (sessions.length > 0 && sessions[0].kind === "discussion") {
-        selectDiscussion(sessions[0].id, false, { skipSaveDraft: true });
-      } else if (panes.length > 0) {
-        const focusedPane = panes.find((p) => p.focused) || panes[0];
-        selectedPaneRef = { trayKey: focusedPane.trayKey, paneId: String(focusedPane.paneId) };
-        if (focusedPane.agentSessionId && status.agentQueue?.sessionsTruncated) {
-          selectedSessionId = focusedPane.agentSessionId;
+        if (serverOpenDisc && findDiscussion(serverOpenDisc)) {
+          selectDiscussion(serverOpenDisc, false, { skipSaveDraft: true });
+        } else if (agentSessions.length > 0) {
+          // Auto-select the top-priority live session if the user opened /m directly with active agents.
+          const focused = agentSessions.find(
+            (s) => s.trayKey === status.trayKey && String(s.paneId) === String(status.paneView?.focusedPane),
+          );
+          const chosen = focused || agentSessions[0];
+          selectedSessionId = chosen.id;
+          selectedPaneRef = { trayKey: chosen.trayKey, paneId: String(chosen.paneId) };
+        } else if (sessions.length > 0 && sessions[0].kind === "discussion") {
+          selectDiscussion(sessions[0].id, false, { skipSaveDraft: true });
+        } else if (panes.length > 0) {
+          const focusedPane = panes.find((p) => p.focused) || panes[0];
+          selectedPaneRef = { trayKey: focusedPane.trayKey, paneId: String(focusedPane.paneId) };
+          if (focusedPane.agentSessionId && queueIncomplete) {
+            selectedSessionId = focusedPane.agentSessionId;
+          }
         }
       }
     }
@@ -3585,6 +3733,7 @@ std::string mobile_js() {
               selectedDiscussionId = next.id;
               selectedDiscussionSeenInStatus = Boolean(findDiscussion(next.id));
               activeDiscussionDetail = next;
+              resetMobileDecisionsPagination(next.id, next.summaryRevision);
               restoreMobileDraftForCurrentTarget();
               renderHeader();
               mountSelectedPane();
@@ -3594,25 +3743,28 @@ std::string mobile_js() {
                 ? Number(activeDiscussionDetail.turnCount || 0)
                 : 0;
               activeDiscussionDetail = next;
+              resetMobileDecisionsPagination(next.id, next.summaryRevision);
               const selectedDecisions = mobileDecisionsMapFor(next.id);
               const incomingDecisions = Array.isArray(next.batchedUserDecisions)
                 ? next.batchedUserDecisions
                 : [];
               const byId = new Map(incomingDecisions.map((d) => [d.id, d]));
+              const changedIds = [];
               for (const [id, entry] of Array.from(selectedDecisions.entries())) {
                 const matched = byId.get(id);
                 if (matched) {
-                  if (entry && Number.isInteger(entry.optionIndex) && entry.optionIndex >= 0) {
-                    const opts = Array.isArray(matched.options) ? matched.options : [];
-                    if (entry.optionIndex < opts.length) {
-                      entry.label = opts[entry.optionIndex];
-                    } else {
-                      selectedDecisions.delete(id);
-                    }
+                  if (reconcileMobileSelectedDecisionOption(selectedDecisions, id, entry, matched)) {
+                    changedIds.push(id);
                   }
                 } else if (!next.decisionsTruncated) {
                   selectedDecisions.delete(id);
                 }
+              }
+              if (changedIds.length > 0) {
+                const changeMsg =
+                  `Options changed for ${changedIds.join(", ")} \u2014 please reselect your answer.`;
+                mobileDiscussionNoticeById.set(next.id, changeMsg);
+                showNotice(changeMsg);
               }
               if (discussionTranscriptExpanded && Number(next.turnCount || 0) > prevTurns &&
                   discussionTranscriptState.discussionId === next.id &&
@@ -3655,13 +3807,28 @@ std::string mobile_js() {
                   totalBatchedUserDecisions: Number(uiEvent.totalDecisions ?? existing.length),
                   decisionsTruncated: Boolean(uiEvent.hasMore),
                 };
+                mobileDecisionsPagination = {
+                  discussionId: activeDiscussionDetail.id,
+                  summaryRevision: Number(activeDiscussionDetail.summaryRevision || 0),
+                  nextIndex: Number(uiEvent.nextIndex ?? (fromIdx + incoming.length)),
+                  hasMore: Boolean(uiEvent.hasMore),
+                  loadedCount: (mobileDecisionsPagination.discussionId === activeDiscussionDetail.id
+                    ? mobileDecisionsPagination.loadedCount
+                    : 0) + incoming.length,
+                };
                 const selectedDecisions = mobileDecisionsMapFor(activeDiscussionDetail.id);
+                const changedIds = [];
                 for (const dec of incoming) {
                   const sel = selectedDecisions.get(dec.id);
-                  if (sel && Number.isInteger(sel.optionIndex) && sel.optionIndex >= 0 &&
-                      Array.isArray(dec.options) && sel.optionIndex < dec.options.length) {
-                    sel.label = dec.options[sel.optionIndex];
+                  if (sel && reconcileMobileSelectedDecisionOption(selectedDecisions, dec.id, sel, dec)) {
+                    changedIds.push(dec.id);
                   }
+                }
+                if (changedIds.length > 0) {
+                  const changeMsg =
+                    `Options changed for ${changedIds.join(", ")} \u2014 please reselect your answer.`;
+                  mobileDiscussionNoticeById.set(activeDiscussionDetail.id, changeMsg);
+                  showNotice(changeMsg);
                 }
                 renderMobileDiscussionChips();
                 renderMobileDiscussionView();
@@ -3862,6 +4029,12 @@ std::string mobile_js() {
       showNotice("Agent session is still syncing \u2014 draft preserved; wait a moment before sending.");
       return;
     }
+    if (isInactiveAgentTarget(target)) {
+      showNotice(
+        "Agent session is closed or interrupted \u2014 resume or select an active agent first.",
+      );
+      return;
+    }
     claimActivePaneSize();
     if (!text.trim()) {
       sendPaneInput(target.trayKey, target.paneId, "\r");
@@ -3908,6 +4081,12 @@ std::string mobile_js() {
       showNotice("Agent session is still syncing \u2014 wait a moment before sending input.");
       return;
     }
+    if (isInactiveAgentTarget(target)) {
+      showNotice(
+        "Agent session is closed or interrupted \u2014 resume or select an active agent first.",
+      );
+      return;
+    }
     claimActivePaneSize();
     if (!rawKeyboardMode && composeInput.value.length > 0) {
       if (name === "tab") {
@@ -3937,7 +4116,7 @@ std::string mobile_js() {
     }
     if (event.key === "Backspace" && composeInput.value.length === 0) {
       const target = activePaneTarget();
-      if (target && !isSyncingAgentPaneTarget(target)) {
+      if (target && !isNonWritableAgentTarget(target)) {
         event.preventDefault();
         composeBackspaceHandled = true;
         setTimeout(() => {
@@ -3958,7 +4137,7 @@ std::string mobile_js() {
     }
     if (event.inputType === "deleteContentBackward" && composeInput.value.length === 0) {
       const target = activePaneTarget();
-      if (target && !isSyncingAgentPaneTarget(target)) {
+      if (target && !isNonWritableAgentTarget(target)) {
         event.preventDefault();
         sendPaneInput(target.trayKey, target.paneId, "\x7f");
       }
@@ -4137,6 +4316,14 @@ std::string mobile_js() {
 
   bindKeybarButton(kbdModeBtn, () => {
     const target = activePaneTarget();
+    if (isNonWritableAgentTarget(target)) {
+      showNotice(
+        isSyncingAgentPaneTarget(target)
+          ? "Agent session is still syncing \u2014 wait a moment before switching keyboard mode."
+          : "Agent session is closed or interrupted \u2014 resume or select an active agent first.",
+      );
+      return;
+    }
     const nextRawMode = !rawKeyboardMode;
     if (target) {
       paneRawModeOverrides.set(paneMapKey(target.trayKey, target.paneId), nextRawMode);

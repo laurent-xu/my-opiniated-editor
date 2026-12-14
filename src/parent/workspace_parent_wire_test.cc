@@ -447,7 +447,7 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   // loadDecisions paginates full untruncated decisions within 60 KiB, selectedOptions parses exact
   // indices, AND oversized workspace_path/tray_key STILL obey the 60 KiB detail bound!
   std::optional<BrowserDiscussionActionPayload> const nudge_with_opts = parse_browser_discussion_action(
-      R"({"action":"nudge","discussionId":"disc-9","requestId":"r-opt","message":"Extra note","selectedOptions":[{"decisionId":"u1","optionIndex":1}]})");
+      R"({"action":"nudge","discussionId":"disc-9","requestId":"r-opt","message":"Extra note","selectedOptions":[{"decisionId":"u1","optionIndex":1,"optionToken":"0123456789abcdef"}]})");
   if (!nudge_with_opts.has_value()) {
     FAIL() << "expected parsed nudge action with selectedOptions";
     return;
@@ -455,6 +455,7 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   ASSERT_EQ(nudge_with_opts->selected_options.size(), 1U);
   EXPECT_EQ(nudge_with_opts->selected_options[0].decision_id, "u1");
   EXPECT_EQ(nudge_with_opts->selected_options[0].option_index, 1U);
+  EXPECT_EQ(nudge_with_opts->selected_options[0].option_token, "0123456789abcdef");
 
   std::string const shared_prefix(160U, 'P');
   std::string const full_opt_a = shared_prefix + " -- OPTION_ALPHA";
@@ -484,11 +485,15 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   auto const& first_dec = wire_detail.discussion().batched_user_decisions(0);
   EXPECT_TRUE(first_dec.options_truncated());
   ASSERT_EQ(first_dec.options_size(), 2);
+  ASSERT_EQ(first_dec.option_tokens_size(), 2);
+  EXPECT_EQ(first_dec.option_tokens(0), discussion_option_token(full_opt_a));
+  EXPECT_EQ(first_dec.option_tokens(1), discussion_option_token(full_opt_b));
+  EXPECT_NE(first_dec.option_tokens(0), first_dec.option_tokens(1));
   EXPECT_NE(first_dec.options(0).find("OPTION_ALPHA"), std::string::npos);
   EXPECT_NE(first_dec.options(1).find("OPTION_BETA"), std::string::npos);
   EXPECT_NE(first_dec.options(0), first_dec.options(1));
 
-  // Paginated loadDecisions delivers FULL untruncated options inside <= 60 KiB!
+  // Paginated loadDecisions delivers FULL untruncated options + matching tokens inside <= 60 KiB!
   std::optional<std::string> const dec_page_json =
       serialize_discussion_decisions_page_event(disc, DiscussionDecisionsPageRequest{
                                                           .from_index = 0U,
@@ -509,8 +514,51 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   ASSERT_GT(dec_page.decisions_size(), 0);
   EXPECT_FALSE(dec_page.decisions(0).options_truncated());
   ASSERT_EQ(dec_page.decisions(0).options_size(), 2);
+  ASSERT_EQ(dec_page.decisions(0).option_tokens_size(), 2);
   EXPECT_EQ(dec_page.decisions(0).options(0), full_opt_a);
   EXPECT_EQ(dec_page.decisions(0).options(1), full_opt_b);
+  EXPECT_EQ(dec_page.decisions(0).option_tokens(0), first_dec.option_tokens(0));
+  EXPECT_EQ(dec_page.decisions(0).option_tokens(1), first_dec.option_tokens(1));
+
+  // R5-H4: Even a single legacy decision with 2,000 x 32-byte options MUST strictly obey max_bytes!
+  Discussion many_opts_disc = disc;
+  many_opts_disc.batched_user_decisions.clear();
+  DiscussionUserDecision huge_opt_dec{
+      .id = "u-huge",
+      .question = "Pick from 2000 legacy options",
+      .options = {},
+      .recommendation = "opt-0",
+      .raised_at_nudge_sequence = 0U,
+  };
+  huge_opt_dec.options.reserve(2000U);
+  for (int i = 0; i < 2000; ++i) {
+    huge_opt_dec.options.push_back("option-payload-value-index-" + std::to_string(i));
+  }
+  many_opts_disc.batched_user_decisions.push_back(std::move(huge_opt_dec));
+  std::optional<std::string> const bounded_2k_page_json = serialize_discussion_decisions_page_event(
+      many_opts_disc, DiscussionDecisionsPageRequest{
+                          .from_index = 0U,
+                          .max_decisions = 10U,
+                          .request_id = "req-2k",
+                          .max_bytes = static_cast<std::size_t>(16U) * 1024U,
+                      });
+  if (!bounded_2k_page_json.has_value()) {
+    FAIL() << "expected bounded 2000-option decisions page JSON";
+    return;
+  }
+  EXPECT_LE(bounded_2k_page_json->size(), static_cast<std::size_t>(16U) * 1024U);
+  discussion_wire::DiscussionDecisionsPageEvent bounded_2k_page;
+  ASSERT_TRUE(
+      google::protobuf::json::JsonStringToMessage(*bounded_2k_page_json, &bounded_2k_page).ok());
+  ASSERT_EQ(bounded_2k_page.decisions_size(), 1);
+  EXPECT_TRUE(bounded_2k_page.decisions(0).options_truncated());
+  EXPECT_EQ(bounded_2k_page.decisions(0).options_size(),
+            bounded_2k_page.decisions(0).option_tokens_size());
+  EXPECT_LT(bounded_2k_page.decisions(0).options_size(), 2000);
+  if (bounded_2k_page.decisions(0).options_size() > 0) {
+    EXPECT_EQ(bounded_2k_page.decisions(0).option_tokens(0),
+              discussion_option_token("option-payload-value-index-0"));
+  }
 
   // R4-M2: Even gigantic workspace_path and tray_key MUST stay <= 60 KiB unconditionally!
   Discussion huge_paths_disc = disc;
