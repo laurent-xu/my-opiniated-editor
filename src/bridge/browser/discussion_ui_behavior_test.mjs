@@ -3258,6 +3258,42 @@ async function testDesktopAndMobileRound3Hardening() {
         "sessionsTruncated=true must not evict selected discussion on mobile",
       );
 
+      // Section 8 reconnect reconciliation: if desktop switched openDiscussionId to disc-2 while
+      // mobile was disconnected, first parent.status after reconnect reconciles to disc-2 cleanly
+      // while preserving disc-1's draft!
+      const prevSockCountForSync = env.sockets.length;
+      ws.simulateClose();
+      for (let i = 0; i < 20 && env.sockets.length === prevSockCountForSync; ++i) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      assert.ok(env.sockets.length > prevSockCountForSync);
+      ws = env.sockets[env.sockets.length - 1];
+      ws.simulateOpen();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [],
+          agentQueue: {
+            openDiscussionId: "disc-2",
+            sessions: [
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 6, turnCount: 4 },
+              { kind: "discussion", id: "disc-2", topic: "Auth overhaul", state: "unread", stateLabel: "Unread", summaryRevision: 2, turnCount: 1 },
+            ],
+          },
+        }),
+      );
+      assert.ok(
+        env.document.getElementById("mobile-active-title").textContent.includes("Auth overhaul"),
+        "mobile reconnect must reconcile to authoritative openDiscussionId when switched offline",
+      );
+      assert.equal(composeInput.value, "", "disc-1 draft must stay isolated when reconciling to disc-2");
+      // Return to disc-1 for remaining R3 assertions.
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      assert.equal(composeInput.value, "Nudge draft for disc-1");
+
       // R3-M2 & R3-M5 on mobile: summaryTruncated banner + historical approvedHandoffPrompt ignored on newer rev!
       ws.simulateFrame(
         BRIDGE_UI_EVENT,

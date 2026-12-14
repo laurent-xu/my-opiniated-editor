@@ -189,6 +189,7 @@ std::string mobile_js() {
   let selectedSessionId = null;
   let selectedDiscussionId = null;
   let selectedDiscussionSeenInStatus = false;
+  let mobileReconnectSyncPending = false;
   let activeDiscussionDetail = null;
   let discussionTranscriptExpanded = false;
   let discussionTranscriptLoading = false;
@@ -3175,6 +3176,18 @@ std::string mobile_js() {
     const prevAutoDraftKey = currentMobileDraftKey();
     saveCurrentMobileDraft();
 
+    if (mobileReconnectSyncPending) {
+      mobileReconnectSyncPending = false;
+      const serverOpenDisc = typeof status.agentQueue?.openDiscussionId === "string" &&
+          status.agentQueue.openDiscussionId.length > 0
+        ? status.agentQueue.openDiscussionId
+        : null;
+      if (selectedDiscussionId !== null && serverOpenDisc &&
+          serverOpenDisc !== selectedDiscussionId && findDiscussion(serverOpenDisc)) {
+        selectDiscussion(serverOpenDisc, false);
+      }
+    }
+
     if (selectedDiscussionId !== null) {
       const discRow = findDiscussion(selectedDiscussionId);
       if (discRow) {
@@ -3542,6 +3555,7 @@ std::string mobile_js() {
         return;
       }
       socket = null;
+      mobileReconnectSyncPending = true;
       if (pendingMobileTranscriptRequest !== null || discussionTranscriptLoading) {
         mobileTranscriptRetryOnOpen = true;
       }
