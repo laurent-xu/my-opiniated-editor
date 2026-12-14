@@ -303,10 +303,11 @@ std::string format_verified_launch_error(std::string_view const launch_status,
   return "Handoff interrupted before implementer started";
 }
 
-void rollback_unverified_launch_session(AgentContext& agent, AgentSessionId const& session_id,
-                                        std::vector<std::string> const& plan_command,
-                                        bool const allow_identified = false) noexcept {
-  cleanup_prompt_file_from_command(plan_command);
+void rollback_unverified_launch_session(
+    AgentContext& agent, AgentSessionId const& session_id,
+    std::optional<std::filesystem::path> const& owned_prompt_file,
+    bool const allow_identified = false) noexcept {
+  cleanup_owned_prompt_file(owned_prompt_file);
   try {
     agent.runtime.rollback_launch(session_id, allow_identified);
   } catch (std::exception const& rollback_error) {
@@ -374,7 +375,7 @@ struct PreparedPaneLaunchOutcome {
   bool launched = false;
   bool waiting_verified = false;
   std::optional<AgentSessionId> session_id = std::nullopt;
-  std::vector<std::string> plan_command;
+  std::optional<std::filesystem::path> owned_prompt_file = std::nullopt;
   std::optional<VerifiedLaunchPaths> verified_paths = std::nullopt;
   std::optional<std::string> error = std::nullopt;
 };
@@ -385,67 +386,76 @@ PreparedPaneLaunchOutcome dispatch_agent_on_ready_pane(
     std::optional<std::string> initial_prompt, AgentLaunchProvenance provenance,
     std::optional<std::filesystem::path> const& working_directory_override) {
   PreparedPaneLaunchOutcome outcome;
-  std::optional<AgentSessionLocation> loc =
-      resolve_pane_location(trays, services, tray_key, pane_id);
-  if (!loc.has_value()) {
-    outcome.error = "Unable to resolve destination pane";
-    return outcome;
-  }
-  if (working_directory_override.has_value() && !working_directory_override->empty()) {
-    loc->workspace_path = *working_directory_override;
-  }
-  AgentLaunchPlan const plan = agent.runtime.prepare_launch(
-      provider, *loc, trays.pane_is_prompt_ready(tray_key, pane_id), *agent.event_channel,
-      current_agent_timestamp(), std::move(initial_prompt), std::move(provenance));
-  if (!plan.session_id.has_value()) {
-    outcome.error = plan.error;
-    return outcome;
-  }
-
-  bool const verify_launch =
-      working_directory_override.has_value() && !working_directory_override->empty();
-  std::optional<VerifiedLaunchPaths> verified_paths;
-  std::vector<std::string> exec_command = plan.command;
-  if (verify_launch) {
-    try {
-      std::filesystem::path const ticket_file = base::create_private_temp_file(
-          base::default_user_private_directory("moe-verified-launch"), "ticket", "1");
-      verified_paths = VerifiedLaunchPaths{
-          .ticket_file = ticket_file,
-          .claimed_file = std::filesystem::path(ticket_file.string() + ".claimed"),
-          .committed_file = std::filesystem::path(ticket_file.string() + ".committed"),
-          .status_file = std::filesystem::path(ticket_file.string() + ".status"),
-          .directory = loc->workspace_path,
-      };
-      exec_command =
-          wrap_command_verified_launch(services.parent_executable, *verified_paths, plan.command);
-    } catch (std::exception const& error) {
-      rollback_unverified_launch_session(agent, *plan.session_id, plan.command);
-      outcome.error = std::string("Failed to prepare verified launch: ") + error.what();
+  try {
+    std::optional<AgentSessionLocation> loc =
+        resolve_pane_location(trays, services, tray_key, pane_id);
+    if (!loc.has_value()) {
+      outcome.error = "Unable to resolve destination pane";
       return outcome;
     }
-  }
-  if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, exec_command)) {
-    if (verified_paths.has_value()) {
-      cleanup_verified_launch_files(*verified_paths);
+    if (working_directory_override.has_value() && !working_directory_override->empty()) {
+      loc->workspace_path = *working_directory_override;
     }
-    rollback_unverified_launch_session(agent, *plan.session_id, plan.command);
-    agent.runtime.set_status_notice("Pane is busy or shell prompt is not ready");
-    outcome.error = "Pane is busy or shell prompt is not ready";
-    return outcome;
-  }
+    AgentLaunchPlan const plan = agent.runtime.prepare_launch(
+        provider, *loc, trays.pane_is_prompt_ready(tray_key, pane_id), *agent.event_channel,
+        current_agent_timestamp(), std::move(initial_prompt), std::move(provenance));
+    if (!plan.session_id.has_value()) {
+      cleanup_owned_prompt_file(plan.owned_prompt_file);
+      outcome.error = plan.error;
+      return outcome;
+    }
 
-  if (verified_paths.has_value()) {
-    outcome.waiting_verified = true;
+    bool const verify_launch =
+        working_directory_override.has_value() && !working_directory_override->empty();
+    std::optional<VerifiedLaunchPaths> verified_paths;
+    std::vector<std::string> exec_command = plan.command;
+    if (verify_launch) {
+      try {
+        std::filesystem::path const ticket_file = base::create_private_temp_file(
+            base::default_user_private_directory("moe-verified-launch"), "ticket", "1");
+        verified_paths = VerifiedLaunchPaths{
+            .ticket_file = ticket_file,
+            .claimed_file = std::filesystem::path(ticket_file.string() + ".claimed"),
+            .committed_file = std::filesystem::path(ticket_file.string() + ".committed"),
+            .status_file = std::filesystem::path(ticket_file.string() + ".status"),
+            .directory = loc->workspace_path,
+        };
+        exec_command =
+            wrap_command_verified_launch(services.parent_executable, *verified_paths, plan.command);
+      } catch (std::exception const& error) {
+        if (verified_paths.has_value()) {
+          cleanup_verified_launch_files(*verified_paths);
+        }
+        rollback_unverified_launch_session(agent, *plan.session_id, plan.owned_prompt_file);
+        outcome.error = std::string("Failed to prepare verified launch: ") + error.what();
+        return outcome;
+      }
+    }
+    if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, exec_command)) {
+      if (verified_paths.has_value()) {
+        cleanup_verified_launch_files(*verified_paths);
+      }
+      rollback_unverified_launch_session(agent, *plan.session_id, plan.owned_prompt_file);
+      agent.runtime.set_status_notice("Pane is busy or shell prompt is not ready");
+      outcome.error = "Pane is busy or shell prompt is not ready";
+      return outcome;
+    }
+
+    if (verified_paths.has_value()) {
+      outcome.waiting_verified = true;
+      outcome.session_id = *plan.session_id;
+      outcome.owned_prompt_file = plan.owned_prompt_file;
+      outcome.verified_paths = std::move(verified_paths);
+      return outcome;
+    }
+
+    outcome.launched = true;
     outcome.session_id = *plan.session_id;
-    outcome.plan_command = plan.command;
-    outcome.verified_paths = std::move(verified_paths);
+    return outcome;
+  } catch (std::exception const& error) {
+    outcome.error = std::string("Failed to prepare agent launch: ") + error.what();
     return outcome;
   }
-
-  outcome.launched = true;
-  outcome.session_id = *plan.session_id;
-  return outcome;
 }
 
 std::vector<std::string> wrap_command_in_directory_if_needed(TrayManager const& trays,
@@ -597,7 +607,7 @@ void invalidate_pending_handoffs_for_discussion(TrayManager const& trays,
         cleanup_verified_launch_files(*failed.verified_paths);
         if (failed.launched_session_id.has_value()) {
           rollback_unverified_launch_session(agent, *failed.launched_session_id,
-                                             failed.plan_command);
+                                             failed.owned_prompt_file);
           reload_agent_overlay_if_open(agent, services);
         }
         fail_discussion_handoff_launch(trays, dispatcher, agent, services, *failed.handoff, reason,
@@ -649,7 +659,7 @@ void enqueue_pending_shell_command(AgentContext& agent, std::string tray_key, Pa
       .resume_workspace_path = {},
       .shell_input = std::move(shell_input),
       .editor_command = {},
-      .plan_command = {},
+      .owned_prompt_file = std::nullopt,
   });
 }
 
@@ -667,7 +677,7 @@ void enqueue_pending_editor_command(AgentContext& agent, std::string tray_key, P
       .shell_input = {},
       .editor_command = std::move(command),
       .editor_notice_on_success = std::move(notice_on_success),
-      .plan_command = {},
+      .owned_prompt_file = std::nullopt,
   });
 }
 
@@ -680,7 +690,8 @@ void cancel_pending_agent_launches(AgentContext& agent) {
     }
     if (pending.launched_session_id.has_value() &&
         pending.phase != PendingAgentLaunchPhase::WAITING_FOR_COMMITTED_STATUS) {
-      rollback_unverified_launch_session(agent, *pending.launched_session_id, pending.plan_command);
+      rollback_unverified_launch_session(agent, *pending.launched_session_id,
+                                         pending.owned_prompt_file);
     }
   }
   agent.pending_launches.clear();
@@ -787,21 +798,27 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         if (!resume_ws.empty()) {
           target->workspace_path = resume_ws;
         }
-        AgentResumePlan const plan =
-            agent.runtime.prepare_resume(*resume_id, *target, *agent.event_channel);
-        if (!plan.error.has_value()) {
-          std::vector<std::string> const exec_cmd =
-              wrap_command_in_directory_if_needed(trays, *target, plan.command);
-          if (!trays.launch_command_in_pane(target->tray_key, target->pane_id, exec_cmd)) {
-            agent.runtime.mark_resume_failure(*resume_id,
-                                              AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED,
-                                              "Resume failed: destination pane is busy");
-          } else {
-            static_cast<void>(
-                agent.runtime.commit_resume(*resume_id, *target, current_agent_timestamp()));
-            reload_agent_overlay_if_open(agent, services);
-            any_redraw = true;
+        try {
+          AgentResumePlan const plan =
+              agent.runtime.prepare_resume(*resume_id, *target, *agent.event_channel);
+          if (!plan.error.has_value()) {
+            std::vector<std::string> const exec_cmd =
+                wrap_command_in_directory_if_needed(trays, *target, plan.command);
+            if (!trays.launch_command_in_pane(target->tray_key, target->pane_id, exec_cmd)) {
+              agent.runtime.mark_resume_failure(*resume_id,
+                                                AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED,
+                                                "Resume failed: destination pane is busy");
+            } else {
+              static_cast<void>(
+                  agent.runtime.commit_resume(*resume_id, *target, current_agent_timestamp()));
+              reload_agent_overlay_if_open(agent, services);
+              any_redraw = true;
+            }
           }
+        } catch (std::exception const& error) {
+          agent.runtime.mark_resume_failure(*resume_id,
+                                            AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED,
+                                            std::string("Resume failed: ") + error.what());
         }
         any_publish = true;
         continue;
@@ -845,15 +862,20 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
       }
 
       // NEW_AGENT or DISCUSSION_HANDOFF: dispatch now that shell prompt is ready!
-      PreparedPaneLaunchOutcome dispatched = dispatch_agent_on_ready_pane(
-          trays, agent, services, pending.tray_key, pending.pane_id, pending.provider,
-          pending.initial_prompt, pending.provenance, pending.working_directory_override);
+      PreparedPaneLaunchOutcome dispatched;
+      try {
+        dispatched = dispatch_agent_on_ready_pane(
+            trays, agent, services, pending.tray_key, pending.pane_id, pending.provider,
+            pending.initial_prompt, pending.provenance, pending.working_directory_override);
+      } catch (std::exception const& error) {
+        dispatched.error = std::string("Failed to launch agent: ") + error.what();
+      }
       if (dispatched.waiting_verified && dispatched.session_id.has_value() &&
           dispatched.verified_paths.has_value()) {
         pending.phase = PendingAgentLaunchPhase::WAITING_FOR_VERIFIED_LAUNCH;
         pending.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
         pending.launched_session_id = *dispatched.session_id;
-        pending.plan_command = std::move(dispatched.plan_command);
+        pending.owned_prompt_file = std::move(dispatched.owned_prompt_file);
         pending.verified_paths = std::move(dispatched.verified_paths);
         any_changed = true;
         ++index;
@@ -942,8 +964,8 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
               ? "Launch reported ok without Phase 2 commit marker; aborted."
               : format_verified_launch_error(launch_status, failed.verified_paths->directory);
       cleanup_verified_launch_files(*failed.verified_paths);
-      rollback_unverified_launch_session(agent, *failed.launched_session_id, failed.plan_command,
-                                         /*allow_identified=*/true);
+      rollback_unverified_launch_session(agent, *failed.launched_session_id,
+                                         failed.owned_prompt_file, /*allow_identified=*/true);
       services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
       reload_agent_overlay_if_open(agent, services);
       if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF && failed.handoff.has_value()) {
@@ -974,8 +996,8 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         erase_current();
         std::string const err = format_verified_launch_error("", failed.verified_paths->directory);
         cleanup_verified_launch_files(*failed.verified_paths);
-        rollback_unverified_launch_session(agent, *failed.launched_session_id, failed.plan_command,
-                                           /*allow_identified=*/true);
+        rollback_unverified_launch_session(agent, *failed.launched_session_id,
+                                           failed.owned_prompt_file, /*allow_identified=*/true);
         services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
         reload_agent_overlay_if_open(agent, services);
         if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
@@ -1020,7 +1042,7 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
       }
     }
     rollback_unverified_launch_session(agent, *unconfirmed.launched_session_id,
-                                       unconfirmed.plan_command, /*allow_identified=*/true);
+                                       unconfirmed.owned_prompt_file, /*allow_identified=*/true);
     services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
     reload_agent_overlay_if_open(agent, services);
     if (unconfirmed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
@@ -1196,7 +1218,7 @@ FocusOrResumeResult focus_or_resume_session(
           .resume_workspace_path = session.location.workspace_path,
           .shell_input = {},
           .editor_command = {},
-          .plan_command = {},
+          .owned_prompt_file = std::nullopt,
       });
       return {.changed = true, .sources_invalidated = sources_invalidated};
     }
@@ -1216,7 +1238,7 @@ FocusOrResumeResult focus_or_resume_session(
           .resume_workspace_path = session.location.workspace_path,
           .shell_input = {},
           .editor_command = {},
-          .plan_command = {},
+          .owned_prompt_file = std::nullopt,
       });
       return {.changed = true, .sources_invalidated = sources_invalidated};
     }
@@ -1482,7 +1504,7 @@ AgentLaunchResult launch_agent_in_tray(
         .shell_input = {},
         .editor_command = {},
         .handoff = std::move(handoff),
-        .plan_command = {},
+        .owned_prompt_file = std::nullopt,
     });
     publish_parent_status(trays, dispatcher, agent, services, channels.status);
     result.pending = true;
@@ -1512,7 +1534,7 @@ AgentLaunchResult launch_agent_in_tray(
         .editor_command = {},
         .handoff = std::move(handoff),
         .launched_session_id = dispatched.session_id,
-        .plan_command = std::move(dispatched.plan_command),
+        .owned_prompt_file = std::move(dispatched.owned_prompt_file),
         .verified_paths = std::move(dispatched.verified_paths),
     });
     result.pending = true;
@@ -1586,8 +1608,8 @@ bool cancel_pending_launch_on_archive(TrayManager& trays, ParentCommandDispatche
     committed_pgid = read_committed_pgid_nonblocking(cancelled.verified_paths->committed_file);
     cleanup_verified_launch_files(*cancelled.verified_paths);
   }
-  // R8-M4: Always clean up any generated private prompt file when revoking a provisional launch.
-  cleanup_prompt_file_from_command(cancelled.plan_command);
+  // R9-H5: Clean up ONLY the explicitly owned private prompt file created by MOE for this launch.
+  cleanup_owned_prompt_file(cancelled.owned_prompt_file);
   if (committed_pgid.has_value()) {
     std::optional<base::ProcessId> const current_fg =
         trays.pane_foreground_process_group(cancelled.tray_key, cancelled.pane_id);

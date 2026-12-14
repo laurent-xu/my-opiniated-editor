@@ -196,10 +196,22 @@ struct DiscussionDecisionsPageRequest {
   std::size_t max_decisions = 10U;
   std::string_view request_id;
   std::size_t max_bytes = static_cast<std::size_t>(60U) * 1024U;
+  std::uint64_t expected_summary_revision = 0U;
 };
 
 std::optional<std::string> serialize_discussion_decisions_page_event(
     Discussion const& discussion, DiscussionDecisionsPageRequest const& request);
+
+struct DiscussionHandoffPromptPageRequest {
+  std::string_view field;
+  std::size_t from_byte_offset = 0U;
+  std::string_view request_id;
+  std::size_t max_bytes = static_cast<std::size_t>(60U) * 1024U;
+  std::uint64_t expected_summary_revision = 0U;
+};
+
+std::optional<std::string> serialize_discussion_handoff_prompt_page_event(
+    Discussion const& discussion, DiscussionHandoffPromptPageRequest const& request);
 
 std::optional<std::string> serialize_discussion_transcript_page_event(
     DiscussionTranscriptPage const& page, std::string_view request_id = {});

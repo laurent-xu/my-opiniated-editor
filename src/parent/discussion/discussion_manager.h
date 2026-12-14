@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -82,15 +83,24 @@ class AsyncGitWorktreeProbe {
       std::vector<AsyncGitWorktreeProbe*> const& probes) noexcept;
 
  private:
+  static constexpr std::size_t MAX_RETAINED_UNREAPED_PIDS = 8U;
+
   void begin_termination(std::chrono::steady_clock::time_point now) noexcept;
+  void retain_unreaped_pid(base::ProcessId pid) noexcept;
+  void reap_unreaped_pids_nonblocking() noexcept;
 
   base::ProcessId child_pid{-1};
+  std::array<base::ProcessId, MAX_RETAINED_UNREAPED_PIDS> unreaped_pids{
+      base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1),
+      base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1)};
+  std::size_t unreaped_count = 0U;
   base::OwnedFileDescriptor stdout_fd;
   std::chrono::steady_clock::time_point deadline;
   std::chrono::steady_clock::time_point reap_deadline;
   bool structural_fallback_result = false;
   bool pipe_eof = false;
   bool terminating = false;
+  bool shutdown_reap_attempted = false;
   std::size_t bytes_drained = 0U;
   std::string output;
   std::optional<bool> completed_result;

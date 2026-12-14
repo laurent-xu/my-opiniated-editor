@@ -244,7 +244,7 @@ struct PendingAgentLaunch {
   std::optional<PendingDiscussionHandoffInfo> handoff = std::nullopt;
 
   std::optional<AgentSessionId> launched_session_id = std::nullopt;
-  std::vector<std::string> plan_command;
+  std::optional<std::filesystem::path> owned_prompt_file = std::nullopt;
   std::optional<VerifiedLaunchPaths> verified_paths = std::nullopt;
 };
 
@@ -394,6 +394,9 @@ void send_discussion_detail_event(std::optional<base::FileDescriptor> view_descr
 void send_discussion_decisions_page_event(std::optional<base::FileDescriptor> view_descriptor,
                                           Discussion const& discussion,
                                           DiscussionDecisionsPageRequest const& request);
+void send_discussion_handoff_prompt_page_event(std::optional<base::FileDescriptor> view_descriptor,
+                                               Discussion const& discussion,
+                                               DiscussionHandoffPromptPageRequest const& request);
 void send_discussion_transcript_page_event(std::optional<base::FileDescriptor> view_descriptor,
                                            DiscussionTranscriptPage const& page,
                                            std::string_view request_id = {});

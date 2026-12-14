@@ -797,6 +797,16 @@ void send_discussion_decisions_page_event(std::optional<base::FileDescriptor> co
                          serialize_discussion_decisions_page_event(discussion, request));
 }
 
+void send_discussion_handoff_prompt_page_event(
+    std::optional<base::FileDescriptor> const view_descriptor, Discussion const& discussion,
+    DiscussionHandoffPromptPageRequest const& request) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  send_optional_ui_event(view_descriptor,
+                         serialize_discussion_handoff_prompt_page_event(discussion, request));
+}
+
 void send_discussion_transcript_page_event(
     std::optional<base::FileDescriptor> const view_descriptor, DiscussionTranscriptPage const& page,
     std::string_view const request_id) {

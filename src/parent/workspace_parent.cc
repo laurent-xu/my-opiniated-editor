@@ -6,6 +6,8 @@
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/user.h>
 #include <sys/wait.h>
@@ -767,6 +769,301 @@ bool restore_trace_entry_breakpoint(pid_t const child, TraceEntryBreakpoint& bp)
   return true;
 }
 
+bool is_env_executable_name(std::string_view const name) noexcept { return name == "env"; }
+
+bool is_shell_executable_name(std::string_view const name) noexcept {
+  return name == "sh" || name == "dash" || name == "bash" || name == "zsh" || name == "ash" ||
+         name == "ksh" || name == "mksh";
+}
+
+bool is_executable_regular_file(std::filesystem::path const& path) noexcept {
+  struct stat info{};
+  return ::stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) &&
+         ::access(path.c_str(), X_OK) == 0;
+}
+
+std::optional<std::filesystem::path> resolve_executable_on_path(std::string_view const command) {
+  if (command.empty()) {
+    return std::nullopt;
+  }
+  if (command.find('/') != std::string_view::npos) {
+    std::filesystem::path candidate(command);
+    if (is_executable_regular_file(candidate)) {
+      return candidate;
+    }
+    return std::nullopt;
+  }
+  char const* const raw_path = std::getenv("PATH");
+  std::string_view const path_env =
+      (raw_path != nullptr && raw_path[0] != '\0') ? std::string_view(raw_path) : "/usr/bin:/bin";
+  std::size_t pos = 0U;
+  while (pos <= path_env.size()) {
+    std::size_t const colon = path_env.find(':', pos);
+    std::string_view const dir = (colon == std::string_view::npos)
+                                     ? path_env.substr(pos)
+                                     : path_env.substr(pos, colon - pos);
+    std::filesystem::path candidate =
+        (dir.empty() ? std::filesystem::path(".") : std::filesystem::path(dir)) / command;
+    if (is_executable_regular_file(candidate)) {
+      return candidate;
+    }
+    if (colon == std::string_view::npos) {
+      break;
+    }
+    pos = colon + 1U;
+  }
+  return std::nullopt;
+}
+
+struct ParsedShebang {
+  std::string interpreter;
+  std::string arg;
+};
+
+std::optional<ParsedShebang> parse_script_shebang(std::filesystem::path const& path) {
+  int const fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  std::array<char, 256> buf{};
+  ssize_t const n = ::read(fd, buf.data(), buf.size());
+  ::close(fd);
+  if (n < 3 || buf[0] != '#' || buf[1] != '!') {
+    return std::nullopt;
+  }
+  std::string_view line(buf.data() + 2, static_cast<std::size_t>(n - 2));
+  if (std::size_t const nul = line.find('\0'); nul != std::string_view::npos) {
+    line = line.substr(0U, nul);
+  }
+  if (std::size_t const nl = line.find('\n'); nl != std::string_view::npos) {
+    line = line.substr(0U, nl);
+  }
+  while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+    line.remove_suffix(1U);
+  }
+  while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+    line.remove_prefix(1U);
+  }
+  if (line.empty()) {
+    return std::nullopt;
+  }
+  std::size_t const sep = line.find_first_of(" \t");
+  if (sep == std::string_view::npos) {
+    return ParsedShebang{.interpreter = std::string(line), .arg = {}};
+  }
+  std::string interpreter(line.substr(0U, sep));
+  std::string_view rest = line.substr(sep + 1U);
+  while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+    rest.remove_prefix(1U);
+  }
+  return ParsedShebang{.interpreter = std::move(interpreter), .arg = std::string(rest)};
+}
+
+std::optional<std::vector<std::string>> split_simple_env_s_tokens(std::string_view const raw) {
+  // Bail out to runtime /usr/bin/env tracing if quotes/escapes/variables appear so we never
+  // misparse exotic env -S syntax.
+  if (raw.find_first_of("'\"\\$") != std::string_view::npos) {
+    return std::nullopt;
+  }
+  std::vector<std::string> tokens;
+  std::size_t i = 0U;
+  while (i < raw.size()) {
+    while (i < raw.size() && (raw[i] == ' ' || raw[i] == '\t')) {
+      ++i;
+    }
+    if (i >= raw.size()) {
+      break;
+    }
+    std::size_t const start = i;
+    while (i < raw.size() && raw[i] != ' ' && raw[i] != '\t') {
+      ++i;
+    }
+    tokens.emplace_back(raw.substr(start, i - start));
+  }
+  return tokens;
+}
+
+void unwrap_env_and_shebang_args(std::vector<std::string>& args) {
+  constexpr std::size_t MAX_UNWRAP_HOPS = 4U;
+  for (std::size_t hop = 0U; hop < MAX_UNWRAP_HOPS && !args.empty(); ++hop) {
+    std::string const base_name = std::filesystem::path(args[0]).filename().string();
+    if (is_env_executable_name(base_name)) {
+      std::vector<std::string> expanded;
+      expanded.reserve(args.size());
+      for (std::size_t i = 1U; i < args.size(); ++i) {
+        expanded.push_back(args[i]);
+      }
+      struct EnvMutation {
+        std::string key;
+        std::optional<std::string> value;
+      };
+      std::vector<EnvMutation> mutations;
+      std::size_t idx = 0U;
+      bool can_unwrap = true;
+      while (idx < expanded.size()) {
+        std::string const& tok = expanded[idx];
+        if (tok == "--") {
+          ++idx;
+          break;
+        }
+        if (tok == "-u" && (idx + 1U) < expanded.size()) {
+          mutations.push_back({.key = expanded[idx + 1U], .value = std::nullopt});
+          idx += 2U;
+          continue;
+        }
+        if (tok == "-S" && (idx + 1U) < expanded.size()) {
+          std::optional<std::vector<std::string>> const split =
+              split_simple_env_s_tokens(expanded[idx + 1U]);
+          if (!split.has_value()) {
+            can_unwrap = false;
+            break;
+          }
+          expanded.erase(expanded.begin() + static_cast<std::ptrdiff_t>(idx),
+                         expanded.begin() + static_cast<std::ptrdiff_t>(idx + 2U));
+          expanded.insert(expanded.begin() + static_cast<std::ptrdiff_t>(idx), split->begin(),
+                          split->end());
+          continue;
+        }
+        if (tok.starts_with("-S") && tok.size() > 2U) {
+          std::optional<std::vector<std::string>> const split =
+              split_simple_env_s_tokens(std::string_view(tok).substr(2U));
+          if (!split.has_value()) {
+            can_unwrap = false;
+            break;
+          }
+          expanded.erase(expanded.begin() + static_cast<std::ptrdiff_t>(idx));
+          expanded.insert(expanded.begin() + static_cast<std::ptrdiff_t>(idx), split->begin(),
+                          split->end());
+          continue;
+        }
+        if (tok.starts_with('-')) {
+          can_unwrap = false;
+          break;
+        }
+        if (std::size_t const eq = tok.find('='); eq != std::string::npos && eq > 0U) {
+          mutations.push_back({.key = tok.substr(0U, eq), .value = tok.substr(eq + 1U)});
+          ++idx;
+          continue;
+        }
+        break;
+      }
+      if (!can_unwrap) {
+        return;
+      }
+      for (EnvMutation const& mut : mutations) {
+        if (mut.value.has_value()) {
+          static_cast<void>(::setenv(mut.key.c_str(), mut.value->c_str(), 1));
+        } else {
+          static_cast<void>(::unsetenv(mut.key.c_str()));
+        }
+      }
+      if (idx >= expanded.size()) {
+        args.clear();
+        return;
+      }
+      std::vector<std::string> next_args(
+          std::make_move_iterator(expanded.begin() + static_cast<std::ptrdiff_t>(idx)),
+          std::make_move_iterator(expanded.end()));
+      args = std::move(next_args);
+      continue;
+    }
+
+    std::optional<std::filesystem::path> const resolved = resolve_executable_on_path(args[0]);
+    if (!resolved.has_value()) {
+      return;
+    }
+    std::optional<ParsedShebang> const shebang = parse_script_shebang(*resolved);
+    if (!shebang.has_value()) {
+      return;
+    }
+    std::string const interp_base = std::filesystem::path(shebang->interpreter).filename().string();
+    if (!is_env_executable_name(interp_base)) {
+      return;
+    }
+    std::vector<std::string> rewritten;
+    rewritten.reserve(args.size() + 2U);
+    rewritten.push_back(shebang->interpreter);
+    if (!shebang->arg.empty()) {
+      rewritten.push_back(shebang->arg);
+    }
+    rewritten.push_back(resolved->string());
+    for (std::size_t i = 1U; i < args.size(); ++i) {
+      rewritten.push_back(std::move(args[i]));
+    }
+    args = std::move(rewritten);
+  }
+}
+
+enum class TraceExecTargetKind : std::uint8_t {
+  DIRECT_BINARY,
+  ENV_WRAPPER,
+  SHELL_WRAPPER,
+};
+
+std::string read_proc_exe_basename(pid_t const child) {
+  std::string const proc_path = "/proc/" + std::to_string(child) + "/exe";
+  std::array<char, 4096> buf{};
+  ssize_t const n = ::readlink(proc_path.c_str(), buf.data(), buf.size() - 1U);
+  if (n <= 0) {
+    return {};
+  }
+  std::string_view resolved(buf.data(), static_cast<std::size_t>(n));
+  constexpr std::string_view DELETED_SUFFIX = " (deleted)";
+  if (resolved.ends_with(DELETED_SUFFIX)) {
+    resolved.remove_suffix(DELETED_SUFFIX.size());
+  }
+  return std::filesystem::path(resolved).filename().string();
+}
+
+TraceExecTargetKind classify_traced_exec_target(pid_t const child) {
+  std::string const exe_name = read_proc_exe_basename(child);
+  if (is_env_executable_name(exe_name)) {
+    return TraceExecTargetKind::ENV_WRAPPER;
+  }
+  if (is_shell_executable_name(exe_name)) {
+    return TraceExecTargetKind::SHELL_WRAPPER;
+  }
+  return TraceExecTargetKind::DIRECT_BINARY;
+}
+
+bool is_child_blocked_on_stderr_write(pid_t const child) {
+  std::string const proc_path = "/proc/" + std::to_string(child) + "/syscall";
+  int const fd = ::open(proc_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  std::array<char, 128> buf{};
+  ssize_t const n = ::read(fd, buf.data(), buf.size() - 1U);
+  ::close(fd);
+  if (n <= 0) {
+    return false;
+  }
+  std::string_view line(buf.data(), static_cast<std::size_t>(n));
+  std::size_t const sp1 = line.find(' ');
+  if (sp1 == std::string_view::npos) {
+    return false;
+  }
+  std::string_view const nr_tok = line.substr(0U, sp1);
+  long syscall_nr = -1L;
+  auto const r1 = std::from_chars(nr_tok.data(), nr_tok.data() + nr_tok.size(), syscall_nr);
+  if (r1.ec != std::errc{} || r1.ptr != nr_tok.data() + nr_tok.size()) {
+    return false;
+  }
+  if (syscall_nr != SYS_write && syscall_nr != SYS_writev) {
+    return false;
+  }
+  std::string_view rest = line.substr(sp1 + 1U);
+  std::size_t const sp2 = rest.find_first_of(" \n\t");
+  std::string_view arg0_tok = (sp2 == std::string_view::npos) ? rest : rest.substr(0U, sp2);
+  if (arg0_tok.starts_with("0x") || arg0_tok.starts_with("0X")) {
+    arg0_tok.remove_prefix(2U);
+  }
+  unsigned long long arg0 = 0ULL;
+  auto const r2 = std::from_chars(arg0_tok.data(), arg0_tok.data() + arg0_tok.size(), arg0, 16);
+  return r2.ec == std::errc{} && r2.ptr == arg0_tok.data() + arg0_tok.size() &&
+         arg0 == static_cast<unsigned long long>(STDERR_FILENO);
+}
+
 int run_verified_launch_command(std::span<char*> const arguments) {
   // Usage: workspace_parent --verified-launch <ticket> <claimed> <committed> <status> <dir> --
   //        <cmd> [args...]
@@ -801,12 +1098,12 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     return 127;
   }
 
-  // Unwrap attach_agent_initial_prompt's sh -c prompt-file loader so execvp targets the real
+  // Unwrap attach_agent_initial_prompt's exact sh -c prompt-file loader so execvp targets the real
   // provider binary directly instead of succeeding on /bin/sh. Defer unlinking the prompt file
   // until after Phase 2 commit succeeds so parent revocation still cleans it cleanly.
   std::optional<std::string> prompt_file_to_unlink;
   if (owned_args.size() >= 6U && owned_args[0] == "sh" && owned_args[1] == "-c" &&
-      owned_args[3] == "_") {
+      owned_args[2] == AGENT_PROMPT_FILE_LOADER_SCRIPT && owned_args[3] == "_") {
     std::string const prompt_file = owned_args[4];
     std::ifstream prompt_in(prompt_file, std::ios::binary);
     if (!prompt_in.is_open()) {
@@ -823,30 +1120,18 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     owned_args = std::move(unwrapped);
   }
 
-  // Unwrap leading "env KEY=VALUE ..." wrapper so execvp executes the actual provider binary!
-  std::size_t cmd_start = 0U;
-  if (!owned_args.empty() && owned_args[0] == "env") {
-    cmd_start = 1U;
-    while (cmd_start < owned_args.size()) {
-      std::size_t const eq = owned_args[cmd_start].find('=');
-      if (eq == std::string::npos || eq == 0U) {
-        break;
-      }
-      std::string const key = owned_args[cmd_start].substr(0U, eq);
-      std::string const val = owned_args[cmd_start].substr(eq + 1U);
-      static_cast<void>(::setenv(key.c_str(), val.c_str(), 1));
-      ++cmd_start;
-    }
-  }
-  if (cmd_start >= owned_args.size()) {
+  // R9-H4: Unwrap leading `env` wrappers AND `#!/usr/bin/env ...` script shebangs so unavailable
+  // runtime dependencies fail execvp() directly instead of reaching `/usr/bin/env`'s AT_ENTRY!
+  unwrap_env_and_shebang_args(owned_args);
+  if (owned_args.empty()) {
     write_verified_launch_status_atomic(status_path, "exec_fail:missing provider binary");
     return 127;
   }
 
   std::vector<char*> exec_argv;
-  exec_argv.reserve(owned_args.size() - cmd_start + 1U);
-  for (std::size_t i = cmd_start; i < owned_args.size(); ++i) {
-    exec_argv.push_back(owned_args[i].data());
+  exec_argv.reserve(owned_args.size() + 1U);
+  for (std::string& arg : owned_args) {
+    exec_argv.push_back(arg.data());
   }
   exec_argv.push_back(nullptr);
 
@@ -887,9 +1172,13 @@ int run_verified_launch_command(std::span<char*> const arguments) {
 
   sigset_t block_set{};
   sigset_t prev_set{};
+  sigset_t sigchld_set{};
   sigemptyset(&block_set);
   sigaddset(&block_set, SIGINT);
   sigaddset(&block_set, SIGTERM);
+  sigaddset(&block_set, SIGCHLD);
+  sigemptyset(&sigchld_set);
+  sigaddset(&sigchld_set, SIGCHLD);
   static_cast<void>(::sigprocmask(SIG_BLOCK, &block_set, &prev_set));
 
   pid_t const child = ::fork();
@@ -1019,11 +1308,17 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   }
 
   // Supervisor keeps running through SIGINT/SIGTERM so the provider child handles signals directly
-  // and this supervisor verifies PTRACE_EVENT_EXEC + ELF AT_ENTRY completion, detaches cleanly,
+  // and this supervisor verifies PTRACE_EVENT_EXEC + ELF AT_ENTRY completion (following chained
+  // env/shell execs and catching failed wrapper dispatch exits 126/127), detaches cleanly,
   // publishes status, and reaps child before returning control to the pane's interactive shell.
   static_cast<void>(std::signal(SIGINT, SIG_IGN));
   static_cast<void>(std::signal(SIGTERM, SIG_IGN));
-  static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
+  // Unblock SIGINT/SIGTERM (now SIG_IGN) while keeping SIGCHLD blocked for sigtimedwait().
+  sigset_t unblock_term{};
+  sigemptyset(&unblock_term);
+  sigaddset(&unblock_term, SIGINT);
+  sigaddset(&unblock_term, SIGTERM);
+  static_cast<void>(::sigprocmask(SIG_UNBLOCK, &unblock_term, nullptr));
   ::close(exec_pipe[1]);
 
   bool child_reaped = false;
@@ -1031,10 +1326,18 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   bool ptrace_options_set = false;
   bool armed_stop_seen = false;
   bool exec_event_seen = false;
-  bool entry_reached = false;
+  bool provider_confirmed = false;
   bool wait_failed = false;
   std::optional<std::string> trace_error;
   TraceEntryBreakpoint entry_bp{};
+  TraceExecTargetKind current_target_kind = TraceExecTargetKind::DIRECT_BINARY;
+  std::size_t exec_hops = 0U;
+  constexpr std::size_t MAX_EXEC_HOPS = 8U;
+  bool shell_post_entry_monitoring = false;
+  std::chrono::steady_clock::time_point shell_confirm_deadline{};
+  std::chrono::steady_clock::time_point shell_max_stderr_deadline{};
+  bool waiting_detach_stop = false;
+  bool synthetic_sigstop_pending = false;
 
   auto abort_traced_child = [&](std::string reason) {
     trace_error = std::move(reason);
@@ -1047,8 +1350,56 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     child_reaped = true;
   };
 
-  while (!entry_reached && !child_reaped) {
-    pid_t const w = ::waitpid(child, &wstatus, 0);
+  auto enter_shell_post_entry_monitoring = [&]() -> bool {
+    shell_post_entry_monitoring = true;
+    auto const now = std::chrono::steady_clock::now();
+    shell_confirm_deadline = now + std::chrono::milliseconds(150);
+    shell_max_stderr_deadline = now + std::chrono::milliseconds(500);
+    if (::ptrace(PTRACE_CONT, child, 0UL, 0UL) != 0) {
+      abort_traced_child("exec_fail:unable to continue shell wrapper verification");
+      return false;
+    }
+    return true;
+  };
+
+  while (!provider_confirmed && !child_reaped) {
+    pid_t w = -1;
+    if (shell_post_entry_monitoring && !waiting_detach_stop) {
+      w = ::waitpid(child, &wstatus, WNOHANG);
+      if (w == 0) {
+        auto const now = std::chrono::steady_clock::now();
+        if (now >= shell_confirm_deadline) {
+          if (now < shell_max_stderr_deadline && is_child_blocked_on_stderr_write(child)) {
+            timespec const wait_slice{.tv_sec = 0, .tv_nsec = 10L * 1000L * 1000L};
+            static_cast<void>(::sigtimedwait(&sigchld_set, nullptr, &wait_slice));
+            continue;
+          }
+          if (::kill(child, SIGSTOP) == 0) {
+            waiting_detach_stop = true;
+            synthetic_sigstop_pending = true;
+            continue;
+          }
+          if (errno == ESRCH) {
+            continue;
+          }
+          abort_traced_child("exec_fail:unable to synchronize shell wrapper detach");
+          break;
+        }
+        auto const rem_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(shell_confirm_deadline - now);
+        auto const slice_ns =
+            std::min<std::chrono::nanoseconds>(rem_ns, std::chrono::milliseconds(10));
+        timespec const wait_slice{
+            .tv_sec = 0,
+            .tv_nsec = static_cast<long>(std::max<std::int64_t>(slice_ns.count(), 100000L)),
+        };
+        static_cast<void>(::sigtimedwait(&sigchld_set, nullptr, &wait_slice));
+        continue;
+      }
+    } else {
+      w = ::waitpid(child, &wstatus, 0);
+    }
+
     if (w < 0) {
       if (errno == EINTR) {
         continue;
@@ -1060,6 +1411,20 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     }
     if (WIFEXITED(wstatus) || WIFSIGNALED(wstatus)) {
       child_reaped = true;
+      if (shell_post_entry_monitoring) {
+        if (WIFEXITED(wstatus)) {
+          int const exit_code = WEXITSTATUS(wstatus);
+          if (exit_code == 126 || exit_code == 127) {
+            trace_error =
+                "exec_fail:provider wrapper failed with exit " + std::to_string(exit_code);
+          } else {
+            provider_confirmed = true;
+          }
+        } else if (WIFSIGNALED(wstatus)) {
+          trace_error = "exec_fail:provider terminated by signal " +
+                        std::to_string(WTERMSIG(wstatus)) + " during launch";
+        }
+      }
       break;
     }
     if (!WIFSTOPPED(wstatus)) {
@@ -1087,8 +1452,26 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       continue;
     }
 
-    if (!exec_event_seen && stop_sig == SIGTRAP && ptrace_event == PTRACE_EVENT_EXEC) {
+    if (stop_sig == SIGTRAP && ptrace_event == PTRACE_EVENT_EXEC) {
       exec_event_seen = true;
+      entry_bp = {};
+      shell_post_entry_monitoring = false;
+      waiting_detach_stop = false;
+      ++exec_hops;
+      if (exec_hops > MAX_EXEC_HOPS) {
+        abort_traced_child("exec_fail:too many exec hops during provider launch");
+        break;
+      }
+      current_target_kind = classify_traced_exec_target(child);
+      if (current_target_kind == TraceExecTargetKind::ENV_WRAPPER) {
+        // `/usr/bin/env` must succeed a chained execve() into the real runtime before launch can
+        // be confirmed; continue tracing so missing runtimes fail closed on exit 126/127.
+        if (::ptrace(PTRACE_CONT, child, 0UL, 0UL) != 0) {
+          abort_traced_child("exec_fail:unable to continue env wrapper verification");
+          break;
+        }
+        continue;
+      }
       std::optional<std::uintptr_t> const at_entry = read_proc_auxv_at_entry(child);
       std::optional<std::uintptr_t> const current_ip = read_tracee_instruction_pointer(child);
       if (!at_entry.has_value() || *at_entry == 0U || !current_ip.has_value()) {
@@ -1096,13 +1479,18 @@ int run_verified_launch_command(std::span<char*> const arguments) {
         break;
       }
       if (*current_ip == *at_entry) {
-        // Static ELF binary (no dynamic loader): already stopped at provider entry.
-        if (::ptrace(PTRACE_DETACH, child, 0UL, 0UL) != 0) {
-          abort_traced_child("exec_fail:unable to detach after static entry verification");
+        if (current_target_kind == TraceExecTargetKind::DIRECT_BINARY) {
+          if (::ptrace(PTRACE_DETACH, child, 0UL, 0UL) != 0) {
+            abort_traced_child("exec_fail:unable to detach after static entry verification");
+            break;
+          }
+          provider_confirmed = true;
           break;
         }
-        entry_reached = true;
-        break;
+        if (!enter_shell_post_entry_monitoring()) {
+          break;
+        }
+        continue;
       }
       // Dynamic ELF binary stopped at ld-linux _start: place a one-shot software breakpoint at
       // the main executable's AT_ENTRY so ld-linux MUST finish shared-library mapping and
@@ -1122,14 +1510,45 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     if (entry_bp.armed && stop_sig == SIGTRAP && ptrace_event == 0U) {
       std::optional<std::uintptr_t> const current_ip = read_tracee_instruction_pointer(child);
       if (current_ip.has_value() && is_trace_entry_breakpoint_hit(*current_ip, entry_bp)) {
-        if (!restore_trace_entry_breakpoint(child, entry_bp) ||
-            ::ptrace(PTRACE_DETACH, child, 0UL, 0UL) != 0) {
-          abort_traced_child("exec_fail:unable to restore and detach at provider entry");
+        if (!restore_trace_entry_breakpoint(child, entry_bp)) {
+          abort_traced_child("exec_fail:unable to restore provider entry instruction");
           break;
         }
-        entry_reached = true;
+        if (current_target_kind == TraceExecTargetKind::DIRECT_BINARY) {
+          if (::ptrace(PTRACE_DETACH, child, 0UL, 0UL) != 0) {
+            abort_traced_child("exec_fail:unable to detach at provider entry");
+            break;
+          }
+          provider_confirmed = true;
+          break;
+        }
+        if (!enter_shell_post_entry_monitoring()) {
+          break;
+        }
+        continue;
+      }
+    }
+
+    if (stop_sig == SIGSTOP && ptrace_event == 0U && synthetic_sigstop_pending) {
+      synthetic_sigstop_pending = false;
+      if (waiting_detach_stop) {
+        if (::ptrace(PTRACE_DETACH, child, 0UL, 0UL) != 0) {
+          abort_traced_child("exec_fail:unable to detach shell wrapper after verification");
+          break;
+        }
+        provider_confirmed = true;
         break;
       }
+      // A chained exec raced ahead of our synthetic SIGSTOP: swallow it so the newly exec'd
+      // provider is not left stopped.
+      if (::ptrace(PTRACE_CONT, child, 0UL, 0UL) != 0) {
+        if (errno == ESRCH) {
+          continue;
+        }
+        abort_traced_child("exec_fail:unable to resume after raced detach stop");
+        break;
+      }
+      continue;
     }
 
     unsigned long const deliver_sig =
@@ -1142,6 +1561,8 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       break;
     }
   }
+
+  static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
 
   std::array<char, 1U + sizeof(int)> pipe_buf{};
   std::size_t received = 0U;
@@ -1174,7 +1595,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     static_cast<void>(::unlink(tmp_status_path.c_str()));
   } else {
     std::string payload;
-    if (entry_reached && received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE) {
+    if (provider_confirmed && received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE) {
       payload = "ok";
     } else if (trace_error.has_value()) {
       payload = *trace_error;
@@ -1190,8 +1611,11 @@ int run_verified_launch_command(std::span<char*> const arguments) {
         payload = "exec_fail:provider terminated by signal " + std::to_string(WTERMSIG(wstatus)) +
                   " during launch";
       } else if (exec_event_seen && child_reaped && WIFEXITED(wstatus)) {
-        payload =
-            "exec_fail:provider loader failed with exit " + std::to_string(WEXITSTATUS(wstatus));
+        payload = (current_target_kind == TraceExecTargetKind::ENV_WRAPPER)
+                      ? "exec_fail:provider wrapper failed with exit " +
+                            std::to_string(WEXITSTATUS(wstatus))
+                      : "exec_fail:provider loader failed with exit " +
+                            std::to_string(WEXITSTATUS(wstatus));
       } else {
         payload = "exec_fail:helper exited after arm before exec";
       }

@@ -210,19 +210,33 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
   }
 
   AgentSessionId const session_id = allocate_session_id();
-  std::vector<std::string> const base_command = agent_launch_command(provider, provider_commands);
-  std::vector<std::string> instrumented = channel.instrument_command(AgentCommandInstrumentation{
-      .command = base_command,
-      .launch_id = session_id,
-      .provider = provider,
-      .tray_key = location.tray_key,
-      .pane_id = location.pane_id,
-      .spawn_depth = provenance.spawn_depth,
-      .ledger_item_id = provenance.ledger_item_id,
-      .workspace_path = location.workspace_path,
-  });
-  if (initial_prompt.has_value() && !initial_prompt->empty()) {
-    instrumented = attach_agent_initial_prompt(std::move(instrumented), provider, *initial_prompt);
+  std::vector<std::string> instrumented;
+  std::optional<std::filesystem::path> owned_prompt_file;
+  try {
+    std::vector<std::string> const base_command = agent_launch_command(provider, provider_commands);
+    instrumented = channel.instrument_command(AgentCommandInstrumentation{
+        .command = base_command,
+        .launch_id = session_id,
+        .provider = provider,
+        .tray_key = location.tray_key,
+        .pane_id = location.pane_id,
+        .spawn_depth = provenance.spawn_depth,
+        .ledger_item_id = provenance.ledger_item_id,
+        .workspace_path = location.workspace_path,
+    });
+    if (initial_prompt.has_value() && !initial_prompt->empty()) {
+      AttachedAgentPromptCommand attached =
+          attach_agent_initial_prompt(std::move(instrumented), provider, *initial_prompt);
+      instrumented = std::move(attached.command);
+      owned_prompt_file = std::move(attached.owned_prompt_file);
+    }
+  } catch (std::exception const& error) {
+    cleanup_owned_prompt_file(owned_prompt_file);
+    set_status_notice(std::string("Failed to prepare agent launch: ") + error.what());
+    return {.session_id = std::nullopt,
+            .command = {},
+            .owned_prompt_file = std::nullopt,
+            .error = notice};
   }
 
   registry.add(
@@ -243,13 +257,19 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
   try {
     persist();
   } catch (std::exception const& error) {
-    cleanup_prompt_file_from_command(instrumented);
+    cleanup_owned_prompt_file(owned_prompt_file);
     static_cast<void>(registry.discard_unidentified_launch(session_id));
     navigator.invalidate();
     set_status_notice(std::string("Failed to save agent registry: ") + error.what());
-    return {.session_id = std::nullopt, .command = {}, .error = notice};
+    return {.session_id = std::nullopt,
+            .command = {},
+            .owned_prompt_file = std::nullopt,
+            .error = notice};
   }
-  return {.session_id = session_id, .command = std::move(instrumented), .error = std::nullopt};
+  return {.session_id = session_id,
+          .command = std::move(instrumented),
+          .owned_prompt_file = std::move(owned_prompt_file),
+          .error = std::nullopt};
 }
 
 AgentSessionId AgentSessionRuntime::register_cli_launch(AgentProvider const provider,

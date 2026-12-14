@@ -656,15 +656,37 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value()) {
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_decisions_page_event(channels.view, *detail,
-                                             DiscussionDecisionsPageRequest{
-                                                 .from_index = action.from_index,
-                                                 .from_option_index = action.from_option_index,
-                                                 .from_field = action.from_field,
-                                                 .from_byte_offset = action.from_byte_offset,
-                                                 .max_decisions = action.max_turns,
-                                                 .request_id = action.request_id,
-                                             });
+        send_discussion_decisions_page_event(
+            channels.view, *detail,
+            DiscussionDecisionsPageRequest{
+                .from_index = action.from_index,
+                .from_option_index = action.from_option_index,
+                .from_field = action.from_field,
+                .from_byte_offset = action.from_byte_offset,
+                .max_decisions = action.max_turns,
+                .request_id = action.request_id,
+                .expected_summary_revision = action.summary_revision,
+            });
+        if (action.summary_revision > 0U && action.summary_revision != detail->summary_revision) {
+          send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+        }
+      }
+    }
+  } else if (kind == "loadHandoffPrompt") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+        send_discussion_handoff_prompt_page_event(
+            channels.view, *detail,
+            DiscussionHandoffPromptPageRequest{
+                .field = action.from_field,
+                .from_byte_offset = action.from_byte_offset,
+                .request_id = action.request_id,
+                .expected_summary_revision = action.summary_revision,
+            });
+        if (action.summary_revision > 0U && action.summary_revision != detail->summary_revision) {
+          send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+        }
       }
     }
   } else if (kind == "loadTranscript") {

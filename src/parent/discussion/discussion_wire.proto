@@ -264,6 +264,8 @@ message DiscussionDetailPayload {
   bool summary_truncated = 44;
   uint32 total_batched_user_decisions = 45;
   bool decisions_truncated = 46;
+  bool approved_handoff_prompt_truncated = 47;
+  bool handoff_prompt_preview_truncated = 48;
 }
 
 message DiscussionDetailEvent {
@@ -286,6 +288,22 @@ message DiscussionDecisionsPageEvent {
   uint32 from_byte_offset = 12;
   string next_field = 13;
   uint32 next_byte_offset = 14;
+  uint64 summary_revision = 15;
+  bool stale_revision = 16;
+}
+
+message DiscussionHandoffPromptPageEvent {
+  string event = 1;
+  string discussion_id = 2;
+  string request_id = 3;
+  uint64 summary_revision = 4;
+  bool stale_revision = 5;
+  string field = 6;
+  uint32 byte_offset = 7;
+  uint32 total_bytes = 8;
+  string chunk = 9;
+  bool has_more = 10;
+  uint32 next_byte_offset = 11;
 }
 
 message DiscussionTranscriptTurnEvent {

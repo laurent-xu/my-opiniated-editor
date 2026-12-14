@@ -731,12 +731,26 @@ std::optional<std::string> serialize_discussion_detail_event(
     return serialized;
   }
 
+  bool const had_approved_prompt =
+      out->has_approved_handoff_prompt() && !out->approved_handoff_prompt().empty();
+  std::size_t const orig_approved_size =
+      out->has_approved_handoff_prompt() ? out->approved_handoff_prompt().size() : 0U;
+  std::size_t const orig_preview_size = out->handoff_prompt_preview().size();
+
   // Pass 1: compact verbose previews & diagnostics while preserving actionable decisions & stances.
   out->set_summary_truncated(true);
-  out->set_handoff_prompt_preview(sanitize_utf8_wire_text(out->handoff_prompt_preview(), 4096U));
+  std::string const pass1_preview = sanitize_utf8_wire_text(out->handoff_prompt_preview(), 4096U);
+  if (pass1_preview.size() < orig_preview_size) {
+    out->set_handoff_prompt_preview_truncated(true);
+  }
+  out->set_handoff_prompt_preview(pass1_preview);
   if (out->has_approved_handoff_prompt()) {
-    out->set_approved_handoff_prompt(
-        sanitize_utf8_wire_text(out->approved_handoff_prompt(), 4096U));
+    std::string const pass1_approved =
+        sanitize_utf8_wire_text(out->approved_handoff_prompt(), 4096U);
+    if (pass1_approved.size() < orig_approved_size) {
+      out->set_approved_handoff_prompt_truncated(true);
+    }
+    out->set_approved_handoff_prompt(pass1_approved);
   }
   out->set_current_brief(sanitize_utf8_wire_text(out->current_brief(), 8192U));
   if (out->has_status_detail()) {
@@ -773,10 +787,18 @@ std::optional<std::string> serialize_discussion_detail_event(
   // Pass 2: trim secondary lists and further compact prose while keeping actionable decisions.
   out->set_topic(sanitize_utf8_wire_text(out->topic(), 256U));
   out->set_current_brief(sanitize_utf8_wire_text(out->current_brief(), 2048U));
-  out->set_handoff_prompt_preview(sanitize_utf8_wire_text(out->handoff_prompt_preview(), 2048U));
+  std::string const pass2_preview = sanitize_utf8_wire_text(out->handoff_prompt_preview(), 2048U);
+  if (pass2_preview.size() < orig_preview_size) {
+    out->set_handoff_prompt_preview_truncated(true);
+  }
+  out->set_handoff_prompt_preview(pass2_preview);
   if (out->has_approved_handoff_prompt()) {
-    out->set_approved_handoff_prompt(
-        sanitize_utf8_wire_text(out->approved_handoff_prompt(), 1024U));
+    std::string const pass2_approved =
+        sanitize_utf8_wire_text(out->approved_handoff_prompt(), 1024U);
+    if (pass2_approved.size() < orig_approved_size) {
+      out->set_approved_handoff_prompt_truncated(true);
+    }
+    out->set_approved_handoff_prompt(pass2_approved);
   }
   if (out->has_status_detail()) {
     out->set_status_detail(sanitize_utf8_wire_text(out->status_detail(), 256U));
@@ -795,7 +817,13 @@ std::optional<std::string> serialize_discussion_detail_event(
   // Pass 3: drop non-actionable previews/history and halve points (O(log N)) BEFORE touching
   // actionable batched_user_decisions!
   out->clear_nudges();
+  if (had_approved_prompt) {
+    out->set_approved_handoff_prompt_truncated(true);
+  }
   out->clear_approved_handoff_prompt();
+  if (orig_preview_size > 0U) {
+    out->set_handoff_prompt_preview_truncated(true);
+  }
   out->clear_handoff_prompt_preview();
   out->clear_last_failure_diagnostics();
   serialized = serialize_ui_proto(envelope);
@@ -895,6 +923,56 @@ std::optional<std::string> serialize_discussion_detail_event(
   return serialize_ui_proto(envelope);
 }
 
+namespace {
+
+struct WireUtf8ChunkSpec {
+  std::size_t offset = 0U;
+  std::size_t max_len = 1U;
+};
+
+struct WireUtf8ChunkResult {
+  std::string text;
+  std::size_t end_offset = 0U;
+};
+
+WireUtf8ChunkResult slice_wire_utf8_chunk(std::string_view const full,
+                                          WireUtf8ChunkSpec const spec) {
+  if (spec.offset >= full.size()) {
+    return {.text = {}, .end_offset = full.size()};
+  }
+  std::size_t const remaining = full.size() - spec.offset;
+  std::size_t take = std::min(remaining, std::max<std::size_t>(spec.max_len, 1U));
+  if (spec.offset + take < full.size()) {
+    std::size_t end = spec.offset + take;
+    while (end > spec.offset && (static_cast<unsigned char>(full[end]) & 0xC0U) == 0x80U) {
+      --end;
+    }
+    if (end == spec.offset) {
+      end = spec.offset + 1U;
+      while (end < full.size() && (static_cast<unsigned char>(full[end]) & 0xC0U) == 0x80U) {
+        ++end;
+      }
+    }
+    take = end - spec.offset;
+  }
+  return {
+      .text = sanitize_utf8_wire_text(full.substr(spec.offset, take), take),
+      .end_offset = spec.offset + take,
+  };
+}
+
+bool is_valid_utf8_continuation_offset(std::string_view const full, std::size_t const offset) {
+  if (offset == 0U) {
+    return true;
+  }
+  if (offset >= full.size()) {
+    return false;
+  }
+  return (static_cast<unsigned char>(full[offset]) & 0xC0U) != 0x80U;
+}
+
+}  // namespace
+
 std::optional<std::string> serialize_discussion_decisions_page_event(
     Discussion const& discussion, DiscussionDecisionsPageRequest const& request) {
   constexpr std::size_t MAX_REQUEST_ID_BYTES = 128U;
@@ -902,11 +980,6 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
   std::size_t const clamped_count =
       std::clamp<std::size_t>(request.max_decisions == 0U ? 10U : request.max_decisions, 1U, 20U);
   std::size_t const total = discussion.batched_user_decisions.size();
-  std::size_t const start = std::min(request.from_index, total);
-  std::size_t const start_opt =
-      (start < total) ? std::min(request.from_option_index,
-                                 discussion.batched_user_decisions[start].options.size())
-                      : 0U;
   std::string const start_field =
       (request.from_field == "question" || request.from_field == "recommendation" ||
        request.from_field == "option")
@@ -918,44 +991,79 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
   message.set_event("discussionDecisionsPage");
   message.set_discussion_id(discussion.id.value());
   message.set_request_id(sanitize_utf8_wire_text(request.request_id, MAX_REQUEST_ID_BYTES));
+  message.set_summary_revision(discussion.summary_revision);
   message.set_total_decisions(static_cast<std::uint32_t>(total));
+
+  auto emit_stale_revision = [&]() -> std::optional<std::string> {
+    message.clear_decisions();
+    message.set_stale_revision(true);
+    message.set_from_index(0U);
+    message.set_from_option_index(0U);
+    message.clear_from_field();
+    message.set_from_byte_offset(0U);
+    message.set_next_index(0U);
+    message.set_next_option_index(0U);
+    message.clear_next_field();
+    message.set_next_byte_offset(0U);
+    message.set_has_more(false);
+    return serialize_ui_proto(message);
+  };
+
+  // R9-H2: Bind decision pages to the authoritative summary revision and reject stale or
+  // out-of-range continuation cursors instead of clamping them onto mutated decision text!
+  if (request.expected_summary_revision > 0U &&
+      request.expected_summary_revision != discussion.summary_revision) {
+    return emit_stale_revision();
+  }
+  if (!request.from_field.empty() && start_field.empty()) {
+    return emit_stale_revision();
+  }
+  bool const is_continuation = request.from_index > 0U || request.from_option_index > 0U ||
+                               !start_field.empty() || request.from_byte_offset > 0U;
+  if (request.from_index > total || (is_continuation && request.from_index >= total)) {
+    return emit_stale_revision();
+  }
+  std::size_t const start = request.from_index;
+  std::size_t const start_opt = request.from_option_index;
+  if (start < total) {
+    DiscussionUserDecision const& first_dec = discussion.batched_user_decisions[start];
+    if (start_opt > 0U && start_opt >= first_dec.options.size()) {
+      return emit_stale_revision();
+    }
+    if (!start_field.empty()) {
+      if (start_field == "question") {
+        std::string const full_q =
+            sanitize_utf8_wire_text(first_dec.question, first_dec.question.size());
+        if (!is_valid_utf8_continuation_offset(full_q, start_byte_offset)) {
+          return emit_stale_revision();
+        }
+      } else if (start_field == "recommendation") {
+        std::string const full_rec =
+            sanitize_utf8_wire_text(first_dec.recommendation, first_dec.recommendation.size());
+        if (full_rec.empty() || !is_valid_utf8_continuation_offset(full_rec, start_byte_offset)) {
+          return emit_stale_revision();
+        }
+      } else if (start_field == "option") {
+        if (start_opt >= first_dec.options.size()) {
+          return emit_stale_revision();
+        }
+        std::string const full_opt = sanitize_utf8_wire_text(first_dec.options[start_opt],
+                                                             first_dec.options[start_opt].size());
+        if (!is_valid_utf8_continuation_offset(full_opt, start_byte_offset)) {
+          return emit_stale_revision();
+        }
+      }
+    }
+  }
+
   message.set_from_index(static_cast<std::uint32_t>(start));
   message.set_from_option_index(static_cast<std::uint32_t>(start_opt));
   message.set_from_field(start_field);
   message.set_from_byte_offset(static_cast<std::uint32_t>(start_byte_offset));
 
-  struct Utf8ChunkSpec {
-    std::size_t offset = 0U;
-    std::size_t max_len = 1U;
-  };
-  struct Utf8ChunkResult {
-    std::string text;
-    std::size_t end_offset = 0U;
-  };
   auto slice_utf8_chunk = [](std::string_view const full,
-                             Utf8ChunkSpec const spec) -> Utf8ChunkResult {
-    if (spec.offset >= full.size()) {
-      return {.text = {}, .end_offset = full.size()};
-    }
-    std::size_t const remaining = full.size() - spec.offset;
-    std::size_t take = std::min(remaining, std::max<std::size_t>(spec.max_len, 1U));
-    if (spec.offset + take < full.size()) {
-      std::size_t end = spec.offset + take;
-      while (end > spec.offset && (static_cast<unsigned char>(full[end]) & 0xC0U) == 0x80U) {
-        --end;
-      }
-      if (end == spec.offset) {
-        end = spec.offset + 1U;
-        while (end < full.size() && (static_cast<unsigned char>(full[end]) & 0xC0U) == 0x80U) {
-          ++end;
-        }
-      }
-      take = end - spec.offset;
-    }
-    return {
-        .text = sanitize_utf8_wire_text(full.substr(spec.offset, take), take),
-        .end_offset = spec.offset + take,
-    };
+                             WireUtf8ChunkSpec const spec) -> WireUtf8ChunkResult {
+    return slice_wire_utf8_chunk(full, spec);
   };
 
   auto populate_options = [](discussion_wire::DiscussionUserDecisionEvent* const entry,
@@ -1057,10 +1165,10 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
     std::size_t const remaining = full_q.size() - clamped_off;
     std::size_t lo = 1U;
     std::size_t hi = std::max<std::size_t>(remaining, 1U);
-    Utf8ChunkResult best = slice_utf8_chunk(full_q, {.offset = clamped_off, .max_len = 1U});
+    WireUtf8ChunkResult best = slice_utf8_chunk(full_q, {.offset = clamped_off, .max_len = 1U});
     while (lo <= hi && remaining > 0U) {
       std::size_t const mid = lo + ((hi - lo) / 2U);
-      Utf8ChunkResult cand = slice_utf8_chunk(full_q, {.offset = clamped_off, .max_len = mid});
+      WireUtf8ChunkResult cand = slice_utf8_chunk(full_q, {.offset = clamped_off, .max_len = mid});
       entry->set_question(cand.text);
       entry->set_text_truncated(cand.end_offset < full_q.size() || !dec.recommendation.empty());
       entry->set_options_truncated(!dec.options.empty());
@@ -1125,10 +1233,11 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
     std::size_t const remaining = full_rec.size() - clamped_off;
     std::size_t lo = 1U;
     std::size_t hi = std::max<std::size_t>(remaining, 1U);
-    Utf8ChunkResult best = slice_utf8_chunk(full_rec, {.offset = clamped_off, .max_len = 1U});
+    WireUtf8ChunkResult best = slice_utf8_chunk(full_rec, {.offset = clamped_off, .max_len = 1U});
     while (lo <= hi && remaining > 0U) {
       std::size_t const mid = lo + ((hi - lo) / 2U);
-      Utf8ChunkResult cand = slice_utf8_chunk(full_rec, {.offset = clamped_off, .max_len = mid});
+      WireUtf8ChunkResult cand =
+          slice_utf8_chunk(full_rec, {.offset = clamped_off, .max_len = mid});
       entry->set_recommendation(cand.text);
       entry->set_text_truncated(cand.end_offset < full_rec.size());
       entry->set_options_truncated(!dec.options.empty());
@@ -1255,10 +1364,11 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
     std::size_t const remaining = full_opt.size() - clamped_off;
     std::size_t lo = 1U;
     std::size_t hi = std::max<std::size_t>(remaining, 1U);
-    Utf8ChunkResult best = slice_utf8_chunk(full_opt, {.offset = clamped_off, .max_len = 1U});
+    WireUtf8ChunkResult best = slice_utf8_chunk(full_opt, {.offset = clamped_off, .max_len = 1U});
     while (lo <= hi && remaining > 0U) {
       std::size_t const mid = lo + ((hi - lo) / 2U);
-      Utf8ChunkResult cand = slice_utf8_chunk(full_opt, {.offset = clamped_off, .max_len = mid});
+      WireUtf8ChunkResult cand =
+          slice_utf8_chunk(full_opt, {.offset = clamped_off, .max_len = mid});
       entry->set_options(0, cand.text);
       bool const more_opts = cand.end_offset < full_opt.size() || ((opt_idx + 1U) < total_opts);
       entry->set_options_truncated(more_opts);
@@ -1425,6 +1535,90 @@ std::optional<std::string> serialize_discussion_decisions_page_event(
   message.set_next_field(final_cursor.next_field);
   message.set_next_byte_offset(static_cast<std::uint32_t>(final_cursor.next_byte_offset));
   message.set_has_more(final_cursor.has_more);
+  return serialize_ui_proto(message);
+}
+
+std::optional<std::string> serialize_discussion_handoff_prompt_page_event(
+    Discussion const& discussion, DiscussionHandoffPromptPageRequest const& request) {
+  constexpr std::size_t MAX_REQUEST_ID_BYTES = 128U;
+  std::size_t const clamped_max_bytes = std::max<std::size_t>(request.max_bytes, 1024U);
+
+  discussion_wire::DiscussionHandoffPromptPageEvent message;
+  message.set_event("discussionHandoffPromptPage");
+  message.set_discussion_id(discussion.id.value());
+  message.set_request_id(sanitize_utf8_wire_text(request.request_id, MAX_REQUEST_ID_BYTES));
+  message.set_summary_revision(discussion.summary_revision);
+
+  auto emit_stale = [&]() -> std::optional<std::string> {
+    message.set_stale_revision(true);
+    message.clear_chunk();
+    message.set_byte_offset(0U);
+    message.set_total_bytes(0U);
+    message.set_has_more(false);
+    message.set_next_byte_offset(0U);
+    return serialize_ui_proto(message);
+  };
+
+  if (request.field != "approved" && request.field != "preview") {
+    return emit_stale();
+  }
+  message.set_field(std::string(request.field));
+
+  if (request.expected_summary_revision > 0U &&
+      request.expected_summary_revision != discussion.summary_revision) {
+    return emit_stale();
+  }
+
+  std::string raw_prompt;
+  if (request.field == "approved") {
+    if (!discussion.approved_handoff_prompt.has_value()) {
+      return emit_stale();
+    }
+    raw_prompt = *discussion.approved_handoff_prompt;
+  } else {
+    raw_prompt = build_discussion_handoff_prompt(discussion);
+  }
+  std::string const full_text = sanitize_utf8_wire_text(raw_prompt, raw_prompt.size());
+  if (!is_valid_utf8_continuation_offset(full_text, request.from_byte_offset)) {
+    return emit_stale();
+  }
+
+  message.set_stale_revision(false);
+  message.set_byte_offset(static_cast<std::uint32_t>(request.from_byte_offset));
+  message.set_total_bytes(static_cast<std::uint32_t>(full_text.size()));
+  if (full_text.empty()) {
+    message.set_chunk("");
+    message.set_has_more(false);
+    message.set_next_byte_offset(0U);
+    return serialize_ui_proto(message);
+  }
+
+  std::size_t const remaining = full_text.size() - request.from_byte_offset;
+  std::size_t lo = 1U;
+  std::size_t hi = std::max<std::size_t>(remaining, 1U);
+  WireUtf8ChunkResult best =
+      slice_wire_utf8_chunk(full_text, {.offset = request.from_byte_offset, .max_len = 1U});
+  while (lo <= hi && remaining > 0U) {
+    std::size_t const mid = lo + ((hi - lo) / 2U);
+    WireUtf8ChunkResult cand =
+        slice_wire_utf8_chunk(full_text, {.offset = request.from_byte_offset, .max_len = mid});
+    message.set_chunk(cand.text);
+    message.set_has_more(cand.end_offset < full_text.size());
+    message.set_next_byte_offset(static_cast<std::uint32_t>(cand.end_offset));
+    std::optional<std::string> const serialized = serialize_ui_proto(message);
+    if (serialized.has_value() && serialized->size() <= clamped_max_bytes) {
+      best = std::move(cand);
+      lo = mid + 1U;
+    } else {
+      if (mid == 1U) {
+        break;
+      }
+      hi = mid - 1U;
+    }
+  }
+  message.set_chunk(best.text);
+  message.set_has_more(best.end_offset < full_text.size());
+  message.set_next_byte_offset(static_cast<std::uint32_t>(best.end_offset));
   return serialize_ui_proto(message);
 }
 

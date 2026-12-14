@@ -1268,7 +1268,9 @@ TEST(DiscussionManagerTest, NoisyGitProbeAndGrandchildAreBoundedAndReaped) {
     replaced.force_kill_and_reap_on_shutdown();
   }
   int zombie_status = 0;
-  EXPECT_LE(::waitpid(-1, &zombie_status, WNOHANG), 0);
+  errno = 0;
+  EXPECT_EQ(::waitpid(-1, &zombie_status, WNOHANG), -1);
+  EXPECT_EQ(errno, ECHILD);
 
   std::vector<AsyncGitWorktreeProbe> batch;
   batch.reserve(6U);
@@ -1282,16 +1284,18 @@ TEST(DiscussionManagerTest, NoisyGitProbeAndGrandchildAreBoundedAndReaped) {
   }
   auto const batch_start = std::chrono::steady_clock::now();
   AsyncGitWorktreeProbe::force_kill_and_reap_all_on_shutdown(batch_ptrs);
+  batch.clear();
   auto const batch_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::steady_clock::now() - batch_start);
-  batch.clear();
   if (saved_env.has_value()) {
     ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", saved_env->c_str(), 1), 0);
   } else {
     ASSERT_EQ(::unsetenv("MOE_DISCUSSION_GIT_EXECUTABLE"), 0);
   }
   EXPECT_LT(batch_elapsed.count(), 250);
-  EXPECT_LE(::waitpid(-1, &zombie_status, WNOHANG), 0);
+  errno = 0;
+  EXPECT_EQ(::waitpid(-1, &zombie_status, WNOHANG), -1);
+  EXPECT_EQ(errno, ECHILD);
 }
 
 }  // namespace

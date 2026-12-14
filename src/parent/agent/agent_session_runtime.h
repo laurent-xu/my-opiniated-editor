@@ -43,6 +43,7 @@ struct AgentLaunchProvenance {
 struct AgentLaunchPlan {
   std::optional<AgentSessionId> session_id;
   std::vector<std::string> command;
+  std::optional<std::filesystem::path> owned_prompt_file = std::nullopt;
   std::optional<std::string> error;
 };
 

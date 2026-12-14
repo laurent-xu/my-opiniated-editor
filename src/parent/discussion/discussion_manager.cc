@@ -548,42 +548,109 @@ bool detect_git_repository(std::filesystem::path const& workspace_path) {
 
 AsyncGitWorktreeProbe::AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noexcept
     : child_pid(other.child_pid),
+      unreaped_pids(other.unreaped_pids),
+      unreaped_count(other.unreaped_count),
       stdout_fd(std::move(other.stdout_fd)),
       deadline(other.deadline),
       reap_deadline(other.reap_deadline),
       structural_fallback_result(other.structural_fallback_result),
       pipe_eof(other.pipe_eof),
       terminating(other.terminating),
+      shutdown_reap_attempted(other.shutdown_reap_attempted),
       bytes_drained(other.bytes_drained),
       output(std::move(other.output)),
       completed_result(other.completed_result) {
   other.child_pid = base::ProcessId(-1);
+  other.unreaped_count = 0U;
   other.pipe_eof = true;
   other.terminating = false;
+  other.shutdown_reap_attempted = false;
 }
 
 AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& other) noexcept {
   if (this != &other) {
-    // R8-M3: Never abandon a live probe child PID after a single nonblocking waitpid().
+    // R8-M3 + R9-M3: Kill & reap our existing child(ren) under bounded wait; if any PID still
+    // survives the deadline, retain ownership in unreaped_pids instead of overwriting it!
     force_kill_and_reap_on_shutdown();
+    std::array<base::ProcessId, MAX_RETAINED_UNREAPED_PIDS> surviving{
+        base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1),
+        base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1), base::ProcessId(-1)};
+    std::size_t surviving_count = 0U;
+    if (child_pid.value() > 0 && surviving_count < MAX_RETAINED_UNREAPED_PIDS) {
+      surviving[surviving_count++] = child_pid;
+    }
+    for (std::size_t i = 0U; i < unreaped_count && surviving_count < MAX_RETAINED_UNREAPED_PIDS;
+         ++i) {
+      if (unreaped_pids[i].value() > 0) {
+        surviving[surviving_count++] = unreaped_pids[i];
+      }
+    }
+
     child_pid = other.child_pid;
+    unreaped_pids = other.unreaped_pids;
+    unreaped_count = other.unreaped_count;
     stdout_fd = std::move(other.stdout_fd);
     deadline = other.deadline;
     reap_deadline = other.reap_deadline;
     structural_fallback_result = other.structural_fallback_result;
     pipe_eof = other.pipe_eof;
     terminating = other.terminating;
+    shutdown_reap_attempted = other.shutdown_reap_attempted;
     bytes_drained = other.bytes_drained;
     output = std::move(other.output);
     completed_result = other.completed_result;
+    for (std::size_t i = 0U; i < surviving_count; ++i) {
+      retain_unreaped_pid(surviving[i]);
+    }
+
     other.child_pid = base::ProcessId(-1);
+    other.unreaped_count = 0U;
     other.pipe_eof = true;
     other.terminating = false;
+    other.shutdown_reap_attempted = false;
   }
   return *this;
 }
 
-AsyncGitWorktreeProbe::~AsyncGitWorktreeProbe() { force_kill_and_reap_on_shutdown(); }
+AsyncGitWorktreeProbe::~AsyncGitWorktreeProbe() {
+  if (shutdown_reap_attempted) {
+    // Shared batch shutdown already spent its bounded wait deadline; perform only a single
+    // nonblocking reap pass here so clearing a vector of probes NEVER multiplies destructor waits!
+    static_cast<void>(try_reap_nonblocking());
+    return;
+  }
+  force_kill_and_reap_on_shutdown();
+}
+
+void AsyncGitWorktreeProbe::retain_unreaped_pid(base::ProcessId const pid) noexcept {
+  if (pid.value() <= 0) {
+    return;
+  }
+  reap_unreaped_pids_nonblocking();
+  if (unreaped_count < MAX_RETAINED_UNREAPED_PIDS) {
+    unreaped_pids[unreaped_count++] = pid;
+  }
+}
+
+void AsyncGitWorktreeProbe::reap_unreaped_pids_nonblocking() noexcept {
+  std::size_t kept = 0U;
+  for (std::size_t i = 0U; i < unreaped_count; ++i) {
+    pid_t const pid = unreaped_pids[i].value();
+    if (pid <= 0) {
+      continue;
+    }
+    int ignored_status = 0;
+    pid_t w = -1;
+    do {
+      w = ::waitpid(pid, &ignored_status, WNOHANG);
+    } while (w < 0 && errno == EINTR);
+    if (w == pid || (w < 0 && errno == ECHILD)) {
+      continue;
+    }
+    unreaped_pids[kept++] = unreaped_pids[i];
+  }
+  unreaped_count = kept;
+}
 
 void AsyncGitWorktreeProbe::begin_shutdown_kill() noexcept {
   stdout_fd.reset();
@@ -592,29 +659,34 @@ void AsyncGitWorktreeProbe::begin_shutdown_kill() noexcept {
   if (child_pid.value() > 0) {
     static_cast<void>(::kill(-child_pid.value(), SIGKILL));
   }
+  for (std::size_t i = 0U; i < unreaped_count; ++i) {
+    if (unreaped_pids[i].value() > 0) {
+      static_cast<void>(::kill(-unreaped_pids[i].value(), SIGKILL));
+    }
+  }
 }
 
 bool AsyncGitWorktreeProbe::try_reap_nonblocking() noexcept {
-  if (child_pid.value() <= 0) {
-    return true;
+  reap_unreaped_pids_nonblocking();
+  if (child_pid.value() > 0) {
+    pid_t const pid = child_pid.value();
+    int ignored_status = 0;
+    pid_t w = -1;
+    do {
+      w = ::waitpid(pid, &ignored_status, WNOHANG);
+    } while (w < 0 && errno == EINTR);
+    if (w == pid || (w < 0 && errno == ECHILD)) {
+      child_pid = base::ProcessId(-1);
+    }
   }
-  pid_t const pid = child_pid.value();
-  int ignored_status = 0;
-  pid_t w = -1;
-  do {
-    w = ::waitpid(pid, &ignored_status, WNOHANG);
-  } while (w < 0 && errno == EINTR);
-  if (w == pid || (w < 0 && errno == ECHILD)) {
-    child_pid = base::ProcessId(-1);
-    return true;
-  }
-  return false;
+  return child_pid.value() <= 0 && unreaped_count == 0U;
 }
 
 void AsyncGitWorktreeProbe::force_kill_and_reap_all_on_shutdown(
     std::vector<AsyncGitWorktreeProbe*> const& probes) noexcept {
   for (AsyncGitWorktreeProbe* const probe : probes) {
     if (probe != nullptr) {
+      probe->shutdown_reap_attempted = true;
       probe->begin_shutdown_kill();
     }
   }
@@ -634,6 +706,7 @@ void AsyncGitWorktreeProbe::force_kill_and_reap_all_on_shutdown(
 }
 
 void AsyncGitWorktreeProbe::force_kill_and_reap_on_shutdown() noexcept {
+  shutdown_reap_attempted = true;
   begin_shutdown_kill();
   if (try_reap_nonblocking()) {
     return;
@@ -754,6 +827,7 @@ void AsyncGitWorktreeProbe::cancel() noexcept {
 
 std::optional<bool> AsyncGitWorktreeProbe::poll_step(
     std::chrono::steady_clock::time_point const now, bool const shutdown_requested) {
+  reap_unreaped_pids_nonblocking();
   if (completed_result.has_value()) {
     return completed_result;
   }

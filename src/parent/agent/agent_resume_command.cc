@@ -73,12 +73,12 @@ std::vector<std::string> agent_launch_command(AgentProvider const provider,
   return command;
 }
 
-std::vector<std::string> attach_agent_initial_prompt(
+AttachedAgentPromptCommand attach_agent_initial_prompt(
     std::vector<std::string> instrumented_command, AgentProvider const provider,
     std::string_view const initial_prompt,
     std::optional<std::filesystem::path> const& prompt_directory) {
   if (initial_prompt.empty()) {
-    return instrumented_command;
+    return {.command = std::move(instrumented_command), .owned_prompt_file = std::nullopt};
   }
   if (instrumented_command.empty()) {
     throw std::invalid_argument("agent command must not be empty");
@@ -87,7 +87,7 @@ std::vector<std::string> attach_agent_initial_prompt(
   if (is_safe_inline_prompt(initial_prompt)) {
     append_prompt_flag(instrumented_command, provider);
     instrumented_command.emplace_back(initial_prompt);
-    return instrumented_command;
+    return {.command = std::move(instrumented_command), .owned_prompt_file = std::nullopt};
   }
 
   std::filesystem::path const dir =
@@ -100,20 +100,16 @@ std::vector<std::string> attach_agent_initial_prompt(
     append_prompt_flag(instrumented_command, provider);
     instrumented_command.push_back("Read and respond to the full quoted prompt stored in: " +
                                    prompt_file.string());
-    return instrumented_command;
+    return {.command = std::move(instrumented_command), .owned_prompt_file = prompt_file};
   }
 
   append_prompt_flag(instrumented_command, provider);
   std::vector<std::string> wrapped{
-      "sh",
-      "-c",
-      R"(p=$(cat "$1"; printf x); rm -f "$1"; p=${p%x}; shift; exec "$@" "$p")",
-      "_",
-      prompt_file.string(),
+      "sh", "-c", std::string(AGENT_PROMPT_FILE_LOADER_SCRIPT), "_", prompt_file.string(),
   };
   wrapped.insert(wrapped.end(), std::make_move_iterator(instrumented_command.begin()),
                  std::make_move_iterator(instrumented_command.end()));
-  return wrapped;
+  return {.command = std::move(wrapped), .owned_prompt_file = prompt_file};
 }
 
 std::optional<std::vector<std::string>> agent_resume_command(
@@ -173,27 +169,18 @@ std::size_t cleanup_stale_prompt_files(
   return removed;
 }
 
-void cleanup_prompt_file_from_command(std::vector<std::string> const& command) {
-  if (command.size() >= 5U && command[0] == "sh" && command[1] == "-c" && command[3] == "_") {
-    std::filesystem::path const path(command[4]);
-    if (path.filename().string().starts_with(PROMPT_FILE_PREFIX)) {
-      std::error_code remove_error;
-      std::filesystem::remove(path, remove_error);
-    }
+void cleanup_owned_prompt_file(
+    std::optional<std::filesystem::path> const& owned_prompt_file) noexcept {
+  if (!owned_prompt_file.has_value() || owned_prompt_file->empty()) {
     return;
   }
-  if (!command.empty()) {
-    constexpr std::string_view REF_PREFIX =
-        "Read and respond to the full quoted prompt stored in: ";
-    std::string_view const last = command.back();
-    if (last.starts_with(REF_PREFIX)) {
-      std::filesystem::path const path(last.substr(REF_PREFIX.size()));
-      if (path.filename().string().starts_with(PROMPT_FILE_PREFIX)) {
-        std::error_code remove_error;
-        std::filesystem::remove(path, remove_error);
-      }
-    }
+  struct stat info{};
+  if (::lstat(owned_prompt_file->c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
+      info.st_uid != ::getuid()) {
+    return;
   }
+  std::error_code remove_error;
+  std::filesystem::remove(*owned_prompt_file, remove_error);
 }
 
 }  // namespace moe::parent
