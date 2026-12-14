@@ -148,7 +148,7 @@ TEST(ParentPtySessionTest, StartsParentAndExchangesBytes) {
   }
   std::string const status = read_parent_status(*session);
   std::string const prefix_before_ws =
-      R"({"type":"parent.status","commandMode":false,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"none","paneMode":"none","paneSelectedNodes":0,"agentQueue":{"sidePaneOpen":true,"counts":{"agents":0,"working":0,"action":0,"unread":0},"archivedCount":0,"sessions":[],"activeWorkspacePath":")";
+      R"({"type":"parent.status","commandMode":false,"trayKey":"anonymous:1","trayLabel":"tray 1","overlay":"none","paneMode":"none","paneSelectedNodes":0,"agentQueue":{"sidePaneOpen":true,"counts":{"agents":0,"working":0,"action":0,"unread":0},"archivedCount":0,"sessions":[],"openDiscussionId":"","activeWorkspacePath":")";
   std::string const prefix_after_git =
       std::string(
           R"(},"clipboard":{"shortCount":0,"longCount":0,"longTotalBytes":0},"fileSearch":{"open":false,"folder":")") +
