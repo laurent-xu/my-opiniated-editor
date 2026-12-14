@@ -29,6 +29,7 @@
 #include "src/base/terminal_size.h"
 #include "src/parent/agent/agent_provider_event_channel.h"
 #include "src/parent/agent/agent_provider_event_forwarder.h"
+#include "src/parent/agent/agent_repo_permissions.h"
 #include "src/parent/agent/agent_resume_command.h"
 #include "src/parent/agent/agent_session.h"
 #include "src/parent/agent/agent_session_id.h"
@@ -632,6 +633,18 @@ int run_exec_agent_command(std::span<char*> const arguments) {
     }
   }
 
+  std::error_code cwd_error;
+  std::filesystem::path const cwd = std::filesystem::current_path(cwd_error);
+  std::filesystem::path const workspace_path =
+      cwd_error == std::error_code{} ? cwd : std::filesystem::path{};
+  if (std::optional<AgentRepositoryScope> const repo_scope =
+          resolve_agent_repository_scope(workspace_path);
+      repo_scope.has_value()) {
+    static_cast<void>(setenv("MOE_REPOSITORY_ROOT", repo_scope->repository_root.c_str(), 1));
+  } else {
+    static_cast<void>(::unsetenv("MOE_REPOSITORY_ROOT"));
+  }
+
   AgentProviderCommands const commands = configured_agent_provider_commands();
   std::vector<std::string> const exec_command =
       build_cli_agent_exec_command(CliAgentExecCommandRequest{
@@ -640,6 +653,7 @@ int run_exec_agent_command(std::span<char*> const arguments) {
           .user_args = std::move(user_args),
           .event_forwarder_executable = std::move(forwarder),
           .codex_hook_mode = configured_codex_hook_injection_mode(),
+          .workspace_path = workspace_path,
       });
 
   std::vector<char*> argv;
@@ -671,6 +685,7 @@ int run_workspace_parent() {
   static_cast<void>(::unsetenv("MOE_ORIG_ZDOTDIR"));
   static_cast<void>(::unsetenv("MOE_SPAWN_DEPTH"));
   static_cast<void>(::unsetenv("MOE_LEDGER_ITEM_ID"));
+  static_cast<void>(::unsetenv("MOE_REPOSITORY_ROOT"));
 
   struct ShellIntegrationCleanupGuard {
     ~ShellIntegrationCleanupGuard() { cleanup_shell_integration_dir(); }

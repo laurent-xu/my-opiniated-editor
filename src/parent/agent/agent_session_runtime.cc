@@ -210,6 +210,7 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
       .pane_id = location.pane_id,
       .spawn_depth = provenance.spawn_depth,
       .ledger_item_id = provenance.ledger_item_id,
+      .workspace_path = location.workspace_path,
   });
   if (initial_prompt.has_value() && !initial_prompt->empty()) {
     instrumented = attach_agent_initial_prompt(std::move(instrumented), provider, *initial_prompt);
@@ -679,6 +680,7 @@ AgentResumePlan AgentSessionRuntime::prepare_resume(AgentSessionId const& id,
       .pane_id = target_location.pane_id,
       .spawn_depth = session->spawn_depth,
       .ledger_item_id = session->ledger_item_id,
+      .workspace_path = target_location.workspace_path,
   });
   return {.session_id = id,
           .preferred_location = target_location,

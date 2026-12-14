@@ -28,6 +28,8 @@ struct AgentCommandInstrumentation {
   PaneId pane_id;
   std::uint32_t spawn_depth = 0U;
   std::optional<std::string> ledger_item_id = std::nullopt;
+  std::optional<std::filesystem::path> workspace_path = std::nullopt;
+  std::optional<std::filesystem::path> antigravity_projects_dir = std::nullopt;
 };
 
 struct CliAgentExecCommandRequest {
@@ -36,6 +38,8 @@ struct CliAgentExecCommandRequest {
   std::vector<std::string> user_args;
   std::filesystem::path event_forwarder_executable;
   CodexHookInjectionMode codex_hook_mode = CodexHookInjectionMode::INLINE_CONFIG;
+  std::optional<std::filesystem::path> workspace_path = std::nullopt;
+  std::optional<std::filesystem::path> antigravity_projects_dir = std::nullopt;
 };
 
 [[nodiscard]] std::vector<std::string> build_cli_agent_exec_command(

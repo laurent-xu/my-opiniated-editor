@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -441,6 +442,72 @@ TEST(AgentSessionRuntimeTest, MarksExitedIdleSessionsClosedPersistsAndResumes) {
   EXPECT_FALSE(resume_plan.command.empty());
   EXPECT_TRUE(reloaded.commit_resume(first_id, target, AgentSessionTimestamp(5100)));
   EXPECT_EQ(reloaded.find(first_id)->state, AgentSessionState::SEEN_IDLE);
+}
+
+TEST(AgentSessionRuntimeTest, ForwardsWorkspacePathForRepoWidePermissionInstrumentation) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-repo-perms";
+  std::filesystem::remove_all(temp_dir);
+
+  std::filesystem::path const repo = temp_dir / "demo-repo";
+  std::filesystem::path const wt = repo / "feat-a";
+  std::filesystem::path const agy_projects_dir = temp_dir / "agy-projects";
+  std::filesystem::create_directories(repo / ".bare" / "worktrees" / "feat-a");
+  std::filesystem::create_directories(wt);
+  {
+    std::ofstream out(repo / ".git");
+    out << "gitdir: ./.bare\n";
+  }
+  {
+    std::ofstream out(repo / ".bare" / "worktrees" / "feat-a" / "commondir");
+    out << "../..\n";
+  }
+  {
+    std::ofstream out(wt / ".git");
+    out << "gitdir: ../.bare/worktrees/feat-a\n";
+  }
+
+  test_support::EnvironmentGuard const agy_projects_guard("MOE_AGY_PROJECTS_DIR");
+  static_cast<void>(::setenv("MOE_AGY_PROJECTS_DIR", agy_projects_dir.c_str(), 1));
+
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent");
+  AgentSessionRuntime runtime =
+      AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+
+  AgentSessionLocation const wt_loc = location("worktree:" + wt.string(), 1, wt);
+  AgentLaunchPlan const agy_launch =
+      runtime.prepare_launch(AgentProvider::ANTIGRAVITY, wt_loc, /*pane_prompt_ready=*/true,
+                             *channel, AgentSessionTimestamp(1100));
+  AgentSessionId const agy_session_id = require_session_id(agy_launch.session_id);
+  EXPECT_NE(std::ranges::find(agy_launch.command, "--project"), agy_launch.command.end());
+
+  // Bind conversation ID, close, and verify resume omits --project (agy uses conversation's
+  // project).
+  std::string const bind_event =
+      R"({"launchId":")" + agy_session_id.value() +
+      R"(","provider":"antigravity","payload":"{\"conversationId\":\"conv-wt-1\",\"hookEventName\":\"Stop\",\"fullyIdle\":true}"})";
+  static_cast<void>(runtime.handle_provider_event(
+      bind_event, AgentProviderEventRouteContext{
+                      .received_at = AgentSessionTimestamp(1200),
+                      .is_pane_visible = [](std::string_view, PaneId) { return true; },
+                      .resolve_pane_location = {},
+                      .allocate_session_id = {},
+                  }));
+  AgentResumePlan const agy_resume = runtime.prepare_resume(agy_session_id, wt_loc, *channel);
+  ASSERT_FALSE(agy_resume.error.has_value());
+  EXPECT_EQ(std::ranges::find(agy_resume.command, "--project"), agy_resume.command.end());
+  EXPECT_NE(std::ranges::find(agy_resume.command, "--resume"), agy_resume.command.end());
+
+  // Codex launch and resume both receive project_root_markers=[".bare"].
+  AgentSessionLocation const wt_loc_2 = location("worktree:" + wt.string(), 2, wt);
+  AgentLaunchPlan const codex_launch =
+      runtime.prepare_launch(AgentProvider::CODEX, wt_loc_2, /*pane_prompt_ready=*/true, *channel,
+                             AgentSessionTimestamp(1300));
+  ASSERT_TRUE(codex_launch.session_id.has_value());
+  EXPECT_NE(std::ranges::find(codex_launch.command, R"(project_root_markers=[".bare"])"),
+            codex_launch.command.end());
 }
 
 }  // namespace

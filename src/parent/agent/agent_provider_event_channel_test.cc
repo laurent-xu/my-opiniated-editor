@@ -5,14 +5,18 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "google/protobuf/json/json.h"
+#include "google/protobuf/struct.pb.h"
 #include "src/parent/agent/agent_provider_event_forwarder.h"
 #include "src/parent/agent/agent_provider_event_router.h"
+#include "src/parent/agent/agent_repo_permissions.h"
 #include "src/parent/test/support/environment_guard.h"
 #include "src/parent/test/support/test_paths.h"
 
@@ -423,6 +427,235 @@ TEST(AgentProviderEventChannelTest, BuildsCliAgentExecCommandsSafely) {
   EXPECT_FALSE(should_register_cli_agent_launch(AgentProvider::CODEX, {"resume", "cx-1"}));
   EXPECT_FALSE(should_register_cli_agent_launch(AgentProvider::CLAUDE_CODE, {"--resume", "cl-1"}));
   EXPECT_FALSE(should_register_cli_agent_launch(AgentProvider::ANTIGRAVITY, {"--continue"}));
+  EXPECT_FALSE(
+      should_register_cli_agent_launch(AgentProvider::ANTIGRAVITY, {"conversations", "list"}));
+}
+
+TEST(AgentProviderEventChannelTest, ScopesRepoWidePermissionsAcrossWorktreesForAllProviders) {
+  std::filesystem::path const base =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-repo-wide-perms";
+  std::filesystem::remove_all(base);
+
+  std::filesystem::path const repo = base / "my-opiniated-editor";
+  std::filesystem::path const wt_one = repo / "feat-one";
+  std::filesystem::path const wt_two = repo / "feat-two";
+  std::filesystem::path const std_repo = base / "standard-repo";
+  std::filesystem::path const plain_dir = base / "plain-dir";
+  std::filesystem::path const agy_projects_dir = base / "agy-projects";
+
+  std::filesystem::create_directories(repo / ".bare" / "worktrees" / "feat-one");
+  std::filesystem::create_directories(repo / ".bare" / "worktrees" / "feat-two");
+  std::filesystem::create_directories(wt_one);
+  std::filesystem::create_directories(wt_two);
+  std::filesystem::create_directories(repo / ".claude");
+  std::filesystem::create_directories(std_repo / ".git");
+  std::filesystem::create_directories(plain_dir);
+
+  auto write_file = [](std::filesystem::path const& path, std::string_view const content) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ASSERT_TRUE(out.good());
+  };
+
+  write_file(repo / ".git", "gitdir: ./.bare\n");
+  write_file(repo / ".bare" / "worktrees" / "feat-one" / "commondir", "../..\n");
+  write_file(repo / ".bare" / "worktrees" / "feat-two" / "commondir", "../..\n");
+  write_file(wt_one / ".git", "gitdir: ../.bare/worktrees/feat-one\n");
+  write_file(wt_two / ".git", "gitdir: ../.bare/worktrees/feat-two\n");
+  write_file(repo / ".claude" / "settings.local.json",
+             R"json({"permissions":{"allow":["Bash(git push origin *)"]}})json");
+  write_file(std_repo / ".git" / "HEAD", "ref: refs/heads/main\n");
+
+  std::filesystem::path const canonical_repo = std::filesystem::weakly_canonical(repo);
+  std::filesystem::path const forwarder("/usr/bin/workspace_parent");
+  std::unique_ptr<AgentProviderEventChannel> const inline_channel =
+      AgentProviderEventChannel::start(forwarder, base / "sock-inline",
+                                       CodexHookInjectionMode::INLINE_CONFIG);
+  std::unique_ptr<AgentProviderEventChannel> const external_channel =
+      AgentProviderEventChannel::start(forwarder, base / "sock-ext",
+                                       CodexHookInjectionMode::EXTERNAL_HOOKS);
+
+  // 1. Codex: injects -c project_root_markers=[".bare"] in both inline and external modes, on
+  // launch and resume, and omits it for non-bare/non-git or explicit user override.
+  std::vector<std::string> const codex_inline =
+      inline_channel->instrument_command(AgentCommandInstrumentation{
+          .command = {"codex"},
+          .launch_id = AgentSessionId("cx-1"),
+          .provider = AgentProvider::CODEX,
+          .tray_key = "worktree:" + wt_one.string(),
+          .pane_id = pane(1),
+          .workspace_path = wt_one,
+      });
+  EXPECT_NE(std::ranges::find(codex_inline, "MOE_REPOSITORY_ROOT=" + canonical_repo.string()),
+            codex_inline.end());
+  EXPECT_NE(std::ranges::find(codex_inline, R"(project_root_markers=[".bare"])"),
+            codex_inline.end());
+
+  std::vector<std::string> const codex_external_resume =
+      external_channel->instrument_command(AgentCommandInstrumentation{
+          .command = {"codex", "resume", "cx-thread"},
+          .launch_id = AgentSessionId("cx-2"),
+          .provider = AgentProvider::CODEX,
+          .tray_key = "worktree:" + wt_two.string(),
+          .pane_id = pane(1),
+          .workspace_path = wt_two,
+      });
+  EXPECT_EQ(std::ranges::find(codex_external_resume, "--dangerously-bypass-hook-trust"),
+            codex_external_resume.end());
+  auto const marker_it =
+      std::ranges::find(codex_external_resume, R"(project_root_markers=[".bare"])");
+  ASSERT_NE(marker_it, codex_external_resume.end());
+  ASSERT_NE(marker_it, codex_external_resume.begin());
+  EXPECT_EQ(*(marker_it - 1), "-c");
+  EXPECT_EQ(codex_external_resume[codex_external_resume.size() - 2U], "resume");
+  EXPECT_EQ(codex_external_resume.back(), "cx-thread");
+
+  std::vector<std::string> const codex_cli_override =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::CODEX,
+          .configured_command = {"codex"},
+          .user_args = {"-c", R"(project_root_markers=[".git"])"},
+          .event_forwarder_executable = forwarder,
+          .codex_hook_mode = CodexHookInjectionMode::EXTERNAL_HOOKS,
+          .workspace_path = wt_one,
+      });
+  EXPECT_EQ(std::ranges::find(codex_cli_override, R"(project_root_markers=[".bare"])"),
+            codex_cli_override.end());
+
+  std::vector<std::string> const codex_std_repo =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::CODEX,
+          .configured_command = {"codex"},
+          .user_args = {},
+          .event_forwarder_executable = forwarder,
+          .codex_hook_mode = CodexHookInjectionMode::EXTERNAL_HOOKS,
+          .workspace_path = std_repo,
+      });
+  EXPECT_EQ(codex_std_repo, (std::vector<std::string>{"codex"}));
+
+  // 2. Antigravity: both sibling worktrees share one deterministic --project ID and project JSON,
+  // while resume/continue/explicit-project/subcommands skip --project.
+  std::string const expected_project_id = antigravity_repo_project_id(canonical_repo);
+  std::vector<std::string> const agy_wt_one =
+      inline_channel->instrument_command(AgentCommandInstrumentation{
+          .command = {"agy"},
+          .launch_id = AgentSessionId("agy-1"),
+          .provider = AgentProvider::ANTIGRAVITY,
+          .tray_key = "worktree:" + wt_one.string(),
+          .pane_id = pane(2),
+          .workspace_path = wt_one,
+          .antigravity_projects_dir = agy_projects_dir,
+      });
+  EXPECT_NE(std::ranges::find(agy_wt_one, "MOE_REPOSITORY_ROOT=" + canonical_repo.string()),
+            agy_wt_one.end());
+  ASSERT_GE(agy_wt_one.size(), 3U);
+  EXPECT_EQ(agy_wt_one[agy_wt_one.size() - 3U], "agy");
+  EXPECT_EQ(agy_wt_one[agy_wt_one.size() - 2U], "--project");
+  EXPECT_EQ(agy_wt_one.back(), expected_project_id);
+  EXPECT_TRUE(std::filesystem::is_regular_file(agy_projects_dir / (expected_project_id + ".json")));
+
+  std::vector<std::string> const agy_wt_two_cli =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::ANTIGRAVITY,
+          .configured_command = {"agy"},
+          .user_args = {"--mode", "auto"},
+          .event_forwarder_executable = forwarder,
+          .workspace_path = wt_two,
+          .antigravity_projects_dir = agy_projects_dir,
+      });
+  EXPECT_EQ(agy_wt_two_cli,
+            (std::vector<std::string>{"agy", "--project", expected_project_id, "--mode", "auto"}));
+
+  // Resume, explicit --project, --new-project, --remote-agent, non-git dir, and subcommands skip.
+  for (std::vector<std::string> const& skip_args : {
+           std::vector<std::string>{"--resume", "conv-1"},
+           std::vector<std::string>{"-r", "conv-1"},
+           std::vector<std::string>{"--continue"},
+           std::vector<std::string>{"-c"},
+           std::vector<std::string>{"--project", "custom-proj"},
+           std::vector<std::string>{"--new-project"},
+           std::vector<std::string>{"--remote-agent"},
+           std::vector<std::string>{"conversations", "list"},
+           std::vector<std::string>{"models"},
+       }) {
+    std::vector<std::string> const cmd = build_cli_agent_exec_command(CliAgentExecCommandRequest{
+        .provider = AgentProvider::ANTIGRAVITY,
+        .configured_command = {"agy"},
+        .user_args = skip_args,
+        .event_forwarder_executable = forwarder,
+        .workspace_path = wt_one,
+        .antigravity_projects_dir = agy_projects_dir,
+    });
+    std::vector<std::string> expected{"agy"};
+    expected.insert(expected.end(), skip_args.begin(), skip_args.end());
+    EXPECT_EQ(cmd, expected);
+  }
+
+  std::vector<std::string> const agy_plain_dir =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::ANTIGRAVITY,
+          .configured_command = {"agy"},
+          .user_args = {},
+          .event_forwarder_executable = forwarder,
+          .workspace_path = plain_dir,
+          .antigravity_projects_dir = agy_projects_dir,
+      });
+  EXPECT_EQ(agy_plain_dir, (std::vector<std::string>{"agy"}));
+
+  // 3. Claude Code: merges <repo_root>/.claude/settings.local.json permissions with MOE hooks.
+  std::vector<std::string> const claude_wt =
+      inline_channel->instrument_command(AgentCommandInstrumentation{
+          .command = {"claude"},
+          .launch_id = AgentSessionId("cl-1"),
+          .provider = AgentProvider::CLAUDE_CODE,
+          .tray_key = "worktree:" + wt_one.string(),
+          .pane_id = pane(3),
+          .workspace_path = wt_one,
+      });
+  auto const settings_flag = std::ranges::find(claude_wt, "--settings");
+  ASSERT_NE(settings_flag, claude_wt.end());
+  ASSERT_NE(settings_flag + 1, claude_wt.end());
+  google::protobuf::Struct parsed_claude_settings;
+  ASSERT_TRUE(
+      google::protobuf::json::JsonStringToMessage(*(settings_flag + 1), &parsed_claude_settings)
+          .ok());
+  EXPECT_TRUE(parsed_claude_settings.fields().contains("hooks"));
+  ASSERT_TRUE(parsed_claude_settings.fields().contains("permissions"));
+  auto const& allow_list = parsed_claude_settings.fields()
+                               .at("permissions")
+                               .struct_value()
+                               .fields()
+                               .at("allow")
+                               .list_value();
+  ASSERT_EQ(allow_list.values_size(), 1);
+  EXPECT_EQ(allow_list.values(0).string_value(), "Bash(git push origin *)");
+
+  // CLI mode without forwarder still injects repo-wide permissions when user did not pass
+  // --settings.
+  std::vector<std::string> const claude_no_forwarder =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::CLAUDE_CODE,
+          .configured_command = {"claude"},
+          .user_args = {},
+          .event_forwarder_executable = {},
+          .workspace_path = wt_two,
+      });
+  ASSERT_EQ(claude_no_forwarder.size(), 3U);
+  EXPECT_EQ(claude_no_forwarder[0], "claude");
+  EXPECT_EQ(claude_no_forwarder[1], "--settings");
+  EXPECT_NE(claude_no_forwarder[2].find("Bash(git push origin *)"), std::string::npos);
+
+  // Explicit user --settings always takes precedence without double injection.
+  std::vector<std::string> const claude_explicit =
+      build_cli_agent_exec_command(CliAgentExecCommandRequest{
+          .provider = AgentProvider::CLAUDE_CODE,
+          .configured_command = {"claude"},
+          .user_args = {"--settings", "/tmp/mine.json"},
+          .event_forwarder_executable = forwarder,
+          .workspace_path = wt_one,
+      });
+  EXPECT_EQ(claude_explicit, (std::vector<std::string>{"claude", "--settings", "/tmp/mine.json"}));
 }
 
 }  // namespace
