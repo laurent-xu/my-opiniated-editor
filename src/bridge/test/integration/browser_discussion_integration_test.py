@@ -1717,17 +1717,22 @@ exit 0
             self.assertFalse(
                 bool(detail_evt["discussion"].get("boundImplementerSessionId"))
             )
-            if captured_after_exec_fail:
-                latest_sessions = (
-                    captured_after_exec_fail[-1]
-                    .get("agentQueue", {})
-                    .get("sessions", [])
-                )
-                self.assertEqual(
-                    [r for r in latest_sessions if r.get("kind") != "discussion"],
-                    [],
-                    "failed execvp launch must leave zero phantom agent sessions",
-                )
+            before_side_open = bool(
+                settled.get("agentQueue", {}).get("sidePaneOpen", False)
+            )
+            client.send_agent_action({"action": "toggleSidePane"})
+            post_fail_status = client.read_parent_status_where(
+                lambda s: bool(s.get("agentQueue", {}).get("sidePaneOpen", False))
+                != before_side_open,
+                "unconditional post-exec-fail parent.status confirms zero phantom agents",
+                timeout_seconds=6.0,
+            )
+            latest_sessions = post_fail_status.get("agentQueue", {}).get("sessions", [])
+            self.assertEqual(
+                [r for r in latest_sessions if r.get("kind") != "discussion"],
+                [],
+                "failed execvp launch must leave zero phantom agent sessions",
+            )
 
             # R3-H7: Correlated discussionNudgeResult for rejected AND accepted nudges!
             client.send_discussion_action(
@@ -1763,6 +1768,602 @@ exit 0
                 timeout_seconds=6.0,
             )
             self.assertIs(ok_nudge.get("ok"), True)
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_round4_claimed_revocation_option_identity_and_restart_nonreuse(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r4-a-{port}"
+        home_dir = (tmp_dir / "fake-home").resolve()
+        project_dir = (tmp_dir / "r4-project").resolve()
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        parent_bin = runfile_path("src/parent/workspace_parent")
+
+        # 1. R4-H2 Direct two-phase claimed-ticket revocation test:
+        # Pause helper between Phase 1 (ticket -> claimed) and Phase 2 (claimed -> committed),
+        # revoke claimed file while paused, then release pause -> helper MUST exit 125 without
+        # writing committed/status or invoking provider!
+        rev_ticket = tmp_dir / "rev.ticket"
+        rev_claimed = tmp_dir / "rev.claimed"
+        rev_committed = tmp_dir / "rev.committed"
+        rev_status = tmp_dir / "rev.status"
+        rev_pause = tmp_dir / "rev.pause"
+        rev_marker = tmp_dir / "rev.provider-ran"
+        rev_ticket.write_text("launch\n", encoding="utf-8")
+        rev_pause.write_text("hold\n", encoding="utf-8")
+
+        rev_proc = subprocess.Popen(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(rev_ticket),
+                str(rev_claimed),
+                str(rev_committed),
+                str(rev_status),
+                str(project_dir),
+                "--",
+                "/bin/sh",
+                "-c",
+                f'printf ran > "{rev_marker}"',
+            ],
+            env={
+                **os.environ,
+                "MOE_TEST_VERIFIED_LAUNCH_PAUSE_FILE": str(rev_pause),
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not rev_claimed.exists():
+                time.sleep(0.02)
+            self.assertTrue(
+                rev_claimed.exists(),
+                "helper must claim launch ticket before pausing at Phase 1/2 boundary",
+            )
+            self.assertFalse(rev_committed.exists())
+            rev_claimed.unlink()
+            rev_pause.unlink()
+            rev_proc.communicate(timeout=5.0)
+            self.assertEqual(rev_proc.returncode, 125)
+            self.assertFalse(rev_committed.exists())
+            self.assertFalse(rev_status.exists())
+            self.assertFalse(
+                rev_marker.exists(),
+                "revoked claimed launch must NEVER execute provider",
+            )
+        finally:
+            if rev_proc.poll() is None:
+                rev_proc.kill()
+                rev_proc.communicate(timeout=5.0)
+
+        # 2. Live bridge E2E: R4-H2 claimed-ticket revocation during handoff,
+        # R4-H6 authoritative server-side selectedOptions resolution + loadDecisions,
+        # and R4-H7 restart non-reuse of bound implementer session IDs!
+        shared_prefix = "P" * 160
+        full_opt_1 = f"{shared_prefix} -- OPTION_ONE"
+        full_opt_2 = f"{shared_prefix} -- OPTION_TWO"
+        agy_r4_count = tmp_dir / "agy-r4-count.txt"
+        live_pause = tmp_dir / "live-handoff.pause"
+        live_marker = tmp_dir / "live-handoff.ran"
+        handoff_exit_flag = tmp_dir / "handoff-exit-immediately.flag"
+
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r4.sh",
+            f"""#!/bin/sh
+count=0
+if [ -f "{agy_r4_count}" ]; then
+  count=$(cat "{agy_r4_count}")
+fi
+count=$((count + 1))
+printf '%s' "$count" > "{agy_r4_count}"
+if [ "$count" -eq 1 ]; then
+  printf '%s\\n' '{{"event":"result","result":{{"conversation_id":"agy-r4-1","status":"SUCCESS","response":"Proposal.\\n```json\\n{{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Shared-prefix decision test brief.\\",\\"deferred_user_decisions\\":[{{\\"id\\":\\"u1\\",\\"question\\":\\"Choose exact long option?\\",\\"options\\":[\\"{full_opt_1}\\",\\"{full_opt_2}\\"],\\"recommendation\\":\\"{full_opt_1}\\"}}],\\"points\\":[{{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Option identity\\",\\"recommendation\\":\\"Use exact index\\"}}],\\"point_stances\\":[{{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Authoritative\\"}}]}}\\n```"}}}}'
+else
+  printf '%s\\n' '{{"event":"result","result":{{"conversation_id":"agy-r4-1","status":"SUCCESS","response":"User option applied.\\n```json\\n{{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Final shared-prefix decision brief.\\",\\"points\\":[{{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Option identity\\",\\"recommendation\\":\\"Use exact index\\"}}],\\"point_stances\\":[{{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"User picked option 2\\"}}]}}\\n```"}}}}'
+fi
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r4.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Verified"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+printf 'ran\\n' > "{live_marker}"
+if [ -f "{handoff_exit_flag}" ]; then
+  exit 0
+fi
+sleep 30
+""",
+        )
+
+        # Phase A: First bridge lifecycle (R4-H6 + R4-H2 + R4-H7 initial bind)
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_TEST_VERIFIED_LAUNCH_PAUSE_FILE": str(live_pause),
+            },
+        )
+        client = None
+        bound_session_id = ""
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Round 4 option identity and handoff",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "needsUserDecision"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled with deferred user decision",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # R4-H6: loadDecisions delivers full untruncated 200+ byte options.
+            client.send_discussion_action(
+                {
+                    "action": "loadDecisions",
+                    "discussionId": "disc-1",
+                    "fromIndex": 0,
+                    "maxTurns": 5,
+                    "requestId": "req-r4-decpage",
+                }
+            )
+            dec_page = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDecisionsPage"
+                and e.get("requestId") == "req-r4-decpage",
+                "loadDecisions returns full untruncated options",
+                timeout_seconds=6.0,
+            )
+            self.assertEqual(
+                dec_page["decisions"][0]["options"], [full_opt_1, full_opt_2]
+            )
+            self.assertFalse(bool(dec_page["decisions"][0].get("optionsTruncated")))
+
+            # R4-H6: Invalid optionIndex rejected with correlated discussionNudgeResult(ok=False).
+            client.send_discussion_action(
+                {
+                    "action": "nudge",
+                    "discussionId": "disc-1",
+                    "message": "",
+                    "selectedOptions": [{"decisionId": "u1", "optionIndex": 99}],
+                    "requestId": "req-r4-bad-opt",
+                }
+            )
+            bad_opt = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionNudgeResult"
+                and e.get("requestId") == "req-r4-bad-opt",
+                "invalid optionIndex rejected",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(bad_opt.get("ok"), False)
+
+            # R4-H6: Valid selectedOptions resolves FULL untruncated option text server-side!
+            client.send_discussion_action(
+                {
+                    "action": "nudge",
+                    "discussionId": "disc-1",
+                    "message": "",
+                    "selectedOptions": [{"decisionId": "u1", "optionIndex": 1}],
+                    "requestId": "req-r4-good-opt",
+                }
+            )
+            good_opt = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionNudgeResult"
+                and e.get("requestId") == "req-r4-good-opt",
+                "valid selectedOptions accepted",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(good_opt.get("ok"), True)
+
+            settled2 = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    and int(r.get("summaryRevision", 0)) > rev
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 resettles after selectedOptions nudge",
+                timeout_seconds=12.0,
+            )
+            rev2 = int(
+                next(
+                    r
+                    for r in settled2["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+            client.send_discussion_action(
+                {"action": "refreshDetail", "discussionId": "disc-1"}
+            )
+            detail_after_opt = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1",
+                "discussionDetail includes full resolved option text",
+                timeout_seconds=6.0,
+            )
+            nudges = detail_after_opt["discussion"].get("nudges", [])
+            self.assertTrue(
+                any(full_opt_2 in n.get("message", "") for n in nudges),
+                f"expected full untruncated option 2 in persisted nudges: {nudges!r}",
+            )
+
+            # R4-H2 Live bridge claimed-ticket revocation on verified-launch timeout:
+            live_pause.write_text("hold\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev2,
+                    "provider": "codex",
+                    "prompt": "Must revoke on timeout",
+                    "requestId": "req-r4-revoked",
+                }
+            )
+            revoked_evt = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r4-revoked",
+                "paused handoff times out and revokes claimed launch",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(revoked_evt.get("ok"), False)
+            live_pause.unlink()
+            time.sleep(0.4)
+            self.assertFalse(
+                live_marker.exists(),
+                "revoked live handoff helper must NOT execute provider after unpause",
+            )
+            before_open = bool(
+                settled2.get("agentQueue", {}).get("sidePaneOpen", False)
+            )
+            client.send_agent_action({"action": "toggleSidePane"})
+            after_revoke_status = client.read_parent_status_where(
+                lambda s: bool(s.get("agentQueue", {}).get("sidePaneOpen", False))
+                != before_open,
+                "unconditional status confirms zero phantom agents after claimed revocation",
+                timeout_seconds=6.0,
+            )
+            self.assertEqual(
+                [
+                    r
+                    for r in after_revoke_status.get("agentQueue", {}).get(
+                        "sessions", []
+                    )
+                    if r.get("kind") != "discussion"
+                ],
+                [],
+            )
+
+            # R4-H7 Step 1: Perform a real handoff whose provider exits immediately without
+            # recording a native provider session ID (non-resumable after restart).
+            handoff_exit_flag.write_text("exit\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev2,
+                    "provider": "codex",
+                    "prompt": "Bind agent-1 then exit immediately",
+                    "requestId": "req-r4-bind",
+                }
+            )
+            bound_evt = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r4-bind",
+                "handoff binds agent-1",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(bound_evt.get("ok"), True)
+            bound_session_id = str(bound_evt.get("sessionId", ""))
+            self.assertTrue(bound_session_id.startswith("agent-"))
+            client.read_parent_status_where(
+                lambda s: not any(
+                    r.get("id") == bound_session_id and r.get("state") != "closed"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "bound implementer exits cleanly before bridge restart",
+                timeout_seconds=8.0,
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+        # Phase B (R4-H7 Step 2): Restart bridge on the SAME state directory (same port)
+        # and launch an unrelated Codex agent -> MUST allocate a strictly higher ID (never
+        # reusing bound_session_id) and disc-1 MUST report hasLiveImplementer=False!
+        handoff_exit_flag.unlink()
+        process2 = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client2 = None
+        try:
+            wait_for_health(port, process2)
+            client2 = WebSocketClient(port)
+            client2.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            client2.send_agent_action({"action": "launch", "provider": "codex"})
+            launched_status = client2.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion" and r.get("provider") == "codex"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "unrelated codex launches after restart",
+                timeout_seconds=10.0,
+            )
+            new_agents = [
+                r
+                for r in launched_status.get("agentQueue", {}).get("sessions", [])
+                if r.get("kind") != "discussion"
+            ]
+            self.assertEqual(len(new_agents), 1)
+            self.assertNotEqual(
+                new_agents[0]["id"],
+                bound_session_id,
+                "restart MUST NOT reuse previously bound agent session ID",
+            )
+
+            client2.send_discussion_action(
+                {"action": "refreshDetail", "discussionId": "disc-1"}
+            )
+            disc_detail = client2.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1",
+                "disc-1 detail after restart",
+                timeout_seconds=6.0,
+            )
+            self.assertEqual(
+                disc_detail["discussion"].get("boundImplementerSessionId"),
+                bound_session_id,
+            )
+            self.assertFalse(
+                bool(disc_detail["discussion"].get("hasLiveImplementer")),
+                "unrelated post-restart session must never alias disc-1 bound implementer",
+            )
+        finally:
+            if client2 is not None:
+                client2.close()
+            stop_bridge(process2)
+
+    def test_round4_nonblocking_parent_under_slow_git_probe_and_slow_prompt_wait(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r4-nb-{port}"
+        home_dir = (tmp_dir / "fake-home").resolve()
+        git_project = (tmp_dir / "git-project").resolve()
+        home_dir.mkdir(parents=True, exist_ok=True)
+        (git_project / ".git" / "objects").mkdir(parents=True, exist_ok=True)
+        (git_project / ".git" / "refs").mkdir(parents=True, exist_ok=True)
+        (git_project / ".git" / "HEAD").write_text(
+            "ref: refs/heads/main\n", encoding="utf-8"
+        )
+
+        git_probe_started = tmp_dir / "git-probe.started"
+        git_probe_release = tmp_dir / "git-probe.release"
+        slow_shell_arm = tmp_dir / "slow-shell.arm"
+        slow_shell_started = tmp_dir / "slow-shell.started"
+        slow_shell_release = tmp_dir / "slow-shell.release"
+
+        rc_gate = (
+            f'if [ -f "{slow_shell_arm}" ]; then\n'
+            f'  printf "started\\n" > "{slow_shell_started}"\n'
+            f'  while [ ! -f "{slow_shell_release}" ]; do\n'
+            f"    sleep 0.02\n"
+            f"  done\n"
+            f"fi\n"
+        )
+        (home_dir / ".bashrc").write_text(rc_gate, encoding="utf-8")
+        (home_dir / ".zshrc").write_text(rc_gate, encoding="utf-8")
+
+        fake_slow_git = write_executable_script(
+            tmp_dir / "fake-slow-git.sh",
+            f"""#!/bin/sh
+printf 'started\\n' > "{git_probe_started}"
+while [ ! -f "{git_probe_release}" ]; do
+  sleep 0.02
+done
+printf 'true\\n'
+""",
+        )
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-nb.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-nb-1","status":"SUCCESS","response":"Proposal.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Non-blocking parent check.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Async\\",\\"recommendation\\":\\"Never block event loop\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Responsive\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-nb.sh",
+            """#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed.
+```json
+{"verdict":"AGREED","point_stances":[{"point_id":"p1","revision":1,"stance":"support","rationale":"Responsive"}]}
+```
+EOF
+  printf '%s\\n' '{"type":"turn.completed"}'
+  exit 0
+fi
+sleep 30
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "ZDOTDIR": str(home_dir),
+                "MOE_DISCUSSION_GIT_EXECUTABLE": fake_slow_git,
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial["paneView"]["focusedPane"])
+
+            # Warm up pane 1 shell prompt before gating.
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R4_WARMUP")
+            )
+            client.read_pane_output_until("R4_WARMUP", timeout_seconds=5.0)
+
+            # Part 1: Trigger discussion create on a .git dir -> async Git probe blocks on gate.
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Non-blocking git probe test",
+                    "workspacePath": str(git_project),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            wait_for_file(git_probe_started, timeout_seconds=5.0)
+
+            # While Git probe is actively held, pane 1 shell I/O MUST remain fast & responsive!
+            t0 = time.monotonic()
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R4_LIVE_DURING_GIT")
+            )
+            client.read_pane_output_until("R4_LIVE_DURING_GIT", timeout_seconds=2.0)
+            self.assertLess(
+                time.monotonic() - t0,
+                1.5,
+                "parent event loop must NOT block while async Git worktree probe runs",
+            )
+
+            # Release Git probe -> discussion finishes creating as a Git repo and settles!
+            git_probe_release.write_text("go\n", encoding="utf-8")
+            client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    and r.get("isGitRepository") is True
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 completes creation after async Git probe finishes",
+                timeout_seconds=12.0,
+            )
+
+            # Part 2: Arm slow shell startup gate -> launch Codex on anonymous:2 -> enters
+            # non-blocking WAITING_FOR_PROMPT state without stalling pane 1 OR discussions!
+            slow_shell_arm.write_text("arm\n", encoding="utf-8")
+            client.send_agent_action(
+                {
+                    "action": "launch",
+                    "provider": "codex",
+                    "targetTrayKey": "anonymous:2",
+                }
+            )
+            wait_for_file(slow_shell_started, timeout_seconds=5.0)
+
+            t1 = time.monotonic()
+            client.send_pane_input(
+                "anonymous:1",
+                pane1_id,
+                shell_marker_command("R4_LIVE_DURING_PROMPT_WAIT"),
+            )
+            client.read_pane_output_until(
+                "R4_LIVE_DURING_PROMPT_WAIT", timeout_seconds=2.0
+            )
+            self.assertLess(
+                time.monotonic() - t1,
+                1.5,
+                "parent event loop must NOT block while another tray waits for shell prompt",
+            )
+
+            t2 = time.monotonic()
+            client.send_discussion_action(
+                {
+                    "action": "nudge",
+                    "discussionId": "disc-1",
+                    "message": "Nudge while anonymous:2 awaits prompt",
+                    "requestId": "req-r4-nb-nudge",
+                }
+            )
+            nudge_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionNudgeResult"
+                and e.get("requestId") == "req-r4-nb-nudge",
+                "discussion nudge completes while anonymous:2 waits for prompt",
+                timeout_seconds=2.0,
+            )
+            self.assertIs(nudge_res.get("ok"), True)
+            self.assertLess(time.monotonic() - t2, 1.5)
+
+            # Release slow shell gate -> pending Codex launch on anonymous:2 completes!
+            slow_shell_release.write_text("go\n", encoding="utf-8")
+            client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion"
+                    and r.get("provider") == "codex"
+                    and r.get("trayKey") == "anonymous:2"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "pending agent launch on anonymous:2 finishes once shell prompt becomes ready",
+                timeout_seconds=10.0,
+            )
         finally:
             if client is not None:
                 client.close()

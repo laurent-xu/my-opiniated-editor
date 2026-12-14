@@ -702,7 +702,8 @@ def assert_browser_assets(test_case: unittest.TestCase, port: int):
     test_case.assertNotIn('selectModeBtn.addEventListener("pointerdown"', mobile_js)
     test_case.assertIn("function defaultRawModeForTarget(target)", mobile_js)
     test_case.assertIn(
-        "return Boolean(target && !target.session && target.pane);", mobile_js
+        "return Boolean(target && !target.session && target.pane && !target.pane.agentSessionId);",
+        mobile_js,
     )
     test_case.assertIn("function desiredRawModeForTarget(target)", mobile_js)
     test_case.assertIn("const paneRawModeOverrides = new Map();", mobile_js)

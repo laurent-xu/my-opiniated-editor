@@ -83,20 +83,50 @@ std::string browser_discussion_js() {
     };
     let pendingScrollTurnNumber = null;
     let highlightedTurnNumber = null;
-    const selectedDecisions = new Map();
+    let decisionsLoading = false;
+    let decisionsRequestCounter = 0;
+    let pendingDecisionsRequest = null;
+    const selectedDecisionsByDiscussionId = new Map();
+    const composerNoticeByDiscussionId = new Map();
     const draftsByDiscussionId = new Map();
     const lastAckedRevisionById = new Map();
 
-    function setComposerNotice(text) {
+    function decisionsMapFor(discussionId) {
+      if (!discussionId) {
+        return new Map();
+      }
+      let map = selectedDecisionsByDiscussionId.get(discussionId);
+      if (!map) {
+        map = new Map();
+        selectedDecisionsByDiscussionId.set(discussionId, map);
+      }
+      return map;
+    }
+
+    function renderComposerNoticeFor(discussionId) {
       if (!composerNoticeEl) {
         return;
       }
+      const text = (discussionId && composerNoticeByDiscussionId.get(discussionId)) || "";
       if (!text) {
         composerNoticeEl.textContent = "";
         composerNoticeEl.hidden = true;
       } else {
         composerNoticeEl.textContent = text;
         composerNoticeEl.hidden = false;
+      }
+    }
+
+    function setComposerNotice(text, targetDiscussionId = openId) {
+      if (targetDiscussionId) {
+        if (text) {
+          composerNoticeByDiscussionId.set(targetDiscussionId, text);
+        } else {
+          composerNoticeByDiscussionId.delete(targetDiscussionId);
+        }
+      }
+      if (targetDiscussionId === openId) {
+        renderComposerNoticeFor(openId);
       }
     }
 
@@ -116,11 +146,11 @@ std::string browser_discussion_js() {
     function composeNudgePayload(freeText, decisionMap) {
       const trimmedFreeText = String(freeText || "").trim();
       const answeredDecisionIds = [];
+      const selectedOptions = [];
       const unansweredCustomIds = [];
-      const structuredLines = [];
-      for (const [decId, chosen] of decisionMap.entries()) {
-        if (chosen) {
-          structuredLines.push(`${decId}: ${chosen}`);
+      for (const [decId, entry] of decisionMap.entries()) {
+        if (entry && Number.isInteger(entry.optionIndex) && entry.optionIndex >= 0) {
+          selectedOptions.push({ decisionId: decId, optionIndex: entry.optionIndex });
           answeredDecisionIds.push(decId);
         } else if (trimmedFreeText.length > 0) {
           answeredDecisionIds.push(decId);
@@ -128,15 +158,12 @@ std::string browser_discussion_js() {
           unansweredCustomIds.push(decId);
         }
       }
-      const parts = [];
-      if (structuredLines.length > 0) {
-        parts.push(structuredLines.join("\n"));
-      }
-      if (trimmedFreeText) {
-        parts.push(trimmedFreeText);
-      }
-      const message = parts.join("\n\n");
-      return { message, answeredDecisionIds, unansweredCustomIds };
+      return {
+        message: trimmedFreeText,
+        answeredDecisionIds,
+        selectedOptions,
+        unansweredCustomIds,
+      };
     }
 
     function isDetailHandoffEligible(detail) {
@@ -270,6 +297,32 @@ std::string browser_discussion_js() {
       }
     }
 
+    function requestDecisionsPage(fromIndex) {
+      if (!openId || decisionsLoading) {
+        return;
+      }
+      const requestId = `ddc-${CLIENT_TAB_ID}-${++decisionsRequestCounter}`;
+      pendingDecisionsRequest = {
+        requestId,
+        discussionId: openId,
+        fromIndex,
+      };
+      decisionsLoading = true;
+      renderBody();
+      const sent = sendDiscussionAction({
+        action: "loadDecisions",
+        discussionId: openId,
+        fromIndex,
+        maxTurns: 10,
+        requestId,
+      });
+      if (sent !== true) {
+        decisionsLoading = false;
+        pendingDecisionsRequest = null;
+        renderBody();
+      }
+    }
+
     function requestTranscriptPage(fromIndex, fromProseByteOffset = 0) {
       if (!openId || transcriptLoading) {
         return;
@@ -351,6 +404,7 @@ std::string browser_discussion_js() {
         return;
       }
       composerChipsEl.replaceChildren();
+      const selectedDecisions = decisionsMapFor(openId);
       if (selectedDecisions.size === 0) {
         composerChipsEl.hidden = true;
         return;
@@ -360,11 +414,12 @@ std::string browser_discussion_js() {
       label.className = "disc-composer-chips-label";
       label.textContent = "Answering:";
       composerChipsEl.append(label);
-      for (const [decId, chosen] of selectedDecisions.entries()) {
+      for (const [decId, entry] of selectedDecisions.entries()) {
         const chip = document.createElement("button");
         chip.type = "button";
         chip.className = "disc-decision-chip";
-        chip.textContent = chosen ? `${decId}: ${chosen} \u00d7` : `${decId} \u00d7`;
+        const chosenLabel = entry && entry.label ? entry.label : "";
+        chip.textContent = chosenLabel ? `${decId}: ${chosenLabel} \u00d7` : `${decId} \u00d7`;
         chip.title = "Click to remove decision answer";
         chip.addEventListener("click", () => {
           selectedDecisions.delete(decId);
@@ -759,19 +814,28 @@ std::string browser_discussion_js() {
       const decisions = Array.isArray(activeDetail.batchedUserDecisions)
         ? activeDetail.batchedUserDecisions
         : [];
-      if (decisions.length > 0) {
+      const totalDecisions = Number(activeDetail.totalBatchedUserDecisions || decisions.length);
+      const hasTruncatedOptions = decisions.some((d) => Boolean(d.optionsTruncated));
+      const needsFullDecisions = Boolean(activeDetail.decisionsTruncated) ||
+        hasTruncatedOptions ||
+        totalDecisions > decisions.length;
+      if (decisions.length > 0 || totalDecisions > 0) {
+        const selectedDecisions = decisionsMapFor(openId);
         const decSection = document.createElement("section");
         decSection.className = "disc-section";
         decSection.setAttribute("aria-label", "Batched user decisions");
         const decTitle = document.createElement("h3");
         decTitle.className = "disc-section-title";
-        decTitle.textContent = `Batched User Decisions (${decisions.length})`;
+        decTitle.textContent = totalDecisions > decisions.length
+          ? `Batched User Decisions (${decisions.length}/${totalDecisions})`
+          : `Batched User Decisions (${decisions.length})`;
         decSection.append(decTitle);
 
         for (const dec of decisions) {
+          const curSel = selectedDecisions.get(dec.id) || null;
           const card = document.createElement("div");
           card.className = "disc-decision-card";
-          if (selectedDecisions.has(dec.id)) {
+          if (curSel !== null) {
             card.classList.add("selected");
           }
 
@@ -796,19 +860,21 @@ std::string browser_discussion_js() {
           const optRow = document.createElement("div");
           optRow.className = "disc-decision-options";
           const options = Array.isArray(dec.options) ? dec.options : [];
-          for (const opt of options) {
+          for (let optIdx = 0; optIdx < options.length; ++optIdx) {
+            const opt = options[optIdx];
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "disc-option-pill";
-            if (selectedDecisions.get(dec.id) === opt) {
+            if (curSel && curSel.optionIndex === optIdx) {
               btn.classList.add("active");
             }
             btn.textContent = opt;
             btn.addEventListener("click", () => {
-              if (selectedDecisions.get(dec.id) === opt) {
+              const existing = selectedDecisions.get(dec.id);
+              if (existing && existing.optionIndex === optIdx) {
                 selectedDecisions.delete(dec.id);
               } else {
-                selectedDecisions.set(dec.id, opt);
+                selectedDecisions.set(dec.id, { optionIndex: optIdx, label: opt });
               }
               setComposerNotice("");
               renderComposerChips();
@@ -819,23 +885,39 @@ std::string browser_discussion_js() {
           const customBtn = document.createElement("button");
           customBtn.type = "button";
           customBtn.className = "disc-option-pill";
-          if (selectedDecisions.has(dec.id) && !selectedDecisions.get(dec.id)) {
+          if (curSel !== null && curSel.optionIndex === null) {
             customBtn.classList.add("active");
           }
-          customBtn.textContent = selectedDecisions.has(dec.id) ? "Marked answered" : "Answer in nudge";
+          customBtn.textContent = curSel !== null ? "Marked answered" : "Answer in nudge";
           customBtn.addEventListener("click", () => {
             if (selectedDecisions.has(dec.id)) {
               selectedDecisions.delete(dec.id);
             } else {
-              selectedDecisions.set(dec.id, "");
+              selectedDecisions.set(dec.id, { optionIndex: null, label: "" });
               nudgeInput?.focus();
             }
+            setComposerNotice("");
             renderComposerChips();
             renderBody();
           });
           optRow.append(customBtn);
           card.append(optRow);
           decSection.append(card);
+        }
+        if (needsFullDecisions) {
+          const loadDecBtn = document.createElement("button");
+          loadDecBtn.type = "button";
+          loadDecBtn.className = "disc-action-btn";
+          loadDecBtn.disabled = decisionsLoading;
+          loadDecBtn.textContent = decisionsLoading
+            ? "Loading decisions..."
+            : (hasTruncatedOptions
+                ? "Load full decisions"
+                : `Load more decisions (${decisions.length}/${totalDecisions})`);
+          loadDecBtn.addEventListener("click", () => {
+            requestDecisionsPage(hasTruncatedOptions ? 0 : decisions.length);
+          });
+          decSection.append(loadDecBtn);
         }
         bodyEl.append(decSection);
       }
@@ -1012,7 +1094,9 @@ std::string browser_discussion_js() {
               const diag = document.createElement("details");
               diag.className = "disc-diag-details";
               const sum = document.createElement("summary");
-              sum.textContent = turn.toolDenialDetected ? "Diagnostics (tool denial)" : "Diagnostics";
+              sum.textContent = turn.toolDenialDetected
+                ? "Diagnostics (tool denial)"
+                : (turn.diagnosticsTruncated ? "Diagnostics (compacted)" : "Diagnostics");
               const pre = document.createElement("pre");
               pre.textContent = turn.stderrDiagnostics;
               diag.append(sum, pre);
@@ -1061,10 +1145,11 @@ std::string browser_discussion_js() {
       openId = discussionId;
       if (changed) {
         activeDetail = null;
-        selectedDecisions.clear();
-        setComposerNotice("");
+        decisionsLoading = false;
+        pendingDecisionsRequest = null;
         resetTranscript(discussionId);
         restoreDraftFor(discussionId);
+        renderComposerNoticeFor(discussionId);
       }
       renderAll();
       moveFocusIntoPanel();
@@ -1099,11 +1184,10 @@ std::string browser_discussion_js() {
         setComposerNotice("Loading discussion \u2014 wait a moment before sending your nudge.");
         return;
       }
-      const { message, answeredDecisionIds, unansweredCustomIds } = composeNudgePayload(
-        nudgeInput.value,
-        selectedDecisions,
-      );
-      if (!message) {
+      const selectedDecisions = decisionsMapFor(openId);
+      const { message, answeredDecisionIds, selectedOptions, unansweredCustomIds } =
+        composeNudgePayload(nudgeInput.value, selectedDecisions);
+      if (!message && selectedOptions.length === 0) {
         if (unansweredCustomIds.length > 0) {
           setComposerNotice("Type your answer in the nudge box before sending.");
           nudgeInput.focus();
@@ -1111,13 +1195,17 @@ std::string browser_discussion_js() {
         return;
       }
       const requestId = `dnu-${CLIENT_TAB_ID}-${++nudgeRequestCounter}`;
-      const sent = sendDiscussionAction({
+      const actionPayload = {
         action: "nudge",
         discussionId: openId,
         message,
         answeredDecisionIds,
         requestId,
-      });
+      };
+      if (selectedOptions.length > 0) {
+        actionPayload.selectedOptions = selectedOptions;
+      }
+      const sent = sendDiscussionAction(actionPayload);
       if (sent !== true) {
         setComposerNotice("Disconnected \u2014 nudge not sent; your draft has been preserved.");
         return;
@@ -1504,28 +1592,35 @@ std::string browser_discussion_js() {
         pendingNudgeSubmission = null;
         syncNudgeSubmitState();
         if (detail.ok) {
+          const targetDecisions = decisionsMapFor(pending.discussionId);
+          for (const decId of pending.answeredDecisionIds) {
+            targetDecisions.delete(decId);
+          }
           if (openId === pending.discussionId) {
             if (nudgeInput && nudgeInput.value === pending.submittedDraft) {
               nudgeInput.value = "";
               draftsByDiscussionId.delete(pending.discussionId);
             }
-            for (const decId of pending.answeredDecisionIds) {
-              selectedDecisions.delete(decId);
-            }
-            if (pending.unansweredCustomIds.length > 0) {
-              setComposerNotice(
-                `Custom decision(s) ${pending.unansweredCustomIds.join(", ")} stayed open \u2014 type an answer to close them.`,
-              );
-            } else {
-              setComposerNotice("");
-            }
-            renderComposerChips();
-            renderBody();
           } else if (draftsByDiscussionId.get(pending.discussionId) === pending.submittedDraft) {
             draftsByDiscussionId.delete(pending.discussionId);
           }
-        } else if (openId === pending.discussionId) {
-          setComposerNotice(detail.error || "Nudge rejected by server; your draft has been preserved.");
+          if (pending.unansweredCustomIds.length > 0) {
+            setComposerNotice(
+              `Custom decision(s) ${pending.unansweredCustomIds.join(", ")} stayed open \u2014 type an answer to close them.`,
+              pending.discussionId,
+            );
+          } else {
+            setComposerNotice("", pending.discussionId);
+          }
+          if (openId === pending.discussionId) {
+            renderComposerChips();
+            renderBody();
+          }
+        } else {
+          setComposerNotice(
+            detail.error || "Nudge rejected by server; your draft has been preserved.",
+            pending.discussionId,
+          );
         }
         return;
       }
@@ -1544,13 +1639,24 @@ std::string browser_discussion_js() {
         }
         const prevTurns = activeDetail ? Number(activeDetail.turnCount || 0) : 0;
         activeDetail = next;
-        // Prune any selected decision IDs that are no longer open.
-        const openDecIds = new Set(
-          (Array.isArray(next.batchedUserDecisions) ? next.batchedUserDecisions : [])
-            .map((d) => d.id),
-        );
-        for (const id of Array.from(selectedDecisions.keys())) {
-          if (!openDecIds.has(id)) {
+        const selectedDecisions = decisionsMapFor(next.id);
+        const incomingDecisions = Array.isArray(next.batchedUserDecisions)
+          ? next.batchedUserDecisions
+          : [];
+        const byId = new Map(incomingDecisions.map((d) => [d.id, d]));
+        for (const [id, entry] of Array.from(selectedDecisions.entries())) {
+          const matched = byId.get(id);
+          if (matched) {
+            if (entry && Number.isInteger(entry.optionIndex) && entry.optionIndex >= 0) {
+              const opts = Array.isArray(matched.options) ? matched.options : [];
+              if (entry.optionIndex < opts.length) {
+                entry.label = opts[entry.optionIndex];
+              } else {
+                selectedDecisions.delete(id);
+              }
+            }
+          } else if (!next.decisionsTruncated) {
+            // Only prune missing decision IDs when the detail contains the full decision list.
             selectedDecisions.delete(id);
           }
         }
@@ -1559,6 +1665,47 @@ std::string browser_discussion_js() {
           requestTranscriptPage(transcriptState.nextIndex, transcriptState.nextProseByteOffset);
         }
         renderAll();
+        return;
+      }
+      if (detail.event === "discussionDecisionsPage" && detail.discussionId) {
+        const fromIdx = Number(detail.fromIndex ?? 0);
+        if (!pendingDecisionsRequest || detail.discussionId !== openId ||
+            detail.requestId !== pendingDecisionsRequest.requestId ||
+            fromIdx !== pendingDecisionsRequest.fromIndex) {
+          return;
+        }
+        pendingDecisionsRequest = null;
+        decisionsLoading = false;
+        if (activeDetail && activeDetail.id === detail.discussionId) {
+          const existing = Array.isArray(activeDetail.batchedUserDecisions)
+            ? activeDetail.batchedUserDecisions.slice()
+            : [];
+          const incoming = Array.isArray(detail.decisions) ? detail.decisions : [];
+          for (const dec of incoming) {
+            const idx = existing.findIndex((cur) => cur.id === dec.id);
+            if (idx >= 0) {
+              existing[idx] = { ...dec, optionsTruncated: Boolean(dec.optionsTruncated) };
+            } else {
+              existing.push({ ...dec, optionsTruncated: Boolean(dec.optionsTruncated) });
+            }
+          }
+          activeDetail = {
+            ...activeDetail,
+            batchedUserDecisions: existing,
+            totalBatchedUserDecisions: Number(detail.totalDecisions ?? existing.length),
+            decisionsTruncated: Boolean(detail.hasMore),
+          };
+          const selectedDecisions = decisionsMapFor(activeDetail.id);
+          for (const dec of incoming) {
+            const sel = selectedDecisions.get(dec.id);
+            if (sel && Number.isInteger(sel.optionIndex) && sel.optionIndex >= 0 &&
+                Array.isArray(dec.options) && sel.optionIndex < dec.options.length) {
+              sel.label = dec.options[sel.optionIndex];
+            }
+          }
+          renderComposerChips();
+          renderBody();
+        }
         return;
       }
       if (detail.event === "discussionTranscriptPage" && detail.discussionId) {
@@ -1667,6 +1814,8 @@ std::string browser_discussion_js() {
       }
       transcriptLoading = false;
       pendingTranscriptRequest = null;
+      decisionsLoading = false;
+      pendingDecisionsRequest = null;
       lastAckedRevisionById.clear();
       if (pendingHandoffSubmission) {
         pendingHandoffSubmission = null;
@@ -1674,14 +1823,13 @@ std::string browser_discussion_js() {
         syncHandoffDialogState();
       }
       if (pendingNudgeSubmission) {
-        const wasSame = openId === pendingNudgeSubmission.discussionId;
+        const pendingDiscId = pendingNudgeSubmission.discussionId;
         pendingNudgeSubmission = null;
         syncNudgeSubmitState();
-        if (wasSame) {
-          setComposerNotice(
-            "Disconnected before nudge confirmation; your draft has been preserved.",
-          );
-        }
+        setComposerNotice(
+          "Disconnected before nudge confirmation; your draft has been preserved.",
+          pendingDiscId,
+        );
       }
     }
 

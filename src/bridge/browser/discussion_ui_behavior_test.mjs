@@ -1118,8 +1118,12 @@ function testDesktopDiscussionControllerBehavior() {
     assertJsonEqual(sentDiscussion[0], {
       action: "nudge",
       discussionId: "disc-1",
-      message: "u1: JSONL\nu10: Flat\n\nKeep WAL mode",
+      message: "Keep WAL mode",
       answeredDecisionIds: ["u1", "u10", "u2"],
+      selectedOptions: [
+        { decisionId: "u1", optionIndex: 1 },
+        { decisionId: "u10", optionIndex: 0 },
+      ],
       requestId: nudgeReq1,
     });
     assert.equal(nudgeInput.value, "Keep WAL mode", "draft must stay preserved until correlated discussionNudgeResult");
@@ -1836,8 +1840,9 @@ function testMobileDiscussionBehavior() {
     assertJsonEqual(nudgeFrames[0].json, {
       action: "nudge",
       discussionId: "disc-1",
-      message: "u1: JSONL\n\nShip it",
+      message: "Ship it",
       answeredDecisionIds: ["u1", "u2"],
+      selectedOptions: [{ decisionId: "u1", optionIndex: 1 }],
       requestId: mNudgeReq1,
     });
     assert.equal(composeInput.value, "Ship it");
@@ -2152,8 +2157,9 @@ function testDesktopRound2Hardening() {
     assertJsonEqual(mixedNudges[0], {
       action: "nudge",
       discussionId: "disc-1",
-      message: "u1: JSONL",
+      message: "",
       answeredDecisionIds: ["u1"],
+      selectedOptions: [{ decisionId: "u1", optionIndex: 1 }],
       requestId: mixedReq,
     });
     env.window.dispatchEvent(
@@ -2411,8 +2417,9 @@ function testMobileRound2Hardening() {
     assertJsonEqual(mMixed[0].json, {
       action: "nudge",
       discussionId: "disc-1",
-      message: "u1: JSONL",
+      message: "",
       answeredDecisionIds: ["u1"],
+      selectedOptions: [{ decisionId: "u1", optionIndex: 1 }],
       requestId: mMixedReq,
     });
     ws.simulateFrame(
@@ -3520,6 +3527,514 @@ async function testDesktopAndMobileRound3Hardening() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 7. Round 4 Hardening (R4-H1, R4-H5, R4-H6, Section 6 reconnect truncation)
+// ---------------------------------------------------------------------------
+async function testDesktopAndMobileRound4Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+  const sharedPrefix = "P".repeat(160);
+  const fullOptA = `${sharedPrefix} -- OPTION_ALPHA`;
+  const fullOptB = `${sharedPrefix} -- OPTION_BETA`;
+  const elidedOptA = `${"P".repeat(50)} ... OPTION_ALPHA`;
+  const elidedOptB = `${"P".repeat(50)} ... OPTION_BETA`;
+
+  // --- Part A: Desktop R4-H5 (per-discussion decisions & notices across switches) + R4-H6 ---
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(
+        `${BROWSER_DISCUSSION_JS}\nwindow.__createDiscussionController = createDiscussionController;`,
+        env.ctx,
+      );
+      const sentDiscussion = [];
+      const controller = env.window.__createDiscussionController({
+        getActiveOverlay: () => "none",
+        getAgentQueue: () => ({}),
+        sendDiscussionAction: (payload) => {
+          sentDiscussion.push(payload);
+          return true;
+        },
+        sendAgentAction: () => {},
+        revealLedgerItem: () => {},
+        armPendingDesktopClaim: () => {},
+        focusActiveTerminal: () => {},
+        onPanelStateChange: () => {},
+      });
+
+      const bodyEl = env.document.getElementById("discussion-body");
+      const nudgeInput = env.document.getElementById("discussion-nudge-input");
+      const nudgeSendBtn = env.document.getElementById("discussion-nudge-send");
+      const noticeEl = env.document.getElementById("discussion-composer-notice");
+      const chipsEl = env.document.getElementById("discussion-composer-chips");
+
+      // Open disc-1 with compacted options & truncated decisions list (R4-H6).
+      controller.openDiscussion("disc-1");
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-1",
+              summaryRevision: 4,
+              decisionsTruncated: true,
+              totalBatchedUserDecisions: 2,
+              batchedUserDecisions: [
+                {
+                  id: "u1",
+                  question: "Pick storage strategy?",
+                  options: [elidedOptA, elidedOptB],
+                  optionsTruncated: true,
+                  recommendation: elidedOptA,
+                },
+              ],
+            }),
+          },
+        }),
+      );
+
+      // Select 2nd option (index 1) + type draft -> submit nudge -> immediately switch to disc-2!
+      findButtonByText(bodyEl, elidedOptB).click();
+      nudgeInput.value = "Retryable desktop nudge";
+      nudgeInput.dispatchEvent(new FakeEvent("input"));
+      sentDiscussion.length = 0;
+      nudgeSendBtn.click();
+      const dNudge1 = sentDiscussion.find((a) => a.action === "nudge");
+      assert.ok(dNudge1 && dNudge1.requestId);
+      assertJsonEqual(dNudge1, {
+        action: "nudge",
+        discussionId: "disc-1",
+        message: "Retryable desktop nudge",
+        answeredDecisionIds: ["u1"],
+        selectedOptions: [{ decisionId: "u1", optionIndex: 1 }],
+        requestId: dNudge1.requestId,
+      });
+
+      // Switch to disc-2 BEFORE server replies -> disc-2 composer is clean (no leaked draft/chips/notice).
+      controller.openDiscussion("disc-2");
+      assert.equal(nudgeInput.value, "");
+      assert.equal(chipsEl.hidden, true);
+      assert.equal(noticeEl.hidden, true);
+
+      // Server rejects disc-1's nudge while user is viewing disc-2!
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionNudgeResult",
+            requestId: dNudge1.requestId,
+            discussionId: "disc-1",
+            ok: false,
+            error: "Desktop persist failed for disc-1",
+          },
+        }),
+      );
+      // Notice must NOT appear on disc-2!
+      assert.equal(noticeEl.hidden, true, "disc-1 error must not bleed onto disc-2");
+
+      // Switch back to disc-1 -> draft, u1 decision chip, AND error notice MUST ALL restore!
+      controller.openDiscussion("disc-1");
+      assert.equal(nudgeInput.value, "Retryable desktop nudge", "disc-1 draft must restore");
+      assert.equal(chipsEl.hidden, false, "disc-1 decision chip must survive switch and rejection");
+      assert.ok(chipsEl.textContent.includes("u1"));
+      assert.equal(noticeEl.hidden, false, "disc-1 rejection notice must restore on return");
+      assert.ok(noticeEl.textContent.includes("Desktop persist failed for disc-1"));
+
+      // Deliver compacted detail again (with decisionsTruncated: true) -> u1 stays selected.
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-1",
+              summaryRevision: 4,
+              decisionsTruncated: true,
+              totalBatchedUserDecisions: 2,
+              batchedUserDecisions: [
+                {
+                  id: "u1",
+                  question: "Pick storage strategy?",
+                  options: [elidedOptA, elidedOptB],
+                  optionsTruncated: true,
+                  recommendation: elidedOptA,
+                },
+              ],
+            }),
+          },
+        }),
+      );
+      assert.equal(chipsEl.hidden, false);
+
+      // R4-H6: Click "Load full decisions" -> correlated loadDecisions -> full options replace elided text!
+      sentDiscussion.length = 0;
+      const loadFullBtn = findButtonByText(bodyEl, "Load full decisions");
+      assert.ok(loadFullBtn, "compacted decisions must expose Load full decisions button on desktop");
+      loadFullBtn.click();
+      const loadDecReq = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(loadDecReq && loadDecReq.requestId);
+      assert.equal(loadDecReq.discussionId, "disc-1");
+      assert.equal(loadDecReq.fromIndex, 0);
+
+      // Wrong requestId ignored.
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-1",
+            requestId: "wrong-dec-req",
+            fromIndex: 0,
+            totalDecisions: 2,
+            nextIndex: 2,
+            hasMore: false,
+            decisions: [{ id: "u1", question: "BAD", options: ["BAD"], optionsTruncated: false }],
+          },
+        }),
+      );
+      assert.ok(!bodyEl.textContent.includes("BAD"));
+
+      // Correlated page delivers full untruncated options & decision u2.
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-1",
+            requestId: loadDecReq.requestId,
+            fromIndex: 0,
+            totalDecisions: 2,
+            nextIndex: 2,
+            hasMore: false,
+            decisions: [
+              {
+                id: "u1",
+                question: "Pick storage strategy?",
+                options: [fullOptA, fullOptB],
+                optionsTruncated: false,
+                recommendation: fullOptA,
+              },
+              {
+                id: "u2",
+                question: "Retention window?",
+                options: ["7 days", "30 days"],
+                optionsTruncated: false,
+              },
+            ],
+          },
+        }),
+      );
+      assert.ok(bodyEl.textContent.includes(fullOptB), "full untruncated option text must render after loadDecisions");
+      assert.ok(bodyEl.textContent.includes("Retention window?"), "omitted decision u2 must appear after loadDecisions");
+      assert.ok(chipsEl.textContent.includes(fullOptB), "selected option chip label must refresh to full text");
+
+      // Decision-only nudge on disc-1 -> switch to disc-2 -> ok=true clears u1 selection on disc-1!
+      nudgeInput.value = "";
+      nudgeInput.dispatchEvent(new FakeEvent("input"));
+      sentDiscussion.length = 0;
+      nudgeSendBtn.click();
+      const dNudge2 = sentDiscussion.find((a) => a.action === "nudge");
+      assert.ok(dNudge2);
+      assert.equal(dNudge2.message, "");
+      assertJsonEqual(dNudge2.selectedOptions, [{ decisionId: "u1", optionIndex: 1 }]);
+      controller.openDiscussion("disc-2");
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionNudgeResult",
+            requestId: dNudge2.requestId,
+            discussionId: "disc-1",
+            ok: true,
+          },
+        }),
+      );
+      controller.openDiscussion("disc-1");
+      assert.equal(chipsEl.hidden, true, "confirmed decision-only nudge must clear chip even when settled off-screen");
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // --- Part B: Mobile R4-H1 (truncated status agent attach), R4-H5, R4-H6, Section 6 ---
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      let ws = env.sockets[0];
+      ws.simulateOpen();
+
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const activeTitle = env.document.getElementById("mobile-active-title");
+      const noticeBar = env.document.getElementById("mobile-notice-bar");
+
+      // Start on shell pane 2 with shell draft "echo shell-only".
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true },
+          ],
+          agentQueue: { openDiscussionId: "", sessions: [] },
+        }),
+      );
+      assert.ok(activeTitle.textContent.includes("Zsh"));
+      composeInput.value = "echo shell-only";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // R4-H1: agent-3 attaches to pane 2 while status is truncated (sessionsTruncated: true, sessions: [])!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-3" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessionsTruncated: true,
+            sessions: [],
+          },
+        }),
+      );
+      assert.equal(composeInput.value, "", "R4-H1: shell draft must NOT leak when agent attaches under truncated status");
+      assert.ok(
+        !activeTitle.textContent.includes("Zsh") && activeTitle.textContent.includes("Agent syncing"),
+        `R4-H1: header must show Agent syncing instead of Zsh (got: ${activeTitle.textContent})`,
+      );
+      assert.equal(composeForm.hidden, false, "R4-H1: syncing agent pane must not fall into raw shell mode");
+
+      // Typing & submitting while agent-3 is still syncing MUST block raw pane input and preserve draft!
+      composeInput.value = "Prompt waiting for agent-3";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_PANE_INPUT || f.kind === BROWSER_AGENT_ACTION).length,
+        0,
+        "R4-H1: syncing agent pane must NOT emit raw pane input or agent actions",
+      );
+      assert.equal(composeInput.value, "Prompt waiting for agent-3", "R4-H1: syncing draft must be preserved");
+      assert.ok(noticeBar.textContent.includes("syncing"));
+
+      // Once untruncated status arrives with agent-3 row, preserved draft submits cleanly via injectPrompt!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-3" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessionsTruncated: false,
+            sessions: [
+              { kind: "agent", id: "agent-3", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 4, turnCount: 2 },
+              { kind: "discussion", id: "disc-2", topic: "Auth overhaul", state: "unread", stateLabel: "Unread", summaryRevision: 2, turnCount: 1 },
+            ],
+          },
+        }),
+      );
+      assert.ok(activeTitle.textContent.includes("Codex"));
+      assert.equal(composeInput.value, "Prompt waiting for agent-3");
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const injectFrames = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt",
+      );
+      assert.equal(injectFrames.length, 1);
+      assert.equal(injectFrames[0].json.sessionId, "agent-3");
+      assert.equal(injectFrames[0].json.initialPrompt, "Prompt waiting for agent-3");
+
+      // R4-H5 + R4-H6 on Mobile: open disc-1 with compacted options, select index 1, submit, switch to disc-2, reject, return!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 4,
+            decisionsTruncated: true,
+            totalBatchedUserDecisions: 2,
+            batchedUserDecisions: [
+              {
+                id: "u1",
+                question: "Pick storage strategy?",
+                options: [elidedOptA, elidedOptB],
+                optionsTruncated: true,
+                recommendation: elidedOptA,
+              },
+            ],
+          }),
+        }),
+      );
+      const discBody = env.document.getElementById("mobile-discussion-body");
+      const discBanner = env.document.getElementById("mobile-discussion-banner");
+      const chipsEl = env.document.getElementById("mobile-discussion-chips");
+
+      findButtonByText(discBody, elidedOptB).click();
+      composeInput.value = "Retryable mobile nudge";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const mNudge1 = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
+      );
+      assert.ok(mNudge1 && mNudge1.json.requestId);
+      assertJsonEqual(mNudge1.json, {
+        action: "nudge",
+        discussionId: "disc-1",
+        message: "Retryable mobile nudge",
+        answeredDecisionIds: ["u1"],
+        selectedOptions: [{ decisionId: "u1", optionIndex: 1 }],
+        requestId: mNudge1.json.requestId,
+      });
+
+      // Switch to disc-2 BEFORE server replies -> reject disc-1 -> switch back to disc-1!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-2" }));
+      assert.equal(composeInput.value, "");
+      assert.equal(chipsEl.hidden, true);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionNudgeResult",
+          requestId: mNudge1.json.requestId,
+          discussionId: "disc-1",
+          ok: false,
+          error: "Mobile persist failed for disc-1",
+        }),
+      );
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      assert.equal(composeInput.value, "Retryable mobile nudge", "mobile disc-1 draft must restore");
+      assert.equal(chipsEl.hidden, false, "mobile disc-1 decision chip must survive switch and rejection");
+      assert.ok(noticeBar.textContent.includes("Mobile persist failed for disc-1"));
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-1",
+            summaryRevision: 4,
+            decisionsTruncated: true,
+            totalBatchedUserDecisions: 2,
+            batchedUserDecisions: [
+              {
+                id: "u1",
+                question: "Pick storage strategy?",
+                options: [elidedOptA, elidedOptB],
+                optionsTruncated: true,
+                recommendation: elidedOptA,
+              },
+            ],
+          }),
+        }),
+      );
+      assert.ok(discBanner.textContent.includes("Mobile persist failed for disc-1"), "mobile banner must show preserved rejection");
+
+      // R4-H6 on mobile: Load full decisions replaces elided options with full untruncated text.
+      ws.sent.length = 0;
+      const mLoadFullBtn = findButtonByText(discBody, "Load full decisions");
+      assert.ok(mLoadFullBtn, "mobile compacted decisions must expose Load full decisions button");
+      mLoadFullBtn.click();
+      const mLoadDecReq = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions",
+      );
+      assert.ok(mLoadDecReq && mLoadDecReq.json.requestId);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "disc-1",
+          requestId: mLoadDecReq.json.requestId,
+          fromIndex: 0,
+          totalDecisions: 2,
+          nextIndex: 2,
+          hasMore: false,
+          decisions: [
+            {
+              id: "u1",
+              question: "Pick storage strategy?",
+              options: [fullOptA, fullOptB],
+              optionsTruncated: false,
+              recommendation: fullOptA,
+            },
+            {
+              id: "u2",
+              question: "Retention window?",
+              options: ["7 days", "30 days"],
+              optionsTruncated: false,
+            },
+          ],
+        }),
+      );
+      assert.ok(discBody.textContent.includes(fullOptB));
+      assert.ok(discBody.textContent.includes("Retention window?"));
+
+      // Section 6: Mobile reconnect across initially truncated status -> reconciles on first full status!
+      const prevSockCount = env.sockets.length;
+      ws.simulateClose();
+      for (let i = 0; i < 20 && env.sockets.length === prevSockCount; ++i) {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      assert.ok(env.sockets.length > prevSockCount);
+      ws = env.sockets[env.sockets.length - 1];
+      ws.simulateOpen();
+
+      // Reconnect status #1 is truncated and omits disc-2 -> must stay on disc-1 AND keep reconnect sync pending!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [],
+          agentQueue: {
+            openDiscussionId: "disc-2",
+            sessionsTruncated: true,
+            sessions: [],
+          },
+        }),
+      );
+      assert.equal(env.document.getElementById("mobile-discussion-view").hidden, false);
+      assert.ok(activeTitle.textContent.includes("Storage engine"));
+
+      // Reconnect status #2 includes disc-2 -> MUST reconcile to disc-2 while preserving disc-1 draft!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [],
+          agentQueue: {
+            openDiscussionId: "disc-2",
+            sessionsTruncated: false,
+            sessions: [
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 4, turnCount: 2 },
+              { kind: "discussion", id: "disc-2", topic: "Auth overhaul", state: "unread", stateLabel: "Unread", summaryRevision: 2, turnCount: 1 },
+            ],
+          },
+        }),
+      );
+      assert.ok(
+        activeTitle.textContent.includes("Auth overhaul"),
+        "Section 6: mobile must reconcile to disc-2 once untruncated post-reconnect status arrives",
+      );
+      assert.equal(composeInput.value, "", "disc-1 draft must stay isolated when reconciling after truncated reconnect");
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -3529,6 +4044,7 @@ async function main() {
   testMobileRound2Hardening();
   await testMobileRound2HandoffArchiveAndReconnect();
   await testDesktopAndMobileRound3Hardening();
+  await testDesktopAndMobileRound4Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 
