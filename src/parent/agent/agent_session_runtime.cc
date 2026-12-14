@@ -189,6 +189,18 @@ AgentSessionId AgentSessionRuntime::allocate_session_id() {
 
 void AgentSessionRuntime::persist() { store.save(registry); }
 
+void AgentSessionRuntime::persist_best_effort(std::string_view const context) {
+  try {
+    persist();
+  } catch (std::exception const& error) {
+    std::cerr << "workspace_parent: failed to persist agent registry (" << context
+              << "): " << error.what() << '\n';
+    if (!notice.has_value()) {
+      set_status_notice(std::string("Failed to persist session state: ") + error.what());
+    }
+  }
+}
+
 AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider,
                                                     AgentSessionLocation const& location,
                                                     bool const pane_prompt_ready,
@@ -293,7 +305,7 @@ void AgentSessionRuntime::rollback_launch(AgentSessionId const& id, bool const a
   if (registry.discard_launch(id, allow_identified)) {
     clear_pending_archive_if_not_working();
     navigator.invalidate();
-    persist();
+    persist_best_effort("rollback_launch");
   }
 }
 
@@ -308,7 +320,7 @@ AgentProviderEventRouteResult AgentSessionRuntime::handle_provider_event(
   if (result.state_changed) {
     clear_pending_archive_if_not_working();
     navigator.invalidate();
-    persist();
+    persist_best_effort("handle_provider_event");
   }
   return result;
 }
@@ -366,7 +378,7 @@ bool AgentSessionRuntime::handle_program_status(std::string_view const tray_key,
   if (changed) {
     clear_pending_archive_if_not_working();
     navigator.invalidate();
-    persist();
+    persist_best_effort("handle_pane_status_signal");
   }
   return changed;
 }
@@ -377,7 +389,7 @@ std::size_t AgentSessionRuntime::report_visible_panes(std::string_view const tra
   std::size_t const acknowledged = registry.mark_visible_panes(tray_key, pane_ids, now);
   if (acknowledged > 0U) {
     // Deliberately do NOT invalidate the quick-jump cycle on B -> D seen acknowledgements.
-    persist();
+    persist_best_effort("report_visible_panes");
   }
   return acknowledged;
 }
@@ -435,7 +447,7 @@ bool AgentSessionRuntime::toggle_priority(AgentSessionId const& id) {
     return false;
   }
   navigator.invalidate();
-  persist();
+  persist_best_effort("toggle_priority");
   return true;
 }
 
@@ -446,7 +458,7 @@ bool AgentSessionRuntime::move_priority(AgentSessionId const& id,
     return false;
   }
   navigator.invalidate();
-  persist();
+  persist_best_effort("move_priority");
   return true;
 }
 
@@ -485,7 +497,7 @@ AgentArchiveOutcome AgentSessionRuntime::request_archive(AgentSessionId const& i
   }
   if (registry.archive(id, AgentArchiveReason::EXPLICIT, now)) {
     navigator.invalidate();
-    persist();
+    persist_best_effort("request_archive");
     return AgentArchiveOutcome::ARCHIVED;
   }
   return AgentArchiveOutcome::NOT_FOUND;
@@ -518,7 +530,7 @@ AgentArchiveResolution AgentSessionRuntime::resolve_archive_confirmation(
     return {};
   }
   navigator.invalidate();
-  persist();
+  persist_best_effort("resolve_archive_confirmation");
   return {
       .archived = true, .rejected = false, .location_to_interrupt = std::move(interrupt_location)};
 }
@@ -539,7 +551,7 @@ std::size_t AgentSessionRuntime::archive_tray(std::string_view const tray_key,
       }
     }
     navigator.invalidate();
-    persist();
+    persist_best_effort("archive_tray");
   }
   return archived;
 }
@@ -560,7 +572,7 @@ bool AgentSessionRuntime::reconcile_pane_returned_to_prompt(std::string_view con
     if (registry.discard_unidentified_launch(session_id)) {
       set_status_notice(provider_name + " exited before starting a session");
       navigator.invalidate();
-      persist();
+      persist_best_effort("reconcile_pane_returned_to_prompt_unidentified");
       return true;
     }
     return false;
@@ -583,7 +595,7 @@ bool AgentSessionRuntime::reconcile_pane_returned_to_prompt(std::string_view con
                     : registry.mark_closed(session_id, now);
   if (changed) {
     navigator.invalidate();
-    persist();
+    persist_best_effort("reconcile_pane_returned_to_prompt");
     return true;
   }
   return false;
@@ -634,7 +646,7 @@ std::size_t AgentSessionRuntime::reconcile_missing_panes(
   }
   if (reconciled > 0U) {
     navigator.invalidate();
-    persist();
+    persist_best_effort("reconcile_missing_panes");
   }
   return reconciled;
 }
@@ -692,7 +704,7 @@ std::size_t AgentSessionRuntime::reconcile_exited_pane_processes(
   }
   if (reconciled > 0U) {
     navigator.invalidate();
-    persist();
+    persist_best_effort("reconcile_missing_panes");
   }
   return reconciled;
 }
@@ -709,7 +721,7 @@ std::size_t AgentSessionRuntime::run_periodic_maintenance(AgentSessionTimestamp 
   if (expired > 0U || stale > 0U) {
     clear_pending_archive_if_not_working();
     navigator.invalidate();
-    persist();
+    persist_best_effort("reap_expired_and_stale");
   }
   return expired + stale;
 }
@@ -836,7 +848,7 @@ std::size_t AgentSessionRuntime::update_tray_labels(
     std::function<std::string(std::string_view tray_key)> const& label_for_tray_key) {
   std::size_t const updated = registry.update_tray_labels(label_for_tray_key);
   if (updated > 0U) {
-    persist();
+    persist_best_effort("update_tray_labels");
   }
   return updated;
 }

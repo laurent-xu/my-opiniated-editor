@@ -178,6 +178,7 @@ class AgentSessionRuntime {
   [[nodiscard]] AgentSessionId allocate_session_id();
   void clear_pending_archive_if_not_working() noexcept;
   void persist();
+  void persist_best_effort(std::string_view context);
 
   AgentSessionRegistryStore store;
   AgentSessionRegistry registry;

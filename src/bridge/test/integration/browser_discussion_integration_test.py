@@ -5051,6 +5051,450 @@ exec sleep 30
                 client.close()
             stop_bridge(process)
 
+    def test_round10_shell_verification_deferred_resume_durability_and_exact_ctrl_handoff(
+        self,
+    ) -> None:
+        port = free_loopback_port()
+        tmp_dir = Path(tempfile.mkdtemp(prefix="moe-disc-r10-"))
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        home_dir = (tmp_dir / "home").resolve()
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir = (tmp_dir / "r10-project").resolve()
+        project_dir.mkdir(parents=True, exist_ok=True)
+        (project_dir / "README.md").write_text("# R10\n", encoding="utf-8")
+
+        parent_bin = runfile_path("src/parent/workspace_parent")
+        true_bin = shutil.which("true")
+        self.assertTrue(true_bin, "expected `true` binary on PATH")
+
+        def run_verified_helper(
+            name: str,
+            cmd: list[str],
+            stall_stderr_seconds: float = 0.0,
+        ) -> tuple[int, str]:
+            ticket = tmp_dir / f"r10-{name}.ticket"
+            claimed = tmp_dir / f"r10-{name}.claimed"
+            committed = tmp_dir / f"r10-{name}.committed"
+            status_file = tmp_dir / f"r10-{name}.status"
+            ticket.write_text("launch\n", encoding="utf-8")
+            env = dict(os.environ)
+            argv = [
+                parent_bin,
+                "--verified-launch",
+                str(ticket),
+                str(claimed),
+                str(committed),
+                str(status_file),
+                str(project_dir),
+                "--",
+                *cmd,
+            ]
+            if stall_stderr_seconds <= 0.0:
+                proc = subprocess.run(
+                    argv,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                return proc.returncode, wait_for_file(
+                    status_file, timeout_seconds=5.0
+                ).strip()
+
+            r_fd, w_fd = os.pipe()
+            proc = None
+            try:
+                orig_flags = fcntl.fcntl(w_fd, fcntl.F_GETFL)
+                fcntl.fcntl(w_fd, fcntl.F_SETFL, orig_flags | os.O_NONBLOCK)
+                while True:
+                    try:
+                        os.write(w_fd, b"Z" * 4096)
+                    except BlockingIOError:
+                        break
+                fcntl.fcntl(w_fd, fcntl.F_SETFL, orig_flags)
+                proc = subprocess.Popen(
+                    argv,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=w_fd,
+                )
+                os.close(w_fd)
+                w_fd = -1
+                wait_for_file(committed, timeout_seconds=5.0)
+                time.sleep(stall_stderr_seconds)
+                self.assertFalse(
+                    status_file.exists(),
+                    f"R10-H3 ({name}): supervisor must NOT publish status during {stall_stderr_seconds:.2f}s stderr stall",
+                )
+                while True:
+                    if not os.read(r_fd, 65536):
+                        break
+                rc = proc.wait(timeout=10.0)
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                if w_fd >= 0:
+                    os.close(w_fd)
+                os.close(r_fd)
+            return rc, wait_for_file(status_file, timeout_seconds=5.0).strip()
+
+        # ------------------------------------------------------------------
+        # Check 1 (R10-H3): Reject initialization exit 1, syntax exit 2,
+        # delayed missing dispatch (350ms sleep + exec /nonexistent), and
+        # stderr stalls exceeding 500ms (650ms stall); confirm delayed valid
+        # wrapper exec and clean exit 0!
+        # ------------------------------------------------------------------
+        init_fail_sh = write_executable_script(
+            tmp_dir / "init-fail.sh",
+            "#!/bin/sh\ncd /nonexistent-r10-directory || exit 1\n",
+        )
+        rc, st = run_verified_helper("init-exit-1", [init_fail_sh])
+        self.assertEqual(rc, 1)
+        self.assertTrue(
+            st.startswith("exec_fail:"),
+            f"R10-H3 init exit 1 must emit exec_fail, got: {st!r}",
+        )
+
+        syntax_fail_sh = write_executable_script(
+            tmp_dir / "syntax-fail.sh",
+            "#!/bin/sh\nif then fi\n",
+        )
+        rc, st = run_verified_helper("syntax-fail", [syntax_fail_sh])
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(
+            st.startswith("exec_fail:"),
+            f"R10-H3 syntax failure must emit exec_fail, got: {st!r}",
+        )
+
+        delayed_missing_sh = write_executable_script(
+            tmp_dir / "delayed-missing.sh",
+            "#!/bin/sh\nsleep 0.35\nexec /nonexistent-r10-provider\n",
+        )
+        rc, st = run_verified_helper("delayed-missing", [delayed_missing_sh])
+        self.assertEqual(rc, 127)
+        self.assertTrue(
+            st.startswith("exec_fail:"),
+            f"R10-H3 delayed missing dispatch must emit exec_fail (never ok), got: {st!r}",
+        )
+
+        stalled_missing_sh = write_executable_script(
+            tmp_dir / "stalled-missing.sh",
+            "#!/bin/sh\nexec /nonexistent-r10-stalled-provider\n",
+        )
+        rc, st = run_verified_helper(
+            "stalled-missing-650ms",
+            [stalled_missing_sh],
+            stall_stderr_seconds=0.65,
+        )
+        self.assertEqual(rc, 127)
+        self.assertTrue(
+            st.startswith("exec_fail:"),
+            f"R10-H3 >500ms stderr stall must emit exec_fail after drain, got: {st!r}",
+        )
+
+        delayed_ok_sh = write_executable_script(
+            tmp_dir / "delayed-ok.sh",
+            f'#!/bin/sh\nsleep 0.25\nexec "{true_bin}" "$@"\n',
+        )
+        rc, st = run_verified_helper("delayed-ok", [delayed_ok_sh])
+        self.assertEqual(rc, 0)
+        self.assertEqual(st, "ok")
+
+        fast_exit0_sh = write_executable_script(
+            tmp_dir / "fast-exit0.sh",
+            "#!/bin/sh\nexit 0\n",
+        )
+        rc, st = run_verified_helper("fast-exit0", [fast_exit0_sh])
+        self.assertEqual(rc, 0)
+        self.assertEqual(st, "ok")
+
+        # ------------------------------------------------------------------
+        # Check 2 (R10-H4) & Check 3 (R10-M3): Live deferred split-pane
+        # resume survives persistent storage failure (chmod 0500 state dir)
+        # while an unrelated pane stays responsive; 90 KiB approved prompt
+        # containing \x0c (form-feed) & \x1b is recovered byte-for-byte!
+        # ------------------------------------------------------------------
+        codex_launch_log = tmp_dir / "r10-codex-launches.log"
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r10.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r10-1","status":"SUCCESS","response":"Proposal for R10.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Ship R10 cleanly.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Durability\\",\\"recommendation\\":\\"Survive persist failure\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Safe\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r10.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed on R10 plan.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Verified"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+printf 'PWD=%s|ARGS=%s\\n' "$(pwd)" "$*" >> "{codex_launch_log}"
+if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
+  printf '{{"session_id":"codex-r10-resume-1","hook_event_name":"Stop","prompt":"Done"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
+fi
+exit 0
+""",
+        )
+
+        state_dir = Path(bridge_state_directory(port)).resolve()
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R10_WARMUP")
+            )
+            client.read_pane_output_until("R10_WARMUP", timeout_seconds=5.0)
+
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Round 10 live durability and exact ctrl prompt",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled for R10 checks",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # Check 3 (R10-M3): Hand off a 90 KiB approved prompt containing \x0c (form-feed)
+            # and \x1b (ESC), then recover it 100% byte-for-byte via loadHandoffPrompt!
+            ctrl_approved_prompt = (
+                "R10_CTRL_START\x0cMID\x1b:" + ("P" * 90000) + ":\x0cR10_CTRL_END"
+            )
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": ctrl_approved_prompt,
+                    "requestId": "req-r10-ctrl-handoff",
+                }
+            )
+            ho_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r10-ctrl-handoff",
+                "R10-M3 ctrl prompt handoff succeeded",
+                timeout_seconds=12.0,
+            )
+            self.assertIs(ho_res.get("ok"), True, f"R10 handoff failed: {ho_res!r}")
+            impl_id = str(ho_res["sessionId"])
+
+            client.send_discussion_action(
+                {"action": "refreshDetail", "discussionId": "disc-1"}
+            )
+            detail_evt = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1"
+                and e.get("discussion", {}).get("approvedHandoffPromptTruncated")
+                is True,
+                "R10-M3 compacted detail flags approvedHandoffPromptTruncated=True",
+                timeout_seconds=6.0,
+            )
+            cur_rev = int(detail_evt["discussion"]["summaryRevision"])
+            reassembled_chunks: list[str] = []
+            offset = 0
+            pages = 0
+            while pages < 15:
+                req_id = f"req-r10-m3-page-{pages}"
+                client.send_discussion_action(
+                    {
+                        "action": "loadHandoffPrompt",
+                        "discussionId": "disc-1",
+                        "summaryRevision": cur_rev,
+                        "fromField": "approved",
+                        "fromByteOffset": offset,
+                        "requestId": req_id,
+                    }
+                )
+                page_evt = client.read_ui_event_where(
+                    lambda e, expected=req_id: e.get("event")
+                    == "discussionHandoffPromptPage"
+                    and e.get("requestId") == expected,
+                    f"R10-M3 prompt page {pages}",
+                    timeout_seconds=6.0,
+                )
+                self.assertIs(page_evt.get("staleRevision"), False)
+                self.assertEqual(int(page_evt.get("summaryRevision", 0)), cur_rev)
+                self.assertEqual(int(page_evt.get("byteOffset", -1)), offset)
+                reassembled_chunks.append(str(page_evt.get("chunk", "")))
+                pages += 1
+                if not page_evt.get("hasMore"):
+                    break
+                offset = int(page_evt.get("nextByteOffset", 0))
+            self.assertGreater(pages, 1)
+            self.assertEqual(
+                "".join(reassembled_chunks),
+                ctrl_approved_prompt,
+                "R10-M3: form-feed/ESC approved prompt must be recovered byte-for-byte",
+            )
+
+            # Check 2 (R10-H4): Wait for impl_id to become resumable, archive it, occupy pane 1
+            # so resume MUST split a fresh pane 2 (deferred RESUME_AGENT), make state_dir
+            # read-only so commit_resume() persist() throws -> workspace_parent MUST survive
+            # and an unrelated tray's pane MUST stay responsive!
+            wait_for_file(codex_launch_log, timeout_seconds=8.0)
+            client.send_agent_action({"action": "toggleSidePane"})
+            client.read_parent_status_where(
+                lambda s: any(
+                    r.get("id") == impl_id and r.get("resumable") is True
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "R10-H4 implementer recorded provider session id",
+                timeout_seconds=8.0,
+            )
+            client.send_agent_action({"action": "archive", "sessionId": impl_id})
+            client.read_parent_status_where(
+                lambda s: not any(
+                    r.get("id") == impl_id
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "R10-H4 implementer archived",
+                timeout_seconds=8.0,
+            )
+
+            # Occupy pane 1 with a live foreground sleep so resuming impl_id splits a fresh pane.
+            client.send_pane_input(
+                "anonymous:1",
+                pane1_id,
+                b"printf 'R10_PANE1_BUSY\\n'; sleep 30\r",
+            )
+            client.read_pane_output_until("R10_PANE1_BUSY", timeout_seconds=5.0)
+            time.sleep(0.15)
+            client.send_agent_action({"action": "toggleSidePane"})
+            client.read_parent_status_where(
+                lambda s: any(
+                    int(p.get("paneId", 0)) == pane1_id and bool(p.get("busy"))
+                    for p in s.get("panes", [])
+                ),
+                "R10-H4 pane 1 is busy before deferred resume",
+                timeout_seconds=5.0,
+            )
+
+            # Make the agent registry store directory read-only so commit_resume() persist() throws!
+            self.assertTrue(state_dir.exists(), f"expected state dir {state_dir}")
+            os.chmod(state_dir, 0o500)
+
+            client.send_agent_action({"action": "focus", "sessionId": impl_id})
+            deadline = time.monotonic() + 12.0
+            launch_log_text = ""
+            while time.monotonic() < deadline:
+                if codex_launch_log.exists():
+                    launch_log_text = codex_launch_log.read_text(encoding="utf-8")
+                    if "resume codex-r10-resume-1" in launch_log_text:
+                        break
+                time.sleep(0.05)
+            self.assertIn(
+                "resume codex-r10-resume-1",
+                launch_log_text,
+                "R10-H4: expected deferred resume to launch fake_codex with resume session ID",
+            )
+
+            # Parent MUST still be alive, surface durability notice cleanly, and keep an unrelated
+            # tray's pane completely responsive!
+            self.assertIsNone(
+                process.poll(),
+                "R10-H4: workspace_parent must NOT terminate when deferred resume persist() throws",
+            )
+            after_persist_err = client.read_parent_status_where(
+                lambda s: "failed to persist session state"
+                in str(s.get("agentQueue", {}).get("notice", "")).lower(),
+                "R10-H4 durability notice published cleanly",
+                timeout_seconds=8.0,
+            )
+            self.assertGreaterEqual(
+                len(
+                    [
+                        p
+                        for p in after_persist_err.get("panes", [])
+                        if p.get("trayKey") == "anonymous:1"
+                    ]
+                ),
+                2,
+                "R10-H4: resume while pane 1 is busy must have split a deferred second pane",
+            )
+            resumed_row = next(
+                (
+                    r
+                    for r in after_persist_err.get("agentQueue", {}).get("sessions", [])
+                    if r.get("id") == impl_id
+                ),
+                None,
+            )
+            self.assertIsNotNone(
+                resumed_row,
+                "R10-H4: already-launched resumed session must remain active in memory",
+            )
+            self.assertNotEqual(
+                resumed_row.get("resumeFailureReason"),
+                "provider_launch_failed",
+                "R10-H4: durability failure must NOT misclassify launched resume as provider launch failure",
+            )
+
+            # Verify an unrelated pane on anonymous:2 responds normally!
+            client.send_tray_switch(2)
+            tray2_status = client.read_parent_status_until({"trayKey": "anonymous:2"})
+            tray2_pane = int(tray2_status["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:2",
+                tray2_pane,
+                shell_marker_command("R10_UNRELATED_PANE_ALIVE"),
+            )
+            client.read_pane_output_until(
+                "R10_UNRELATED_PANE_ALIVE", timeout_seconds=5.0
+            )
+            self.assertIsNone(process.poll())
+        finally:
+            if state_dir.exists():
+                os.chmod(state_dir, 0o700)
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()
