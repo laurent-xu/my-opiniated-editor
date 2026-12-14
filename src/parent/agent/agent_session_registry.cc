@@ -251,8 +251,15 @@ std::size_t AgentSessionRegistry::update_tray_labels(
 }
 
 bool AgentSessionRegistry::discard_unidentified_launch(AgentSessionId const& id) {
+  return discard_launch(id, /*allow_identified=*/false);
+}
+
+bool AgentSessionRegistry::discard_launch(AgentSessionId const& id, bool const allow_identified) {
   auto const iterator = sessions.find(id);
-  if (iterator == sessions.end() || iterator->second.provider_session_id.has_value()) {
+  if (iterator == sessions.end()) {
+    return false;
+  }
+  if (!allow_identified && iterator->second.provider_session_id.has_value()) {
     return false;
   }
   remove_priority(id);

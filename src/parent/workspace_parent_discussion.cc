@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <csignal>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -297,8 +298,7 @@ bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher
     PendingDiscussionCreate finished = std::move(services.discussion.pending_creates[index]);
     services.discussion.pending_creates.erase(services.discussion.pending_creates.begin() +
                                               static_cast<std::ptrdiff_t>(index));
-    if (shutting_down) {
-      any_completed = true;
+    if (shutting_down || finished.cancelled) {
       continue;
     }
     // R5-H6: Revalidate non-external tray lifetime before finalizing so tray clearing/removal
@@ -312,9 +312,13 @@ bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher
       }
     }
     finished.base_location.is_git_repository = *git_result;
+    // R6-M2: Require open discussion, active tray, AND active pane to match request time before
+    // auto-opening the panel so unrelated terminal navigation never gets hijacked.
     bool const should_open =
         finished.open_in_ui &&
-        services.discussion.manager.open_discussion_id() == finished.open_discussion_at_request;
+        services.discussion.manager.open_discussion_id() == finished.open_discussion_at_request &&
+        trays.active_id().key() == finished.active_tray_at_request &&
+        trays.active_focused_pane_id() == finished.active_pane_at_request;
     DiscussionFinalizeCreateResult const created = finalize_discussion_create(
         trays, dispatcher, agent, services, finished.base_location, std::move(finished.topic),
         std::move(finished.participants), finished.ledger_item_id, should_open, channels);
@@ -333,6 +337,7 @@ bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher
 
 void cancel_pending_discussion_creates(WorkspaceServices& services) {
   for (PendingDiscussionCreate& pending : services.discussion.pending_creates) {
+    pending.cancelled = true;
     pending.probe.cancel();
   }
   services.discussion.pending_creates.clear();
@@ -343,15 +348,13 @@ void cancel_pending_discussion_creates_for_tray(WorkspaceServices& services,
   if (tray_key.empty()) {
     return;
   }
-  std::size_t index = 0U;
-  while (index < services.discussion.pending_creates.size()) {
-    if (services.discussion.pending_creates[index].base_location.tray_key == tray_key) {
-      services.discussion.pending_creates[index].probe.cancel();
-      services.discussion.pending_creates.erase(services.discussion.pending_creates.begin() +
-                                                static_cast<std::ptrdiff_t>(index));
-      continue;
+  // R6-M1: Mark cancelled and initiate nonblocking termination; retain the probe entry until
+  // poll_pending_discussion_creates observes definitive child reap so tray removal never blocks!
+  for (PendingDiscussionCreate& pending : services.discussion.pending_creates) {
+    if (pending.base_location.tray_key == tray_key) {
+      pending.cancelled = true;
+      pending.probe.cancel();
     }
-    ++index;
   }
 }
 
@@ -378,13 +381,16 @@ void finalize_discussion_handoff_launch(
     WorkspaceServices& services, PendingDiscussionHandoffInfo const& handoff,
     std::string_view const launched_tray_key, std::optional<PaneId> const launched_pane_id,
     AgentSessionId const& session_id, ParentChannels const channels, bool const browser_pane_view,
-    std::optional<std::string> const& extra_warning) {
+    std::optional<std::string> const& extra_warning,
+    std::optional<base::ProcessId> const committed_pgid) {
   DiscussionManager& manager = services.discussion.manager;
   UnifiedQueueCoordinator& queue = services.discussion.queue;
 
-  // R5-H5: Revalidate discussion eligibility and approved summary revision before binding, so a
-  // discussion mutated or archived while the implementer launched can NEVER bind an obsolete
-  // approved prompt onto a newer revision!
+  // R5-H5 + R6-H8: Revalidate discussion eligibility and approved summary revision before binding,
+  // so a discussion mutated or archived while the implementer launched can NEVER bind an obsolete
+  // approved prompt onto a newer revision! Only terminate the pane foreground process group if it
+  // still matches the original launch's committed_pgid, and force-discard the provisional session
+  // even if a provider hook already identified it.
   std::optional<std::string> stale_reason = handoff.invalidated_reason;
   if (!stale_reason.has_value()) {
     Discussion const* const current = manager.find(handoff.discussion_id);
@@ -398,20 +404,21 @@ void finalize_discussion_handoff_launch(
     }
   }
   if (stale_reason.has_value()) {
-    if (launched_pane_id.has_value()) {
-      if (std::optional<base::ProcessId> const pgid =
-              trays.terminate_pane_foreground(launched_tray_key, *launched_pane_id);
-          pgid.has_value()) {
+    if (launched_pane_id.has_value() && committed_pgid.has_value()) {
+      std::optional<base::ProcessId> const current_fg =
+          trays.pane_foreground_process_group(launched_tray_key, *launched_pane_id);
+      if (current_fg.has_value() && *current_fg == *committed_pgid) {
+        static_cast<void>(::kill(-committed_pgid->value(), SIGTERM));
         agent.pending_kills.push_back(PendingProcessKill{
             .tray_key = std::string(launched_tray_key),
             .pane_id = *launched_pane_id,
-            .process_group = *pgid,
+            .process_group = *committed_pgid,
             .escalate_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500),
         });
       }
     }
     try {
-      agent.runtime.rollback_launch(session_id);
+      agent.runtime.rollback_launch(session_id, /*allow_identified=*/true);
     } catch (std::exception const& rollback_err) {
       std::cerr << "workspace_parent: rollback stale handoff launch failed: " << rollback_err.what()
                 << '\n';
@@ -476,11 +483,11 @@ void finalize_discussion_handoff_launch(
     }
   }
 
+  // R6-H5: Only steal focus to the launched pane when the initiating discussion is STILL open
+  // (neither switched to another discussion nor navigated away to an ordinary pane/agent/tray).
   bool const initiating_discussion_still_open =
       manager.open_discussion_id() == handoff.discussion_id;
-  bool const another_discussion_open =
-      manager.open_discussion_id().has_value() && !initiating_discussion_still_open;
-  if (launched_pane_id.has_value() && !another_discussion_open) {
+  if (launched_pane_id.has_value() && initiating_discussion_still_open) {
     static_cast<void>(trays.focus_tray_pane(launched_tray_key, *launched_pane_id));
   }
   if (Discussion const* const updated = manager.find(handoff.discussion_id); updated != nullptr) {
@@ -596,6 +603,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
               .ledger_item_id = std::move(ledger_id),
               .open_in_ui = true,
               .open_discussion_at_request = manager.open_discussion_id(),
+              .active_tray_at_request = trays.active_id().key(),
+              .active_pane_at_request = trays.active_focused_pane_id(),
               .probe = AsyncGitWorktreeProbe::start(validated.location->workspace_path, true),
           });
           manager.set_status_notice("Inspecting workspace...");
@@ -1103,6 +1112,8 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
         .ledger_item_id = valid_ledger_id,
         .open_in_ui = request.focus,
         .open_discussion_at_request = services.discussion.manager.open_discussion_id(),
+        .active_tray_at_request = trays.active_id().key(),
+        .active_pane_at_request = trays.active_focused_pane_id(),
         .probe = AsyncGitWorktreeProbe::start(validated.location->workspace_path, true),
     });
     services.discussion.manager.set_status_notice("Inspecting workspace...");

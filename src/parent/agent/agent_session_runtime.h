@@ -90,7 +90,7 @@ class AgentSessionRuntime {
   [[nodiscard]] AgentSessionId register_cli_launch(AgentProvider provider,
                                                    AgentSessionLocation const& location,
                                                    AgentSessionTimestamp now);
-  void rollback_launch(AgentSessionId const& id);
+  void rollback_launch(AgentSessionId const& id, bool allow_identified = false);
 
   [[nodiscard]] AgentProviderEventRouteResult handle_provider_event(
       std::string_view raw_message, AgentProviderEventRouteContext const& context);

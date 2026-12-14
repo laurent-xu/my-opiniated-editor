@@ -269,8 +269,8 @@ AgentSessionId AgentSessionRuntime::register_cli_launch(AgentProvider const prov
   return session_id;
 }
 
-void AgentSessionRuntime::rollback_launch(AgentSessionId const& id) {
-  if (registry.discard_unidentified_launch(id)) {
+void AgentSessionRuntime::rollback_launch(AgentSessionId const& id, bool const allow_identified) {
+  if (registry.discard_launch(id, allow_identified)) {
     clear_pending_archive_if_not_working();
     navigator.invalidate();
     persist();

@@ -108,7 +108,10 @@ struct PendingDiscussionCreate {
   std::vector<AgentProvider> participants;
   std::optional<std::string> ledger_item_id = std::nullopt;
   bool open_in_ui = true;
+  bool cancelled = false;
   std::optional<DiscussionId> open_discussion_at_request = std::nullopt;
+  std::string active_tray_at_request;
+  PaneId active_pane_at_request;
   AsyncGitWorktreeProbe probe;
 };
 
@@ -462,6 +465,11 @@ void invalidate_pending_handoffs_for_discussion(TrayManager const& trays,
                                                 AgentContext& agent, WorkspaceServices& services,
                                                 DiscussionId const& discussion_id,
                                                 std::string const& reason, ParentChannels channels);
+void invalidate_pending_handoffs_for_inactive_discussions(TrayManager const& trays,
+                                                          ParentCommandDispatcher const& dispatcher,
+                                                          AgentContext& agent,
+                                                          WorkspaceServices& services,
+                                                          ParentChannels channels);
 void enqueue_pending_shell_command(AgentContext& agent, std::string tray_key, PaneId pane_id,
                                    std::string shell_input);
 void enqueue_pending_editor_command(AgentContext& agent, std::string tray_key, PaneId pane_id,
@@ -537,7 +545,8 @@ void finalize_discussion_handoff_launch(
     WorkspaceServices& services, PendingDiscussionHandoffInfo const& handoff,
     std::string_view launched_tray_key, std::optional<PaneId> launched_pane_id,
     AgentSessionId const& session_id, ParentChannels channels, bool browser_pane_view,
-    std::optional<std::string> const& extra_warning = std::nullopt);
+    std::optional<std::string> const& extra_warning = std::nullopt,
+    std::optional<base::ProcessId> committed_pgid = std::nullopt);
 void fail_discussion_handoff_launch(TrayManager const& trays,
                                     ParentCommandDispatcher const& dispatcher,
                                     AgentContext const& agent, WorkspaceServices& services,

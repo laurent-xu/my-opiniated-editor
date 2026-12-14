@@ -719,5 +719,51 @@ TEST(AgentSessionRuntimeTest, CorruptRegistryRecoveryHonorsHistoricalSessionIdFl
   }
 }
 
+TEST(AgentSessionRuntimeTest, RollbackLaunchCanForceDiscardAlreadyIdentifiedProvisionalSession) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-rollback-identified";
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent");
+
+  AgentSessionRuntime runtime =
+      AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+  AgentSessionId const id = require_session_id(
+      runtime
+          .prepare_launch(AgentProvider::CODEX, location("anonymous:1", 1, temp_dir), true,
+                          *channel, AgentSessionTimestamp(1100))
+          .session_id);
+
+  // Provider hook identifies the provisional launch before watcher confirmation times out.
+  std::string const forwarded =
+      R"({"launchId":")" + id.value() +
+      R"(","provider":"codex","payload":"{\"session_id\":\"codex-prov-77\",\"hook_event_name\":\"Stop\"}"})";
+  AgentProviderEventRouteResult const routed = runtime.handle_provider_event(
+      forwarded,
+      AgentProviderEventRouteContext{
+          .received_at = AgentSessionTimestamp(1150),
+          .is_pane_visible = [](std::string_view, PaneId) { return false; },
+          .resolve_pane_location = [&](std::string_view,
+                                       PaneId) { return location("anonymous:1", 1, temp_dir); },
+          .allocate_session_id = {},
+      });
+  EXPECT_TRUE(routed.state_changed);
+  ASSERT_NE(runtime.find(id), nullptr);
+  EXPECT_TRUE(runtime.find(id)->provider_session_id.has_value());
+
+  // Default rollback_launch preserves identified sessions, whereas allow_identified=true removes
+  // unconfirmed/aborted provisional registrations so no phantom session survives.
+  runtime.rollback_launch(id);
+  EXPECT_NE(runtime.find(id), nullptr);
+
+  runtime.rollback_launch(id, /*allow_identified=*/true);
+  EXPECT_EQ(runtime.find(id), nullptr);
+
+  AgentSessionRuntime reloaded =
+      AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(2000));
+  EXPECT_EQ(reloaded.find(id), nullptr);
+}
+
 }  // namespace
 }  // namespace moe::parent

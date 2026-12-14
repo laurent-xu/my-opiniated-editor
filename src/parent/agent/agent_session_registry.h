@@ -34,6 +34,7 @@ class AgentSessionRegistry {
   [[nodiscard]] std::size_t update_tray_labels(
       std::function<std::string(std::string_view tray_key)> const& label_for_tray_key);
   [[nodiscard]] bool discard_unidentified_launch(AgentSessionId const& id);
+  [[nodiscard]] bool discard_launch(AgentSessionId const& id, bool allow_identified = false);
 
   [[nodiscard]] bool turn_started(AgentSessionId const& id, AgentSessionTimestamp now);
   [[nodiscard]] bool input_required(AgentSessionId const& id, AgentNeedsActionReason reason,

@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -628,6 +629,37 @@ void write_verified_launch_status_atomic(char const* const status_path,
   }
 }
 
+std::optional<std::string> read_proc_comm(pid_t const pid) {
+  std::string const proc_path = "/proc/" + std::to_string(pid) + "/comm";
+  int const fd = ::open(proc_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  std::array<char, 64> buf{};
+  std::size_t total = 0U;
+  while (total < buf.size()) {
+    ssize_t const n = ::read(fd, buf.data() + total, buf.size() - total);
+    if (n > 0) {
+      total += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n == 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    ::close(fd);
+    return std::nullopt;
+  }
+  ::close(fd);
+  std::string comm(buf.data(), total);
+  while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) {
+    comm.pop_back();
+  }
+  return comm;
+}
+
 int run_verified_launch_command(std::span<char*> const arguments) {
   // Usage: workspace_parent --verified-launch <ticket> <claimed> <committed> <status> <dir> --
   //        <cmd> [args...]
@@ -711,111 +743,182 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   }
   exec_argv.push_back(nullptr);
 
-  // Use two O_CLOEXEC pipes + double-fork watcher:
-  // 1) watcher pre-opens <status>.tmp and confirms readiness on ready_pipe BEFORE Phase 2 commit,
-  //    so execvp never runs without a live watcher holding an already-open writable status fd.
-  // 2) exec_pipe closes strictly when the kernel completes execvp(), triggering "ok" atomically.
-  std::array<int, 2> exec_pipe{-1, -1};
-  std::array<int, 2> ready_pipe{-1, -1};
-  if (::pipe2(exec_pipe.data(), O_CLOEXEC) != 0) {
-    write_verified_launch_status_atomic(status_path,
-                                        std::string("exec_fail:") + std::strerror(errno));
-    return 127;
-  }
-  if (::pipe2(ready_pipe.data(), O_CLOEXEC) != 0) {
-    int const saved = errno;
-    ::close(exec_pipe[0]);
-    ::close(exec_pipe[1]);
-    write_verified_launch_status_atomic(status_path,
-                                        std::string("exec_fail:") + std::strerror(saved));
-    return 127;
-  }
-
+  // R6-H2 + R6-H8: Keep this foreground helper as the direct parent supervisor of child C (both
+  // sharing the pane foreground PGID G). Before Phase 2 commit, C writes G into claimed_path so
+  // committed_path atomically records the launch PGID for safe cleanup. Right before execvp(), C
+  // sets its kernel comm to a unique sentinel name (`arm_comm`) and writes 'A' on exec_pipe. When
+  // exec_pipe reaches EOF with 1 byte 'A', this supervisor reads /proc/<C>/comm BEFORE waitpid(C):
+  // because C cannot be reaped by any other process, /proc/<C>/comm is guaranteed to exist even if
+  // the provider exited instantaneously, and comm != arm_comm is positive kernel proof that
+  // execve() replaced C's image. Any pre-exec death leaves comm == arm_comm and fails closed!
   std::string const tmp_status_path = std::string(status_path) + ".tmp";
-  pid_t const mid = ::fork();
-  if (mid < 0) {
+  int const status_fd =
+      ::open(tmp_status_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (status_fd < 0) {
     int const saved = errno;
-    ::close(exec_pipe[0]);
-    ::close(exec_pipe[1]);
-    ::close(ready_pipe[0]);
-    ::close(ready_pipe[1]);
     write_verified_launch_status_atomic(status_path,
                                         std::string("exec_fail:") + std::strerror(saved));
     return 127;
   }
-  if (mid == 0) {
-    ::close(exec_pipe[1]);
-    ::close(ready_pipe[0]);
-    pid_t const grand = ::fork();
-    if (grand < 0) {
-      std::uint8_t const fail_code = 2U;
-      static_cast<void>(::write(ready_pipe[1], &fail_code, 1U));
-      ::close(ready_pipe[1]);
-      ::close(exec_pipe[0]);
-      ::_exit(0);
-    }
-    if (grand != 0) {
-      ::_exit(0);
-    }
-    int const devnull = ::open("/dev/null", O_RDWR);
-    if (devnull >= 0) {
-      static_cast<void>(::dup2(devnull, STDIN_FILENO));
-      static_cast<void>(::dup2(devnull, STDOUT_FILENO));
-      static_cast<void>(::dup2(devnull, STDERR_FILENO));
-      if (devnull > STDERR_FILENO) {
-        ::close(devnull);
-      }
-    }
-    int const status_fd =
-        ::open(tmp_status_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (status_fd < 0) {
-      std::uint8_t const fail_code = 1U;
-      static_cast<void>(::write(ready_pipe[1], &fail_code, 1U));
-      ::close(ready_pipe[1]);
-      ::close(exec_pipe[0]);
-      ::_exit(0);
-    }
-    std::uint8_t const ok_code = 0U;
-    static_cast<void>(::write(ready_pipe[1], &ok_code, 1U));
-    ::close(ready_pipe[1]);
+  std::array<int, 2> exec_pipe{-1, -1};
+  if (::pipe2(exec_pipe.data(), O_CLOEXEC) != 0) {
+    int const saved = errno;
+    ::close(status_fd);
+    static_cast<void>(::unlink(tmp_status_path.c_str()));
+    write_verified_launch_status_atomic(status_path,
+                                        std::string("exec_fail:") + std::strerror(saved));
+    return 127;
+  }
 
-    constexpr char EXEC_ARMED_BYTE = 'A';
-    constexpr char EXEC_CANCELED_BYTE = 'X';
-    std::array<char, 1U + sizeof(int)> pipe_buf{};
-    std::size_t received = 0U;
-    while (received < pipe_buf.size()) {
-      ssize_t const n =
-          ::read(exec_pipe[0], pipe_buf.data() + received, pipe_buf.size() - received);
-      if (n > 0) {
-        received += static_cast<std::size_t>(n);
-        continue;
+  std::string const pgid_text = std::to_string(::getpgrp()) + "\n";
+  std::string const exec_basename = std::filesystem::path(exec_argv[0]).filename().string();
+  std::string const arm_comm = (exec_basename.substr(0U, 15U) == "moe_vlaunch_ar")
+                                   ? std::string("moe_vlaunch_a2")
+                                   : std::string("moe_vlaunch_ar");
+  constexpr char EXEC_ARMED_BYTE = 'A';
+  constexpr char EXEC_CANCELED_BYTE = 'X';
+
+  sigset_t block_set{};
+  sigset_t prev_set{};
+  sigemptyset(&block_set);
+  sigaddset(&block_set, SIGINT);
+  sigaddset(&block_set, SIGTERM);
+  static_cast<void>(::sigprocmask(SIG_BLOCK, &block_set, &prev_set));
+
+  pid_t const child = ::fork();
+  if (child < 0) {
+    int const saved = errno;
+    static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
+    ::close(exec_pipe[0]);
+    ::close(exec_pipe[1]);
+    ::close(status_fd);
+    static_cast<void>(::unlink(tmp_status_path.c_str()));
+    write_verified_launch_status_atomic(status_path,
+                                        std::string("exec_fail:") + std::strerror(saved));
+    return 127;
+  }
+  if (child == 0) {
+    ::close(status_fd);
+    ::close(exec_pipe[0]);
+    static_cast<void>(std::signal(SIGINT, SIG_DFL));
+    static_cast<void>(std::signal(SIGTERM, SIG_DFL));
+    static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
+
+    // Deterministic test hook: simulates child dying BEFORE Phase 2 commit.
+    if (char const* const kill_file =
+            std::getenv("MOE_TEST_VERIFIED_LAUNCH_KILL_BEFORE_COMMIT_FILE");
+        has_value(kill_file) && ::access(kill_file, F_OK) == 0) {
+      ::_exit(99);
+    }
+
+    // Deterministic test hook: holds execution between Phase 1 (claimed) and Phase 2 (committed)
+    // to prove parent revocation of claimed_path prevents provider exec.
+    if (char const* const pause_file = std::getenv("MOE_TEST_VERIFIED_LAUNCH_PAUSE_FILE");
+        has_value(pause_file)) {
+      auto const pause_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (::access(pause_file, F_OK) == 0 && std::chrono::steady_clock::now() < pause_deadline) {
+        ::poll(nullptr, 0, 10);
       }
-      if (n == 0) {
-        break;
-      }
-      if (errno == EINTR) {
-        continue;
-      }
+    }
+
+    // Record foreground PGID into the already-existing claimed_path (NO O_CREAT) so if parent
+    // already revoked claimed_path we abort without recreating it.
+    int const claimed_fd = ::open(claimed_path, O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
+    if (claimed_fd < 0) {
+      static_cast<void>(::write(exec_pipe[1], &EXEC_CANCELED_BYTE, 1U));
+      ::close(exec_pipe[1]);
+      ::_exit(125);
+    }
+    bool const wrote_pgid = write_fd_all(claimed_fd, pgid_text);
+    ::close(claimed_fd);
+    if (!wrote_pgid) {
+      static_cast<void>(::write(exec_pipe[1], &EXEC_CANCELED_BYTE, 1U));
+      ::close(exec_pipe[1]);
+      ::_exit(125);
+    }
+
+    // Phase 2 (atomic commit barrier immediately before execvp): if parent already unlinked
+    // claimed_path, rename() fails with ENOENT and we NEVER call execvp().
+    if (::rename(claimed_path, committed_path) != 0) {
+      static_cast<void>(::write(exec_pipe[1], &EXEC_CANCELED_BYTE, 1U));
+      ::close(exec_pipe[1]);
+      ::_exit(125);
+    }
+    if (prompt_file_to_unlink.has_value()) {
+      static_cast<void>(::unlink(prompt_file_to_unlink->c_str()));
+    }
+
+    // Arm kernel comm sentinel strictly AFTER Phase 2 commit and BEFORE writing 'A' and execvp().
+    if (::prctl(PR_SET_NAME, arm_comm.c_str(), 0UL, 0UL, 0UL) != 0) {
+      int const prctl_err = errno;
+      static_cast<void>(::write(exec_pipe[1], &EXEC_ARMED_BYTE, 1U));
+      static_cast<void>(::write(exec_pipe[1], &prctl_err, sizeof(prctl_err)));
+      ::close(exec_pipe[1]);
+      ::_exit(127);
+    }
+    if (::write(exec_pipe[1], &EXEC_ARMED_BYTE, 1U) != 1) {
+      ::close(exec_pipe[1]);
+      ::_exit(127);
+    }
+
+    // Deterministic Round 6 test hook: simulates child dying AFTER writing 'A' and BEFORE execvp()!
+    if (char const* const kill_arm = std::getenv("MOE_TEST_VERIFIED_LAUNCH_KILL_AFTER_ARM_FILE");
+        has_value(kill_arm) && ::access(kill_arm, F_OK) == 0) {
+      ::_exit(98);
+    }
+
+    ::execvp(exec_argv[0], exec_argv.data());
+    int const exec_err = errno;
+    static_cast<void>(::write(exec_pipe[1], &exec_err, sizeof(exec_err)));
+    ::close(exec_pipe[1]);
+    ::_exit(127);
+  }
+
+  // Supervisor keeps running through SIGINT/SIGTERM so the provider child handles signals directly
+  // and this supervisor always inspects /proc/<child>/comm, publishes status, and reaps child
+  // before returning control to the pane's interactive shell.
+  static_cast<void>(std::signal(SIGINT, SIG_IGN));
+  static_cast<void>(std::signal(SIGTERM, SIG_IGN));
+  static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
+  ::close(exec_pipe[1]);
+
+  std::array<char, 1U + sizeof(int)> pipe_buf{};
+  std::size_t received = 0U;
+  while (received < pipe_buf.size()) {
+    ssize_t const n = ::read(exec_pipe[0], pipe_buf.data() + received, pipe_buf.size() - received);
+    if (n > 0) {
+      received += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n == 0) {
       break;
     }
-    ::close(exec_pipe[0]);
-    if (received >= 1U && pipe_buf[0] == EXEC_CANCELED_BYTE) {
-      ::close(status_fd);
-      static_cast<void>(::unlink(tmp_status_path.c_str()));
-      ::_exit(0);
+    if (errno == EINTR) {
+      continue;
     }
-    if (char const* const watcher_fail = std::getenv("MOE_TEST_VERIFIED_LAUNCH_WATCHER_FAIL_FILE");
-        has_value(watcher_fail) && ::access(watcher_fail, F_OK) == 0) {
-      ::close(status_fd);
-      static_cast<void>(::unlink(tmp_status_path.c_str()));
-      ::_exit(0);
-    }
-    // R5-H2: ONLY exact 1-byte 'A' (written strictly AFTER Phase 2 rename(claimed, committed)
-    // immediately before execvp) followed by O_CLOEXEC EOF proves successful execvp(). Zero bytes
-    // means the helper died before commit, and 'A' + errno means execvp() failed.
+    break;
+  }
+  ::close(exec_pipe[0]);
+
+  bool const canceled = (received >= 1U && pipe_buf[0] == EXEC_CANCELED_BYTE);
+  char const* const watcher_fail_env = std::getenv("MOE_TEST_VERIFIED_LAUNCH_WATCHER_FAIL_FILE");
+  bool const suppress_status = has_value(watcher_fail_env) && ::access(watcher_fail_env, F_OK) == 0;
+  if (canceled || suppress_status) {
+    ::close(status_fd);
+    static_cast<void>(::unlink(tmp_status_path.c_str()));
+  } else {
     std::string payload;
     if (received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE) {
-      payload = "ok";
+      // Inspect /proc/<child>/comm BEFORE waitpid(child) so child is guaranteed present (live or
+      // zombie) and kernel-overwritten comm != arm_comm positively proves execve() succeeded.
+      std::optional<std::string> const observed_comm = read_proc_comm(child);
+      if (!observed_comm.has_value()) {
+        payload = "exec_fail:unable to verify provider exec";
+      } else if (*observed_comm == arm_comm) {
+        payload = "exec_fail:helper exited after arm before exec";
+      } else {
+        payload = "ok";
+      }
     } else if (received == 1U + sizeof(int) && pipe_buf[0] == EXEC_ARMED_BYTE) {
       int exec_errno = 0;
       std::memcpy(&exec_errno, pipe_buf.data() + 1U, sizeof(exec_errno));
@@ -828,67 +931,22 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     if (!wrote || ::rename(tmp_status_path.c_str(), status_path) != 0) {
       static_cast<void>(::unlink(tmp_status_path.c_str()));
     }
-    ::_exit(0);
   }
 
-  ::close(exec_pipe[0]);
-  ::close(ready_pipe[1]);
-  int ignored_status = 0;
-  while (::waitpid(mid, &ignored_status, 0) < 0 && errno == EINTR) {
-  }
-  std::uint8_t watcher_ready = 255U;
-  ssize_t ready_n = 0;
-  do {
-    ready_n = ::read(ready_pipe[0], &watcher_ready, 1U);
-  } while (ready_n < 0 && errno == EINTR);
-  ::close(ready_pipe[0]);
-  constexpr char EXEC_ARMED_BYTE = 'A';
-  constexpr char EXEC_CANCELED_BYTE = 'X';
-  if (ready_n != 1 || watcher_ready != 0U) {
-    static_cast<void>(::write(exec_pipe[1], &EXEC_CANCELED_BYTE, 1U));
-    ::close(exec_pipe[1]);
-    write_verified_launch_status_atomic(status_path, "exec_fail:watcher initialization failed");
-    return 127;
-  }
-
-  // Deterministic test hook: simulates helper dying after watcher readiness BEFORE Phase 2 commit
-  // to prove 0-byte EOF on exec_pipe NEVER produces false-positive "ok".
-  if (char const* const kill_file = std::getenv("MOE_TEST_VERIFIED_LAUNCH_KILL_BEFORE_COMMIT_FILE");
-      has_value(kill_file) && ::access(kill_file, F_OK) == 0) {
-    ::_exit(99);
-  }
-
-  // Deterministic test hook: allows integration tests to hold execution between Phase 1 (claimed)
-  // and Phase 2 (committed) to prove parent revocation of claimed_path prevents provider exec.
-  if (char const* const pause_file = std::getenv("MOE_TEST_VERIFIED_LAUNCH_PAUSE_FILE");
-      has_value(pause_file)) {
-    auto const pause_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (::access(pause_file, F_OK) == 0 && std::chrono::steady_clock::now() < pause_deadline) {
-      ::poll(nullptr, 0, 10);
+  int wstatus = 0;
+  while (::waitpid(child, &wstatus, 0) < 0) {
+    if (errno == EINTR) {
+      continue;
     }
+    return 1;
   }
-
-  // Phase 2 (atomic commit barrier immediately before execvp): if parent already timed out and
-  // unlinked claimed_path, rename() fails with ENOENT and we NEVER call execvp().
-  if (::rename(claimed_path, committed_path) != 0) {
-    static_cast<void>(::write(exec_pipe[1], &EXEC_CANCELED_BYTE, 1U));
-    ::close(exec_pipe[1]);
-    return 125;
+  if (WIFEXITED(wstatus)) {
+    return WEXITSTATUS(wstatus);
   }
-  if (prompt_file_to_unlink.has_value()) {
-    static_cast<void>(::unlink(prompt_file_to_unlink->c_str()));
+  if (WIFSIGNALED(wstatus)) {
+    return 128 + WTERMSIG(wstatus);
   }
-
-  // Signal watcher strictly AFTER Phase 2 commit that we are entering execvp().
-  if (::write(exec_pipe[1], &EXEC_ARMED_BYTE, 1U) != 1) {
-    ::close(exec_pipe[1]);
-    return 127;
-  }
-  ::execvp(exec_argv[0], exec_argv.data());
-  int const exec_err = errno;
-  static_cast<void>(::write(exec_pipe[1], &exec_err, sizeof(exec_err)));
-  ::close(exec_pipe[1]);
-  return 127;
+  return 1;
 }
 
 int run_exec_agent_command(std::span<char*> const arguments) {
@@ -1166,18 +1224,24 @@ int run_workspace_parent() {
                                              });
   publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
 
-  while (stop_requested == 0) {
-    process_pending_kills(*trays, agent);
-    if (process_pending_pane_pastes(*trays, agent, clipboard)) {
-      publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
-    }
+  auto reconcile_exited_trays_if_any = [&]() {
     if (trays->destroy_exited_trays()) {
       if (reconcile_closed_or_missing_panes(*trays, agent, services)) {
+        invalidate_pending_handoffs_for_inactive_discussions(*trays, command_dispatcher, agent,
+                                                             services, channels);
         reload_agent_overlay_if_open(agent, services);
       }
       publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
       redraw_active_surface(*trays, agent, services, browser_pane_view);
     }
+  };
+
+  while (stop_requested == 0) {
+    process_pending_kills(*trays, agent);
+    if (process_pending_pane_pastes(*trays, agent, clipboard)) {
+      publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
+    }
+    reconcile_exited_trays_if_any();
     process_pending_delayed_writes(*trays, agent);
     static_cast<void>(poll_pending_discussion_creates(*trays, command_dispatcher, agent, services,
                                                       channels, browser_pane_view));
@@ -1284,6 +1348,10 @@ int run_workspace_parent() {
                                             DISCUSSION_IDLE_EXPIRY_MS);
       std::size_t const expired_discussions = services.discussion.manager.archive_idle_discussions(
           DiscussionIdleExpiry{.cutoff = disc_cutoff, .archived_at = disc_now});
+      if (expired_discussions > 0U) {
+        invalidate_pending_handoffs_for_inactive_discussions(*trays, command_dispatcher, agent,
+                                                             services, channels);
+      }
       if (maintained > 0U || expired_discussions > 0U) {
         services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
         reload_agent_overlay_if_open(agent, services);
@@ -1439,6 +1507,7 @@ int run_workspace_parent() {
         finish_search_editor_overlay(*trays, command_dispatcher, agent, services, channels,
                                      browser_pane_view);
       }
+      reconcile_exited_trays_if_any();
       static_cast<void>(poll_pending_tray_provisions(*trays, command_dispatcher, agent, services,
                                                      {}, {}, channels, browser_pane_view));
       static_cast<void>(poll_pending_discussion_creates(*trays, command_dispatcher, agent, services,
@@ -1608,6 +1677,7 @@ int run_workspace_parent() {
         }
       }
     }
+    reconcile_exited_trays_if_any();
     static_cast<void>(poll_pending_discussion_creates(*trays, command_dispatcher, agent, services,
                                                       channels, browser_pane_view));
     static_cast<void>(poll_pending_agent_launches(*trays, command_dispatcher, agent, services,
