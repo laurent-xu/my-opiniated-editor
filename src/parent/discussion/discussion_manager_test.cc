@@ -1324,5 +1324,34 @@ TEST(DiscussionManagerTest, NoisyGitProbeAndGrandchildAreBoundedAndReaped) {
   EXPECT_EQ(errno, ECHILD);
 }
 
+TEST(DiscussionManagerTest, ValidateDiscussionWorkspacePreservesTrailingWhitespaceVerbatim) {
+  std::filesystem::path const dir = unique_temp_dir("trailing_ws");
+  std::filesystem::path const plain_dir = dir / "project";
+  std::filesystem::path const trailing_space_dir = dir / "project ";
+  std::filesystem::create_directories(plain_dir);
+  std::filesystem::create_directories(trailing_space_dir);
+
+  std::string const trailing_str = trailing_space_dir.string();
+  DiscussionWorkspaceValidation const validated =
+      validate_discussion_workspace_path(DiscussionLocationInput{
+          .tray_key = "anonymous:1",
+          .tray_label = "ws",
+          .workspace_path = trailing_str,
+      });
+  ASSERT_TRUE(validated.location.has_value()) << validated.error.value_or("");
+  DiscussionLocation const& location = require_value(validated.location);
+  EXPECT_EQ(location.workspace_path, std::filesystem::weakly_canonical(trailing_space_dir));
+  EXPECT_NE(location.workspace_path, std::filesystem::weakly_canonical(plain_dir));
+  EXPECT_TRUE(location.workspace_path.string().ends_with("project "));
+
+  DiscussionWorkspaceValidation const whitespace_only =
+      validate_discussion_workspace_path(DiscussionLocationInput{
+          .tray_key = "anonymous:1",
+          .tray_label = "ws",
+          .workspace_path = "   \t  ",
+      });
+  EXPECT_FALSE(whitespace_only.location.has_value());
+}
+
 }  // namespace
 }  // namespace moe::parent

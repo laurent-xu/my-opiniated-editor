@@ -926,23 +926,25 @@ std::optional<bool> AsyncGitWorktreeProbe::poll_step(
 
 DiscussionWorkspaceValidation validate_discussion_workspace_path(
     DiscussionLocationInput const& input) {
-  std::string trimmed = base::trim_ascii_whitespace(std::string(input.workspace_path));
-  if (trimmed.empty()) {
+  // R13-M4: Preserve authoritative filesystem paths byte-for-byte (including directories whose
+  // names end in literal whitespace); only treat empty/whitespace-only input as missing.
+  std::string raw_path_str(input.workspace_path);
+  if (base::trim_ascii_whitespace(raw_path_str).empty()) {
     return {.error = "Discussion workspace directory is required."};
   }
-  if (trimmed == "~" || trimmed.starts_with("~/")) {
+  if (raw_path_str == "~" || raw_path_str.starts_with("~/")) {
     char const* const home = std::getenv("HOME");
     if (home == nullptr || home[0] == '\0') {
       return {.error = "Cannot expand '~' without HOME set."};
     }
-    if (trimmed == "~") {
-      trimmed = home;
+    if (raw_path_str == "~") {
+      raw_path_str = home;
     } else {
-      trimmed = std::string(home) + trimmed.substr(1U);
+      raw_path_str = std::string(home) + raw_path_str.substr(1U);
     }
   }
 
-  std::filesystem::path const raw_path(trimmed);
+  std::filesystem::path const raw_path(raw_path_str);
   if (!raw_path.is_absolute()) {
     return {.error = "Discussion workspace must be an absolute directory path."};
   }

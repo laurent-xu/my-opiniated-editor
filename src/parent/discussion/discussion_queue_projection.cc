@@ -144,29 +144,9 @@ std::vector<QueueItemKey> UnifiedQueueCoordinator::effective_priority_order(
     return discussion == nullptr || !is_priority_eligible(discussion->state);
   });
 
-  // R12-M3: AgentSessionRuntime is authoritative for relative agent-to-agent priority order
-  // (for example, if agent_sessions.pb saved a newer agent reorder while discussions.pb failed to
-  // persist). Reconcile surviving agent slots in-place so discussions keep their interleaved
-  // positions while agent-relative ordering always honors the authoritative agent registry.
-  std::vector<std::size_t> agent_slot_indices;
-  std::vector<std::pair<std::size_t, QueueItemKey>> surviving_agents;
-  for (std::size_t idx = 0U; idx < effective.size(); ++idx) {
-    if (effective[idx].kind != QueueItemKind::AGENT_SESSION) {
-      continue;
-    }
-    std::optional<std::size_t> const rank = agents.priority_rank(AgentSessionId(effective[idx].id));
-    if (!rank.has_value()) {
-      continue;
-    }
-    agent_slot_indices.push_back(idx);
-    surviving_agents.emplace_back(*rank, effective[idx]);
-  }
-  std::ranges::sort(surviving_agents,
-                    [](auto const& lhs, auto const& rhs) { return lhs.first < rhs.first; });
-  for (std::size_t slot = 0U; slot < agent_slot_indices.size(); ++slot) {
-    effective[agent_slot_indices[slot]] = std::move(surviving_agents[slot].second);
-  }
-
+  // R13-L1: Append any missing prioritized agents BEFORE reconciling agent-relative slots so a
+  // single restoration pass is strictly idempotent even when both membership and relative agent
+  // ordering diverge (e.g., persisted [disc, A] vs authoritative registry [B, A] -> [disc, B, A]).
   std::vector<std::pair<std::size_t, AgentSessionId>> missing_agents;
   for (AgentSession const* const session : agents.ordered_active_sessions()) {
     if (!is_priority_eligible(session->state)) {
@@ -186,6 +166,29 @@ std::vector<QueueItemKey> UnifiedQueueCoordinator::effective_priority_order(
   for (auto const& [rank, id] : missing_agents) {
     static_cast<void>(rank);
     effective.push_back(QueueItemKey{.kind = QueueItemKind::AGENT_SESSION, .id = id.value()});
+  }
+
+  // R12-M3 + R13-L1: AgentSessionRuntime is authoritative for relative agent-to-agent priority
+  // order. Reconcile ALL agent slots in-place (including newly appended missing agents) so
+  // discussions keep their interleaved positions while agent-relative order always matches the
+  // authoritative agent registry on the very first reconciliation.
+  std::vector<std::size_t> agent_slot_indices;
+  std::vector<std::pair<std::size_t, QueueItemKey>> all_agents;
+  for (std::size_t idx = 0U; idx < effective.size(); ++idx) {
+    if (effective[idx].kind != QueueItemKind::AGENT_SESSION) {
+      continue;
+    }
+    std::optional<std::size_t> const rank = agents.priority_rank(AgentSessionId(effective[idx].id));
+    if (!rank.has_value()) {
+      continue;
+    }
+    agent_slot_indices.push_back(idx);
+    all_agents.emplace_back(*rank, effective[idx]);
+  }
+  std::ranges::sort(all_agents,
+                    [](auto const& lhs, auto const& rhs) { return lhs.first < rhs.first; });
+  for (std::size_t slot = 0U; slot < agent_slot_indices.size(); ++slot) {
+    effective[agent_slot_indices[slot]] = std::move(all_agents[slot].second);
   }
   return effective;
 }

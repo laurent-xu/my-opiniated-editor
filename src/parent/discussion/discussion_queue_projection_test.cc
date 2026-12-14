@@ -838,6 +838,20 @@ TEST(DiscussionQueueProjectionTest,
   EXPECT_EQ(reloaded_queue.priority_rank(key_disc), 1U);
   EXPECT_EQ(reloaded_queue.priority_rank(key_b), 2U);
   EXPECT_EQ(reloaded_queue.priority_rank(key_a), 3U);
+
+  // R13-L1: When BOTH membership and relative ordering diverge simultaneously (persisted unified
+  // snapshot only has [disc, A] while authoritative registry has [B, A]), the VERY FIRST
+  // restoration pass MUST reconcile [disc, B, A] immediately with zero transient rank drift!
+  UnifiedQueueCoordinator membership_diverged_queue;
+  membership_diverged_queue.restore_persisted_priority_order(
+      {"disc:" + disc_id.value(), "agent:" + agent_a.value()}, reloaded_agents,
+      reloaded_discussions);
+  EXPECT_EQ(membership_diverged_queue.priority_rank(key_disc), 1U);
+  EXPECT_EQ(membership_diverged_queue.priority_rank(key_b), 2U);
+  EXPECT_EQ(membership_diverged_queue.priority_rank(key_a), 3U);
+  EXPECT_EQ(membership_diverged_queue.export_priority_order(),
+            (std::vector<std::string>{"disc:" + disc_id.value(), "agent:" + agent_b.value(),
+                                      "agent:" + agent_a.value()}));
 }
 
 }  // namespace

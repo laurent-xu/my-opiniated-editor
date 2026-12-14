@@ -1766,7 +1766,8 @@ std::string browser_discussion_js() {
         return;
       }
       const q = getAgentQueue();
-      const val = createWorkspaceInput.value.trim();
+      const rawVal = createWorkspaceInput.value || "";
+      const val = rawVal.trim().length === 0 ? "" : rawVal;
       const activePath = q && isUsableActiveWorkspacePath(q.activeWorkspacePath)
         ? q.activeWorkspacePath
         : "";
@@ -1810,7 +1811,8 @@ std::string browser_discussion_js() {
         return;
       }
       const topic = (createTopicInput?.value || "").trim();
-      const workspacePath = (createWorkspaceInput?.value || "").trim();
+      const rawWorkspacePath = createWorkspaceInput?.value || "";
+      const workspacePath = rawWorkspacePath.trim().length === 0 ? "" : rawWorkspacePath;
       if (!topic) {
         createTopicInput?.focus();
         return;

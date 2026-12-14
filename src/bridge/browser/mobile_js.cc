@@ -7101,7 +7101,8 @@ std::string mobile_js() {
     }
     if (isDiscussion && discussionWorkspaceHintEl && discussionWorkspaceInput) {
       const q = latestStatus?.agentQueue;
-      const val = discussionWorkspaceInput.value.trim();
+      const rawVal = discussionWorkspaceInput.value || "";
+      const val = rawVal.trim().length === 0 ? "" : rawVal;
       const activePath = q && isUsableActiveWorkspacePath(q.activeWorkspacePath)
         ? q.activeWorkspacePath
         : "";
@@ -7223,7 +7224,8 @@ std::string mobile_js() {
         pendingDispatchLedgerItem = null;
         syncNewLedgerBanner();
       } else {
-        const workspacePath = (discussionWorkspaceInput?.value || "").trim();
+        const rawWorkspacePath = discussionWorkspaceInput?.value || "";
+        const workspacePath = rawWorkspacePath.trim().length === 0 ? "" : rawWorkspacePath;
         sendDiscussionAction({
           action: "create",
           topic: initialPrompt,

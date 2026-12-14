@@ -536,7 +536,12 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
   bool sources_invalidated = false;
 
   if (kind == "create") {
-    std::string workspace_input = base::trim_ascii_whitespace(action.workspace_path);
+    // R13-M4: Preserve trailing-whitespace directory names verbatim; only treat empty or
+    // whitespace-only input as requesting server-side active tray resolution.
+    std::string workspace_input = action.workspace_path;
+    if (base::trim_ascii_whitespace(workspace_input).empty()) {
+      workspace_input.clear();
+    }
     std::string tray_key = base::trim_ascii_whitespace(action.tray_key);
     std::string tray_label;
     bool tray_valid = true;
