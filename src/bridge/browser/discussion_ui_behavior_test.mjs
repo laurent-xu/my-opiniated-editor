@@ -240,6 +240,7 @@ class FakeElement extends FakeEventTarget {
     this.clientHeight = 600;
     this.scrollHeight = 100;
     this.scrollTop = 0;
+    this.scrollLeft = 0;
     this._styleProps = new Map();
     this.style = new Proxy(
       {
@@ -5945,9 +5946,31 @@ async function testDesktopAndMobileRound7Hardening() {
           },
         }),
       );
+      let nextKeybarPointerId = 1;
+      const tapKeybarButton = (btn) => {
+        const pointerId = nextKeybarPointerId++;
+        btn.dispatchEvent(new FakeEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          isPrimary: true,
+          pointerId,
+          pointerType: "touch",
+          clientX: 10,
+          clientY: 10,
+        }));
+        env.window.dispatchEvent(new FakeEvent("pointerup", {
+          bubbles: true,
+          cancelable: true,
+          isPrimary: true,
+          pointerId,
+          pointerType: "touch",
+          clientX: 10,
+          clientY: 10,
+        }));
+      };
       ws.sent.length = 0;
-      enterBtn.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }));
-      tabBtn.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }));
+      tapKeybarButton(enterBtn);
+      tapKeybarButton(tabBtn);
       composeInput.value = "should-not-run";
       composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
       assert.equal(
@@ -5977,7 +6000,7 @@ async function testDesktopAndMobileRound7Hardening() {
         }),
       );
       ws.sent.length = 0;
-      tabBtn.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }));
+      tapKeybarButton(tabBtn);
       const liveTabFrames = env.decodedFrames(ws);
       assert.equal(
         liveTabFrames.filter((f) => f.kind === BROWSER_PANE_INPUT).length,
@@ -6011,7 +6034,7 @@ async function testDesktopAndMobileRound7Hardening() {
         }),
       );
       ws2.sent.length = 0;
-      enterBtn.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }));
+      tapKeybarButton(enterBtn);
       composeInput.value = "reconnect-draft";
       composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
       assert.equal(
