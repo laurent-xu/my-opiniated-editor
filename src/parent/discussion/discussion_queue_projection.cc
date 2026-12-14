@@ -162,6 +162,50 @@ void UnifiedQueueCoordinator::sync_from_sources(AgentSessionRuntime const& agent
   priority_order = effective_priority_order(agents, discussions);
 }
 
+void UnifiedQueueCoordinator::restore_persisted_priority_order(
+    std::vector<std::string> const& persisted_entries, AgentSessionRuntime const& agents,
+    DiscussionManager const& discussions) {
+  constexpr std::string_view DISC_PREFIX = "disc:";
+  constexpr std::string_view AGENT_PREFIX = "agent:";
+  priority_order.clear();
+  priority_order.reserve(persisted_entries.size());
+  for (std::string const& entry : persisted_entries) {
+    QueueItemKey key;
+    if (entry.starts_with(DISC_PREFIX)) {
+      std::string_view const raw_id = std::string_view(entry).substr(DISC_PREFIX.size());
+      if (raw_id.empty()) {
+        continue;
+      }
+      key = QueueItemKey{.kind = QueueItemKind::DISCUSSION, .id = std::string(raw_id)};
+    } else if (entry.starts_with(AGENT_PREFIX)) {
+      std::string_view const raw_id = std::string_view(entry).substr(AGENT_PREFIX.size());
+      if (raw_id.empty()) {
+        continue;
+      }
+      key = QueueItemKey{.kind = QueueItemKind::AGENT_SESSION, .id = std::string(raw_id)};
+    } else {
+      continue;
+    }
+    if (std::ranges::find(priority_order, key) == priority_order.end()) {
+      priority_order.push_back(std::move(key));
+    }
+  }
+  sync_from_sources(agents, discussions);
+  invalidate_navigation();
+}
+
+std::vector<std::string> UnifiedQueueCoordinator::export_priority_order() const {
+  std::vector<std::string> out;
+  out.reserve(priority_order.size());
+  for (QueueItemKey const& key : priority_order) {
+    if (key.id.empty()) {
+      continue;
+    }
+    out.push_back((key.kind == QueueItemKind::DISCUSSION ? "disc:" : "agent:") + key.id);
+  }
+  return out;
+}
+
 std::optional<std::size_t> UnifiedQueueCoordinator::priority_rank(QueueItemKey const& key) const {
   auto const it = std::ranges::find(priority_order, key);
   if (it == priority_order.end()) {
@@ -171,7 +215,7 @@ std::optional<std::size_t> UnifiedQueueCoordinator::priority_rank(QueueItemKey c
 }
 
 bool UnifiedQueueCoordinator::toggle_priority(QueueItemKey const& key, AgentSessionRuntime& agents,
-                                              DiscussionManager const& discussions) {
+                                              DiscussionManager& discussions) {
   sync_from_sources(agents, discussions);
 
   if (key.kind == QueueItemKind::AGENT_SESSION) {
@@ -184,6 +228,7 @@ bool UnifiedQueueCoordinator::toggle_priority(QueueItemKey const& key, AgentSess
     } else {
       priority_order.push_back(key);
     }
+    discussions.update_persisted_priority_order(export_priority_order());
     invalidate_navigation();
     return true;
   }
@@ -198,6 +243,7 @@ bool UnifiedQueueCoordinator::toggle_priority(QueueItemKey const& key, AgentSess
   } else {
     priority_order.push_back(key);
   }
+  discussions.update_persisted_priority_order(export_priority_order());
   invalidate_navigation();
   return true;
 }
@@ -205,7 +251,7 @@ bool UnifiedQueueCoordinator::toggle_priority(QueueItemKey const& key, AgentSess
 bool UnifiedQueueCoordinator::move_priority(QueueItemKey const& key,
                                             AgentPriorityDirection const direction,
                                             AgentSessionRuntime& agents,
-                                            DiscussionManager const& discussions) {
+                                            DiscussionManager& discussions) {
   sync_from_sources(agents, discussions);
   auto const it = std::ranges::find(priority_order, key);
   if (it == priority_order.end()) {
@@ -227,6 +273,7 @@ bool UnifiedQueueCoordinator::move_priority(QueueItemKey const& key,
   if (both_agents) {
     static_cast<void>(agents.move_priority(AgentSessionId(key.id), direction));
   }
+  discussions.update_persisted_priority_order(export_priority_order());
   invalidate_navigation();
   return true;
 }

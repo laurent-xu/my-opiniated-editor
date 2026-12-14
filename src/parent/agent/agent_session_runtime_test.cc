@@ -810,5 +810,174 @@ TEST(AgentSessionRuntimeTest, MarkResumeFailureSurvivesUnwritableStoreDirectory)
             std::string::npos);
 }
 
+TEST(AgentSessionRuntimeTest, RegisterCliLaunchSurvivesUnwritableStoreDirectory) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-unwritable-cli";
+  std::error_code cleanup_ec;
+  std::filesystem::permissions(temp_dir, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace, cleanup_ec);
+  std::filesystem::remove_all(temp_dir, cleanup_ec);
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+
+  AgentSessionRuntime runtime =
+      AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+  AgentSessionId const first = runtime.register_cli_launch(
+      AgentProvider::CODEX, location("anonymous:1", 1, temp_dir), AgentSessionTimestamp(1100));
+  EXPECT_EQ(first.value(), "agent-1");
+
+  std::filesystem::permissions(
+      temp_dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+      std::filesystem::perm_options::replace);
+  struct RestorePermsGuard {
+    std::filesystem::path dir;
+    ~RestorePermsGuard() {
+      std::error_code ignored;
+      std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+                                   std::filesystem::perm_options::replace, ignored);
+    }
+  } const restore_guard{temp_dir};
+
+  // R11-H2: Manual CLI registration via workspace IPC MUST NOT throw when store_dir is read-only.
+  AgentSessionId second("unset");
+  EXPECT_NO_THROW(second = runtime.register_cli_launch(AgentProvider::CODEX,
+                                                       location("anonymous:1", 2, temp_dir),
+                                                       AgentSessionTimestamp(1200)));
+  EXPECT_EQ(second.value(), "agent-2");
+  ASSERT_NE(runtime.find(second), nullptr);
+  EXPECT_EQ(runtime.find(second)->location.pane_id.value(), 2U);
+  EXPECT_TRUE(runtime.status_notice().has_value());
+  EXPECT_NE(runtime.status_notice().value_or("").find("Failed to persist session state"),
+            std::string::npos);
+}
+
+TEST(AgentSessionRuntimeTest, LoadOrRecoverPreservesValidRegistryWhenRestartSaveFails) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-unwritable-restart";
+  std::error_code cleanup_ec;
+  std::filesystem::permissions(temp_dir, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace, cleanup_ec);
+  std::filesystem::remove_all(temp_dir, cleanup_ec);
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent");
+
+  AgentSessionId working_id("unset");
+  AgentSessionId idle_id("unset");
+  AgentSessionId archived_id("unset");
+  {
+    AgentSessionRuntime initial =
+        AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+    working_id = require_session_id(initial
+                                        .prepare_launch(AgentProvider::CODEX,
+                                                        location("anonymous:1", 1, temp_dir), true,
+                                                        *channel, AgentSessionTimestamp(1100))
+                                        .session_id);
+    // Identify working_id and enter WORKING via UserPromptSubmit so restart reconciliation
+    // transitions it to NEEDS_ACTION/INTERRUPTED rather than discarding an unidentified launch.
+    std::string const working_hook =
+        R"({"launchId":")" + working_id.value() +
+        R"(","provider":"codex","payload":"{\"session_id\":\"codex-working-1\",\"hook_event_name\":\"UserPromptSubmit\"}"})";
+    EXPECT_TRUE(
+        initial
+            .handle_provider_event(
+                working_hook, AgentProviderEventRouteContext{
+                                  .received_at = AgentSessionTimestamp(1110),
+                                  .is_pane_visible = [](std::string_view, PaneId) { return false; },
+                                  .resolve_pane_location =
+                                      [&](std::string_view, PaneId) {
+                                        return location("anonymous:1", 1, temp_dir);
+                                      },
+                                  .allocate_session_id = {},
+                              })
+            .state_changed);
+    ASSERT_EQ(initial.find(working_id)->state, AgentSessionState::WORKING);
+
+    idle_id = require_session_id(initial
+                                     .prepare_launch(AgentProvider::CODEX,
+                                                     location("anonymous:1", 2, temp_dir), true,
+                                                     *channel, AgentSessionTimestamp(1120))
+                                     .session_id);
+    std::string const idle_hook =
+        R"({"launchId":")" + idle_id.value() +
+        R"(","provider":"codex","payload":"{\"session_id\":\"codex-idle-2\",\"hook_event_name\":\"Stop\"}"})";
+    EXPECT_TRUE(
+        initial
+            .handle_provider_event(
+                idle_hook, AgentProviderEventRouteContext{
+                               .received_at = AgentSessionTimestamp(1130),
+                               .is_pane_visible = [](std::string_view, PaneId) { return true; },
+                               .resolve_pane_location =
+                                   [&](std::string_view, PaneId) {
+                                     return location("anonymous:1", 2, temp_dir);
+                                   },
+                               .allocate_session_id = {},
+                           })
+            .state_changed);
+    ASSERT_EQ(initial.find(idle_id)->state, AgentSessionState::SEEN_IDLE);
+
+    archived_id = require_session_id(initial
+                                         .prepare_launch(AgentProvider::CODEX,
+                                                         location("anonymous:2", 3, temp_dir), true,
+                                                         *channel, AgentSessionTimestamp(1140))
+                                         .session_id);
+    std::string const archived_hook =
+        R"({"launchId":")" + archived_id.value() +
+        R"(","provider":"codex","payload":"{\"session_id\":\"codex-arch-3\",\"hook_event_name\":\"Stop\"}"})";
+    EXPECT_TRUE(
+        initial
+            .handle_provider_event(
+                archived_hook, AgentProviderEventRouteContext{
+                                   .received_at = AgentSessionTimestamp(1150),
+                                   .is_pane_visible = [](std::string_view, PaneId) { return true; },
+                                   .resolve_pane_location =
+                                       [&](std::string_view, PaneId) {
+                                         return location("anonymous:2", 3, temp_dir);
+                                       },
+                                   .allocate_session_id = {},
+                               })
+            .state_changed);
+    EXPECT_EQ(initial.archive_tray("anonymous:2", AgentSessionTimestamp(1160)), 1U);
+  }
+
+  // Make the store directory read-only: store_path stays readable, but post-load persist() fails.
+  std::filesystem::permissions(
+      temp_dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+      std::filesystem::perm_options::replace);
+  struct RestorePermsGuard {
+    std::filesystem::path dir;
+    ~RestorePermsGuard() {
+      std::error_code ignored;
+      std::filesystem::permissions(dir, std::filesystem::perms::owner_all,
+                                   std::filesystem::perm_options::replace, ignored);
+    }
+  } const restore_guard{temp_dir};
+
+  // R11-H3: Restart reconciliation MUST preserve the valid loaded registry & monotonic sequence!
+  AgentSessionRuntime reloaded = AgentSessionRuntime::load_or_recover(
+      store_path, AgentProviderCommands{}, AgentSessionTimestamp(2000));
+  std::filesystem::path backup = store_path;
+  backup += ".corrupt";
+  EXPECT_FALSE(std::filesystem::exists(backup));
+  EXPECT_TRUE(std::filesystem::exists(store_path));
+
+  ASSERT_NE(reloaded.find(working_id), nullptr);
+  EXPECT_EQ(reloaded.find(working_id)->state, AgentSessionState::NEEDS_ACTION);
+  EXPECT_EQ(reloaded.find(working_id)->needs_action_reason, AgentNeedsActionReason::INTERRUPTED);
+  ASSERT_NE(reloaded.find(idle_id), nullptr);
+  EXPECT_EQ(reloaded.find(idle_id)->state, AgentSessionState::SEEN_IDLE);
+  ASSERT_NE(reloaded.find(archived_id), nullptr);
+  EXPECT_EQ(reloaded.find(archived_id)->state, AgentSessionState::ARCHIVED);
+  ASSERT_TRUE(reloaded.status_notice().has_value());
+  EXPECT_NE(reloaded.status_notice().value_or("").find("Failed to persist session state"),
+            std::string::npos);
+
+  // Next allocated session ID must remain strictly monotonic (agent-4, never colliding with 1..3).
+  AgentSessionId const next_id = reloaded.register_cli_launch(
+      AgentProvider::CODEX, location("anonymous:1", 4, temp_dir), AgentSessionTimestamp(2100));
+  EXPECT_EQ(next_id.value(), "agent-4");
+}
+
 }  // namespace
 }  // namespace moe::parent

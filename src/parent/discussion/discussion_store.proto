@@ -184,4 +184,5 @@ message DiscussionRecord {
 message DiscussionStoreRecord {
   uint32 format_version = 1;
   repeated DiscussionRecord discussions = 2;
+  repeated string unified_priority_order = 3;
 }

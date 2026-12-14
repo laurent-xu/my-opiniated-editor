@@ -625,7 +625,7 @@ std::filesystem::path DiscussionStore::default_path() {
       "unable to resolve discussion store path: set MOE_STATE_DIRECTORY, XDG_STATE_HOME, or HOME");
 }
 
-std::vector<Discussion> DiscussionStore::load() const {
+DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
   std::error_code error;
   if (!std::filesystem::exists(store_path, error)) {
     if (error != std::error_code{}) {
@@ -654,7 +654,8 @@ std::vector<Discussion> DiscussionStore::load() const {
                                                 std::to_string(record.format_version()));
   }
 
-  std::vector<Discussion> discussions;
+  DiscussionStoreSnapshot snapshot;
+  std::vector<Discussion>& discussions = snapshot.discussions;
   discussions.reserve(static_cast<std::size_t>(record.discussions_size()));
   std::set<std::string> seen_discussion_ids;
   LegacyIdentifierMapper discussion_id_mapper;
@@ -859,8 +860,38 @@ std::vector<Discussion> DiscussionStore::load() const {
   } catch (std::invalid_argument const& error) {
     throw DiscussionStoreCorruptError(error.what());
   }
-  return discussions;
+
+  std::unordered_set<std::string> seen_priority_entries;
+  snapshot.unified_priority_order.reserve(
+      static_cast<std::size_t>(record.unified_priority_order_size()));
+  for (std::string const& raw_entry : record.unified_priority_order()) {
+    constexpr std::string_view DISC_PREFIX = "disc:";
+    constexpr std::string_view AGENT_PREFIX = "agent:";
+    std::string normalized_entry;
+    if (raw_entry.starts_with(DISC_PREFIX)) {
+      std::string_view const raw_id = std::string_view(raw_entry).substr(DISC_PREFIX.size());
+      if (raw_id.empty()) {
+        continue;
+      }
+      normalized_entry = std::string(DISC_PREFIX) +
+                         discussion_id_mapper.normalize(raw_id, "priority discussion id");
+    } else if (raw_entry.starts_with(AGENT_PREFIX)) {
+      std::string_view const raw_id = std::string_view(raw_entry).substr(AGENT_PREFIX.size());
+      if (raw_id.empty()) {
+        continue;
+      }
+      normalized_entry = raw_entry;
+    } else {
+      continue;
+    }
+    if (seen_priority_entries.insert(normalized_entry).second) {
+      snapshot.unified_priority_order.push_back(std::move(normalized_entry));
+    }
+  }
+  return snapshot;
 }
+
+std::vector<Discussion> DiscussionStore::load() const { return load_snapshot().discussions; }
 
 std::vector<Discussion> DiscussionStore::load_and_reconcile_restart(
     DiscussionTimestamp const now) const {
@@ -880,9 +911,15 @@ bool DiscussionStore::conflicts_with_workspace(std::filesystem::path const& work
          base::is_path_within_directory(store_parent, workspace_path);
 }
 
-void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
+void DiscussionStore::save(std::vector<Discussion> const& discussions,
+                           std::vector<std::string> const& unified_priority_order) const {
   discussion_persistence::DiscussionStoreRecord record;
   record.set_format_version(FORMAT_VERSION);
+  for (std::string const& entry : unified_priority_order) {
+    if (!entry.empty()) {
+      record.add_unified_priority_order(entry);
+    }
+  }
 
   for (Discussion const& discussion : discussions) {
     discussion_persistence::DiscussionRecord* const entry = record.add_discussions();

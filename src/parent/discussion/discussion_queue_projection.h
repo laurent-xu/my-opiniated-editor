@@ -60,14 +60,17 @@ struct ProjectedQueueRow {
 class UnifiedQueueCoordinator {
  public:
   void sync_from_sources(AgentSessionRuntime const& agents, DiscussionManager const& discussions);
+  void restore_persisted_priority_order(std::vector<std::string> const& persisted_entries,
+                                        AgentSessionRuntime const& agents,
+                                        DiscussionManager const& discussions);
+  [[nodiscard]] std::vector<std::string> export_priority_order() const;
 
   [[nodiscard]] std::optional<std::size_t> priority_rank(QueueItemKey const& key) const;
 
   [[nodiscard]] bool toggle_priority(QueueItemKey const& key, AgentSessionRuntime& agents,
-                                     DiscussionManager const& discussions);
+                                     DiscussionManager& discussions);
   [[nodiscard]] bool move_priority(QueueItemKey const& key, AgentPriorityDirection direction,
-                                   AgentSessionRuntime& agents,
-                                   DiscussionManager const& discussions);
+                                   AgentSessionRuntime& agents, DiscussionManager& discussions);
 
   [[nodiscard]] std::vector<ProjectedQueueRow> project_active_queue(
       AgentSessionRuntime const& agents, DiscussionManager const& discussions) const;

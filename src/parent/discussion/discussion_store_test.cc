@@ -798,5 +798,35 @@ TEST(DiscussionStoreTest, HistoricalWhitespaceDecisionIdsDoNotAliasWhenAnswered)
   EXPECT_EQ(reloaded[0].nudges[0].answered_decision_ids[0], " u");
 }
 
+TEST(DiscussionStoreTest, UnifiedPriorityOrderRoundTripsAndIgnoresMalformedEntries) {
+  std::filesystem::path const dir = unique_temp_dir("priority_roundtrip");
+  std::filesystem::path const store_file = dir / "discussions.pb";
+  std::filesystem::path const workspace = dir / "workspace";
+  std::filesystem::create_directories(workspace);
+
+  Discussion const d = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-1"),
+          .topic = "Priority round trip",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "ws",
+                  .workspace_path = workspace,
+                  .is_git_repository = false,
+              },
+      },
+      DiscussionTimestamp(1000));
+  DiscussionStore const store(store_file);
+  store.save({d}, {"disc:disc-1", "agent:agent-2", "disc:disc-1", "malformed", "disc:", "agent:"});
+
+  DiscussionStoreSnapshot const snapshot = store.load_snapshot();
+  ASSERT_EQ(snapshot.discussions.size(), 1U);
+  EXPECT_EQ(snapshot.discussions[0].id.value(), "disc-1");
+  ASSERT_EQ(snapshot.unified_priority_order.size(), 2U);
+  EXPECT_EQ(snapshot.unified_priority_order[0], "disc:disc-1");
+  EXPECT_EQ(snapshot.unified_priority_order[1], "agent:agent-2");
+}
+
 }  // namespace
 }  // namespace moe::parent

@@ -17,6 +17,19 @@
 #include "src/parent/discussion/discussion_store.pb.h"
 
 namespace moe::parent {
+
+struct AsyncGitWorktreeProbeTestPeer {
+  static void set_suppress_move_kill(AsyncGitWorktreeProbe& probe, bool const suppress) noexcept {
+    probe.suppress_move_kill_for_test = suppress;
+  }
+  static std::size_t retained_unreaped_count(AsyncGitWorktreeProbe const& probe) noexcept {
+    return probe.unreaped_pids.size();
+  }
+  static pid_t active_child_pid(AsyncGitWorktreeProbe const& probe) noexcept {
+    return probe.child_pid.value();
+  }
+};
+
 namespace {
 
 template <typename T>
@@ -1255,24 +1268,35 @@ TEST(DiscussionManagerTest, NoisyGitProbeAndGrandchildAreBoundedAndReaped) {
   EXPECT_LT(cancel_elapsed.count(), 100);
   EXPECT_FALSE(require_value(cancel_reap));
 
-  // R8-M3 + R10-M6: Repeated move-assignments (> 8 replacements) over a live
-  // AsyncGitWorktreeProbe AND batch shutdown across multiple live probes MUST definitively reap
-  // every child PID (no unreaped zombies left behind) under one shared bounded deadline!
-  ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", noisy_git.c_str(), 1), 0);
+  // R8-M3 + R10-M6 + R11-L1: Repeated move-assignments (> 8 replacements) with genuinely
+  // surviving live unreaped child processes (using a silent sleeper immune to SIGPIPE on pipe
+  // close) MUST retain every single PID simultaneously without abandonment, and shutdown MUST kill
+  // and definitively reap all of them (ECHILD)!
+  std::filesystem::path const sleep_git =
+      write_executable_script(dir / "sleep_git.sh", "#!/bin/sh\nexec sleep 30\n");
+  ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", sleep_git.c_str(), 1), 0);
   {
     AsyncGitWorktreeProbe replaced =
         AsyncGitWorktreeProbe::start(fake_repo, true, std::chrono::milliseconds(3000));
     for (int i = 0; i < 12; ++i) {
+      AsyncGitWorktreeProbeTestPeer::set_suppress_move_kill(replaced, true);
       AsyncGitWorktreeProbe replacement =
           AsyncGitWorktreeProbe::start(fake_repo, true, std::chrono::milliseconds(3000));
       replaced = std::move(replacement);
     }
+    EXPECT_EQ(AsyncGitWorktreeProbeTestPeer::retained_unreaped_count(replaced), 12U);
+    EXPECT_GT(AsyncGitWorktreeProbeTestPeer::active_child_pid(replaced), 0);
+    AsyncGitWorktreeProbeTestPeer::set_suppress_move_kill(replaced, false);
     replaced.force_kill_and_reap_on_shutdown();
+    EXPECT_EQ(AsyncGitWorktreeProbeTestPeer::retained_unreaped_count(replaced), 0U);
+    EXPECT_LE(AsyncGitWorktreeProbeTestPeer::active_child_pid(replaced), 0);
   }
   int zombie_status = 0;
   errno = 0;
   EXPECT_EQ(::waitpid(-1, &zombie_status, WNOHANG), -1);
   EXPECT_EQ(errno, ECHILD);
+
+  ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", noisy_git.c_str(), 1), 0);
 
   std::vector<AsyncGitWorktreeProbe> batch;
   batch.reserve(6U);

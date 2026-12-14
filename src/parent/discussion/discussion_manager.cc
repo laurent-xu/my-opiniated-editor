@@ -555,6 +555,7 @@ AsyncGitWorktreeProbe::AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noex
       pipe_eof(other.pipe_eof),
       terminating(other.terminating),
       shutdown_reap_attempted(other.shutdown_reap_attempted),
+      suppress_move_kill_for_test(other.suppress_move_kill_for_test),
       bytes_drained(other.bytes_drained),
       output(std::move(other.output)),
       completed_result(other.completed_result) {
@@ -564,6 +565,7 @@ AsyncGitWorktreeProbe::AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noex
   other.pipe_eof = true;
   other.terminating = false;
   other.shutdown_reap_attempted = false;
+  other.suppress_move_kill_for_test = false;
 }
 
 AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& other) noexcept {
@@ -571,7 +573,9 @@ AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& 
     // R8-M3 + R9-M3 + R10-M6: Kill & reap our existing child(ren) under bounded wait; if any PID
     // still survives the deadline, transfer it into unreaped_pids using the pre-allocated
     // reserved_pid_slot node and splice other's list with O(1) noexcept unbounded retention!
-    force_kill_and_reap_on_shutdown();
+    if (!suppress_move_kill_for_test) {
+      force_kill_and_reap_on_shutdown();
+    }
     retain_active_child_in_reserved_slot();
 
     child_pid = other.child_pid;
@@ -585,6 +589,7 @@ AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& 
     pipe_eof = other.pipe_eof;
     terminating = other.terminating;
     shutdown_reap_attempted = other.shutdown_reap_attempted;
+    suppress_move_kill_for_test = other.suppress_move_kill_for_test;
     bytes_drained = other.bytes_drained;
     output = std::move(other.output);
     completed_result = other.completed_result;
@@ -593,6 +598,7 @@ AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& 
     other.pipe_eof = true;
     other.terminating = false;
     other.shutdown_reap_attempted = false;
+    other.suppress_move_kill_for_test = false;
   }
   return *this;
 }
@@ -738,8 +744,12 @@ AsyncGitWorktreeProbe AsyncGitWorktreeProbe::start(std::filesystem::path const& 
   int const child_read_fd = read_end.get().value();
   int const child_write_fd = write_end.get().value();
 
+  // R11-L1: Pre-allocate the reserved PID slot strictly BEFORE fork() so an allocation failure
+  // can never unwind after acquiring a live child process without probe ownership.
+  probe.reserved_pid_slot.emplace_back(-1);
   base::ProcessId const child(::fork());
   if (child.is_error()) {
+    probe.reserved_pid_slot.clear();
     probe.completed_result = structural_fallback;
     probe.pipe_eof = true;
     return probe;
@@ -767,7 +777,6 @@ AsyncGitWorktreeProbe AsyncGitWorktreeProbe::start(std::filesystem::path const& 
   if (flags >= 0) {
     static_cast<void>(::fcntl(read_end.get().value(), F_SETFL, flags | O_NONBLOCK));
   }
-  probe.reserved_pid_slot.emplace_back(-1);
   probe.child_pid = child;
   probe.stdout_fd = std::move(read_end);
   return probe;
@@ -1298,7 +1307,8 @@ DiscussionManager DiscussionManager::load(std::filesystem::path store_path,
                                           DiscussionProviderCommandConfig config,
                                           DiscussionTimestamp const now) {
   DiscussionStore store_value(std::move(store_path));
-  std::vector<Discussion> raw = store_value.load();
+  DiscussionStoreSnapshot snapshot = store_value.load_snapshot();
+  std::vector<Discussion>& raw = snapshot.discussions;
   bool any_reconciled = false;
   for (Discussion& discussion : raw) {
     if (reconcile_discussion_restart(discussion, now)) {
@@ -1306,7 +1316,9 @@ DiscussionManager DiscussionManager::load(std::filesystem::path store_path,
     }
   }
   std::uint64_t const next_seq = next_sequence_from_discussions(raw);
-  DiscussionManager manager(std::move(store_value), std::move(raw), std::move(config), next_seq);
+  DiscussionManager manager(std::move(store_value), std::move(raw),
+                            std::move(snapshot.unified_priority_order), std::move(config),
+                            next_seq);
   if (any_reconciled) {
     static_cast<void>(manager.try_persist("reconcile discussions after restart"));
   }
@@ -1317,11 +1329,11 @@ DiscussionManager DiscussionManager::load_or_recover(std::filesystem::path const
                                                      DiscussionProviderCommandConfig config,
                                                      DiscussionTimestamp const now) {
   DiscussionStore store_value(store_path);
-  std::vector<Discussion> raw;
+  DiscussionStoreSnapshot snapshot;
   bool recovered_from_corrupt = false;
   std::optional<std::string> blocked_reason;
   try {
-    raw = store_value.load();
+    snapshot = store_value.load_snapshot();
   } catch (DiscussionStoreCorruptError const& error) {
     std::cerr << "workspace_parent: corrupt discussion store (" << store_path.string()
               << "): " << error.what() << "\n";
@@ -1342,21 +1354,22 @@ DiscussionManager DiscussionManager::load_or_recover(std::filesystem::path const
       }
     }
     recovered_from_corrupt = true;
-    raw.clear();
+    snapshot = {};
   } catch (DiscussionStoreUnsupportedFormatError const& error) {
     std::cerr << "workspace_parent: unsupported discussion store format (" << store_path.string()
               << "): " << error.what() << "\n";
     blocked_reason =
         "Discussion store uses an unsupported format version; original store preserved read-only.";
-    raw.clear();
+    snapshot = {};
   } catch (std::exception const& error) {
     std::cerr << "workspace_parent: unreadable discussion store (" << store_path.string()
               << "): " << error.what() << "\n";
     blocked_reason =
         "Discussion store could not be read; original store preserved until error is resolved.";
-    raw.clear();
+    snapshot = {};
   }
 
+  std::vector<Discussion>& raw = snapshot.discussions;
   bool any_reconciled = false;
   for (Discussion& discussion : raw) {
     if (reconcile_discussion_restart(discussion, now)) {
@@ -1364,7 +1377,9 @@ DiscussionManager DiscussionManager::load_or_recover(std::filesystem::path const
     }
   }
   std::uint64_t const next_seq = next_sequence_from_discussions(raw);
-  DiscussionManager manager(std::move(store_value), std::move(raw), std::move(config), next_seq);
+  DiscussionManager manager(std::move(store_value), std::move(raw),
+                            std::move(snapshot.unified_priority_order), std::move(config),
+                            next_seq);
   if (blocked_reason.has_value()) {
     manager.persistence_blocked_reason = *blocked_reason;
     manager.set_status_notice(*blocked_reason);
@@ -1378,13 +1393,28 @@ DiscussionManager DiscussionManager::load_or_recover(std::filesystem::path const
 
 DiscussionManager::DiscussionManager(DiscussionStore store_value,
                                      std::vector<Discussion> discussions_value,
+                                     std::vector<std::string> unified_priority_order_value,
                                      DiscussionProviderCommandConfig config_value,
                                      std::uint64_t const next_sequence_value)
     : store(std::move(store_value)),
       discussions(std::move(discussions_value)),
+      persisted_unified_priority_order(std::move(unified_priority_order_value)),
       provider_config(std::move(config_value)),
       worker(std::make_unique<DiscussionTurnWorker>()),
       next_sequence(next_sequence_value) {}
+
+void DiscussionManager::update_persisted_priority_order(std::vector<std::string> order) {
+  if (order == persisted_unified_priority_order) {
+    return;
+  }
+  persisted_unified_priority_order = std::move(order);
+  static_cast<void>(try_persist("update queue priority order"));
+}
+
+void DiscussionManager::remove_persisted_priority_for_discussion(DiscussionId const& id) {
+  std::string const entry = "disc:" + id.value();
+  std::erase(persisted_unified_priority_order, entry);
+}
 
 Discussion* DiscussionManager::find_mutable(DiscussionId const& id) {
   auto const it =
@@ -1408,7 +1438,7 @@ bool DiscussionManager::try_persist(std::string_view const context) {
     return false;
   }
   try {
-    store.save(discussions);
+    store.save(discussions, persisted_unified_priority_order);
     return true;
   } catch (std::exception const& error) {
     std::string const message =
@@ -1694,6 +1724,7 @@ AgentArchiveOutcome DiscussionManager::request_archive(DiscussionId const& id,
   }
   worker->cancel(id);
   archive_discussion(*discussion, now);
+  remove_persisted_priority_for_discussion(id);
   if (open_id == id) {
     open_id.reset();
   }
@@ -1727,6 +1758,7 @@ bool DiscussionManager::resolve_archive_confirmation(
   }
   worker->cancel(target);
   archive_discussion(*discussion, now);
+  remove_persisted_priority_for_discussion(target);
   if (open_id == target) {
     open_id.reset();
   }
@@ -1750,6 +1782,7 @@ std::size_t DiscussionManager::archive_tray(std::string_view const tray_key,
     }
     worker->cancel(discussion.id);
     archive_discussion(discussion, now);
+    remove_persisted_priority_for_discussion(discussion.id);
     if (open_id == discussion.id) {
       open_id.reset();
     }
@@ -1776,6 +1809,7 @@ std::size_t DiscussionManager::archive_idle_discussions(DiscussionIdleExpiry con
     }
     worker->cancel(discussion.id);
     archive_discussion(discussion, expiry.archived_at);
+    remove_persisted_priority_for_discussion(discussion.id);
     if (open_id == discussion.id) {
       open_id.reset();
     }

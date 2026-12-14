@@ -394,5 +394,149 @@ TEST(DiscussionQueueProjectionTest, QuickJumpPreservesCycleAcrossUnreadSeenAckno
   EXPECT_EQ(picker_recent[4].id, s_unread);
 }
 
+TEST(DiscussionQueueProjectionTest, MixedDiscussionAndAgentPriorityOrderSurvivesRestart) {
+  std::filesystem::path const dir = unique_temp_dir("mixed_priority_restart");
+  std::filesystem::path const workspace = dir / "ws";
+  std::filesystem::create_directories(workspace);
+
+  std::filesystem::path const fake_agy = write_executable_script(
+      dir / "fake_agy.sh",
+      "#!/bin/sh\n"
+      "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a1\","
+      "\"status\":\"SUCCESS\",\"response\":\"ok\\n```json\\n"
+      "{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":\\\"Persisted priority brief\\\","
+      "\\\"points\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+      "\\\"title\\\":\\\"T\\\",\\\"recommendation\\\":\\\"R\\\"}],"
+      "\\\"point_stances\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+      "\\\"stance\\\":\\\"support\\\",\\\"rationale\\\":\\\"ok\\\"}]}\\n```\"}}'\n");
+  std::filesystem::path const fake_codex = write_executable_script(
+      dir / "fake_codex.sh",
+      "#!/bin/sh\n"
+      "out=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  if [ \"$1\" = '-o' ] && [ $# -ge 2 ]; then out=\"$2\"; shift 2; continue; fi\n"
+      "  shift\n"
+      "done\n"
+      "cat <<'EOF' > \"$out\"\n"
+      "agree\n"
+      "```json\n"
+      "{\"verdict\":\"AGREED\",\"point_stances\":[{\"point_id\":\"p1\",\"revision\":1,"
+      "\"stance\":\"support\",\"rationale\":\"agree\"}]}\n"
+      "```\n"
+      "EOF\n"
+      "printf '%s\\n' '{\"type\":\"turn.completed\"}'\n");
+
+  std::filesystem::path const agents_store = dir / "agents.pb";
+  std::filesystem::path const discussions_store = dir / "discussions.pb";
+  DiscussionProviderCommandConfig disc_cfg;
+  disc_cfg.commands.antigravity = {fake_agy.string()};
+  disc_cfg.commands.codex = {fake_codex.string()};
+  disc_cfg.scratch_directory = dir / "scratch";
+
+  PaneId const pane_one = require_value(PaneId::from_value(1U));
+  AgentSessionId agent_id("unset");
+  DiscussionId disc_id("unset");
+  {
+    AgentSessionRuntime agents = AgentSessionRuntime::load_or_recover(
+        agents_store, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+    agent_id = agents.register_cli_launch(AgentProvider::ANTIGRAVITY,
+                                          AgentSessionLocation{
+                                              .tray_key = "anonymous:1",
+                                              .tray_label = "ws",
+                                              .workspace_path = workspace,
+                                              .pane_id = pane_one,
+                                          },
+                                          AgentSessionTimestamp(1050));
+    // Identify agent_id with a provider conversation ID so it survives restart reconciliation.
+    std::string const identify_hook =
+        R"({"launchId":")" + agent_id.value() +
+        R"(","provider":"antigravity","payload":"{\"conversationId\":\"agy-prio-1\",\"hookEventName\":\"Stop\",\"terminationReason\":\"NO_TOOL_CALL\",\"fullyIdle\":true}"})";
+    EXPECT_TRUE(
+        agents
+            .handle_provider_event(
+                identify_hook, AgentProviderEventRouteContext{
+                                   .received_at = AgentSessionTimestamp(1060),
+                                   .is_pane_visible = [](std::string_view, PaneId) { return true; },
+                                   .resolve_pane_location =
+                                       [&](std::string_view, PaneId) {
+                                         return AgentSessionLocation{
+                                             .tray_key = "anonymous:1",
+                                             .tray_label = "ws",
+                                             .workspace_path = workspace,
+                                             .pane_id = pane_one,
+                                         };
+                                       },
+                                   .allocate_session_id = {},
+                               })
+            .state_changed);
+    DiscussionManager discussions =
+        DiscussionManager::load_or_recover(discussions_store, disc_cfg, DiscussionTimestamp(1000));
+    std::string const workspace_str = workspace.string();
+    DiscussionLocation const loc =
+        require_value(resolve_discussion_location(DiscussionLocationInput{
+                                                      .tray_key = "anonymous:1",
+                                                      .tray_label = "ws",
+                                                      .workspace_path = workspace_str,
+                                                  })
+                          .location);
+    disc_id =
+        require_value(discussions
+                          .create_and_start("Priority Persistence", loc,
+                                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                                            DiscussionTimestamp(1100))
+                          .id);
+    pump_until_settled(discussions, disc_id);
+
+    UnifiedQueueCoordinator queue;
+    QueueItemKey const key_agent{.kind = QueueItemKind::AGENT_SESSION, .id = agent_id.value()};
+    QueueItemKey const key_disc{.kind = QueueItemKind::DISCUSSION, .id = disc_id.value()};
+    EXPECT_TRUE(queue.toggle_priority(key_agent, agents, discussions));
+    EXPECT_TRUE(queue.toggle_priority(key_disc, agents, discussions));
+    EXPECT_TRUE(queue.move_priority(key_disc, AgentPriorityDirection::UP, agents, discussions));
+    EXPECT_EQ(queue.priority_rank(key_disc), 1U);
+    EXPECT_EQ(queue.priority_rank(key_agent), 2U);
+  }
+
+  // R11-M5: Restart from disk; Discussion P1, Agent P2 must survive intact!
+  QueueItemKey const key_agent{.kind = QueueItemKind::AGENT_SESSION, .id = agent_id.value()};
+  QueueItemKey const key_disc{.kind = QueueItemKind::DISCUSSION, .id = disc_id.value()};
+  {
+    AgentSessionRuntime reloaded_agents = AgentSessionRuntime::load_or_recover(
+        agents_store, AgentProviderCommands{}, AgentSessionTimestamp(3000));
+    DiscussionManager reloaded_discussions =
+        DiscussionManager::load_or_recover(discussions_store, disc_cfg, DiscussionTimestamp(3000));
+    UnifiedQueueCoordinator reloaded_queue;
+    reloaded_queue.restore_persisted_priority_order(reloaded_discussions.persisted_priority_order(),
+                                                    reloaded_agents, reloaded_discussions);
+    EXPECT_EQ(reloaded_queue.priority_rank(key_disc), 1U);
+    EXPECT_EQ(reloaded_queue.priority_rank(key_agent), 2U);
+    std::vector<ProjectedQueueRow> const rows =
+        reloaded_queue.project_active_queue(reloaded_agents, reloaded_discussions);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0].kind, QueueItemKind::DISCUSSION);
+    EXPECT_EQ(rows[0].id, disc_id.value());
+    EXPECT_EQ(rows[0].priority_rank, 1U);
+    EXPECT_EQ(rows[1].kind, QueueItemKind::AGENT_SESSION);
+    EXPECT_EQ(rows[1].id, agent_id.value());
+    EXPECT_EQ(rows[1].priority_rank, 2U);
+
+    // Archiving then reopening the discussion must NOT resurrect stale discussion priority across
+    // another restart.
+    EXPECT_EQ(reloaded_discussions.request_archive(disc_id, DiscussionTimestamp(3100)),
+              AgentArchiveOutcome::ARCHIVED);
+    EXPECT_TRUE(reloaded_discussions.reopen_archived(disc_id, DiscussionTimestamp(3200)));
+  }
+
+  AgentSessionRuntime final_agents = AgentSessionRuntime::load_or_recover(
+      agents_store, AgentProviderCommands{}, AgentSessionTimestamp(4000));
+  DiscussionManager final_discussions =
+      DiscussionManager::load_or_recover(discussions_store, disc_cfg, DiscussionTimestamp(4000));
+  UnifiedQueueCoordinator final_queue;
+  final_queue.restore_persisted_priority_order(final_discussions.persisted_priority_order(),
+                                               final_agents, final_discussions);
+  EXPECT_FALSE(final_queue.priority_rank(key_disc).has_value());
+  EXPECT_EQ(final_queue.priority_rank(key_agent), 1U);
+}
+
 }  // namespace
 }  // namespace moe::parent

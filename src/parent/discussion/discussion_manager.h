@@ -83,6 +83,7 @@ class AsyncGitWorktreeProbe {
       std::vector<AsyncGitWorktreeProbe*> const& probes) noexcept;
 
  private:
+  friend struct AsyncGitWorktreeProbeTestPeer;
   void begin_termination(std::chrono::steady_clock::time_point now) noexcept;
   void retain_active_child_in_reserved_slot() noexcept;
   void reap_unreaped_pids_nonblocking() noexcept;
@@ -100,6 +101,7 @@ class AsyncGitWorktreeProbe {
   bool pipe_eof = false;
   bool terminating = false;
   bool shutdown_reap_attempted = false;
+  bool suppress_move_kill_for_test = false;
   std::size_t bytes_drained = 0U;
   std::string output;
   std::optional<bool> completed_result;
@@ -247,6 +249,11 @@ class DiscussionManager {
     return open_id;
   }
 
+  [[nodiscard]] std::vector<std::string> const& persisted_priority_order() const noexcept {
+    return persisted_unified_priority_order;
+  }
+  void update_persisted_priority_order(std::vector<std::string> order);
+
   [[nodiscard]] Discussion const* find(DiscussionId const& id) const;
   [[nodiscard]] std::vector<Discussion const*> active_discussions() const;
   [[nodiscard]] std::vector<Discussion const*> archived_discussions() const;
@@ -274,16 +281,19 @@ class DiscussionManager {
 
  private:
   DiscussionManager(DiscussionStore store_value, std::vector<Discussion> discussions_value,
+                    std::vector<std::string> unified_priority_order_value,
                     DiscussionProviderCommandConfig config_value,
                     std::uint64_t next_sequence_value);
 
   [[nodiscard]] Discussion* find_mutable(DiscussionId const& id);
   [[nodiscard]] DiscussionId allocate_discussion_id();
+  void remove_persisted_priority_for_discussion(DiscussionId const& id);
   bool maybe_dispatch_next(Discussion& discussion, DiscussionTimestamp now);
   bool try_persist(std::string_view context);
 
   DiscussionStore store;
   std::vector<Discussion> discussions;
+  std::vector<std::string> persisted_unified_priority_order;
   DiscussionProviderCommandConfig provider_config;
   std::unique_ptr<DiscussionTurnWorker> worker;
   std::uint64_t next_sequence = 1U;

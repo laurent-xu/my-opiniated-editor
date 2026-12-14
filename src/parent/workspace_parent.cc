@@ -171,101 +171,109 @@ void process_workspace_ipc_events(TrayManager& trays, ParentCommandDispatcher& c
   bool ledger_updated = false;
   bool spawn_updated = false;
   bool repository_updated = false;
-  services.ipc->process_readable(WorkspaceIpcCallbacks{
-      .on_clipboard_copy =
-          [&](std::string_view const text, std::string_view const source_str,
-              std::optional<EditorPaneIdentity> const& sender) {
-            ClipboardPushResult const pushed = clipboard.manager.push(
-                text, parse_clipboard_source(source_str), current_clipboard_timestamp_ms());
-            if (pushed.accepted && pushed.entry.has_value()) {
-              clipboard.manager.set_notice(
-                  "Copied " + format_clipboard_byte_size(pushed.entry->metadata.byte_size));
-              broadcast_clipboard_change(
-                  services, channels.view, *pushed.entry,
-                  {.source_label = "editor", .sync_browser = true, .exclude_editor = sender});
-              clipboard_updated = true;
-              return true;
-            }
-            return false;
-          },
-      .on_clipboard_paste = [&]() -> std::optional<std::string> {
-        clipboard.manager.reload_if_changed();
-        std::optional<ClipboardEntry> const top = clipboard.manager.latest();
-        if (!top.has_value()) {
-          return std::nullopt;
-        }
-        return top->text;
-      },
-      .on_editor_registered =
-          [&](EditorPaneIdentity const& editor) {
-            clipboard.manager.reload_if_changed();
-            if (std::optional<ClipboardEntry> const top = clipboard.manager.latest();
-                top.has_value()) {
-              services.ipc->send_clipboard_update(editor, top->text);
-            }
-          },
-      .on_register_cli_agent =
-          [&](CliAgentRegistrationRequest const& request) -> std::optional<std::string> {
-        std::optional<AgentProvider> const provider =
-            parse_agent_provider_wire_name(request.provider);
-        if (!provider.has_value()) {
-          return std::nullopt;
-        }
-        std::optional<AgentSessionLocation> const location =
-            resolve_pane_location(trays, services, request.tray_key, request.pane_id);
-        if (!location.has_value()) {
-          return std::nullopt;
-        }
-        AgentSessionId const session_id =
-            agent.runtime.register_cli_launch(*provider, *location, current_agent_timestamp());
-        agent_registered = true;
-        return session_id.value();
-      },
-      .on_ledger_list =
-          [&](LedgerListIpcRequest const& request) {
-            return handle_ledger_list_ipc(services, request);
-          },
-      .on_ledger_add =
-          [&](LedgerAddIpcRequest const& request) {
-            IpcJsonResult res = handle_ledger_add_ipc(services, request, channels);
-            if (res.ok) {
-              ledger_updated = true;
-            }
-            return res;
-          },
-      .on_ledger_update =
-          [&](LedgerUpdateIpcRequest const& request) {
-            IpcJsonResult res = handle_ledger_update_ipc(services, request, channels);
-            if (res.ok) {
-              ledger_updated = true;
-            }
-            return res;
-          },
-      .on_ledger_delete =
-          [&](std::string_view const item_id) {
-            IpcJsonResult res = handle_ledger_delete_ipc(services, item_id, channels);
-            if (res.ok) {
-              ledger_updated = true;
-            }
-            return res;
-          },
-      .on_list_workspace = [&]() { return handle_list_workspace_ipc(trays, services); },
-      .on_spawn_agent =
-          [&](SpawnAgentIpcRequest const& request) {
-            return handle_spawn_agent_ipc(trays, command_dispatcher, agent, services, request, size,
-                                          channels, spawn_updated);
-          },
-      .on_set_repository_nickname =
-          [&](RepositoryNicknameIpcRequest const& request) {
-            return handle_set_repository_nickname_ipc(trays, agent, services, request,
-                                                      repository_updated);
-          },
-  });
+  bool ipc_error_reported = false;
+  // R11-H2: Never allow a storage/IPC callback exception to unwind out of the parent event loop.
+  try {
+    services.ipc->process_readable(WorkspaceIpcCallbacks{
+        .on_clipboard_copy =
+            [&](std::string_view const text, std::string_view const source_str,
+                std::optional<EditorPaneIdentity> const& sender) {
+              ClipboardPushResult const pushed = clipboard.manager.push(
+                  text, parse_clipboard_source(source_str), current_clipboard_timestamp_ms());
+              if (pushed.accepted && pushed.entry.has_value()) {
+                clipboard.manager.set_notice(
+                    "Copied " + format_clipboard_byte_size(pushed.entry->metadata.byte_size));
+                broadcast_clipboard_change(
+                    services, channels.view, *pushed.entry,
+                    {.source_label = "editor", .sync_browser = true, .exclude_editor = sender});
+                clipboard_updated = true;
+                return true;
+              }
+              return false;
+            },
+        .on_clipboard_paste = [&]() -> std::optional<std::string> {
+          clipboard.manager.reload_if_changed();
+          std::optional<ClipboardEntry> const top = clipboard.manager.latest();
+          if (!top.has_value()) {
+            return std::nullopt;
+          }
+          return top->text;
+        },
+        .on_editor_registered =
+            [&](EditorPaneIdentity const& editor) {
+              clipboard.manager.reload_if_changed();
+              if (std::optional<ClipboardEntry> const top = clipboard.manager.latest();
+                  top.has_value()) {
+                services.ipc->send_clipboard_update(editor, top->text);
+              }
+            },
+        .on_register_cli_agent =
+            [&](CliAgentRegistrationRequest const& request) -> std::optional<std::string> {
+          std::optional<AgentProvider> const provider =
+              parse_agent_provider_wire_name(request.provider);
+          if (!provider.has_value()) {
+            return std::nullopt;
+          }
+          std::optional<AgentSessionLocation> const location =
+              resolve_pane_location(trays, services, request.tray_key, request.pane_id);
+          if (!location.has_value()) {
+            return std::nullopt;
+          }
+          AgentSessionId const session_id =
+              agent.runtime.register_cli_launch(*provider, *location, current_agent_timestamp());
+          agent_registered = true;
+          return session_id.value();
+        },
+        .on_ledger_list =
+            [&](LedgerListIpcRequest const& request) {
+              return handle_ledger_list_ipc(services, request);
+            },
+        .on_ledger_add =
+            [&](LedgerAddIpcRequest const& request) {
+              IpcJsonResult res = handle_ledger_add_ipc(services, request, channels);
+              if (res.ok) {
+                ledger_updated = true;
+              }
+              return res;
+            },
+        .on_ledger_update =
+            [&](LedgerUpdateIpcRequest const& request) {
+              IpcJsonResult res = handle_ledger_update_ipc(services, request, channels);
+              if (res.ok) {
+                ledger_updated = true;
+              }
+              return res;
+            },
+        .on_ledger_delete =
+            [&](std::string_view const item_id) {
+              IpcJsonResult res = handle_ledger_delete_ipc(services, item_id, channels);
+              if (res.ok) {
+                ledger_updated = true;
+              }
+              return res;
+            },
+        .on_list_workspace = [&]() { return handle_list_workspace_ipc(trays, services); },
+        .on_spawn_agent =
+            [&](SpawnAgentIpcRequest const& request) {
+              return handle_spawn_agent_ipc(trays, command_dispatcher, agent, services, request,
+                                            size, channels, spawn_updated);
+            },
+        .on_set_repository_nickname =
+            [&](RepositoryNicknameIpcRequest const& request) {
+              return handle_set_repository_nickname_ipc(trays, agent, services, request,
+                                                        repository_updated);
+            },
+    });
+  } catch (std::exception const& error) {
+    std::cerr << "workspace_parent: workspace IPC handler error: " << error.what() << '\n';
+    agent.runtime.set_status_notice(std::string("Workspace IPC error: ") + error.what());
+    ipc_error_reported = true;
+  }
   if (agent_registered || spawn_updated) {
     reload_agent_overlay_if_open(agent, services);
   }
   if (clipboard_updated || agent_registered || ledger_updated || spawn_updated ||
-      repository_updated) {
+      repository_updated || ipc_error_reported) {
     if (clipboard_updated && clipboard.overlay != nullptr) {
       ClipboardView const view = clipboard.overlay->view();
       clipboard.overlay->reload(
@@ -1804,6 +1812,10 @@ int run_workspace_parent() {
       agent.runtime.record_historical_session_id_floor(*discussion->bound_implementer_session_id);
     }
   }
+  // R11-M5: Restore persisted mixed Discussion + Agent priority order across parent restart.
+  services.discussion.queue.restore_persisted_priority_order(
+      services.discussion.manager.persisted_priority_order(), agent.runtime,
+      services.discussion.manager);
   static_cast<void>(services.host_resources.sample());
   ClipboardContext& clipboard = services.clipboard;
   auto last_clipboard_poll_at = std::chrono::steady_clock::now();

@@ -148,7 +148,9 @@ AgentSessionRuntime AgentSessionRuntime::load(std::filesystem::path store_path,
   registry.advance_next_session_sequence(next_seq);
   AgentSessionRuntime runtime(std::move(store), std::move(registry), std::move(commands), next_seq);
   if (reconciled > 0U || expired > 0U) {
-    runtime.persist();
+    // R11-H3: Post-load persistence failure MUST NOT throw into load_or_recover()'s corruption
+    // recovery handler and discard an otherwise valid, reconciled registry.
+    runtime.persist_best_effort("restart_reconciliation");
   }
   return runtime;
 }
@@ -297,7 +299,9 @@ AgentSessionId AgentSessionRuntime::register_cli_launch(AgentProvider const prov
       },
       now);
   navigator.invalidate();
-  persist();
+  // R11-H2: CLI registration is invoked via workspace IPC from the parent event loop; keep the
+  // in-memory session coherent and surface a notice instead of throwing out of the IPC handler.
+  persist_best_effort("register_cli_launch");
   return session_id;
 }
 
