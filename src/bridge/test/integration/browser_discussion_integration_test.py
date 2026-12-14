@@ -1469,10 +1469,11 @@ wait "$child_pid"
         project_dir = project_dir.resolve()
         parent_bin = runfile_path("src/parent/workspace_parent")
 
-        # 1. R3-H4 direct --verified-launch verification:
+        # 1. R3-H4 / R4-H2 direct --verified-launch verification:
         # (a) Unlinking ticket before execution aborts with 125 and NEVER runs command!
         revoked_ticket = tmp_dir / "revoked.ticket"
         revoked_claimed = tmp_dir / "revoked.claimed"
+        revoked_committed = tmp_dir / "revoked.committed"
         revoked_status = tmp_dir / "revoked.status"
         revoked_marker = tmp_dir / "revoked.ran"
         revoked_res = subprocess.run(
@@ -1481,6 +1482,7 @@ wait "$child_pid"
                 "--verified-launch",
                 str(revoked_ticket),
                 str(revoked_claimed),
+                str(revoked_committed),
                 str(revoked_status),
                 str(project_dir),
                 "--",
@@ -1499,6 +1501,7 @@ wait "$child_pid"
         # (b) Nonexistent working directory writes cd_fail:... and exits non-zero.
         cd_ticket = tmp_dir / "cd.ticket"
         cd_claimed = tmp_dir / "cd.claimed"
+        cd_committed = tmp_dir / "cd.committed"
         cd_status = tmp_dir / "cd.status"
         cd_ticket.write_text("launch\n", encoding="utf-8")
         cd_res = subprocess.run(
@@ -1507,6 +1510,7 @@ wait "$child_pid"
                 "--verified-launch",
                 str(cd_ticket),
                 str(cd_claimed),
+                str(cd_committed),
                 str(cd_status),
                 str(tmp_dir / "does-not-exist"),
                 "--",
@@ -1522,6 +1526,7 @@ wait "$child_pid"
         # (c) Wrapped env + sh -c prompt loader targeting broken provider writes exec_fail:...
         exec_ticket = tmp_dir / "exec.ticket"
         exec_claimed = tmp_dir / "exec.claimed"
+        exec_committed = tmp_dir / "exec.committed"
         exec_status = tmp_dir / "exec.status"
         prompt_file = tmp_dir / "prompt.txt"
         exec_ticket.write_text("launch\n", encoding="utf-8")
@@ -1532,6 +1537,7 @@ wait "$child_pid"
                 "--verified-launch",
                 str(exec_ticket),
                 str(exec_claimed),
+                str(exec_committed),
                 str(exec_status),
                 str(project_dir),
                 "--",
@@ -1556,6 +1562,7 @@ wait "$child_pid"
         # (d) Valid wrapped command unwraps prompt + env, executes in project_dir, and writes "ok".
         ok_ticket = tmp_dir / "ok.ticket"
         ok_claimed = tmp_dir / "ok.claimed"
+        ok_committed = tmp_dir / "ok.committed"
         ok_status = tmp_dir / "ok.status"
         ok_prompt = tmp_dir / "ok-prompt.txt"
         ok_out = tmp_dir / "ok.out"
@@ -1573,6 +1580,7 @@ printf 'PWD=%s|ENV=%s|ARG=%s\\n' "$(pwd)" "$MOE_TEST_VAR" "$1" > "{ok_out}"
                 "--verified-launch",
                 str(ok_ticket),
                 str(ok_claimed),
+                str(ok_committed),
                 str(ok_status),
                 str(project_dir),
                 "--",

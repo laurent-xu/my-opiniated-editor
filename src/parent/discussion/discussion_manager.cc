@@ -233,6 +233,9 @@ bool is_valid_git_metadata_dir(std::filesystem::path const& git_dir) {
   return has_git_object_store(target);
 }
 
+constexpr std::size_t MAX_GIT_PROBE_STDOUT_BYTES = static_cast<std::size_t>(64U) * 1024U;
+constexpr std::size_t MAX_GIT_PROBE_STEP_BYTES = static_cast<std::size_t>(4U) * 1024U;
+
 bool probe_git_worktree_capability(std::filesystem::path const& workspace_path,
                                    bool const structural_fallback,
                                    DiscussionShutdownCheckFn const shutdown_check,
@@ -240,157 +243,26 @@ bool probe_git_worktree_capability(std::filesystem::path const& workspace_path,
   if (shutdown_check != nullptr && shutdown_check()) {
     return false;
   }
-  std::array<int, 2> raw_pipe{-1, -1};
-  if (::pipe2(raw_pipe.data(), O_CLOEXEC) != 0) {
-    return structural_fallback;
-  }
-  base::OwnedFileDescriptor read_end{base::FileDescriptor(raw_pipe[0])};
-  base::OwnedFileDescriptor write_end{base::FileDescriptor(raw_pipe[1])};
-
-  // Prepare all exec arguments strictly before fork() so the child performs only async-signal-safe
-  // syscalls in a potentially multithreaded parent process.
-  char const* const git_env = std::getenv("MOE_DISCUSSION_GIT_EXECUTABLE");
-  std::string git_exe = (git_env != nullptr && git_env[0] != '\0') ? std::string(git_env) : "git";
-  std::string arg_c = "-C";
-  std::string path_arg = workspace_path.string();
-  std::string arg_rev_parse = "rev-parse";
-  std::string arg_work_tree = "--is-inside-work-tree";
-  std::array<char*, 6> argv = {git_exe.data(),       arg_c.data(),         path_arg.data(),
-                               arg_rev_parse.data(), arg_work_tree.data(), nullptr};
-  int const child_read_fd = read_end.get().value();
-  int const child_write_fd = write_end.get().value();
-
-  base::ProcessId const child(::fork());
-  if (child.is_error()) {
-    return structural_fallback;
-  }
-  if (child.is_child_process()) {
-    static_cast<void>(::setpgid(0, 0));
-    static_cast<void>(::close(child_read_fd));
-    int const devnull = ::open("/dev/null", O_RDWR);
-    if (devnull >= 0) {
-      static_cast<void>(::dup2(devnull, STDIN_FILENO));
-      static_cast<void>(::dup2(devnull, STDERR_FILENO));
-      if (devnull > STDERR_FILENO) {
-        static_cast<void>(::close(devnull));
-      }
-    }
-    static_cast<void>(::dup2(child_write_fd, STDOUT_FILENO));
-    static_cast<void>(::close(child_write_fd));
-    ::execvp(argv[0], argv.data());
-    ::_exit(127);
-  }
-
-  static_cast<void>(::setpgid(child.value(), child.value()));
-  write_end.reset();
-  int const flags = ::fcntl(read_end.get().value(), F_GETFL, 0);
-  if (flags >= 0) {
-    static_cast<void>(::fcntl(read_end.get().value(), F_SETFL, flags | O_NONBLOCK));
-  }
-
-  auto terminate_and_reap = [&]() {
-    read_end.reset();
-    static_cast<void>(::kill(-child.value(), SIGTERM));
-    auto const kill_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-    int ignored_status = 0;
-    while (std::chrono::steady_clock::now() < kill_deadline) {
-      pid_t const w = ::waitpid(child.value(), &ignored_status, WNOHANG);
-      if (w == child.value() || (w < 0 && errno != EINTR)) {
-        return;
-      }
-      ::poll(nullptr, 0, 5);
-    }
-    static_cast<void>(::kill(-child.value(), SIGKILL));
-    for (int attempt = 0; attempt < 20; ++attempt) {
-      pid_t const w = ::waitpid(child.value(), &ignored_status, WNOHANG);
-      if (w == child.value() || (w < 0 && errno != EINTR)) {
-        return;
-      }
-      ::poll(nullptr, 0, 5);
-    }
-    static_cast<void>(::waitpid(child.value(), &ignored_status, 0));
-  };
-
-  std::chrono::milliseconds const bounded_timeout =
-      std::clamp(timeout, std::chrono::milliseconds(50), std::chrono::milliseconds(5000));
-  auto const deadline = std::chrono::steady_clock::now() + bounded_timeout;
-
-  std::string output;
-  std::array<char, 128> buffer{};
-  bool pipe_eof = false;
-  while (!pipe_eof) {
-    if (shutdown_check != nullptr && shutdown_check()) {
-      terminate_and_reap();
-      return false;
-    }
-    auto const now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      terminate_and_reap();
-      return false;
-    }
-    auto const remaining_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-    int const wait_ms = static_cast<int>(std::clamp<std::int64_t>(remaining_ms, 1, 25));
-    pollfd pfd{.fd = read_end.get().value(), .events = POLLIN, .revents = 0};
-    int const polled = ::poll(&pfd, 1U, wait_ms);
-    if (polled < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      terminate_and_reap();
-      return false;
-    }
-    if (polled == 0) {
-      continue;
-    }
-    while (true) {
-      ssize_t const count = ::read(read_end.get().value(), buffer.data(), buffer.size());
-      if (count > 0) {
-        if (output.size() < 256U) {
-          output.append(buffer.data(), static_cast<std::size_t>(count));
-        }
-        continue;
-      }
-      if (count == 0) {
-        pipe_eof = true;
-        break;
-      }
-      if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        break;
-      }
-      if (errno == EINTR) {
-        continue;
-      }
-      pipe_eof = true;
-      break;
-    }
-  }
-  read_end.reset();
-
-  int status = 0;
+  AsyncGitWorktreeProbe probe =
+      AsyncGitWorktreeProbe::start(workspace_path, structural_fallback, timeout);
   while (true) {
-    pid_t const w = ::waitpid(child.value(), &status, WNOHANG);
-    if (w == child.value()) {
-      break;
+    bool const shutting_down = shutdown_check != nullptr && shutdown_check();
+    if (std::optional<bool> const result =
+            probe.poll_step(std::chrono::steady_clock::now(), shutting_down);
+        result.has_value()) {
+      return *result;
     }
-    if (w < 0 && errno != EINTR) {
-      return false;
+    if (std::optional<base::FileDescriptor> const fd = probe.poll_descriptor(); fd.has_value()) {
+      pollfd pfd{.fd = fd->value(), .events = POLLIN, .revents = 0};
+      int const polled = ::poll(&pfd, 1U, 15);
+      if (polled < 0 && errno != EINTR) {
+        probe.cancel();
+        return false;
+      }
+    } else {
+      ::poll(nullptr, 0, 5);
     }
-    if ((shutdown_check != nullptr && shutdown_check()) ||
-        std::chrono::steady_clock::now() >= deadline) {
-      terminate_and_reap();
-      return false;
-    }
-    ::poll(nullptr, 0, 5);
   }
-  if (!WIFEXITED(status)) {
-    return false;
-  }
-  int const code = WEXITSTATUS(status);
-  if (code == 127) {
-    return structural_fallback;
-  }
-  return code == 0 && base::trim_ascii_whitespace(std::move(output)) == "true";
 }
 
 bool is_valid_git_entry(std::filesystem::path const& repo_dir) {
@@ -472,7 +344,238 @@ bool detect_git_repository(std::filesystem::path const& workspace_path) {
   return false;
 }
 
-DiscussionLocationResolution resolve_discussion_location(DiscussionLocationInput const& input) {
+AsyncGitWorktreeProbe::AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noexcept
+    : child_pid(other.child_pid),
+      stdout_fd(std::move(other.stdout_fd)),
+      deadline(other.deadline),
+      structural_fallback_result(other.structural_fallback_result),
+      pipe_eof(other.pipe_eof),
+      bytes_drained(other.bytes_drained),
+      output(std::move(other.output)),
+      completed_result(other.completed_result) {
+  other.child_pid = base::ProcessId(-1);
+  other.pipe_eof = true;
+}
+
+AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& other) noexcept {
+  if (this != &other) {
+    cancel();
+    child_pid = other.child_pid;
+    stdout_fd = std::move(other.stdout_fd);
+    deadline = other.deadline;
+    structural_fallback_result = other.structural_fallback_result;
+    pipe_eof = other.pipe_eof;
+    bytes_drained = other.bytes_drained;
+    output = std::move(other.output);
+    completed_result = other.completed_result;
+    other.child_pid = base::ProcessId(-1);
+    other.pipe_eof = true;
+  }
+  return *this;
+}
+
+AsyncGitWorktreeProbe::~AsyncGitWorktreeProbe() { cancel(); }
+
+AsyncGitWorktreeProbe AsyncGitWorktreeProbe::start(std::filesystem::path const& workspace_path,
+                                                   bool const structural_fallback,
+                                                   std::chrono::milliseconds const timeout) {
+  AsyncGitWorktreeProbe probe;
+  probe.structural_fallback_result = structural_fallback;
+  std::chrono::milliseconds const bounded_timeout =
+      std::clamp(timeout, std::chrono::milliseconds(50), std::chrono::milliseconds(5000));
+  probe.deadline = std::chrono::steady_clock::now() + bounded_timeout;
+
+  std::array<int, 2> raw_pipe{-1, -1};
+  if (::pipe2(raw_pipe.data(), O_CLOEXEC) != 0) {
+    probe.completed_result = structural_fallback;
+    probe.pipe_eof = true;
+    return probe;
+  }
+  base::OwnedFileDescriptor read_end{base::FileDescriptor(raw_pipe[0])};
+  base::OwnedFileDescriptor write_end{base::FileDescriptor(raw_pipe[1])};
+
+  // Prepare all exec arguments strictly before fork() so the child performs only async-signal-safe
+  // syscalls in a potentially multithreaded parent process.
+  char const* const git_env = std::getenv("MOE_DISCUSSION_GIT_EXECUTABLE");
+  std::string git_exe = (git_env != nullptr && git_env[0] != '\0') ? std::string(git_env) : "git";
+  std::string arg_c = "-C";
+  std::string path_arg = workspace_path.string();
+  std::string arg_rev_parse = "rev-parse";
+  std::string arg_work_tree = "--is-inside-work-tree";
+  std::array<char*, 6> argv = {git_exe.data(),       arg_c.data(),         path_arg.data(),
+                               arg_rev_parse.data(), arg_work_tree.data(), nullptr};
+  int const child_read_fd = read_end.get().value();
+  int const child_write_fd = write_end.get().value();
+
+  base::ProcessId const child(::fork());
+  if (child.is_error()) {
+    probe.completed_result = structural_fallback;
+    probe.pipe_eof = true;
+    return probe;
+  }
+  if (child.is_child_process()) {
+    static_cast<void>(::setpgid(0, 0));
+    static_cast<void>(::close(child_read_fd));
+    int const devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      static_cast<void>(::dup2(devnull, STDIN_FILENO));
+      static_cast<void>(::dup2(devnull, STDERR_FILENO));
+      if (devnull > STDERR_FILENO) {
+        static_cast<void>(::close(devnull));
+      }
+    }
+    static_cast<void>(::dup2(child_write_fd, STDOUT_FILENO));
+    static_cast<void>(::close(child_write_fd));
+    ::execvp(argv[0], argv.data());
+    ::_exit(127);
+  }
+
+  static_cast<void>(::setpgid(child.value(), child.value()));
+  write_end.reset();
+  int const flags = ::fcntl(read_end.get().value(), F_GETFL, 0);
+  if (flags >= 0) {
+    static_cast<void>(::fcntl(read_end.get().value(), F_SETFL, flags | O_NONBLOCK));
+  }
+  probe.child_pid = child;
+  probe.stdout_fd = std::move(read_end);
+  return probe;
+}
+
+std::optional<base::FileDescriptor> AsyncGitWorktreeProbe::poll_descriptor() const noexcept {
+  if (completed_result.has_value() || pipe_eof || !stdout_fd.valid()) {
+    return std::nullopt;
+  }
+  return stdout_fd.get();
+}
+
+void AsyncGitWorktreeProbe::terminate_and_reap(bool const bounded_grace) noexcept {
+  stdout_fd.reset();
+  pipe_eof = true;
+  if (child_pid.value() <= 0) {
+    return;
+  }
+  pid_t const pid = child_pid.value();
+  child_pid = base::ProcessId(-1);
+  int ignored_status = 0;
+  bool reaped = false;
+
+  static_cast<void>(::kill(-pid, SIGTERM));
+  if (bounded_grace) {
+    auto const grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+    while (std::chrono::steady_clock::now() < grace_deadline) {
+      pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
+      if (w == pid || (w < 0 && errno != EINTR)) {
+        reaped = true;
+        break;
+      }
+      ::poll(nullptr, 0, 5);
+    }
+  }
+  // Always SIGKILL the entire process group (even if direct child exited on SIGTERM) so
+  // grandchildren holding inherited fds or spinning in the background are deterministically reaped.
+  static_cast<void>(::kill(-pid, SIGKILL));
+  if (!reaped) {
+    auto const reap_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (std::chrono::steady_clock::now() < reap_deadline) {
+      pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
+      if (w == pid || (w < 0 && errno != EINTR)) {
+        break;
+      }
+      ::poll(nullptr, 0, 5);
+    }
+  }
+}
+
+void AsyncGitWorktreeProbe::cancel() noexcept {
+  terminate_and_reap(/*bounded_grace=*/false);
+  if (!completed_result.has_value()) {
+    completed_result = false;
+  }
+}
+
+std::optional<bool> AsyncGitWorktreeProbe::poll_step(
+    std::chrono::steady_clock::time_point const now, bool const shutdown_requested) {
+  if (completed_result.has_value()) {
+    return completed_result;
+  }
+  if (child_pid.value() <= 0) {
+    completed_result = structural_fallback_result;
+    return completed_result;
+  }
+  if (shutdown_requested || now >= deadline) {
+    terminate_and_reap(/*bounded_grace=*/false);
+    completed_result = false;
+    return completed_result;
+  }
+  if (!pipe_eof && stdout_fd.valid()) {
+    std::array<char, 512> buffer{};
+    std::size_t step_read = 0U;
+    while (step_read < MAX_GIT_PROBE_STEP_BYTES) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        terminate_and_reap(/*bounded_grace=*/false);
+        completed_result = false;
+        return completed_result;
+      }
+      ssize_t const count = ::read(stdout_fd.get().value(), buffer.data(), buffer.size());
+      if (count > 0) {
+        auto const n = static_cast<std::size_t>(count);
+        step_read += n;
+        bytes_drained += n;
+        if (output.size() < 256U) {
+          std::size_t const take = std::min(n, 256U - output.size());
+          output.append(buffer.data(), take);
+        }
+        if (bytes_drained > MAX_GIT_PROBE_STDOUT_BYTES) {
+          terminate_and_reap(/*bounded_grace=*/false);
+          completed_result = false;
+          return completed_result;
+        }
+        continue;
+      }
+      if (count == 0) {
+        pipe_eof = true;
+        stdout_fd.reset();
+        break;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        break;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      pipe_eof = true;
+      stdout_fd.reset();
+      break;
+    }
+  }
+  if (!pipe_eof) {
+    return std::nullopt;
+  }
+
+  int status = 0;
+  pid_t const pid = child_pid.value();
+  pid_t const w = ::waitpid(pid, &status, WNOHANG);
+  if (w == 0) {
+    return std::nullopt;
+  }
+  child_pid = base::ProcessId(-1);
+  // Kill any lingering grandchildren in the probe process group after the direct child exits.
+  static_cast<void>(::kill(-pid, SIGKILL));
+  if (w != pid || !WIFEXITED(status)) {
+    completed_result = false;
+    return completed_result;
+  }
+  int const code = WEXITSTATUS(status);
+  if (code == 127) {
+    completed_result = structural_fallback_result;
+  } else {
+    completed_result = code == 0 && base::trim_ascii_whitespace(output) == "true";
+  }
+  return completed_result;
+}
+
+DiscussionWorkspaceValidation validate_discussion_workspace_path(
+    DiscussionLocationInput const& input) {
   std::string trimmed = base::trim_ascii_whitespace(std::string(input.workspace_path));
   if (trimmed.empty()) {
     return {.error = "Discussion workspace directory is required."};
@@ -519,17 +622,31 @@ DiscussionLocationResolution resolve_discussion_location(DiscussionLocationInput
     key = "external:" + resolved.string();
   }
 
-  return DiscussionLocationResolution{
+  bool const structural_git = detect_git_repository(resolved);
+  return DiscussionWorkspaceValidation{
       .location =
           DiscussionLocation{
               .tray_key = std::move(key),
               .tray_label = std::move(label),
-              .workspace_path = resolved,
-              .is_git_repository =
-                  detect_git_repository(resolved) &&
-                  probe_git_worktree_capability(resolved, true, input.shutdown_check,
-                                                input.git_probe_timeout),
+              .workspace_path = std::move(resolved),
+              .is_git_repository = false,
           },
+      .structural_git_candidate = structural_git,
+      .error = std::nullopt,
+  };
+}
+
+DiscussionLocationResolution resolve_discussion_location(DiscussionLocationInput const& input) {
+  DiscussionWorkspaceValidation validated = validate_discussion_workspace_path(input);
+  if (!validated.location.has_value()) {
+    return {.location = std::nullopt, .error = std::move(validated.error)};
+  }
+  if (validated.structural_git_candidate) {
+    validated.location->is_git_repository = probe_git_worktree_capability(
+        validated.location->workspace_path, true, input.shutdown_check, input.git_probe_timeout);
+  }
+  return DiscussionLocationResolution{
+      .location = std::move(validated.location),
       .error = std::nullopt,
   };
 }

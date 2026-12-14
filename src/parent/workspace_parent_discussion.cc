@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <exception>
 #include <filesystem>
 #include <optional>
@@ -124,6 +125,54 @@ void send_discussion_nudge_result_event(std::optional<base::FileDescriptor> cons
   }
 }
 
+struct DiscussionFinalizeCreateResult {
+  std::optional<DiscussionId> id = std::nullopt;
+  std::optional<std::string> error = std::nullopt;
+  bool redraw = false;
+  bool sources_invalidated = false;
+};
+
+DiscussionFinalizeCreateResult finalize_discussion_create(
+    TrayManager& trays, ParentCommandDispatcher& dispatcher, AgentContext& agent,
+    WorkspaceServices& services, DiscussionLocation const& location, std::string topic,
+    std::vector<AgentProvider> participants, std::optional<std::string> const& ledger_id,
+    bool const open_in_ui, ParentChannels const channels) {
+  DiscussionManager& manager = services.discussion.manager;
+  DiscussionCreateOutcome const created =
+      manager.create_and_start(std::move(topic), location, std::move(participants),
+                               current_discussion_timestamp(), ledger_id);
+  if (!created.id.has_value()) {
+    std::string const err = created.error.value_or("Failed to start discussion.");
+    manager.set_status_notice(err);
+    return {.error = err};
+  }
+  if (ledger_id.has_value() && is_valid_ledger_item_id(*ledger_id)) {
+    static_cast<void>(services.ledger.manager.record_dispatch(
+        LedgerDispatchRecord{
+            .id = LedgerItemId(*ledger_id),
+            .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+            .provider = "discussion",
+            .tray_key = location.tray_key,
+            .session_id = std::nullopt,
+            .discussion_id = created.id->value(),
+        },
+        current_ledger_timestamp_ms()));
+    send_ledger_snapshot_event(channels.view, services.ledger.manager);
+  }
+  services.discussion.queue.sync_from_sources(agent.runtime, manager);
+  reload_agent_overlay_if_open(agent, services);
+  bool opened = false;
+  if (open_in_ui) {
+    opened = open_discussion_in_ui(trays, dispatcher, agent, services, *created.id, channels);
+  }
+  return {
+      .id = created.id,
+      .error = std::nullopt,
+      .redraw = opened || agent.overlay != nullptr,
+      .sources_invalidated = true,
+  };
+}
+
 }  // namespace
 
 std::optional<std::filesystem::path> resolve_tray_workspace_directory(
@@ -210,6 +259,163 @@ bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher
   return true;
 }
 
+bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                     AgentContext& agent, WorkspaceServices& services,
+                                     ParentChannels const channels, bool const browser_pane_view) {
+  if (services.discussion.pending_creates.empty()) {
+    return false;
+  }
+  auto const now = std::chrono::steady_clock::now();
+  bool const shutting_down = is_parent_shutdown_requested();
+  bool any_completed = false;
+  bool any_redraw = false;
+
+  std::size_t index = 0U;
+  while (index < services.discussion.pending_creates.size()) {
+    std::optional<bool> const git_result =
+        services.discussion.pending_creates[index].probe.poll_step(now, shutting_down);
+    if (!git_result.has_value()) {
+      ++index;
+      continue;
+    }
+    PendingDiscussionCreate finished = std::move(services.discussion.pending_creates[index]);
+    services.discussion.pending_creates.erase(services.discussion.pending_creates.begin() +
+                                              static_cast<std::ptrdiff_t>(index));
+    if (shutting_down) {
+      any_completed = true;
+      continue;
+    }
+    finished.base_location.is_git_repository = *git_result;
+    DiscussionFinalizeCreateResult const created = finalize_discussion_create(
+        trays, dispatcher, agent, services, finished.base_location, std::move(finished.topic),
+        std::move(finished.participants), finished.ledger_item_id, finished.open_in_ui, channels);
+    any_redraw = created.redraw || any_redraw;
+    any_completed = true;
+  }
+
+  if (any_completed && !shutting_down) {
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
+    if (any_redraw) {
+      redraw_active_surface(trays, agent, services, browser_pane_view);
+    }
+  }
+  return any_completed;
+}
+
+void cancel_pending_discussion_creates(WorkspaceServices& services) {
+  for (PendingDiscussionCreate& pending : services.discussion.pending_creates) {
+    pending.probe.cancel();
+  }
+  services.discussion.pending_creates.clear();
+}
+
+void fail_discussion_handoff_launch(TrayManager const& trays,
+                                    ParentCommandDispatcher const& dispatcher,
+                                    AgentContext const& agent, WorkspaceServices& services,
+                                    PendingDiscussionHandoffInfo const& handoff,
+                                    std::string const& error_message,
+                                    ParentChannels const channels) {
+  services.discussion.manager.set_status_notice(error_message);
+  send_discussion_handoff_result_event(channels.view,
+                                       DiscussionHandoffResultEventInput{
+                                           .request_id = handoff.request_id,
+                                           .discussion_id = handoff.discussion_id.value(),
+                                           .ok = false,
+                                           .error = error_message,
+                                       });
+  publish_parent_status(trays, dispatcher, agent, services, channels.status);
+}
+
+void finalize_discussion_handoff_launch(
+    TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
+    WorkspaceServices& services, PendingDiscussionHandoffInfo const& handoff,
+    std::string_view const launched_tray_key, std::optional<PaneId> const launched_pane_id,
+    AgentSessionId const& session_id, ParentChannels const channels, bool const browser_pane_view,
+    std::optional<std::string> const& extra_warning) {
+  DiscussionManager& manager = services.discussion.manager;
+  UnifiedQueueCoordinator& queue = services.discussion.queue;
+  bool disc_persisted = false;
+  std::string warning_detail;
+  if (extra_warning.has_value() && !extra_warning->empty()) {
+    warning_detail = *extra_warning;
+  }
+  try {
+    disc_persisted =
+        manager.record_handoff(handoff.discussion_id, handoff.provider, handoff.approved_prompt,
+                               session_id, current_discussion_timestamp());
+    if (!disc_persisted) {
+      if (!warning_detail.empty()) {
+        warning_detail += "; ";
+      }
+      warning_detail += manager.status_notice().value_or("discussion store save failed");
+    }
+  } catch (std::exception const& error) {
+    if (!warning_detail.empty()) {
+      warning_detail += "; ";
+    }
+    warning_detail += std::string("discussion store error: ") + error.what();
+  }
+
+  bool ledger_persisted = true;
+  if (handoff.ledger_item_id.has_value() && is_valid_ledger_item_id(*handoff.ledger_item_id)) {
+    try {
+      LedgerMutationResult const dispatch_res = services.ledger.manager.record_dispatch(
+          LedgerDispatchRecord{
+              .id = LedgerItemId(*handoff.ledger_item_id),
+              .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+              .provider = std::string(agent_provider_wire_name(handoff.provider)),
+              .tray_key = std::string(launched_tray_key),
+              .session_id = session_id.value(),
+              .discussion_id = handoff.discussion_id.value(),
+          },
+          current_ledger_timestamp_ms());
+      if (!dispatch_res.ok) {
+        ledger_persisted = false;
+        if (!warning_detail.empty()) {
+          warning_detail += "; ";
+        }
+        warning_detail +=
+            "ledger save failed: " + dispatch_res.error.value_or("record_dispatch returned false");
+      } else {
+        send_ledger_snapshot_event(channels.view, services.ledger.manager);
+      }
+    } catch (std::exception const& error) {
+      ledger_persisted = false;
+      if (!warning_detail.empty()) {
+        warning_detail += "; ";
+      }
+      warning_detail += std::string("ledger save failed: ") + error.what();
+    }
+  }
+
+  if (launched_pane_id.has_value()) {
+    static_cast<void>(trays.focus_tray_pane(launched_tray_key, *launched_pane_id));
+  }
+  if (Discussion const* const updated = manager.find(handoff.discussion_id); updated != nullptr) {
+    send_discussion_detail_event(channels.view, *updated, queue, agent.runtime);
+  }
+  send_discussion_handoff_result_event(channels.view,
+                                       DiscussionHandoffResultEventInput{
+                                           .request_id = handoff.request_id,
+                                           .discussion_id = handoff.discussion_id.value(),
+                                           .ok = true,
+                                           .session_id = session_id.value(),
+                                       });
+  manager.set_open_discussion(std::nullopt);
+  if (disc_persisted && ledger_persisted && warning_detail.empty()) {
+    manager.set_status_notice("Handed off to " +
+                              std::string(agent_provider_display_name(handoff.provider)) + " (" +
+                              session_id.value() + ")");
+  } else {
+    manager.set_status_notice("Implementer launched (" + session_id.value() +
+                              "), but metadata save reported a warning: " + warning_detail);
+  }
+  queue.sync_from_sources(agent.runtime, manager);
+  reload_agent_overlay_if_open(agent, services);
+  publish_parent_status(trays, dispatcher, agent, services, channels.status);
+  redraw_active_surface(trays, agent, services, browser_pane_view);
+}
+
 bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                       AgentContext& agent, WorkspaceServices& services,
                                       std::string_view const payload, base::TerminalSize const size,
@@ -274,40 +480,37 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     }
 
     if (workspace_resolved_ok && ledger_valid) {
-      DiscussionLocationResolution const loc_res =
-          resolve_discussion_location({.tray_key = tray_key,
-                                       .tray_label = tray_label,
-                                       .workspace_path = workspace_input,
-                                       .shutdown_check = is_parent_shutdown_requested});
-      if (!loc_res.location.has_value()) {
-        manager.set_status_notice(loc_res.error.value_or("Invalid discussion workspace."));
+      DiscussionWorkspaceValidation const validated = validate_discussion_workspace_path(
+          {.tray_key = tray_key, .tray_label = tray_label, .workspace_path = workspace_input});
+      if (!validated.location.has_value()) {
+        manager.set_status_notice(validated.error.value_or("Invalid discussion workspace."));
+        publish = true;
+      } else if (manager.workspace_conflicts_with_store(validated.location->workspace_path)) {
+        manager.set_status_notice(
+            "Discussion workspace cannot overlap MOE's internal discussion state directory.");
+        publish = true;
+      } else if (base::trim_ascii_whitespace(action.topic).empty()) {
+        manager.set_status_notice("Discussion topic must not be empty.");
         publish = true;
       } else {
-        std::vector<AgentProvider> const participants =
-            parse_participants_list(action.participants);
-        DiscussionCreateOutcome const created =
-            manager.create_and_start(action.topic, *loc_res.location, participants, now, ledger_id);
-        if (!created.id.has_value()) {
-          manager.set_status_notice(created.error.value_or("Failed to start discussion."));
+        std::vector<AgentProvider> participants = parse_participants_list(action.participants);
+        if (validated.structural_git_candidate) {
+          services.discussion.pending_creates.push_back(PendingDiscussionCreate{
+              .base_location = *validated.location,
+              .topic = action.topic,
+              .participants = std::move(participants),
+              .ledger_item_id = std::move(ledger_id),
+              .open_in_ui = true,
+              .probe = AsyncGitWorktreeProbe::start(validated.location->workspace_path, true),
+          });
+          manager.set_status_notice("Inspecting workspace...");
           publish = true;
         } else {
-          if (ledger_id.has_value()) {
-            static_cast<void>(services.ledger.manager.record_dispatch(
-                LedgerDispatchRecord{
-                    .id = LedgerItemId(*ledger_id),
-                    .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
-                    .provider = "discussion",
-                    .tray_key = loc_res.location->tray_key,
-                    .session_id = std::nullopt,
-                    .discussion_id = created.id->value(),
-                },
-                current_ledger_timestamp_ms()));
-            send_ledger_snapshot_event(channels.view, services.ledger.manager);
-          }
-          static_cast<void>(
-              open_discussion_in_ui(trays, dispatcher, agent, services, *created.id, channels));
-          sources_invalidated = true;
-          redraw = true;
+          DiscussionFinalizeCreateResult const created = finalize_discussion_create(
+              trays, dispatcher, agent, services, *validated.location, action.topic,
+              std::move(participants), ledger_id, /*open_in_ui=*/true, channels);
+          sources_invalidated = created.sources_invalidated || sources_invalidated;
+          redraw = created.redraw || redraw;
           publish = true;
         }
       }
@@ -558,6 +761,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
           fail_handoff("Discussion already has a live implementer (" +
                        snapshot.bound_implementer_session_id->value() +
                        "); confirm replacement before launching a new one.");
+        } else if (has_pending_handoff_for_discussion(agent, snapshot.id)) {
+          fail_handoff("Handoff is already in progress for this discussion.");
         } else if (!workspace_ready) {
           fail_handoff("Handoff blocked: frozen workspace directory no longer exists.");
         } else if (!switch_to_discussion_handoff_tray(trays, snapshot.location.tray_key)) {
@@ -573,89 +778,30 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                 .ledger_item_id = snapshot.ledger_item_id,
                 .spawn_depth = 0U,
             };
+            PendingDiscussionHandoffInfo handoff_info{
+                .discussion_id = snapshot.id,
+                .request_id = action.request_id,
+                .provider = *chosen,
+                .approved_prompt = approved_prompt,
+                .ledger_item_id = snapshot.ledger_item_id,
+            };
             AgentLaunchResult const launched = launch_agent_in_tray(
                 trays, dispatcher, agent, services, launch_tray_key, *chosen, approved_prompt,
-                channels, std::move(provenance), snapshot.location.workspace_path);
+                channels, std::move(provenance), snapshot.location.workspace_path, handoff_info);
             sources_invalidated = launched.sources_invalidated || sources_invalidated;
             redraw = launched.redraw || redraw;
 
-            if (!launched.launched || !launched.session_id.has_value()) {
+            if (launched.pending) {
+              manager.set_status_notice("Starting implementer...");
+              publish = true;
+            } else if (!launched.launched || !launched.session_id.has_value()) {
               fail_handoff(
                   launched.error.value_or("Failed to launch implementer agent for handoff."));
             } else {
-              // Implementer is now running: separate discussion & ledger persistence errors so
-              // they never report a false launch failure after the provider actually started.
-              bool disc_persisted = false;
-              std::string warning_detail;
-              try {
-                disc_persisted = manager.record_handoff(snapshot.id, *chosen, approved_prompt,
-                                                        *launched.session_id, now);
-                if (!disc_persisted) {
-                  warning_detail = manager.status_notice().value_or("discussion store save failed");
-                }
-              } catch (std::exception const& error) {
-                warning_detail = std::string("discussion store error: ") + error.what();
-              }
-
-              bool ledger_persisted = true;
-              if (snapshot.ledger_item_id.has_value() &&
-                  is_valid_ledger_item_id(*snapshot.ledger_item_id)) {
-                try {
-                  LedgerMutationResult const dispatch_res = services.ledger.manager.record_dispatch(
-                      LedgerDispatchRecord{
-                          .id = LedgerItemId(*snapshot.ledger_item_id),
-                          .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
-                          .provider = std::string(agent_provider_wire_name(*chosen)),
-                          .tray_key = launched.tray_key,
-                          .session_id = launched.session_id->value(),
-                          .discussion_id = snapshot.id.value(),
-                      },
-                      current_ledger_timestamp_ms());
-                  if (!dispatch_res.ok) {
-                    ledger_persisted = false;
-                    if (!warning_detail.empty()) {
-                      warning_detail += "; ";
-                    }
-                    warning_detail += "ledger save failed: " +
-                                      dispatch_res.error.value_or("record_dispatch returned false");
-                  } else {
-                    send_ledger_snapshot_event(channels.view, services.ledger.manager);
-                  }
-                } catch (std::exception const& error) {
-                  ledger_persisted = false;
-                  if (!warning_detail.empty()) {
-                    warning_detail += "; ";
-                  }
-                  warning_detail += std::string("ledger save failed: ") + error.what();
-                }
-              }
-
-              if (launched.pane_id.has_value()) {
-                static_cast<void>(trays.focus_tray_pane(launched.tray_key, *launched.pane_id));
-              }
-              if (Discussion const* const updated = manager.find(snapshot.id); updated != nullptr) {
-                send_discussion_detail_event(channels.view, *updated, queue, agent.runtime);
-              }
-              send_discussion_handoff_result_event(channels.view,
-                                                   DiscussionHandoffResultEventInput{
-                                                       .request_id = action.request_id,
-                                                       .discussion_id = snapshot.id.value(),
-                                                       .ok = true,
-                                                       .session_id = launched.session_id->value(),
-                                                   });
-              manager.set_open_discussion(std::nullopt);
-              if (disc_persisted && ledger_persisted) {
-                manager.set_status_notice("Handed off to " +
-                                          std::string(agent_provider_display_name(*chosen)) + " (" +
-                                          launched.session_id->value() + ")");
-              } else {
-                manager.set_status_notice(
-                    "Implementer launched (" + launched.session_id->value() +
-                    "), but metadata save reported a warning: " + warning_detail);
-              }
+              finalize_discussion_handoff_launch(trays, dispatcher, agent, services, handoff_info,
+                                                 launched.tray_key, launched.pane_id,
+                                                 *launched.session_id, channels, true);
               sources_invalidated = true;
-              redraw = true;
-              publish = true;
             }
           } catch (std::exception const& error) {
             fail_handoff(std::string("Handoff failed unexpectedly: ") + error.what());
@@ -703,15 +849,19 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
     tray_label = snap->id.label();
   }
   std::string const workspace_str = workspace_path.string();
-  DiscussionLocationResolution const loc_res =
-      resolve_discussion_location({.tray_key = tray_key,
-                                   .tray_label = tray_label,
-                                   .workspace_path = workspace_str,
-                                   .shutdown_check = is_parent_shutdown_requested});
-  if (!loc_res.location.has_value()) {
+  DiscussionWorkspaceValidation const validated = validate_discussion_workspace_path(
+      {.tray_key = tray_key, .tray_label = tray_label, .workspace_path = workspace_str});
+  if (!validated.location.has_value()) {
     TrayAgentSpawnResult err;
     err.ok = false;
-    err.error = loc_res.error.value_or("Invalid discussion workspace.");
+    err.error = validated.error.value_or("Invalid discussion workspace.");
+    return err;
+  }
+  if (services.discussion.manager.workspace_conflicts_with_store(
+          validated.location->workspace_path)) {
+    TrayAgentSpawnResult err;
+    err.ok = false;
+    err.error = "Discussion workspace cannot overlap MOE's internal discussion state directory.";
     return err;
   }
 
@@ -726,9 +876,35 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
     valid_ledger_id = request.ledger_item_id;
   }
 
-  DiscussionCreateOutcome const created = services.discussion.manager.create_and_start(
-      std::move(topic), *loc_res.location, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-      current_discussion_timestamp(), valid_ledger_id);
+  std::vector<AgentProvider> participants{AgentProvider::ANTIGRAVITY, AgentProvider::CODEX};
+  if (validated.structural_git_candidate) {
+    services.discussion.pending_creates.push_back(PendingDiscussionCreate{
+        .base_location = *validated.location,
+        .topic = std::move(topic),
+        .participants = std::move(participants),
+        .ledger_item_id = valid_ledger_id,
+        .open_in_ui = request.focus,
+        .probe = AsyncGitWorktreeProbe::start(validated.location->workspace_path, true),
+    });
+    services.discussion.manager.set_status_notice("Inspecting workspace...");
+    return TrayAgentSpawnResult{
+        .ok = true,
+        .status = "starting",
+        .tray_key = validated.location->tray_key,
+        .branch = request.branch,
+        .worktree_path = validated.location->workspace_path.string(),
+        .session_id = {},
+        .discussion_id = {},
+        .ledger_item_id = request.ledger_item_id.value_or(std::string{}),
+        .error = {},
+        .sources_invalidated = true,
+        .redraw = false,
+    };
+  }
+
+  DiscussionFinalizeCreateResult const created = finalize_discussion_create(
+      trays, dispatcher, agent, services, *validated.location, std::move(topic),
+      std::move(participants), valid_ledger_id, request.focus, channels);
   if (!created.id.has_value()) {
     TrayAgentSpawnResult err;
     err.ok = false;
@@ -736,37 +912,18 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
     return err;
   }
 
-  if (valid_ledger_id.has_value()) {
-    static_cast<void>(services.ledger.manager.record_dispatch(
-        LedgerDispatchRecord{
-            .id = LedgerItemId(*valid_ledger_id),
-            .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
-            .provider = "discussion",
-            .tray_key = loc_res.location->tray_key,
-            .session_id = std::nullopt,
-            .discussion_id = created.id->value(),
-        },
-        current_ledger_timestamp_ms()));
-    send_ledger_snapshot_event(channels.view, services.ledger.manager);
-  }
-
-  if (request.focus) {
-    static_cast<void>(
-        open_discussion_in_ui(trays, dispatcher, agent, services, *created.id, channels));
-  }
-
   return TrayAgentSpawnResult{
       .ok = true,
       .status = "started",
-      .tray_key = loc_res.location->tray_key,
+      .tray_key = validated.location->tray_key,
       .branch = request.branch,
-      .worktree_path = loc_res.location->workspace_path.string(),
+      .worktree_path = validated.location->workspace_path.string(),
       .session_id = {},
       .discussion_id = created.id->value(),
       .ledger_item_id = request.ledger_item_id.value_or(std::string{}),
       .error = {},
       .sources_invalidated = true,
-      .redraw = request.focus,
+      .redraw = created.redraw,
   };
 }
 

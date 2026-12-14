@@ -554,11 +554,28 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
   if (launch_provider.has_value()) {
     std::optional<std::string> prompt_opt =
         effective_prompt.empty() ? std::nullopt : std::optional<std::string>(effective_prompt);
-    AgentLaunchResult const launched =
-        launch_agent_in_tray(trays, dispatcher, agent, services, *resolved_tray_key,
-                             *launch_provider, std::move(prompt_opt), channels, provenance);
+    std::optional<LedgerDispatchMode> const dispatch_mode_opt =
+        linked_ledger_id.has_value() ? std::optional<LedgerDispatchMode>(request.dispatch_mode)
+                                     : std::nullopt;
+    std::optional<std::string> from_agent_notice;
+    if (request.from_agent) {
+      std::string notice = "Spawned " + std::string(agent_provider_display_name(*launch_provider)) +
+                           " in " + *resolved_tray_key;
+      if (provenance.spawned_by.has_value()) {
+        notice += " (via " + *provenance.spawned_by + ")";
+      }
+      from_agent_notice = std::move(notice);
+    }
+    AgentLaunchResult const launched = launch_agent_in_tray(
+        trays, dispatcher, agent, services, *resolved_tray_key, *launch_provider,
+        std::move(prompt_opt), channels, provenance, std::nullopt, std::nullopt, dispatch_mode_opt,
+        from_agent_notice, request.focus);
     result.sources_invalidated = launched.sources_invalidated || result.sources_invalidated;
     result.redraw = launched.redraw || result.redraw;
+    if (launched.pending) {
+      result.status = "starting";
+      return result;
+    }
     if (!launched.launched) {
       result.ok = false;
       result.status.clear();
@@ -579,11 +596,11 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
       result.sources_invalidated = true;
     }
     if (target_pane.has_value() && !effective_prompt.empty()) {
-      std::optional<TraySnapshot> const snap = trays.tray_snapshot(*resolved_tray_key);
-      if (snap.has_value() &&
-          wait_for_pane_prompt_ready(trays, snap->id, *target_pane, channels.view)) {
+      if (trays.pane_is_prompt_ready(*resolved_tray_key, *target_pane)) {
         static_cast<void>(
             trays.write_pane_input(*resolved_tray_key, *target_pane, effective_prompt + "\r"));
+      } else {
+        enqueue_pending_shell_command(agent, *resolved_tray_key, *target_pane, effective_prompt);
       }
     }
   }

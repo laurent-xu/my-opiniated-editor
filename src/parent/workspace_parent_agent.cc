@@ -240,22 +240,16 @@ bool has_pty_control_chars(std::string_view const value) noexcept {
   });
 }
 
-struct VerifiedLaunchPaths {
-  std::filesystem::path ticket_file;
-  std::filesystem::path claimed_file;
-  std::filesystem::path status_file;
-  std::filesystem::path directory;
-};
-
 std::vector<std::string> wrap_command_verified_launch(std::filesystem::path const& parent_exe,
                                                       VerifiedLaunchPaths const& paths,
                                                       std::vector<std::string> command) {
   std::vector<std::string> wrapped;
-  wrapped.reserve(command.size() + 7U);
+  wrapped.reserve(command.size() + 8U);
   wrapped.push_back(parent_exe.string());
   wrapped.emplace_back("--verified-launch");
   wrapped.push_back(paths.ticket_file.string());
   wrapped.push_back(paths.claimed_file.string());
+  wrapped.push_back(paths.committed_file.string());
   wrapped.push_back(paths.status_file.string());
   wrapped.push_back(paths.directory.string());
   wrapped.emplace_back("--");
@@ -264,59 +258,153 @@ std::vector<std::string> wrap_command_verified_launch(std::filesystem::path cons
   return wrapped;
 }
 
-std::string wait_for_launch_status_file(
-    TrayManager& trays, TrayId const& tray_id, PaneId const pane_id,
-    std::filesystem::path const& status_file,
-    std::optional<base::FileDescriptor> const view_descriptor,
-    std::chrono::milliseconds const timeout = std::chrono::milliseconds(1500)) {
-  auto const deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (is_parent_shutdown_requested()) {
-      return "shutdown";
-    }
-    {
-      std::ifstream input(status_file, std::ios::binary);
-      std::string content;
-      if (input.is_open() && std::getline(input, content) && !content.empty()) {
-        return base::trim_ascii_whitespace(std::move(content));
-      }
-    }
-    std::vector<TrayPaneOutputSource> const sources = trays.output_sources();
-    std::optional<base::FileDescriptor> pane_fd;
-    for (TrayPaneOutputSource const& source : sources) {
-      if (source.tray_id == tray_id && source.pane_id == pane_id) {
-        pane_fd = source.file_descriptor;
-        break;
-      }
-    }
-    if (!pane_fd.has_value()) {
-      break;
-    }
-    pollfd pfd{.fd = pane_fd->value(), .events = POLLIN, .revents = 0};
-    int const ready = ::poll(&pfd, 1, 15);
-    if (ready < 0 && errno == EINTR) {
-      if (is_parent_shutdown_requested()) {
-        return "shutdown";
-      }
-      continue;
-    }
-    if (ready > 0 && (pfd.revents & POLLIN) != 0) {
-      std::optional<std::string> const output = trays.read_output(tray_id, pane_id);
-      if (output.has_value() && !output->empty() && view_descriptor.has_value()) {
-        write_all(*view_descriptor, encode_pane_view_frame(PaneViewOutput{
-                                        .tray_key = tray_id.key(),
-                                        .pane_id = pane_id,
-                                        .bytes = *output,
-                                    }));
-      }
-    }
-  }
+void cleanup_verified_launch_files(VerifiedLaunchPaths const& paths) noexcept {
+  std::error_code ignored;
+  std::filesystem::remove(paths.ticket_file, ignored);
+  std::filesystem::remove(paths.claimed_file, ignored);
+  std::filesystem::remove(paths.committed_file, ignored);
+  std::filesystem::remove(paths.status_file, ignored);
+  std::filesystem::remove(paths.status_file.string() + ".tmp", ignored);
+}
+
+std::string read_launch_status_file_nonblocking(std::filesystem::path const& status_file) {
   std::ifstream input(status_file, std::ios::binary);
   std::string content;
   if (input.is_open() && std::getline(input, content)) {
     return base::trim_ascii_whitespace(std::move(content));
   }
   return {};
+}
+
+std::string format_verified_launch_error(std::string_view const launch_status,
+                                         std::filesystem::path const& workspace_path) {
+  if (launch_status.starts_with("cd_fail:")) {
+    return "Handoff failed: unable to enter workspace directory " + workspace_path.string() + " (" +
+           std::string(launch_status.substr(8U)) + ")";
+  }
+  if (launch_status.starts_with("exec_fail:")) {
+    return "Handoff failed: unable to start implementer (" +
+           std::string(launch_status.substr(10U)) + ")";
+  }
+  return "Handoff interrupted before implementer started";
+}
+
+void rollback_unverified_launch_session(AgentContext& agent, AgentSessionId const& session_id,
+                                        std::vector<std::string> const& plan_command) noexcept {
+  cleanup_prompt_file_from_command(plan_command);
+  try {
+    agent.runtime.rollback_launch(session_id);
+  } catch (std::exception const& rollback_error) {
+    std::cerr << "workspace_parent: rollback launch failed: " << rollback_error.what() << '\n';
+  }
+}
+
+bool pane_has_pending_launch(AgentContext const& agent, std::string_view const tray_key,
+                             PaneId const pane_id) {
+  return std::ranges::any_of(agent.pending_launches, [&](PendingAgentLaunch const& pending) {
+    return pending.tray_key == tray_key && pending.pane_id == pane_id;
+  });
+}
+
+void record_completed_agent_ledger_dispatch(WorkspaceServices& services,
+                                            std::optional<LedgerDispatchMode> const dispatch_mode,
+                                            std::optional<std::string> const& ledger_item_id,
+                                            AgentProvider const provider,
+                                            std::string_view const tray_key,
+                                            AgentSessionId const& session_id,
+                                            ParentChannels const channels) {
+  if (!dispatch_mode.has_value() || !ledger_item_id.has_value() ||
+      !is_valid_ledger_item_id(*ledger_item_id)) {
+    return;
+  }
+  static_cast<void>(services.ledger.manager.record_dispatch(
+      LedgerDispatchRecord{
+          .id = LedgerItemId(*ledger_item_id),
+          .mode = *dispatch_mode,
+          .provider = std::string(agent_provider_wire_name(provider)),
+          .tray_key = std::string(tray_key),
+          .session_id = session_id.value(),
+      },
+      current_ledger_timestamp_ms()));
+  send_ledger_snapshot_event(channels.view, services.ledger.manager);
+}
+
+struct PreparedPaneLaunchOutcome {
+  bool launched = false;
+  bool waiting_verified = false;
+  std::optional<AgentSessionId> session_id = std::nullopt;
+  std::vector<std::string> plan_command;
+  std::optional<VerifiedLaunchPaths> verified_paths = std::nullopt;
+  std::optional<std::string> error = std::nullopt;
+};
+
+PreparedPaneLaunchOutcome dispatch_agent_on_ready_pane(
+    TrayManager& trays, AgentContext& agent, WorkspaceServices const& services,
+    std::string_view const tray_key, PaneId const pane_id, AgentProvider const provider,
+    std::optional<std::string> initial_prompt, AgentLaunchProvenance provenance,
+    std::optional<std::filesystem::path> const& working_directory_override) {
+  PreparedPaneLaunchOutcome outcome;
+  std::optional<AgentSessionLocation> loc =
+      resolve_pane_location(trays, services, tray_key, pane_id);
+  if (!loc.has_value()) {
+    outcome.error = "Unable to resolve destination pane";
+    return outcome;
+  }
+  if (working_directory_override.has_value() && !working_directory_override->empty()) {
+    loc->workspace_path = *working_directory_override;
+  }
+  AgentLaunchPlan const plan = agent.runtime.prepare_launch(
+      provider, *loc, trays.pane_is_prompt_ready(tray_key, pane_id), *agent.event_channel,
+      current_agent_timestamp(), std::move(initial_prompt), std::move(provenance));
+  if (!plan.session_id.has_value()) {
+    outcome.error = plan.error;
+    return outcome;
+  }
+
+  bool const verify_launch =
+      working_directory_override.has_value() && !working_directory_override->empty();
+  std::optional<VerifiedLaunchPaths> verified_paths;
+  std::vector<std::string> exec_command = plan.command;
+  if (verify_launch) {
+    try {
+      std::filesystem::path const ticket_file = base::create_private_temp_file(
+          base::default_user_private_directory("moe-verified-launch"), "ticket", "1");
+      verified_paths = VerifiedLaunchPaths{
+          .ticket_file = ticket_file,
+          .claimed_file = std::filesystem::path(ticket_file.string() + ".claimed"),
+          .committed_file = std::filesystem::path(ticket_file.string() + ".committed"),
+          .status_file = std::filesystem::path(ticket_file.string() + ".status"),
+          .directory = loc->workspace_path,
+      };
+      exec_command =
+          wrap_command_verified_launch(services.parent_executable, *verified_paths, plan.command);
+    } catch (std::exception const& error) {
+      rollback_unverified_launch_session(agent, *plan.session_id, plan.command);
+      outcome.error = std::string("Failed to prepare verified launch: ") + error.what();
+      return outcome;
+    }
+  }
+  if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, exec_command)) {
+    if (verified_paths.has_value()) {
+      cleanup_verified_launch_files(*verified_paths);
+    }
+    rollback_unverified_launch_session(agent, *plan.session_id, plan.command);
+    agent.runtime.set_status_notice("Pane is busy or shell prompt is not ready");
+    outcome.error = "Pane is busy or shell prompt is not ready";
+    return outcome;
+  }
+
+  if (verified_paths.has_value()) {
+    outcome.waiting_verified = true;
+    outcome.session_id = *plan.session_id;
+    outcome.plan_command = plan.command;
+    outcome.verified_paths = std::move(verified_paths);
+    return outcome;
+  }
+
+  outcome.launched = true;
+  outcome.session_id = *plan.session_id;
+  return outcome;
 }
 
 std::vector<std::string> wrap_command_in_directory_if_needed(TrayManager const& trays,
@@ -416,47 +504,359 @@ void reload_agent_overlay_if_open(AgentContext& agent, WorkspaceServices const& 
   agent.overlay->reload(view, std::move(rows), keep_id, keep_discussion_id);
 }
 
-bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneId const pane_id,
-                                std::optional<base::FileDescriptor> const view_descriptor) {
-  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (is_parent_shutdown_requested()) {
-      return false;
+bool has_pending_verified_launch_for_pane(AgentContext const& agent,
+                                          std::string_view const tray_key, PaneId const pane_id) {
+  return std::ranges::any_of(agent.pending_launches, [&](PendingAgentLaunch const& pending) {
+    return pending.tray_key == tray_key && pending.pane_id == pane_id &&
+           (pending.phase == PendingAgentLaunchPhase::WAITING_FOR_VERIFIED_LAUNCH ||
+            pending.phase == PendingAgentLaunchPhase::WAITING_FOR_COMMITTED_STATUS);
+  });
+}
+
+bool has_pending_handoff_for_discussion(AgentContext const& agent,
+                                        DiscussionId const& discussion_id) {
+  return std::ranges::any_of(agent.pending_launches, [&](PendingAgentLaunch const& pending) {
+    return pending.handoff.has_value() && pending.handoff->discussion_id == discussion_id;
+  });
+}
+
+void enqueue_pending_shell_command(AgentContext& agent, std::string tray_key, PaneId const pane_id,
+                                   std::string shell_input) {
+  agent.pending_launches.push_back(PendingAgentLaunch{
+      .kind = PendingAgentLaunchKind::SHELL_COMMAND,
+      .phase = PendingAgentLaunchPhase::WAITING_FOR_PROMPT,
+      .tray_key = std::move(tray_key),
+      .pane_id = pane_id,
+      .deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000),
+      .provenance = {},
+      .resume_workspace_path = {},
+      .shell_input = std::move(shell_input),
+      .editor_command = {},
+      .plan_command = {},
+  });
+}
+
+void enqueue_pending_editor_command(AgentContext& agent, std::string tray_key, PaneId const pane_id,
+                                    std::vector<std::string> command,
+                                    std::optional<std::string> notice_on_success) {
+  agent.pending_launches.push_back(PendingAgentLaunch{
+      .kind = PendingAgentLaunchKind::EDITOR_COMMAND,
+      .phase = PendingAgentLaunchPhase::WAITING_FOR_PROMPT,
+      .tray_key = std::move(tray_key),
+      .pane_id = pane_id,
+      .deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000),
+      .provenance = {},
+      .resume_workspace_path = {},
+      .shell_input = {},
+      .editor_command = std::move(command),
+      .editor_notice_on_success = std::move(notice_on_success),
+      .plan_command = {},
+  });
+}
+
+void cancel_pending_agent_launches(AgentContext& agent) {
+  for (PendingAgentLaunch& pending : agent.pending_launches) {
+    if (pending.verified_paths.has_value()) {
+      static_cast<void>(::unlink(pending.verified_paths->ticket_file.c_str()));
+      static_cast<void>(::unlink(pending.verified_paths->claimed_file.c_str()));
+      cleanup_verified_launch_files(*pending.verified_paths);
     }
-    if (trays.pane_is_prompt_ready(tray_id.key(), pane_id)) {
-      return true;
+    if (pending.launched_session_id.has_value() &&
+        pending.phase != PendingAgentLaunchPhase::WAITING_FOR_COMMITTED_STATUS) {
+      rollback_unverified_launch_session(agent, *pending.launched_session_id, pending.plan_command);
     }
-    std::vector<TrayPaneOutputSource> const sources = trays.output_sources();
-    std::optional<base::FileDescriptor> pane_fd;
-    for (TrayPaneOutputSource const& source : sources) {
-      if (source.tray_id == tray_id && source.pane_id == pane_id) {
-        pane_fd = source.file_descriptor;
-        break;
+  }
+  agent.pending_launches.clear();
+}
+
+bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                 AgentContext& agent, WorkspaceServices& services,
+                                 ParentChannels const channels, bool const browser_pane_view) {
+  if (agent.pending_launches.empty()) {
+    return false;
+  }
+  auto const now = std::chrono::steady_clock::now();
+  bool any_changed = false;
+  bool any_publish = false;
+  bool any_redraw = false;
+
+  std::size_t index = 0U;
+  while (index < agent.pending_launches.size()) {
+    PendingAgentLaunch& pending = agent.pending_launches[index];
+    auto erase_current = [&]() {
+      agent.pending_launches.erase(agent.pending_launches.begin() +
+                                   static_cast<std::ptrdiff_t>(index));
+      any_changed = true;
+    };
+
+    if (pending.phase == PendingAgentLaunchPhase::WAITING_FOR_PROMPT) {
+      bool const pane_alive = trays.has_pane(pending.tray_key, pending.pane_id);
+      if (!pane_alive || now >= pending.deadline) {
+        std::string const err =
+            pane_alive ? "Pane shell prompt did not become ready in time" : "Target pane closed";
+        if (pending.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+            pending.handoff.has_value()) {
+          PendingDiscussionHandoffInfo const handoff = *pending.handoff;
+          erase_current();
+          fail_discussion_handoff_launch(trays, dispatcher, agent, services, handoff, err,
+                                         channels);
+        } else if (pending.kind == PendingAgentLaunchKind::RESUME_AGENT &&
+                   pending.resume_session_id.has_value()) {
+          AgentSessionId const resume_id = *pending.resume_session_id;
+          erase_current();
+          agent.runtime.mark_resume_failure(
+              resume_id, AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED, "Resume failed: " + err);
+          any_publish = true;
+        } else if (pending.kind == PendingAgentLaunchKind::EDITOR_COMMAND) {
+          erase_current();
+          services.file_search.notice = "Pane is busy or shell prompt is not ready";
+          any_publish = true;
+        } else {
+          erase_current();
+          agent.runtime.set_status_notice(err);
+          any_publish = true;
+        }
+        continue;
       }
-    }
-    if (!pane_fd.has_value()) {
-      return false;
-    }
-    pollfd pfd{.fd = pane_fd->value(), .events = POLLIN, .revents = 0};
-    int const ready = ::poll(&pfd, 1, 25);
-    if (ready < 0 && errno == EINTR) {
-      if (is_parent_shutdown_requested()) {
-        return false;
+
+      if (!trays.pane_is_prompt_ready(pending.tray_key, pending.pane_id)) {
+        ++index;
+        continue;
+      }
+
+      if (pending.kind == PendingAgentLaunchKind::SHELL_COMMAND) {
+        std::string const tray_key = pending.tray_key;
+        PaneId const pane_id = pending.pane_id;
+        std::string const shell_input = pending.shell_input;
+        erase_current();
+        static_cast<void>(trays.write_pane_input(tray_key, pane_id, shell_input + "\r"));
+        continue;
+      }
+
+      if (pending.kind == PendingAgentLaunchKind::EDITOR_COMMAND) {
+        std::string const tray_key = pending.tray_key;
+        PaneId const pane_id = pending.pane_id;
+        std::vector<std::string> const cmd = pending.editor_command;
+        std::optional<std::string> const ok_notice = pending.editor_notice_on_success;
+        erase_current();
+        if (!trays.launch_command_in_pane(tray_key, pane_id, cmd)) {
+          services.file_search.notice = "Pane is busy or shell prompt is not ready";
+        } else if (ok_notice.has_value()) {
+          services.file_search.notice = *ok_notice;
+        }
+        any_publish = true;
+        continue;
+      }
+
+      if (pending.kind == PendingAgentLaunchKind::RESUME_AGENT) {
+        std::string const tray_key = pending.tray_key;
+        PaneId const pane_id = pending.pane_id;
+        std::optional<AgentSessionId> const resume_id = pending.resume_session_id;
+        std::filesystem::path const resume_ws = pending.resume_workspace_path;
+        erase_current();
+        if (!resume_id.has_value()) {
+          continue;
+        }
+        std::optional<AgentSessionLocation> target =
+            resolve_pane_location(trays, services, tray_key, pane_id);
+        if (!target.has_value()) {
+          agent.runtime.mark_resume_failure(*resume_id,
+                                            AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED,
+                                            "Resume failed: unable to locate destination pane");
+          any_publish = true;
+          continue;
+        }
+        if (!resume_ws.empty()) {
+          target->workspace_path = resume_ws;
+        }
+        AgentResumePlan const plan =
+            agent.runtime.prepare_resume(*resume_id, *target, *agent.event_channel);
+        if (!plan.error.has_value()) {
+          std::vector<std::string> const exec_cmd =
+              wrap_command_in_directory_if_needed(trays, *target, plan.command);
+          if (!trays.launch_command_in_pane(target->tray_key, target->pane_id, exec_cmd)) {
+            agent.runtime.mark_resume_failure(*resume_id,
+                                              AgentResumeFailureReason::PROVIDER_LAUNCH_FAILED,
+                                              "Resume failed: destination pane is busy");
+          } else {
+            static_cast<void>(
+                agent.runtime.commit_resume(*resume_id, *target, current_agent_timestamp()));
+            reload_agent_overlay_if_open(agent, services);
+            any_redraw = true;
+          }
+        }
+        any_publish = true;
+        continue;
+      }
+
+      // NEW_AGENT or DISCUSSION_HANDOFF: dispatch now that shell prompt is ready!
+      PreparedPaneLaunchOutcome dispatched = dispatch_agent_on_ready_pane(
+          trays, agent, services, pending.tray_key, pending.pane_id, pending.provider,
+          pending.initial_prompt, pending.provenance, pending.working_directory_override);
+      if (dispatched.waiting_verified && dispatched.session_id.has_value() &&
+          dispatched.verified_paths.has_value()) {
+        pending.phase = PendingAgentLaunchPhase::WAITING_FOR_VERIFIED_LAUNCH;
+        pending.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        pending.launched_session_id = *dispatched.session_id;
+        pending.plan_command = std::move(dispatched.plan_command);
+        pending.verified_paths = std::move(dispatched.verified_paths);
+        any_changed = true;
+        ++index;
+        continue;
+      }
+      if (!dispatched.launched || !dispatched.session_id.has_value()) {
+        std::string const err = dispatched.error.value_or("Failed to launch agent");
+        if (pending.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+            pending.handoff.has_value()) {
+          PendingDiscussionHandoffInfo const handoff = *pending.handoff;
+          erase_current();
+          fail_discussion_handoff_launch(trays, dispatcher, agent, services, handoff, err,
+                                         channels);
+        } else {
+          erase_current();
+          agent.runtime.set_status_notice(err);
+          any_publish = true;
+        }
+        continue;
+      }
+
+      // Immediate non-verified launch succeeded!
+      PendingAgentLaunch completed = std::move(pending);
+      erase_current();
+      if (completed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+          completed.handoff.has_value()) {
+        finalize_discussion_handoff_launch(trays, dispatcher, agent, services, *completed.handoff,
+                                           completed.tray_key, completed.pane_id,
+                                           *dispatched.session_id, channels, browser_pane_view);
+      } else {
+        record_completed_agent_ledger_dispatch(
+            services, completed.ledger_dispatch_mode, completed.provenance.ledger_item_id,
+            completed.provider, completed.tray_key, *dispatched.session_id, channels);
+        if (completed.success_notice.has_value()) {
+          agent.runtime.set_status_notice(*completed.success_notice);
+        }
+        services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+        reload_agent_overlay_if_open(agent, services);
+        any_publish = true;
+        any_redraw = completed.focus_on_complete || agent.overlay != nullptr;
       }
       continue;
     }
-    if (ready > 0 && (pfd.revents & POLLIN) != 0) {
-      std::optional<std::string> const output = trays.read_output(tray_id, pane_id);
-      if (output.has_value() && !output->empty() && view_descriptor.has_value()) {
-        write_all(*view_descriptor, encode_pane_view_frame(PaneViewOutput{
-                                        .tray_key = tray_id.key(),
-                                        .pane_id = pane_id,
-                                        .bytes = *output,
-                                    }));
+
+    // WAITING_FOR_VERIFIED_LAUNCH or WAITING_FOR_COMMITTED_STATUS:
+    if (!pending.verified_paths.has_value() || !pending.launched_session_id.has_value()) {
+      erase_current();
+      continue;
+    }
+    std::string const launch_status =
+        read_launch_status_file_nonblocking(pending.verified_paths->status_file);
+    if (launch_status == "ok") {
+      PendingAgentLaunch completed = std::move(pending);
+      erase_current();
+      cleanup_verified_launch_files(*completed.verified_paths);
+      if (completed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+          completed.handoff.has_value()) {
+        finalize_discussion_handoff_launch(
+            trays, dispatcher, agent, services, *completed.handoff, completed.tray_key,
+            completed.pane_id, *completed.launched_session_id, channels, browser_pane_view);
+      } else {
+        record_completed_agent_ledger_dispatch(
+            services, completed.ledger_dispatch_mode, completed.provenance.ledger_item_id,
+            completed.provider, completed.tray_key, *completed.launched_session_id, channels);
+        if (completed.success_notice.has_value()) {
+          agent.runtime.set_status_notice(*completed.success_notice);
+        }
+        services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+        reload_agent_overlay_if_open(agent, services);
+        any_publish = true;
+        any_redraw = completed.focus_on_complete || agent.overlay != nullptr;
       }
+      continue;
+    }
+    if (!launch_status.empty()) {
+      PendingAgentLaunch failed = std::move(pending);
+      erase_current();
+      std::string const err =
+          format_verified_launch_error(launch_status, failed.verified_paths->directory);
+      cleanup_verified_launch_files(*failed.verified_paths);
+      rollback_unverified_launch_session(agent, *failed.launched_session_id, failed.plan_command);
+      if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF && failed.handoff.has_value()) {
+        fail_discussion_handoff_launch(trays, dispatcher, agent, services, *failed.handoff, err,
+                                       channels);
+      } else {
+        agent.runtime.set_status_notice(err);
+        any_publish = true;
+      }
+      continue;
+    }
+
+    if (now < pending.deadline) {
+      ++index;
+      continue;
+    }
+
+    if (pending.phase == PendingAgentLaunchPhase::WAITING_FOR_VERIFIED_LAUNCH) {
+      // Phase 1 revoke: try unlinking ticket_file before helper claims it.
+      bool revoked = ::unlink(pending.verified_paths->ticket_file.c_str()) == 0;
+      if (!revoked && errno == ENOENT) {
+        // Helper passed Phase 1; try Phase 2 revoke by atomically unlinking claimed_file BEFORE
+        // helper can win rename(claimed, committed).
+        revoked = ::unlink(pending.verified_paths->claimed_file.c_str()) == 0;
+      }
+      if (revoked) {
+        PendingAgentLaunch failed = std::move(pending);
+        erase_current();
+        std::string const err = format_verified_launch_error("", failed.verified_paths->directory);
+        cleanup_verified_launch_files(*failed.verified_paths);
+        rollback_unverified_launch_session(agent, *failed.launched_session_id, failed.plan_command);
+        if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+            failed.handoff.has_value()) {
+          fail_discussion_handoff_launch(trays, dispatcher, agent, services, *failed.handoff, err,
+                                         channels);
+        } else {
+          agent.runtime.set_status_notice(err);
+          any_publish = true;
+        }
+        continue;
+      }
+      // Helper already won Phase 2 rename(claimed, committed) — wait briefly for its pre-opened
+      // watcher to report final "ok" or "exec_fail:..." rather than rolling back a running agent!
+      pending.phase = PendingAgentLaunchPhase::WAITING_FOR_COMMITTED_STATUS;
+      pending.deadline = now + std::chrono::milliseconds(2000);
+      ++index;
+      continue;
+    }
+
+    // WAITING_FOR_COMMITTED_STATUS expired without exec_fail: committed_file exists, so retain the
+    // registration with an explicit warning rather than silently dropping a potentially live agent.
+    PendingAgentLaunch committed = std::move(pending);
+    erase_current();
+    cleanup_verified_launch_files(*committed.verified_paths);
+    if (committed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+        committed.handoff.has_value()) {
+      finalize_discussion_handoff_launch(
+          trays, dispatcher, agent, services, *committed.handoff, committed.tray_key,
+          committed.pane_id, *committed.launched_session_id, channels, browser_pane_view,
+          "implementer launch committed without final status confirmation");
+    } else {
+      record_completed_agent_ledger_dispatch(
+          services, committed.ledger_dispatch_mode, committed.provenance.ledger_item_id,
+          committed.provider, committed.tray_key, *committed.launched_session_id, channels);
+      agent.runtime.set_status_notice("Agent launch committed without final status confirmation");
+      services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+      reload_agent_overlay_if_open(agent, services);
+      any_publish = true;
+      any_redraw = committed.focus_on_complete || agent.overlay != nullptr;
     }
   }
-  return trays.pane_is_prompt_ready(tray_id.key(), pane_id);
+
+  if (any_publish) {
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
+  }
+  if (any_redraw) {
+    redraw_active_surface(trays, agent, services, browser_pane_view);
+  }
+  return any_changed;
 }
 
 bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
@@ -498,6 +898,7 @@ FocusOrResumeResult focus_or_resume_session(
     AgentSessionId const& session_id, TrayManager& trays, AgentContext& agent,
     WorkspaceServices const& services, std::optional<base::FileDescriptor> const view_descriptor,
     bool const force_acknowledge_if_focused) {
+  static_cast<void>(view_descriptor);
   AgentSession const* existing = agent.runtime.find(session_id);
   if (existing == nullptr) {
     return {};
@@ -596,23 +997,46 @@ FocusOrResumeResult focus_or_resume_session(
       sources_invalidated = true;
     }
 
-    if (!trays.pane_is_prompt_ready(trays.active_id().key(), trays.active_focused_pane_id()) &&
-        trays.pane_prompt_generation(trays.active_id().key(), trays.active_focused_pane_id()) ==
-            0U) {
-      static_cast<void>(wait_for_pane_prompt_ready(
-          trays, trays.active_id(), trays.active_focused_pane_id(), view_descriptor));
+    std::string const active_tray_key = trays.active_id().key();
+    PaneId dest_pane = trays.active_focused_pane_id();
+    if (!trays.pane_is_prompt_ready(active_tray_key, dest_pane) &&
+        trays.pane_prompt_generation(active_tray_key, dest_pane) == 0U) {
+      agent.pending_launches.push_back(PendingAgentLaunch{
+          .kind = PendingAgentLaunchKind::RESUME_AGENT,
+          .phase = PendingAgentLaunchPhase::WAITING_FOR_PROMPT,
+          .tray_key = active_tray_key,
+          .pane_id = dest_pane,
+          .deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000),
+          .provenance = {},
+          .resume_session_id = session_id,
+          .resume_workspace_path = session.location.workspace_path,
+          .shell_input = {},
+          .editor_command = {},
+          .plan_command = {},
+      });
+      return {.changed = true, .sources_invalidated = sources_invalidated};
     }
-    if (!pane_available_for_resume(trays, agent, trays.active_id().key(),
-                                   trays.active_focused_pane_id(), session_id)) {
-      PaneSplitAxis const axis =
-          auto_split_axis_for_pane(trays, trays.active_id().key(), trays.active_focused_pane_id());
+    if (!pane_available_for_resume(trays, agent, active_tray_key, dest_pane, session_id) ||
+        pane_has_pending_launch(agent, active_tray_key, dest_pane)) {
+      PaneSplitAxis const axis = auto_split_axis_for_pane(trays, active_tray_key, dest_pane);
       PaneId const new_pane = trays.split_active_focused_pane(axis, PaneInsertion::AFTER);
       sources_invalidated = true;
-      static_cast<void>(
-          wait_for_pane_prompt_ready(trays, trays.active_id(), new_pane, view_descriptor));
+      agent.pending_launches.push_back(PendingAgentLaunch{
+          .kind = PendingAgentLaunchKind::RESUME_AGENT,
+          .phase = PendingAgentLaunchPhase::WAITING_FOR_PROMPT,
+          .tray_key = active_tray_key,
+          .pane_id = new_pane,
+          .deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000),
+          .provenance = {},
+          .resume_session_id = session_id,
+          .resume_workspace_path = session.location.workspace_path,
+          .shell_input = {},
+          .editor_command = {},
+          .plan_command = {},
+      });
+      return {.changed = true, .sources_invalidated = sources_invalidated};
     }
-    target = resolve_pane_location(trays, services, trays.active_id().key(),
-                                   trays.active_focused_pane_id());
+    target = resolve_pane_location(trays, services, active_tray_key, dest_pane);
   }
 
   if (!target.has_value()) {
@@ -787,7 +1211,10 @@ AgentLaunchResult launch_agent_in_tray(
     WorkspaceServices const& services, std::string_view const target_tray_key,
     AgentProvider const provider, std::optional<std::string> initial_prompt,
     ParentChannels const channels, AgentLaunchProvenance provenance,
-    std::optional<std::filesystem::path> working_directory_override) {
+    std::optional<std::filesystem::path> working_directory_override,
+    std::optional<PendingDiscussionHandoffInfo> handoff,
+    std::optional<LedgerDispatchMode> ledger_dispatch_mode,
+    std::optional<std::string> success_notice, bool const focus_on_complete) {
   AgentLaunchResult result;
   result.tray_key = std::string(target_tray_key);
   std::optional<TraySnapshot> const tray_snap = trays.tray_snapshot(target_tray_key);
@@ -812,15 +1239,16 @@ AgentLaunchResult launch_agent_in_tray(
       return result;
     }
   }
-  AgentSessionTimestamp const now = current_agent_timestamp();
   PaneId target_pane = *maybe_target_pane;
   bool const stopping_archived_foreground =
       std::ranges::any_of(agent.pending_kills, [&](PendingProcessKill const& pending) {
         return pending.tray_key == target_tray_key && pending.pane_id == target_pane;
       });
-  if (!stopping_archived_foreground &&
-      trays.pane_prompt_generation(target_tray_key, target_pane) > 0U &&
-      trays.pane_has_foreground_process(target_tray_key, target_pane)) {
+  bool const pane_has_queued_launch = pane_has_pending_launch(agent, target_tray_key, target_pane);
+  bool did_split = false;
+  if (pane_has_queued_launch || (!stopping_archived_foreground &&
+                                 trays.pane_prompt_generation(target_tray_key, target_pane) > 0U &&
+                                 trays.pane_has_foreground_process(target_tray_key, target_pane))) {
     PaneSplitAxis const axis = auto_split_axis_for_pane(trays, target_tray_key, target_pane);
     std::optional<PaneId> const split_pane =
         trays.split_tray_focused_pane(target_tray_key, axis, PaneInsertion::AFTER);
@@ -829,120 +1257,76 @@ AgentLaunchResult launch_agent_in_tray(
       return result;
     }
     target_pane = *split_pane;
+    did_split = true;
     result.sources_invalidated = true;
     result.redraw = target_tray_key == trays.active_id().key();
-    publish_parent_status(trays, dispatcher, agent, services, channels.status);
-    static_cast<void>(wait_for_pane_prompt_ready(trays, tray_snap->id, target_pane, channels.view));
-  } else if (!trays.pane_is_prompt_ready(target_tray_key, target_pane) &&
-             trays.pane_prompt_generation(target_tray_key, target_pane) == 0U) {
-    // Freshly opened unused tray whose shell is still starting up: wait for its first prompt.
-    publish_parent_status(trays, dispatcher, agent, services, channels.status);
-    static_cast<void>(wait_for_pane_prompt_ready(trays, tray_snap->id, target_pane, channels.view));
   }
-  std::optional<AgentSessionLocation> loc =
-      resolve_pane_location(trays, services, target_tray_key, target_pane);
-  if (!loc.has_value()) {
-    result.error = "Unable to resolve destination pane";
+  result.pane_id = target_pane;
+
+  bool const should_wait_for_prompt =
+      !trays.pane_is_prompt_ready(target_tray_key, target_pane) &&
+      (did_split || trays.pane_prompt_generation(target_tray_key, target_pane) == 0U);
+  if (should_wait_for_prompt) {
+    agent.pending_launches.push_back(PendingAgentLaunch{
+        .kind = handoff.has_value() ? PendingAgentLaunchKind::DISCUSSION_HANDOFF
+                                    : PendingAgentLaunchKind::NEW_AGENT,
+        .phase = PendingAgentLaunchPhase::WAITING_FOR_PROMPT,
+        .tray_key = std::string(target_tray_key),
+        .pane_id = target_pane,
+        .deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000),
+        .provider = provider,
+        .initial_prompt = std::move(initial_prompt),
+        .provenance = std::move(provenance),
+        .working_directory_override = std::move(working_directory_override),
+        .ledger_dispatch_mode = ledger_dispatch_mode,
+        .success_notice = std::move(success_notice),
+        .focus_on_complete = focus_on_complete,
+        .resume_workspace_path = {},
+        .shell_input = {},
+        .editor_command = {},
+        .handoff = std::move(handoff),
+        .plan_command = {},
+    });
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
+    result.pending = true;
     return result;
   }
-  if (working_directory_override.has_value() && !working_directory_override->empty()) {
-    loc->workspace_path = *working_directory_override;
+
+  PreparedPaneLaunchOutcome dispatched = dispatch_agent_on_ready_pane(
+      trays, agent, services, target_tray_key, target_pane, provider, std::move(initial_prompt),
+      provenance, working_directory_override);
+  if (dispatched.waiting_verified && dispatched.session_id.has_value() &&
+      dispatched.verified_paths.has_value()) {
+    agent.pending_launches.push_back(PendingAgentLaunch{
+        .kind = handoff.has_value() ? PendingAgentLaunchKind::DISCUSSION_HANDOFF
+                                    : PendingAgentLaunchKind::NEW_AGENT,
+        .phase = PendingAgentLaunchPhase::WAITING_FOR_VERIFIED_LAUNCH,
+        .tray_key = std::string(target_tray_key),
+        .pane_id = target_pane,
+        .deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500),
+        .provider = provider,
+        .provenance = std::move(provenance),
+        .working_directory_override = std::move(working_directory_override),
+        .ledger_dispatch_mode = ledger_dispatch_mode,
+        .success_notice = std::move(success_notice),
+        .focus_on_complete = focus_on_complete,
+        .resume_workspace_path = {},
+        .shell_input = {},
+        .editor_command = {},
+        .handoff = std::move(handoff),
+        .launched_session_id = dispatched.session_id,
+        .plan_command = std::move(dispatched.plan_command),
+        .verified_paths = std::move(dispatched.verified_paths),
+    });
+    result.pending = true;
+    return result;
   }
-  AgentLaunchPlan const plan = agent.runtime.prepare_launch(
-      provider, *loc, trays.pane_is_prompt_ready(target_tray_key, target_pane),
-      *agent.event_channel, now, std::move(initial_prompt), std::move(provenance));
-  if (plan.session_id.has_value()) {
-    bool const verify_launch =
-        working_directory_override.has_value() && !working_directory_override->empty();
-    std::optional<VerifiedLaunchPaths> verified_paths;
-    struct LaunchRollbackGuard {
-      AgentContext& agent_ref;
-      AgentSessionId session_id;
-      std::vector<std::string> const& plan_command;
-      std::optional<VerifiedLaunchPaths> const& paths;
-      bool committed = false;
-
-      void commit() noexcept { committed = true; }
-
-      ~LaunchRollbackGuard() {
-        if (paths.has_value()) {
-          std::error_code ignored;
-          std::filesystem::remove(paths->ticket_file, ignored);
-          std::filesystem::remove(paths->claimed_file, ignored);
-          std::filesystem::remove(paths->status_file, ignored);
-          std::filesystem::remove(paths->status_file.string() + ".tmp", ignored);
-        }
-        if (!committed) {
-          cleanup_prompt_file_from_command(plan_command);
-          try {
-            agent_ref.runtime.rollback_launch(session_id);
-          } catch (std::exception const& rollback_error) {
-            std::cerr << "workspace_parent: rollback launch failed: " << rollback_error.what()
-                      << '\n';
-          }
-        }
-      }
-    } rollback_guard{
-        .agent_ref = agent,
-        .session_id = *plan.session_id,
-        .plan_command = plan.command,
-        .paths = verified_paths,
-        .committed = false,
-    };
-
-    std::vector<std::string> exec_command = plan.command;
-    if (verify_launch) {
-      std::filesystem::path const ticket_file = base::create_private_temp_file(
-          base::default_user_private_directory("moe-verified-launch"), "ticket", "1");
-      verified_paths = VerifiedLaunchPaths{
-          .ticket_file = ticket_file,
-          .claimed_file = std::filesystem::path(ticket_file.string() + ".claimed"),
-          .status_file = std::filesystem::path(ticket_file.string() + ".status"),
-          .directory = loc->workspace_path,
-      };
-      exec_command =
-          wrap_command_verified_launch(services.parent_executable, *verified_paths, plan.command);
-    }
-    if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, exec_command)) {
-      agent.runtime.set_status_notice("Pane is busy or shell prompt is not ready");
-      result.error = "Pane is busy or shell prompt is not ready";
-      return result;
-    }
-    if (verified_paths.has_value()) {
-      std::string launch_status = wait_for_launch_status_file(
-          trays, tray_snap->id, loc->pane_id, verified_paths->status_file, channels.view);
-      if (launch_status.empty() || launch_status == "shutdown") {
-        // Atomically revoke the launch ticket before deciding rollback: if unlink succeeds,
-        // --verified-launch cannot win rename() and will never execute the provider. If ENOENT,
-        // it already claimed the ticket, so wait briefly for its real exec outcome.
-        if (::unlink(verified_paths->ticket_file.c_str()) != 0 && errno == ENOENT &&
-            launch_status != "shutdown") {
-          launch_status = wait_for_launch_status_file(trays, tray_snap->id, loc->pane_id,
-                                                      verified_paths->status_file, channels.view,
-                                                      std::chrono::milliseconds(500));
-        }
-      }
-      if (launch_status != "ok") {
-        std::string err;
-        if (launch_status.starts_with("cd_fail:")) {
-          err = "Handoff failed: unable to enter workspace directory " +
-                loc->workspace_path.string() + " (" + launch_status.substr(8U) + ")";
-        } else if (launch_status.starts_with("exec_fail:")) {
-          err = "Handoff failed: unable to start implementer (" + launch_status.substr(10U) + ")";
-        } else {
-          err = "Handoff interrupted before implementer started";
-        }
-        agent.runtime.set_status_notice(err);
-        result.error = err;
-        return result;
-      }
-    }
-    rollback_guard.commit();
+  if (dispatched.launched && dispatched.session_id.has_value()) {
     result.launched = true;
-    result.session_id = *plan.session_id;
-    result.pane_id = loc->pane_id;
+    result.session_id = *dispatched.session_id;
+    result.pane_id = target_pane;
   } else {
-    result.error = plan.error;
+    result.error = std::move(dispatched.error);
   }
   return result;
 }
@@ -951,9 +1335,11 @@ AgentLaunchResult launch_agent_in_active_tray(
     TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
     WorkspaceServices const& services, AgentProvider const provider,
     std::optional<std::string> initial_prompt, ParentChannels const channels,
-    AgentLaunchProvenance provenance) {
+    AgentLaunchProvenance provenance,
+    std::optional<LedgerDispatchMode> const ledger_dispatch_mode) {
   return launch_agent_in_tray(trays, dispatcher, agent, services, trays.active_id().key(), provider,
-                              std::move(initial_prompt), channels, std::move(provenance));
+                              std::move(initial_prompt), channels, std::move(provenance),
+                              std::nullopt, std::nullopt, ledger_dispatch_mode);
 }
 
 bool open_tray_selector_for_agent(TrayManager& trays, ParentCommandDispatcher& dispatcher,
@@ -1181,29 +1567,23 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
                 action.initial_prompt.empty() ? std::nullopt
                                               : std::optional<std::string>(action.initial_prompt);
             AgentLaunchProvenance provenance;
+            std::optional<LedgerDispatchMode> dispatch_mode;
             if (!action.ledger_item_id.empty()) {
               provenance.ledger_item_id = action.ledger_item_id;
               provenance.spawned_by = "Ledger " + action.ledger_item_id;
+              if (is_valid_ledger_item_id(action.ledger_item_id)) {
+                dispatch_mode = LedgerDispatchMode::SINGLE_AGENT;
+              }
             }
-            AgentLaunchResult const launched =
-                launch_agent_in_active_tray(trays, dispatcher, agent, services, *provider,
-                                            std::move(prompt), channels, std::move(provenance));
+            AgentLaunchResult const launched = launch_agent_in_active_tray(
+                trays, dispatcher, agent, services, *provider, std::move(prompt), channels,
+                std::move(provenance), dispatch_mode);
             sources_invalidated = launched.sources_invalidated || sources_invalidated;
             redraw = launched.redraw || redraw;
-            if (launched.launched && !action.ledger_item_id.empty() &&
-                is_valid_ledger_item_id(action.ledger_item_id)) {
-              static_cast<void>(services.ledger.manager.record_dispatch(
-                  LedgerDispatchRecord{
-                      .id = LedgerItemId(action.ledger_item_id),
-                      .mode = LedgerDispatchMode::SINGLE_AGENT,
-                      .provider = std::string(agent_provider_wire_name(*provider)),
-                      .tray_key = launched.tray_key,
-                      .session_id = launched.session_id.has_value()
-                                        ? std::optional<std::string>(launched.session_id->value())
-                                        : std::nullopt,
-                  },
-                  current_ledger_timestamp_ms()));
-              send_ledger_snapshot_event(channels.view, services.ledger.manager);
+            if (launched.launched && launched.session_id.has_value() && dispatch_mode.has_value()) {
+              record_completed_agent_ledger_dispatch(
+                  services, dispatch_mode, std::optional<std::string>(action.ledger_item_id),
+                  *provider, launched.tray_key, *launched.session_id, channels);
             }
           }
         }
@@ -1250,10 +1630,11 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       sources_invalidated = true;
       redraw = true;
       if (!action.initial_prompt.empty()) {
-        publish_parent_status(trays, dispatcher, agent, services, channels.status);
-        if (wait_for_pane_prompt_ready(trays, trays.active_id(), target_pane, channels.view)) {
+        if (trays.pane_is_prompt_ready(active_tray_key, target_pane)) {
           static_cast<void>(
               trays.write_pane_input(active_tray_key, target_pane, action.initial_prompt + "\r"));
+        } else {
+          enqueue_pending_shell_command(agent, active_tray_key, target_pane, action.initial_prompt);
         }
       }
     }
@@ -1770,41 +2151,41 @@ bool poll_pending_tray_provisions(TrayManager& trays, ParentCommandDispatcher& d
       } else if (launch_provider.has_value()) {
         std::optional<std::string> prompt =
             initial_prompt.empty() ? std::nullopt : std::optional<std::string>(initial_prompt);
-        AgentLaunchResult const launched =
-            launch_agent_in_tray(trays, dispatcher, agent, services, target_tray_key,
-                                 *launch_provider, std::move(prompt), channels, provenance);
-        if (launched.launched && provenance.ledger_item_id.has_value() &&
-            is_valid_ledger_item_id(*provenance.ledger_item_id)) {
-          static_cast<void>(services.ledger.manager.record_dispatch(
-              LedgerDispatchRecord{
-                  .id = LedgerItemId(*provenance.ledger_item_id),
-                  .mode = dispatch_mode,
-                  .provider = std::string(agent_provider_wire_name(*launch_provider)),
-                  .tray_key = target_tray_key,
-                  .session_id = launched.session_id.has_value()
-                                    ? std::optional<std::string>(launched.session_id->value())
-                                    : std::nullopt,
-              },
-              current_ledger_timestamp_ms()));
-          send_ledger_snapshot_event(channels.view, services.ledger.manager);
-        }
-        if (launched.launched && !focus_on_complete) {
+        std::optional<std::string> bg_notice;
+        if (!focus_on_complete) {
           std::string notice = "Spawned " +
                                std::string(agent_provider_display_name(*launch_provider)) + " in " +
                                format_tray_display_name(opened_tray->id, services);
           if (provenance.spawned_by.has_value()) {
             notice += " (via " + *provenance.spawned_by + ")";
           }
-          agent.runtime.set_status_notice(std::move(notice));
+          bg_notice = std::move(notice);
+        }
+        std::optional<LedgerDispatchMode> const dispatch_mode_opt =
+            provenance.ledger_item_id.has_value() ? std::optional<LedgerDispatchMode>(dispatch_mode)
+                                                  : std::nullopt;
+        AgentLaunchResult const launched = launch_agent_in_tray(
+            trays, dispatcher, agent, services, target_tray_key, *launch_provider,
+            std::move(prompt), channels, provenance, std::nullopt, std::nullopt, dispatch_mode_opt,
+            bg_notice, focus_on_complete);
+        if (launched.launched && launched.session_id.has_value()) {
+          record_completed_agent_ledger_dispatch(services, dispatch_mode_opt,
+                                                 provenance.ledger_item_id, *launch_provider,
+                                                 target_tray_key, *launched.session_id, channels);
+          if (bg_notice.has_value()) {
+            agent.runtime.set_status_notice(*bg_notice);
+          }
         }
       } else if (launch_shell) {
         if (!initial_prompt.empty()) {
-          publish_parent_status(trays, dispatcher, agent, services, channels.status);
           if (std::optional<PaneId> const target_pane = trays.tray_focused_pane_id(target_tray_key);
-              target_pane.has_value() &&
-              wait_for_pane_prompt_ready(trays, opened_tray->id, *target_pane, channels.view)) {
-            static_cast<void>(
-                trays.write_pane_input(target_tray_key, *target_pane, initial_prompt + "\r"));
+              target_pane.has_value()) {
+            if (trays.pane_is_prompt_ready(target_tray_key, *target_pane)) {
+              static_cast<void>(
+                  trays.write_pane_input(target_tray_key, *target_pane, initial_prompt + "\r"));
+            } else {
+              enqueue_pending_shell_command(agent, target_tray_key, *target_pane, initial_prompt);
+            }
           }
         }
         agent.runtime.set_status_notice("Created worktree " + branch);

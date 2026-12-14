@@ -12,6 +12,8 @@
 #include <vector>
 
 #include "src/base/file_descriptor.h"
+#include "src/base/owned_file_descriptor.h"
+#include "src/base/process_id.h"
 #include "src/parent/agent/agent_session.h"
 #include "src/parent/agent/agent_session_runtime.h"
 #include "src/parent/discussion/discussion.h"
@@ -45,6 +47,46 @@ struct DiscussionLocationInput {
 struct DiscussionLocationResolution {
   std::optional<DiscussionLocation> location = std::nullopt;
   std::optional<std::string> error = std::nullopt;
+};
+
+struct DiscussionWorkspaceValidation {
+  std::optional<DiscussionLocation> location = std::nullopt;
+  bool structural_git_candidate = false;
+  std::optional<std::string> error = std::nullopt;
+};
+
+[[nodiscard]] DiscussionWorkspaceValidation validate_discussion_workspace_path(
+    DiscussionLocationInput const& input);
+
+class AsyncGitWorktreeProbe {
+ public:
+  AsyncGitWorktreeProbe() = default;
+  AsyncGitWorktreeProbe(AsyncGitWorktreeProbe const&) = delete;
+  AsyncGitWorktreeProbe& operator=(AsyncGitWorktreeProbe const&) = delete;
+  AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noexcept;
+  AsyncGitWorktreeProbe& operator=(AsyncGitWorktreeProbe&& other) noexcept;
+  ~AsyncGitWorktreeProbe();
+
+  [[nodiscard]] static AsyncGitWorktreeProbe start(
+      std::filesystem::path const& workspace_path, bool structural_fallback,
+      std::chrono::milliseconds timeout = std::chrono::milliseconds(1500));
+
+  [[nodiscard]] std::optional<base::FileDescriptor> poll_descriptor() const noexcept;
+  [[nodiscard]] std::optional<bool> poll_step(std::chrono::steady_clock::time_point now,
+                                              bool shutdown_requested);
+  void cancel() noexcept;
+
+ private:
+  void terminate_and_reap(bool bounded_grace) noexcept;
+
+  base::ProcessId child_pid{-1};
+  base::OwnedFileDescriptor stdout_fd;
+  std::chrono::steady_clock::time_point deadline;
+  bool structural_fallback_result = false;
+  bool pipe_eof = false;
+  std::size_t bytes_drained = 0U;
+  std::string output;
+  std::optional<bool> completed_result;
 };
 
 [[nodiscard]] DiscussionLocationResolution resolve_discussion_location(

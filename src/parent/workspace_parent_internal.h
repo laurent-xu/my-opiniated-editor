@@ -102,9 +102,19 @@ struct LedgerContext {
   std::string fzf_executable;
 };
 
+struct PendingDiscussionCreate {
+  DiscussionLocation base_location;
+  std::string topic;
+  std::vector<AgentProvider> participants;
+  std::optional<std::string> ledger_item_id = std::nullopt;
+  bool open_in_ui = true;
+  AsyncGitWorktreeProbe probe;
+};
+
 struct DiscussionContext {
   DiscussionManager manager;
   UnifiedQueueCoordinator queue;
+  std::vector<PendingDiscussionCreate> pending_creates;
 };
 
 struct PendingTrayProvision {
@@ -168,6 +178,65 @@ struct PendingPanePaste {
   std::chrono::steady_clock::time_point last_progress_at;
 };
 
+struct VerifiedLaunchPaths {
+  std::filesystem::path ticket_file;
+  std::filesystem::path claimed_file;
+  std::filesystem::path committed_file;
+  std::filesystem::path status_file;
+  std::filesystem::path directory;
+};
+
+enum class PendingAgentLaunchKind : std::uint8_t {
+  NEW_AGENT,
+  DISCUSSION_HANDOFF,
+  RESUME_AGENT,
+  SHELL_COMMAND,
+  EDITOR_COMMAND,
+};
+
+enum class PendingAgentLaunchPhase : std::uint8_t {
+  WAITING_FOR_PROMPT,
+  WAITING_FOR_VERIFIED_LAUNCH,
+  WAITING_FOR_COMMITTED_STATUS,
+};
+
+struct PendingDiscussionHandoffInfo {
+  DiscussionId discussion_id;
+  std::string request_id;
+  AgentProvider provider = AgentProvider::CODEX;
+  std::string approved_prompt;
+  std::optional<std::string> ledger_item_id = std::nullopt;
+};
+
+struct PendingAgentLaunch {
+  PendingAgentLaunchKind kind = PendingAgentLaunchKind::NEW_AGENT;
+  PendingAgentLaunchPhase phase = PendingAgentLaunchPhase::WAITING_FOR_PROMPT;
+  std::string tray_key;
+  PaneId pane_id;
+  std::chrono::steady_clock::time_point deadline;
+
+  AgentProvider provider = AgentProvider::CODEX;
+  std::optional<std::string> initial_prompt = std::nullopt;
+  AgentLaunchProvenance provenance;
+  std::optional<std::filesystem::path> working_directory_override = std::nullopt;
+  std::optional<LedgerDispatchMode> ledger_dispatch_mode = std::nullopt;
+  std::optional<std::string> success_notice = std::nullopt;
+  bool focus_on_complete = true;
+
+  std::optional<AgentSessionId> resume_session_id = std::nullopt;
+  std::filesystem::path resume_workspace_path;
+
+  std::string shell_input;
+  std::vector<std::string> editor_command;
+  std::optional<std::string> editor_notice_on_success = std::nullopt;
+
+  std::optional<PendingDiscussionHandoffInfo> handoff = std::nullopt;
+
+  std::optional<AgentSessionId> launched_session_id = std::nullopt;
+  std::vector<std::string> plan_command;
+  std::optional<VerifiedLaunchPaths> verified_paths = std::nullopt;
+};
+
 struct AgentContext {
   std::unique_ptr<AgentProviderEventChannel> event_channel;
   AgentSessionRuntime runtime;
@@ -184,6 +253,7 @@ struct AgentContext {
   std::vector<PendingProcessKill> pending_kills;
   std::vector<PendingDelayedWrite> pending_delayed_writes;
   std::vector<PendingPanePaste> pending_pane_pastes;
+  std::vector<PendingAgentLaunch> pending_launches;
   AgentSessionTimestamp last_maintenance_at;
   std::optional<PendingTrayAgentLaunch> pending_tray_launch;
   std::optional<QuotedPromptContext> pending_existing_session_quote;
@@ -220,6 +290,7 @@ struct PanePasteRequest {
 
 struct AgentLaunchResult {
   bool launched = false;
+  bool pending = false;
   bool sources_invalidated = false;
   bool redraw = false;
   std::optional<AgentSessionId> session_id = std::nullopt;
@@ -372,8 +443,19 @@ void reload_agent_overlay_if_open(
     AgentContext& agent, WorkspaceServices const& services,
     std::optional<AgentSessionId> const& keep_id = std::nullopt,
     std::optional<std::string> const& keep_discussion_id = std::nullopt);
-bool wait_for_pane_prompt_ready(TrayManager& trays, TrayId const& tray_id, PaneId pane_id,
-                                std::optional<base::FileDescriptor> view_descriptor);
+[[nodiscard]] bool has_pending_verified_launch_for_pane(AgentContext const& agent,
+                                                        std::string_view tray_key, PaneId pane_id);
+[[nodiscard]] bool has_pending_handoff_for_discussion(AgentContext const& agent,
+                                                      DiscussionId const& discussion_id);
+void enqueue_pending_shell_command(AgentContext& agent, std::string tray_key, PaneId pane_id,
+                                   std::string shell_input);
+void enqueue_pending_editor_command(AgentContext& agent, std::string tray_key, PaneId pane_id,
+                                    std::vector<std::string> command,
+                                    std::optional<std::string> notice_on_success = std::nullopt);
+bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                 AgentContext& agent, WorkspaceServices& services,
+                                 ParentChannels channels, bool browser_pane_view);
+void cancel_pending_agent_launches(AgentContext& agent);
 bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
                                  WorkspaceServices const& services);
 PaneSplitAxis auto_split_axis_for_pane(TrayManager const& trays, std::string_view tray_key,
@@ -395,13 +477,17 @@ AgentLaunchResult launch_agent_in_active_tray(
     TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
     WorkspaceServices const& services, AgentProvider provider,
     std::optional<std::string> initial_prompt, ParentChannels channels,
-    AgentLaunchProvenance provenance = {});
+    AgentLaunchProvenance provenance = {},
+    std::optional<LedgerDispatchMode> ledger_dispatch_mode = std::nullopt);
 AgentLaunchResult launch_agent_in_tray(
     TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
     WorkspaceServices const& services, std::string_view target_tray_key, AgentProvider provider,
     std::optional<std::string> initial_prompt, ParentChannels channels,
     AgentLaunchProvenance provenance = {},
-    std::optional<std::filesystem::path> working_directory_override = std::nullopt);
+    std::optional<std::filesystem::path> working_directory_override = std::nullopt,
+    std::optional<PendingDiscussionHandoffInfo> handoff = std::nullopt,
+    std::optional<LedgerDispatchMode> ledger_dispatch_mode = std::nullopt,
+    std::optional<std::string> success_notice = std::nullopt, bool focus_on_complete = true);
 bool open_tray_selector_for_agent(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                   AgentContext& agent, WorkspaceServices& services,
                                   AgentProvider provider, std::optional<QuotedPromptContext> quoted,
@@ -425,6 +511,21 @@ bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatch
 bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
                                      AgentContext& agent, WorkspaceServices& services,
                                      ParentChannels channels, bool browser_pane_view);
+bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher& dispatcher,
+                                     AgentContext& agent, WorkspaceServices& services,
+                                     ParentChannels channels, bool browser_pane_view);
+void cancel_pending_discussion_creates(WorkspaceServices& services);
+void finalize_discussion_handoff_launch(
+    TrayManager& trays, ParentCommandDispatcher const& dispatcher, AgentContext& agent,
+    WorkspaceServices& services, PendingDiscussionHandoffInfo const& handoff,
+    std::string_view launched_tray_key, std::optional<PaneId> launched_pane_id,
+    AgentSessionId const& session_id, ParentChannels channels, bool browser_pane_view,
+    std::optional<std::string> const& extra_warning = std::nullopt);
+void fail_discussion_handoff_launch(TrayManager const& trays,
+                                    ParentCommandDispatcher const& dispatcher,
+                                    AgentContext const& agent, WorkspaceServices& services,
+                                    PendingDiscussionHandoffInfo const& handoff,
+                                    std::string const& error_message, ParentChannels channels);
 bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                       AgentContext& agent, WorkspaceServices& services,
                                       std::string_view payload, base::TerminalSize size,

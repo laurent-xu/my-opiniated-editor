@@ -597,6 +597,20 @@ void poll_worktree_overlays(TrayManager& trays, ParentCommandDispatcher const& c
   }
 }
 
+bool write_fd_all(int const fd, std::string_view remaining) noexcept {
+  while (!remaining.empty()) {
+    ssize_t const written = ::write(fd, remaining.data(), remaining.size());
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    remaining.remove_prefix(static_cast<std::size_t>(written));
+  }
+  return true;
+}
+
 void write_verified_launch_status_atomic(char const* const status_path,
                                          std::string_view const content) noexcept {
   if (status_path == nullptr || status_path[0] == '\0') {
@@ -607,37 +621,27 @@ void write_verified_launch_status_atomic(char const* const status_path,
   if (fd < 0) {
     return;
   }
-  std::string_view remaining = content;
-  while (!remaining.empty()) {
-    ssize_t const written = ::write(fd, remaining.data(), remaining.size());
-    if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      ::close(fd);
-      static_cast<void>(::unlink(tmp_path.c_str()));
-      return;
-    }
-    remaining.remove_prefix(static_cast<std::size_t>(written));
-  }
+  bool const ok = write_fd_all(fd, content);
   ::close(fd);
-  if (::rename(tmp_path.c_str(), status_path) != 0) {
+  if (!ok || ::rename(tmp_path.c_str(), status_path) != 0) {
     static_cast<void>(::unlink(tmp_path.c_str()));
   }
 }
 
 int run_verified_launch_command(std::span<char*> const arguments) {
-  // Usage: workspace_parent --verified-launch <ticket> <claimed> <status> <dir> -- <cmd> [args...]
-  if (arguments.size() < 8U || std::string_view(arguments[6]) != "--") {
+  // Usage: workspace_parent --verified-launch <ticket> <claimed> <committed> <status> <dir> --
+  //        <cmd> [args...]
+  if (arguments.size() < 9U || std::string_view(arguments[7]) != "--") {
     return 2;
   }
   char const* const ticket_path = arguments[2];
   char const* const claimed_path = arguments[3];
-  char const* const status_path = arguments[4];
-  char const* const target_dir = arguments[5];
+  char const* const committed_path = arguments[4];
+  char const* const status_path = arguments[5];
+  char const* const target_dir = arguments[6];
 
-  // Atomically claim the parent's launch ticket. If the parent already timed out and unlinked the
-  // ticket, abort immediately so no unregistered late-running provider can start.
+  // Phase 1: atomically claim the parent's launch ticket. If the parent already timed out and
+  // unlinked the ticket, abort immediately so no unregistered late-running provider can start.
   if (::rename(ticket_path, claimed_path) != 0) {
     return 125;
   }
@@ -649,8 +653,8 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   }
 
   std::vector<std::string> owned_args;
-  owned_args.reserve(arguments.size() - 7U);
-  for (std::size_t i = 7U; i < arguments.size(); ++i) {
+  owned_args.reserve(arguments.size() - 8U);
+  for (std::size_t i = 8U; i < arguments.size(); ++i) {
     owned_args.emplace_back(arguments[i]);
   }
   if (owned_args.empty()) {
@@ -659,7 +663,9 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   }
 
   // Unwrap attach_agent_initial_prompt's sh -c prompt-file loader so execvp targets the real
-  // provider binary directly instead of succeeding on /bin/sh.
+  // provider binary directly instead of succeeding on /bin/sh. Defer unlinking the prompt file
+  // until after Phase 2 commit succeeds so parent revocation still cleans it cleanly.
+  std::optional<std::string> prompt_file_to_unlink;
   if (owned_args.size() >= 6U && owned_args[0] == "sh" && owned_args[1] == "-c" &&
       owned_args[3] == "_") {
     std::string const prompt_file = owned_args[4];
@@ -671,7 +677,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     std::string prompt_contents((std::istreambuf_iterator<char>(prompt_in)),
                                 std::istreambuf_iterator<char>());
     prompt_in.close();
-    static_cast<void>(::unlink(prompt_file.c_str()));
+    prompt_file_to_unlink = prompt_file;
     std::vector<std::string> unwrapped(std::make_move_iterator(owned_args.begin() + 5),
                                        std::make_move_iterator(owned_args.end()));
     unwrapped.push_back(std::move(prompt_contents));
@@ -705,27 +711,49 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   }
   exec_argv.push_back(nullptr);
 
-  // Use an O_CLOEXEC pipe + double-fork watcher so "ok" is written STRICTLY AFTER the kernel
-  // completes execvp() (closing the pipe write end) and zero zombies remain in the provider.
-  std::array<int, 2> raw_pipe{-1, -1};
-  if (::pipe2(raw_pipe.data(), O_CLOEXEC) != 0) {
+  // Use two O_CLOEXEC pipes + double-fork watcher:
+  // 1) watcher pre-opens <status>.tmp and confirms readiness on ready_pipe BEFORE Phase 2 commit,
+  //    so execvp never runs without a live watcher holding an already-open writable status fd.
+  // 2) exec_pipe closes strictly when the kernel completes execvp(), triggering "ok" atomically.
+  std::array<int, 2> exec_pipe{-1, -1};
+  std::array<int, 2> ready_pipe{-1, -1};
+  if (::pipe2(exec_pipe.data(), O_CLOEXEC) != 0) {
     write_verified_launch_status_atomic(status_path,
                                         std::string("exec_fail:") + std::strerror(errno));
     return 127;
   }
+  if (::pipe2(ready_pipe.data(), O_CLOEXEC) != 0) {
+    int const saved = errno;
+    ::close(exec_pipe[0]);
+    ::close(exec_pipe[1]);
+    write_verified_launch_status_atomic(status_path,
+                                        std::string("exec_fail:") + std::strerror(saved));
+    return 127;
+  }
 
+  std::string const tmp_status_path = std::string(status_path) + ".tmp";
   pid_t const mid = ::fork();
   if (mid < 0) {
     int const saved = errno;
-    ::close(raw_pipe[0]);
-    ::close(raw_pipe[1]);
+    ::close(exec_pipe[0]);
+    ::close(exec_pipe[1]);
+    ::close(ready_pipe[0]);
+    ::close(ready_pipe[1]);
     write_verified_launch_status_atomic(status_path,
                                         std::string("exec_fail:") + std::strerror(saved));
     return 127;
   }
   if (mid == 0) {
-    ::close(raw_pipe[1]);
+    ::close(exec_pipe[1]);
+    ::close(ready_pipe[0]);
     pid_t const grand = ::fork();
+    if (grand < 0) {
+      std::uint8_t const fail_code = 2U;
+      static_cast<void>(::write(ready_pipe[1], &fail_code, 1U));
+      ::close(ready_pipe[1]);
+      ::close(exec_pipe[0]);
+      ::_exit(0);
+    }
     if (grand != 0) {
       ::_exit(0);
     }
@@ -738,11 +766,24 @@ int run_verified_launch_command(std::span<char*> const arguments) {
         ::close(devnull);
       }
     }
+    int const status_fd =
+        ::open(tmp_status_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (status_fd < 0) {
+      std::uint8_t const fail_code = 1U;
+      static_cast<void>(::write(ready_pipe[1], &fail_code, 1U));
+      ::close(ready_pipe[1]);
+      ::close(exec_pipe[0]);
+      ::_exit(0);
+    }
+    std::uint8_t const ok_code = 0U;
+    static_cast<void>(::write(ready_pipe[1], &ok_code, 1U));
+    ::close(ready_pipe[1]);
+
     int exec_errno = 0;
     char* const dst = reinterpret_cast<char*>(&exec_errno);
     std::size_t received = 0U;
     while (received < sizeof(exec_errno)) {
-      ssize_t const n = ::read(raw_pipe[0], dst + received, sizeof(exec_errno) - received);
+      ssize_t const n = ::read(exec_pipe[0], dst + received, sizeof(exec_errno) - received);
       if (n > 0) {
         received += static_cast<std::size_t>(n);
         continue;
@@ -755,25 +796,68 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       }
       break;
     }
-    ::close(raw_pipe[0]);
-    if (received == 0U) {
-      write_verified_launch_status_atomic(status_path, "ok");
-    } else {
-      write_verified_launch_status_atomic(status_path,
-                                          std::string("exec_fail:") + std::strerror(exec_errno));
+    ::close(exec_pipe[0]);
+    if (received == sizeof(exec_errno) && exec_errno == ECANCELED) {
+      ::close(status_fd);
+      static_cast<void>(::unlink(tmp_status_path.c_str()));
+      ::_exit(0);
+    }
+    std::string const payload = received == 0U
+                                    ? std::string("ok")
+                                    : (std::string("exec_fail:") + std::strerror(exec_errno));
+    bool const wrote = write_fd_all(status_fd, payload);
+    ::close(status_fd);
+    if (!wrote || ::rename(tmp_status_path.c_str(), status_path) != 0) {
+      static_cast<void>(::unlink(tmp_status_path.c_str()));
     }
     ::_exit(0);
   }
 
-  ::close(raw_pipe[0]);
+  ::close(exec_pipe[0]);
+  ::close(ready_pipe[1]);
   int ignored_status = 0;
   while (::waitpid(mid, &ignored_status, 0) < 0 && errno == EINTR) {
+  }
+  std::uint8_t watcher_ready = 255U;
+  ssize_t ready_n = 0;
+  do {
+    ready_n = ::read(ready_pipe[0], &watcher_ready, 1U);
+  } while (ready_n < 0 && errno == EINTR);
+  ::close(ready_pipe[0]);
+  if (ready_n != 1 || watcher_ready != 0U) {
+    int const cancel_err = ECANCELED;
+    static_cast<void>(::write(exec_pipe[1], &cancel_err, sizeof(cancel_err)));
+    ::close(exec_pipe[1]);
+    write_verified_launch_status_atomic(status_path, "exec_fail:watcher initialization failed");
+    return 127;
+  }
+
+  // Deterministic test hook: allows integration tests to hold execution between Phase 1 (claimed)
+  // and Phase 2 (committed) to prove parent revocation of claimed_path prevents provider exec.
+  if (char const* const pause_file = std::getenv("MOE_TEST_VERIFIED_LAUNCH_PAUSE_FILE");
+      has_value(pause_file)) {
+    auto const pause_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (::access(pause_file, F_OK) == 0 && std::chrono::steady_clock::now() < pause_deadline) {
+      ::poll(nullptr, 0, 10);
+    }
+  }
+
+  // Phase 2 (atomic commit barrier immediately before execvp): if parent already timed out and
+  // unlinked claimed_path, rename() fails with ENOENT and we NEVER call execvp().
+  if (::rename(claimed_path, committed_path) != 0) {
+    int const cancel_err = ECANCELED;
+    static_cast<void>(::write(exec_pipe[1], &cancel_err, sizeof(cancel_err)));
+    ::close(exec_pipe[1]);
+    return 125;
+  }
+  if (prompt_file_to_unlink.has_value()) {
+    static_cast<void>(::unlink(prompt_file_to_unlink->c_str()));
   }
 
   ::execvp(exec_argv[0], exec_argv.data());
   int const exec_err = errno;
-  static_cast<void>(::write(raw_pipe[1], &exec_err, sizeof(exec_err)));
-  ::close(raw_pipe[1]);
+  static_cast<void>(::write(exec_pipe[1], &exec_err, sizeof(exec_err)));
+  ::close(exec_pipe[1]);
   return 127;
 }
 
@@ -933,6 +1017,7 @@ int run_workspace_parent() {
       .pending_kills = {},
       .pending_delayed_writes = {},
       .pending_pane_pastes = {},
+      .pending_launches = {},
       .last_maintenance_at = start_now,
       .pending_tray_launch = std::nullopt,
       .pending_existing_session_quote = std::nullopt,
@@ -994,6 +1079,7 @@ int run_workspace_parent() {
                                                             configured_discussion_provider_config(),
                                                             current_discussion_timestamp()),
               .queue = UnifiedQueueCoordinator(),
+              .pending_creates = {},
           },
       .file_search = {},
       .ipc = std::move(ipc_channel),
@@ -1049,6 +1135,10 @@ int run_workspace_parent() {
       publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
     }
     process_pending_delayed_writes(*trays, agent);
+    static_cast<void>(poll_pending_discussion_creates(*trays, command_dispatcher, agent, services,
+                                                      channels, browser_pane_view));
+    static_cast<void>(poll_pending_agent_launches(*trays, command_dispatcher, agent, services,
+                                                  channels, browser_pane_view));
     if (!browser_pane_view && agent.preview_redraw_dirty && clipboard.overlay == nullptr &&
         services.ledger.overlay == nullptr && services.search_editor_overlay == nullptr &&
         services.search_history_overlay == nullptr) {
@@ -1076,7 +1166,10 @@ int run_workspace_parent() {
       }
       bool const any_process_changed = drain_agent_provider_events(*trays, agent, services);
       std::size_t const exited = agent.runtime.reconcile_exited_pane_processes(
-          [&trays](std::string_view const tray_key, PaneId const pane_id) {
+          [&trays, &agent](std::string_view const tray_key, PaneId const pane_id) {
+            if (has_pending_verified_launch_for_pane(agent, tray_key, pane_id)) {
+              return true;
+            }
             return trays->pane_has_foreground_process(tray_key, pane_id);
           },
           current_agent_timestamp());
@@ -1210,13 +1303,21 @@ int run_workspace_parent() {
         }
       }
     }
+    std::vector<base::FileDescriptor> discussion_create_probe_fds;
+    discussion_create_probe_fds.reserve(services.discussion.pending_creates.size());
+    for (PendingDiscussionCreate const& pending : services.discussion.pending_creates) {
+      if (std::optional<base::FileDescriptor> const fd = pending.probe.poll_descriptor();
+          fd.has_value()) {
+        discussion_create_probe_fds.push_back(*fd);
+      }
+    }
     std::vector<TrayOutputSource> const overlay_sources =
         trays->worktree_management_overlay_output_sources();
     std::vector<TrayPaneOutputSource> const output_sources = trays->output_sources();
     std::vector<pollfd> descriptors;
     descriptors.reserve(agent_event_descriptors.size() + ipc_entries.size() +
-                        tray_provision_fds.size() + overlay_sources.size() + output_sources.size() +
-                        9U);
+                        tray_provision_fds.size() + discussion_create_probe_fds.size() +
+                        overlay_sources.size() + output_sources.size() + 9U);
     descriptors.push_back(readable_descriptor(PARENT_INPUT_DESCRIPTOR));
     std::optional<std::size_t> view_descriptor_index;
     if (parent_view_descriptor.has_value()) {
@@ -1265,6 +1366,9 @@ int run_workspace_parent() {
     for (base::FileDescriptor const fd : tray_provision_fds) {
       descriptors.push_back(readable_descriptor(fd));
     }
+    for (base::FileDescriptor const fd : discussion_create_probe_fds) {
+      descriptors.push_back(readable_descriptor(fd));
+    }
     std::size_t const overlay_descriptor_start = descriptors.size();
     for (TrayOutputSource const& source : overlay_sources) {
       descriptors.push_back(readable_descriptor(source.file_descriptor));
@@ -1277,7 +1381,8 @@ int run_workspace_parent() {
     int poll_timeout = POLL_TIMEOUT_MILLISECONDS;
     if (!agent.pending_pane_pastes.empty()) {
       poll_timeout = 10;
-    } else if (!agent.pending_delayed_writes.empty()) {
+    } else if (!agent.pending_delayed_writes.empty() || !agent.pending_launches.empty() ||
+               !services.discussion.pending_creates.empty()) {
       poll_timeout = 20;
     } else if (agent.preview_redraw_dirty && agent.overlay != nullptr) {
       poll_timeout = 50;
@@ -1300,6 +1405,10 @@ int run_workspace_parent() {
       }
       static_cast<void>(poll_pending_tray_provisions(*trays, command_dispatcher, agent, services,
                                                      {}, {}, channels, browser_pane_view));
+      static_cast<void>(poll_pending_discussion_creates(*trays, command_dispatcher, agent, services,
+                                                        channels, browser_pane_view));
+      static_cast<void>(poll_pending_agent_launches(*trays, command_dispatcher, agent, services,
+                                                    channels, browser_pane_view));
       continue;
     }
 
@@ -1446,6 +1555,9 @@ int run_workspace_parent() {
         any_changed = drain_agent_provider_events(*trays, agent, services) || any_changed;
         AgentSessionTimestamp const reconcile_now = current_agent_timestamp();
         for (auto const& [tray_key, pane_id] : panes_returned_to_prompt) {
+          if (has_pending_verified_launch_for_pane(agent, tray_key, pane_id)) {
+            continue;
+          }
           any_changed =
               agent.runtime.reconcile_pane_returned_to_prompt(tray_key, pane_id, reconcile_now) ||
               any_changed;
@@ -1460,8 +1572,14 @@ int run_workspace_parent() {
         }
       }
     }
+    static_cast<void>(poll_pending_discussion_creates(*trays, command_dispatcher, agent, services,
+                                                      channels, browser_pane_view));
+    static_cast<void>(poll_pending_agent_launches(*trays, command_dispatcher, agent, services,
+                                                  channels, browser_pane_view));
   }
 
+  cancel_pending_agent_launches(agent);
+  cancel_pending_discussion_creates(services);
   services.discussion.manager.shutdown();
   return 0;
 }

@@ -1136,5 +1136,75 @@ TEST(DiscussionManagerTest, HangingGitProbeTimesOutBoundedlyAndReapsChild) {
   }
 }
 
+TEST(DiscussionManagerTest, NoisyGitProbeAndGrandchildAreBoundedAndReaped) {
+  std::filesystem::path const dir = unique_temp_dir("git_probe_noisy_grandchild");
+  std::filesystem::path const fake_repo = dir / "repo";
+  std::filesystem::create_directories(fake_repo / ".git" / "objects");
+  std::filesystem::create_directories(fake_repo / ".git" / "refs");
+  {
+    std::ofstream head(fake_repo / ".git" / "HEAD");
+    head << "ref: refs/heads/main\n";
+  }
+  std::filesystem::path const grandchild_pid_file = dir / "grandchild.pid";
+  // Spawns a background sleep 60 grandchild (holding stdout open) while flooding > 100 KiB!
+  std::filesystem::path const noisy_git = write_executable_script(
+      dir / "noisy_git.sh",
+      "#!/bin/sh\n"
+      "sleep 60 &\n"
+      "printf '%s\\n' \"$!\" > '" +
+          grandchild_pid_file.string() +
+          "'\n"
+          "line='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n"
+          "i=0\n"
+          "while [ \"$i\" -lt 4000 ]; do\n"
+          "  printf '%s\\n' \"$line\"\n"
+          "  i=$((i + 1))\n"
+          "done\n"
+          "wait\n");
+
+  char const* const prev_env = std::getenv("MOE_DISCUSSION_GIT_EXECUTABLE");
+  std::optional<std::string> saved_env =
+      prev_env != nullptr ? std::optional<std::string>(prev_env) : std::nullopt;
+  ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", noisy_git.c_str(), 1), 0);
+
+  auto const t0 = std::chrono::steady_clock::now();
+  std::string const repo_str = fake_repo.string();
+  DiscussionLocationResolution const res = resolve_discussion_location(DiscussionLocationInput{
+      .tray_key = "anonymous:1",
+      .tray_label = "repo",
+      .workspace_path = repo_str,
+      .git_probe_timeout = std::chrono::milliseconds(3000),
+  });
+  auto const elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+
+  if (saved_env.has_value()) {
+    ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", saved_env->c_str(), 1), 0);
+  } else {
+    ASSERT_EQ(::unsetenv("MOE_DISCUSSION_GIT_EXECUTABLE"), 0);
+  }
+
+  DiscussionLocation const resolved_loc = require_value(res.location);
+  EXPECT_FALSE(resolved_loc.is_git_repository);
+  // Bounded stdout cap (64 KiB) MUST terminate well before the 3000ms timeout!
+  EXPECT_LT(elapsed.count(), 1500);
+  if (std::filesystem::exists(grandchild_pid_file)) {
+    std::ifstream in(grandchild_pid_file);
+    int grandchild_pid = 0;
+    in >> grandchild_pid;
+    if (grandchild_pid > 1) {
+      bool exited = false;
+      for (int attempt = 0; attempt < 20; ++attempt) {
+        if (::kill(grandchild_pid, 0) == -1 && errno == ESRCH) {
+          exited = true;
+          break;
+        }
+        ::poll(nullptr, 0, 20);
+      }
+      EXPECT_TRUE(exited) << "grandchild pid " << grandchild_pid << " must be reaped by SIGKILL";
+    }
+  }
+}
+
 }  // namespace
 }  // namespace moe::parent

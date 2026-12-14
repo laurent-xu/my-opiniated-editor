@@ -552,21 +552,25 @@ bool handle_file_search_browser_action(TrayManager& trays, ParentCommandDispatch
         bool const must_split = action.force_new_pane ||
                                 (trays.pane_prompt_generation(active_tray_key, target_pane) > 0U &&
                                  trays.pane_has_foreground_process(active_tray_key, target_pane));
+        std::vector<std::string> cmd = editor_open_file_command(
+            configured_editor_executable(), target_path, line, services.editor_scripts);
+        std::optional<std::string> const editor_notice =
+            editor_timed_out
+                ? std::optional<std::string>("Existing editor unresponsive; opened in new pane")
+                : std::nullopt;
         if (must_split) {
           PaneSplitAxis const axis = auto_split_axis_for_pane(trays, active_tray_key, target_pane);
           target_pane = trays.split_active_focused_pane(axis, PaneInsertion::AFTER);
           sources_invalidated = true;
           redraw = true;
-          publish_parent_status(trays, dispatcher, agent, services, channels.status);
-          static_cast<void>(
-              wait_for_pane_prompt_ready(trays, trays.active_id(), target_pane, channels.view));
         }
-        std::vector<std::string> const cmd = editor_open_file_command(
-            configured_editor_executable(), target_path, line, services.editor_scripts);
-        if (!trays.launch_command_in_pane(active_tray_key, target_pane, cmd)) {
+        if (!trays.pane_is_prompt_ready(active_tray_key, target_pane)) {
+          enqueue_pending_editor_command(agent, active_tray_key, target_pane, std::move(cmd),
+                                         editor_notice);
+        } else if (!trays.launch_command_in_pane(active_tray_key, target_pane, cmd)) {
           fs.notice = "Pane is busy or shell prompt is not ready";
-        } else if (editor_timed_out) {
-          fs.notice = "Existing editor unresponsive; opened in new pane";
+        } else if (editor_notice.has_value()) {
+          fs.notice = *editor_notice;
         }
         publish = true;
       }
