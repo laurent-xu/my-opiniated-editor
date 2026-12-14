@@ -1221,6 +1221,8 @@ function testDesktopDiscussionControllerBehavior() {
     sentDiscussion.length = 0;
     handoffSubmit.click();
     assert.equal(sentDiscussion.length, 1);
+    const handoffReq1 = sentDiscussion[0].requestId;
+    assert.ok(typeof handoffReq1 === "string" && handoffReq1.startsWith("dho-"));
     assertJsonEqual(sentDiscussion[0], {
       action: "handoff",
       discussionId: "disc-1",
@@ -1228,18 +1230,94 @@ function testDesktopDiscussionControllerBehavior() {
       provider: "codex",
       prompt: "Final rev 5 prompt\n",
       allowReplaceLiveImplementer: true,
+      requestId: handoffReq1,
     });
-    // Dialog stays open awaiting confirmation!
+    // Dialog stays open awaiting correlated confirmation!
     assert.equal(handoffDialog.open, true);
+    assert.equal(handoffSubmit.disabled, true);
 
-    // Server rejection notice clears pending state, shows error, and preserves prompt/dialog!
+    // R2-H4: parent.status with openDiscussionId="disc-2" (broadcast switch) + unrelated notice MUST NOT
+    // prematurely close the handoff dialog or corrupt it while waiting for discussionHandoffResult!
     controller.applyAgentQueueStatus({
       openDiscussionId: "disc-2",
-      notice: "Handoff rejected by workspace check",
+      notice: "Unrelated queue notice",
       sessions: [{ kind: "discussion", id: "disc-1", boundImplementerSessionId: "agent-old" }],
     });
-    // Note: serverOpenId !== disc-1 only closes if it transitioned after handoff; wait:
-    // let's also test disconnect retaining prompt on a clean disc-2 handoff!
+    assert.equal(handoffDialog.open, true, "broadcast openDiscussionId must not close pending handoff dialog");
+    assert.equal(handoffPrompt.value, "Final rev 5 prompt\n");
+    assert.equal(handoffSubmit.disabled, true);
+
+    // Uncorrelated handoffResult (wrong requestId) is ignored.
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionHandoffResult",
+          requestId: "dho-wrong-999",
+          discussionId: "disc-1",
+          ok: false,
+          error: "Wrong request error",
+        },
+      }),
+    );
+    assert.equal(handoffSubmit.disabled, true);
+    assert.equal(handoffError.hidden, true);
+
+    // Correlated rejection keeps dialog open, preserves edited prompt, re-enables submit, and shows exact error.
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionHandoffResult",
+          requestId: handoffReq1,
+          discussionId: "disc-1",
+          ok: false,
+          error: "Handoff failed: directory missing",
+        },
+      }),
+    );
+    assert.equal(handoffDialog.open, true);
+    assert.equal(handoffPrompt.value, "Final rev 5 prompt\n");
+    assert.equal(handoffSubmit.disabled, false);
+    assert.equal(handoffError.textContent, "Handoff failed: directory missing");
+
+    // Re-submitting and receiving the IDENTICAL error string again must still clear pending state and show error!
+    sentDiscussion.length = 0;
+    handoffSubmit.click();
+    assert.equal(sentDiscussion.length, 1);
+    const handoffReq2 = sentDiscussion[0].requestId;
+    assert.notEqual(handoffReq2, handoffReq1);
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionHandoffResult",
+          requestId: handoffReq2,
+          discussionId: "disc-1",
+          ok: false,
+          error: "Handoff failed: directory missing",
+        },
+      }),
+    );
+    assert.equal(handoffDialog.open, true);
+    assert.equal(handoffSubmit.disabled, false);
+    assert.equal(handoffError.textContent, "Handoff failed: directory missing");
+
+    // Correlated success closes dialog!
+    sentDiscussion.length = 0;
+    handoffSubmit.click();
+    const handoffReq3 = sentDiscussion[0].requestId;
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionHandoffResult",
+          requestId: handoffReq3,
+          discussionId: "disc-1",
+          ok: true,
+          sessionId: "agent-replaced-2",
+        },
+      }),
+    );
+    assert.equal(handoffDialog.open, false);
+
+    // Disconnect while pending preserves handoff dialog and edited prompt on disc-2.
     controller.openDiscussion("disc-2");
     env.window.dispatchEvent(
       new FakeCustomEvent("moe-ui-event", {
@@ -1265,17 +1343,7 @@ function testDesktopDiscussionControllerBehavior() {
     assert.equal(handoffPrompt.value, "Custom disc-2 prompt");
     assert.equal(handoffError.hidden, false);
 
-    // Server rejection notice while openDiscussionId stays disc-2 keeps dialog open with error.
-    handoffSubmit.click();
-    controller.applyAgentQueueStatus({
-      openDiscussionId: "disc-2",
-      notice: "Handoff failed: directory missing",
-      sessions: [{ kind: "discussion", id: "disc-2", boundImplementerSessionId: null }],
-    });
-    assert.equal(handoffDialog.open, true);
-    assert.equal(handoffError.textContent, "Handoff failed: directory missing");
-
-    // Re-submit and deliver server confirmation -> closes dialog.
+    // Re-submit and deliver server detail confirmation -> closes dialog.
     handoffSubmit.click();
     env.window.dispatchEvent(
       new FakeCustomEvent("moe-ui-event", {
@@ -1484,11 +1552,12 @@ async function testDesktopClientIntegrationBehavior() {
           openDiscussionId: "disc-1",
           pendingArchiveDiscussionId: "disc-1",
           pendingArchiveDiscussionGeneration: 7,
+          pendingArchiveDiscussionTopic: "Storage engine",
           sessions: [
             {
               kind: "discussion",
               id: "disc-1",
-              topic: "Test",
+              topic: "Storage engine",
               state: "working",
               stateLabel: "Working",
               summaryRevision: 1,
@@ -1502,6 +1571,11 @@ async function testDesktopClientIntegrationBehavior() {
 
     assert.equal(env.document.getElementById("discussion-panel").hidden, false);
     assert.equal(env.document.activeElement, env.document.getElementById("discussion-panel"));
+    // R2-H2: Archive confirm banner and status bar display actual topic + ID.
+    assert.ok(env.document.getElementById("agent-archive-confirm-text").textContent.includes("Storage engine"));
+    assert.ok(env.document.getElementById("agent-archive-confirm-text").textContent.includes("disc-1"));
+    assert.ok(env.document.getElementById("status").textContent.includes("Storage engine"));
+    assert.ok(env.document.getElementById("status").textContent.includes("disc-1"));
 
     ws.sent.length = 0;
     paneTerm.emitData("rm -rf /\r");
@@ -1551,6 +1625,91 @@ async function testDesktopClientIntegrationBehavior() {
       confirmationGeneration: 7,
       confirmed: false,
     });
+
+    // R2-H2: If another client replaces pending archive target (disc-1 gen 7 -> disc-2 gen 8)
+    // without clearing in between, first 'Y' keystroke MUST disarm instead of archiving disc-2!
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneMode: "none",
+        agentQueue: {
+          openDiscussionId: "disc-1",
+          pendingArchiveDiscussionId: "disc-2",
+          pendingArchiveDiscussionGeneration: 8,
+          pendingArchiveDiscussionTopic: "Auth overhaul",
+          sessions: [
+            { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "working", stateLabel: "Working" },
+            { kind: "discussion", id: "disc-2", topic: "Auth overhaul", state: "working", stateLabel: "Working" },
+          ],
+        },
+      }),
+    );
+    const confirmText = env.document.getElementById("agent-archive-confirm-text").textContent;
+    assert.ok(confirmText.includes("Auth overhaul") && confirmText.includes("disc-2"));
+    assert.ok(confirmText.includes("changed"));
+
+    env.document.getElementById("discussion-panel").focus();
+    ws.sent.length = 0;
+    env.document.getElementById("discussion-panel").dispatchEvent(
+      new FakeEvent("keydown", { key: "y", code: "KeyY" }),
+    );
+    assert.equal(
+      env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive").length,
+      0,
+      "first Y after replacement must re-arm rather than archiving replacement discussion",
+    );
+    // Second explicit 'Y' confirms disc-2 generation 8.
+    env.document.getElementById("discussion-panel").dispatchEvent(
+      new FakeEvent("keydown", { key: "y", code: "KeyY" }),
+    );
+    const replacedConfirmFrames = env.decodedFrames(ws).filter(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive",
+    );
+    assert.equal(replacedConfirmFrames.length, 1);
+    assertJsonEqual(replacedConfirmFrames[0].json, {
+      action: "confirmArchive",
+      discussionId: "disc-2",
+      confirmationGeneration: 8,
+      confirmed: true,
+    });
+
+    // Replacement also guards button click on first click, while Cancel always fires immediately!
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneMode: "none",
+        agentQueue: {
+          openDiscussionId: "disc-1",
+          pendingArchiveDiscussionId: "disc-3",
+          pendingArchiveDiscussionGeneration: 9,
+          pendingArchiveDiscussionTopic: "Cache layer",
+          sessions: [],
+        },
+      }),
+    );
+    ws.sent.length = 0;
+    env.document.getElementById("agent-archive-confirm-yes").click();
+    assert.equal(
+      env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive").length,
+      0,
+      "first click after replacement must re-arm",
+    );
+    env.document.getElementById("agent-archive-confirm-yes").click();
+    const clickConfirmed = env.decodedFrames(ws).filter(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive",
+    );
+    assert.equal(clickConfirmed.length, 1);
+    assert.equal(clickConfirmed[0].json.discussionId, "disc-3");
+    assert.equal(clickConfirmed[0].json.confirmationGeneration, 9);
+    assert.equal(clickConfirmed[0].json.confirmed, true);
   } finally {
     env.cleanup();
   }
@@ -1817,11 +1976,688 @@ function testMobileDiscussionBehavior() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 4. Desktop Round 2 Hardening (R2-H1, R2-H5, R2-M2, R2-Section 8)
+// ---------------------------------------------------------------------------
+function testDesktopRound2Hardening() {
+  const env = createBrowserEnv(BROWSER_HTML);
+  try {
+    vm.runInContext(
+      `${BROWSER_DISCUSSION_JS}\nwindow.__createDiscussionController = createDiscussionController;`,
+      env.ctx,
+    );
+
+    let activeOverlay = "worktreeManagement";
+    const sentDiscussion = [];
+    const controller = env.window.__createDiscussionController({
+      getActiveOverlay: () => activeOverlay,
+      getAgentQueue: () => ({}),
+      sendDiscussionAction: (payload) => {
+        sentDiscussion.push(payload);
+        return true;
+      },
+      sendAgentAction: () => {},
+      revealLedgerItem: () => {},
+      armPendingDesktopClaim: () => {},
+      focusActiveTerminal: () => {},
+      onPanelStateChange: () => {},
+    });
+
+    // R2-Section 8: Unread discussion revealed when obscuring overlay closes MUST fire markSeen().
+    controller.openDiscussion("disc-1");
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: { event: "discussionDetail", discussion: makeDetail({ id: "disc-1", state: "unread", summaryRevision: 6 }) },
+      }),
+    );
+    assert.equal(sentDiscussion.filter((a) => a.action === "markSeen").length, 0, "obscured by overlay");
+
+    activeOverlay = "none";
+    controller.syncPanelVisibility();
+    const seenAfterReveal = sentDiscussion.filter((a) => a.action === "markSeen");
+    assert.equal(seenAfterReveal.length, 1);
+    assert.equal(seenAfterReveal[0].discussionId, "disc-1");
+    assert.equal(seenAfterReveal[0].summaryRevision, 6);
+
+    // R2-H1: Draft isolation across broadcast switch + blocking send before new detail arrives.
+    const nudgeInput = env.document.getElementById("discussion-nudge-input");
+    const nudgeSendBtn = env.document.getElementById("discussion-nudge-send");
+    nudgeInput.value = "Secret draft for disc-1";
+    nudgeInput.dispatchEvent(new FakeEvent("input"));
+
+    // Broadcast openDiscussion("disc-2") arrives before disc-2 detail!
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: { event: "openDiscussion", discussionId: "disc-2" },
+      }),
+    );
+    assert.equal(nudgeInput.value, "", "disc-1 draft must NOT bleed into disc-2");
+
+    // Trying to send before disc-2 detail arrives must be blocked!
+    nudgeInput.value = "Wait for load";
+    nudgeInput.dispatchEvent(new FakeEvent("input"));
+    sentDiscussion.length = 0;
+    nudgeSendBtn.click();
+    assert.equal(sentDiscussion.filter((a) => a.action === "nudge").length, 0);
+    assert.equal(env.document.getElementById("discussion-composer-notice").hidden, false);
+
+    // Deliver disc-2 detail -> now nudge sends to disc-2!
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: { event: "discussionDetail", discussion: makeDetail({ id: "disc-2", summaryRevision: 2, turnCount: 1 }) },
+      }),
+    );
+    sentDiscussion.length = 0;
+    nudgeSendBtn.click();
+    const disc2Nudges = sentDiscussion.filter((a) => a.action === "nudge");
+    assert.equal(disc2Nudges.length, 1);
+    assert.equal(disc2Nudges[0].discussionId, "disc-2");
+    assert.equal(disc2Nudges[0].message, "Wait for load");
+
+    // Returning to disc-1 restores disc-1's preserved draft!
+    controller.openDiscussion("disc-1");
+    assert.equal(nudgeInput.value, "Secret draft for disc-1");
+    nudgeInput.value = "";
+    nudgeInput.dispatchEvent(new FakeEvent("input"));
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: { event: "discussionDetail", discussion: makeDetail({ id: "disc-1", summaryRevision: 6, turnCount: 2 }) },
+      }),
+    );
+
+    // R2-H5: Empty custom decision answer ("Answer in nudge") with empty textarea must NOT emit nudge
+    // or synthesize filler text, and must stay open when paired with a predefined option!
+    const bodyEl = env.document.getElementById("discussion-body");
+    const customBtns = bodyEl.querySelectorAll("button").filter((b) => b.textContent.trim() === "Answer in nudge");
+    assert.ok(customBtns.length >= 3);
+    // Last "Answer in nudge" button belongs to optionless decision u2.
+    customBtns[customBtns.length - 1].click();
+    sentDiscussion.length = 0;
+    nudgeSendBtn.click();
+    assert.equal(sentDiscussion.filter((a) => a.action === "nudge").length, 0, "empty custom answer must emit zero nudges");
+    assert.equal(env.document.getElementById("discussion-composer-chips").hidden, false, "u2 must remain selected");
+
+    // Pair predefined u1="JSONL" with custom u2 (still empty textarea) -> emits ONLY u1 and keeps u2 open!
+    findButtonByText(bodyEl, "JSONL").click();
+    sentDiscussion.length = 0;
+    nudgeSendBtn.click();
+    const mixedNudges = sentDiscussion.filter((a) => a.action === "nudge");
+    assert.equal(mixedNudges.length, 1);
+    assertJsonEqual(mixedNudges[0], {
+      action: "nudge",
+      discussionId: "disc-1",
+      message: "u1: JSONL",
+      answeredDecisionIds: ["u1"],
+    });
+    assert.equal(env.document.getElementById("discussion-composer-chips").hidden, false, "unanswered u2 must stay selected");
+    assert.ok(env.document.getElementById("discussion-composer-chips").textContent.includes("u2"));
+
+    // R2-M2: Cursor mismatch rejected; interrupted later-page retries on reconnect; collapsed refresh fetches new turns.
+    sentDiscussion.length = 0;
+    env.document.getElementById("discussion-transcript-toggle").click();
+    const p1Req = sentDiscussion.find((a) => a.action === "loadTranscript");
+    assert.ok(p1Req);
+
+    // Matching requestId but MISMATCHED fromIndex -> rejected!
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionTranscriptPage",
+          discussionId: "disc-1",
+          requestId: p1Req.requestId,
+          fromIndex: 5,
+          fromProseByteOffset: 0,
+          totalTurns: 2,
+          nextIndex: 6,
+          nextProseByteOffset: 0,
+          hasMore: false,
+          turns: [{ turnNumber: 6, provider: "codex", role: "propose", verdict: "propose", prose: "MISMATCH" }],
+        },
+      }),
+    );
+    assert.equal(bodyEl.querySelectorAll(".disc-turn-card").length, 0, "cursor mismatch must be rejected");
+
+    // Valid page 1 (Turn 1 of 2, hasMore: true).
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionTranscriptPage",
+          discussionId: "disc-1",
+          requestId: p1Req.requestId,
+          fromIndex: 0,
+          fromProseByteOffset: 0,
+          totalTurns: 2,
+          nextIndex: 1,
+          nextProseByteOffset: 0,
+          hasMore: true,
+          turns: [{ turnNumber: 1, provider: "antigravity", providerLabel: "Agy", role: "propose", verdict: "propose", prose: "T1" }],
+        },
+      }),
+    );
+    assert.equal(bodyEl.querySelectorAll(".disc-turn-card").length, 1);
+
+    // Request page 2, interrupt with socket close BEFORE response -> reconnect retries page 2 (fromIndex: 1)!
+    sentDiscussion.length = 0;
+    findButtonByText(bodyEl, "Load more turns (1/2)").click();
+    const p2Req = sentDiscussion.find((a) => a.action === "loadTranscript");
+    assert.ok(p2Req && p2Req.fromIndex === 1);
+
+    controller.onSocketClose();
+    sentDiscussion.length = 0;
+    controller.onSocketOpen();
+    const retryP2 = sentDiscussion.find((a) => a.action === "loadTranscript");
+    assert.ok(retryP2, "interrupted page 2 must retry on socket open");
+    assert.equal(retryP2.fromIndex, 1);
+
+    // Deliver page 2 (Turn 2 of 2).
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: {
+          event: "discussionTranscriptPage",
+          discussionId: "disc-1",
+          requestId: retryP2.requestId,
+          fromIndex: 1,
+          fromProseByteOffset: 0,
+          totalTurns: 2,
+          nextIndex: 2,
+          nextProseByteOffset: 0,
+          hasMore: false,
+          turns: [{ turnNumber: 2, provider: "codex", providerLabel: "Codex", role: "critique", verdict: "agree", prose: "T2" }],
+        },
+      }),
+    );
+    assert.equal(bodyEl.querySelectorAll(".disc-turn-card").length, 2);
+
+    // Collapse transcript, receive detail with turnCount=3, re-expand -> MUST fetch Turn 3 (fromIndex: 2)!
+    env.document.getElementById("discussion-transcript-toggle").click();
+    env.window.dispatchEvent(
+      new FakeCustomEvent("moe-ui-event", {
+        detail: { event: "discussionDetail", discussion: makeDetail({ id: "disc-1", summaryRevision: 7, turnCount: 3 }) },
+      }),
+    );
+    sentDiscussion.length = 0;
+    env.document.getElementById("discussion-transcript-toggle").click();
+    const collapsedRefreshReq = sentDiscussion.find((a) => a.action === "loadTranscript");
+    assert.ok(collapsedRefreshReq, "re-expanding after new turns arrived while collapsed must fetch next page");
+    assert.equal(collapsedRefreshReq.fromIndex, 2);
+  } finally {
+    env.cleanup();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Mobile Round 2 Hardening (R2-H1, R2-H2, R2-H3, R2-H5, R2-M2, R2-Section 8)
+// ---------------------------------------------------------------------------
+function testMobileRound2Hardening() {
+  const env = createBrowserEnv(MOBILE_HTML);
+  try {
+    vm.runInContext(MOBILE_JS, env.ctx);
+    const ws = env.sockets[0];
+    ws.simulateOpen();
+
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true, agentSessionId: "agent-1" },
+        ],
+        agentQueue: {
+          openDiscussionId: "disc-1",
+          sessions: [
+            { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", state: "idle", stateLabel: "Idle" },
+            { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 3, turnCount: 2 },
+            { kind: "discussion", id: "disc-2", topic: "Auth overhaul", state: "unread", stateLabel: "Unread", summaryRevision: 5, turnCount: 1 },
+          ],
+        },
+      }),
+    );
+
+    // Deliver disc-1 detail with dissent alternative + decision recommendation (R2-Section 8).
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionDetail",
+        discussion: makeDetail({
+          id: "disc-1",
+          summaryRevision: 3,
+          turnCount: 2,
+          points: [
+            {
+              pointId: "p1",
+              title: "Storage format",
+              revision: 1,
+              consensus: "controversial",
+              consensusLabel: "Controversial",
+              recommendation: "JSONL",
+              stances: [
+                {
+                  provider: "codex",
+                  providerLabel: "Codex",
+                  stance: "dissent",
+                  stanceLabel: "Dissent",
+                  rationale: "Needs indexing",
+                  alternative: "SQLite WAL",
+                  turnNumber: 2,
+                },
+              ],
+            },
+          ],
+        }),
+      }),
+    );
+
+    const discBody = env.document.getElementById("mobile-discussion-body");
+    assert.ok(discBody.textContent.includes("Alternative: SQLite WAL"), "mobile must render stance alternative");
+    assert.ok(discBody.textContent.includes("Recommended: JSONL"), "mobile must render decision recommendation");
+
+    // R2-H1: Mobile draft isolation across broadcast openDiscussion + detail-load guard.
+    const composeForm = env.document.getElementById("mobile-compose-form");
+    const composeInput = env.document.getElementById("mobile-compose-input");
+    composeInput.value = "Mobile draft for disc-1";
+    composeInput.dispatchEvent(new FakeEvent("input"));
+
+    ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-2" }));
+    assert.equal(composeInput.value, "", "mobile disc-1 draft must not leak into disc-2");
+
+    // Submitting before disc-2 detail arrives is blocked.
+    composeInput.value = "Premature mobile nudge";
+    composeInput.dispatchEvent(new FakeEvent("input"));
+    ws.sent.length = 0;
+    composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+    assert.equal(
+      env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge").length,
+      0,
+    );
+
+    // Deliver disc-2 detail -> send works; switching back restores disc-1 draft.
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionDetail",
+        discussion: makeDetail({ id: "disc-2", topic: "Auth overhaul", summaryRevision: 5, turnCount: 1 }),
+      }),
+    );
+    ws.sent.length = 0;
+    composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+    const mDisc2Nudges = env.decodedFrames(ws).filter(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
+    );
+    assert.equal(mDisc2Nudges.length, 1);
+    assert.equal(mDisc2Nudges[0].json.discussionId, "disc-2");
+
+    ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+    assert.equal(composeInput.value, "Mobile draft for disc-1");
+    composeInput.value = "";
+    composeInput.dispatchEvent(new FakeEvent("input"));
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionDetail",
+        discussion: makeDetail({ id: "disc-1", summaryRevision: 3, turnCount: 2 }),
+      }),
+    );
+
+    // R2-H5: Empty custom decision answer on mobile must NOT emit nudge or close u2.
+    const mCustomBtns = discBody.querySelectorAll("button").filter((b) => b.textContent.trim() === "Answer in nudge");
+    assert.ok(mCustomBtns.length >= 3);
+    // Last "Answer in nudge" button belongs to optionless decision u2.
+    mCustomBtns[mCustomBtns.length - 1].click();
+    ws.sent.length = 0;
+    composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+    assert.equal(
+      env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge").length,
+      0,
+    );
+    assert.equal(env.document.getElementById("mobile-discussion-chips").hidden, false);
+
+    // Pair u1="JSONL" with empty custom u2 -> emits ONLY u1 and keeps u2 chip open.
+    findButtonByText(discBody, "JSONL").click();
+    ws.sent.length = 0;
+    composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+    const mMixed = env.decodedFrames(ws).filter(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
+    );
+    assert.equal(mMixed.length, 1);
+    assertJsonEqual(mMixed[0].json, {
+      action: "nudge",
+      discussionId: "disc-1",
+      message: "u1: JSONL",
+      answeredDecisionIds: ["u1"],
+    });
+    assert.equal(env.document.getElementById("mobile-discussion-chips").hidden, false);
+    assert.ok(env.document.getElementById("mobile-discussion-chips").textContent.includes("u2"));
+
+    // R2-M2: Mobile cursor mismatch, later-page reconnect retry, and collapsed turn refresh.
+    ws.sent.length = 0;
+    findButtonByText(discBody, "Show Full Transcript (2 turns)").click();
+    const mp1 = env.decodedFrames(ws).find(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadTranscript",
+    );
+    assert.ok(mp1);
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionTranscriptPage",
+        discussionId: "disc-1",
+        requestId: mp1.json.requestId,
+        fromIndex: 3,
+        fromProseByteOffset: 0,
+        totalTurns: 2,
+        nextIndex: 4,
+        nextProseByteOffset: 0,
+        hasMore: false,
+        turns: [{ turnNumber: 4, provider: "codex", role: "propose", verdict: "propose", prose: "BAD" }],
+      }),
+    );
+    assert.equal(discBody.querySelectorAll(".m-disc-turn-card").length, 0);
+
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionTranscriptPage",
+        discussionId: "disc-1",
+        requestId: mp1.json.requestId,
+        fromIndex: 0,
+        fromProseByteOffset: 0,
+        totalTurns: 2,
+        nextIndex: 1,
+        nextProseByteOffset: 0,
+        hasMore: true,
+        turns: [{ turnNumber: 1, provider: "antigravity", providerLabel: "Agy", role: "propose", verdict: "propose", prose: "MT1" }],
+      }),
+    );
+    ws.sent.length = 0;
+    findButtonByText(discBody, "Load more turns").click();
+    assert.equal(
+      env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadTranscript")[0].json.fromIndex,
+      1,
+    );
+  } finally {
+    env.cleanup();
+  }
+}
+
+async function testMobileRound2HandoffArchiveAndReconnect() {
+  const env = createBrowserEnv(MOBILE_HTML);
+  try {
+    vm.runInContext(MOBILE_JS, env.ctx);
+    let ws = env.sockets[0];
+    ws.simulateOpen();
+
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true, agentSessionId: "agent-1" },
+        ],
+        agentQueue: {
+          openDiscussionId: "disc-1",
+          pendingArchiveDiscussionId: "disc-1",
+          pendingArchiveDiscussionGeneration: 4,
+          pendingArchiveDiscussionTopic: "Storage engine",
+          sessions: [
+            { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", state: "idle", stateLabel: "Idle" },
+            { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 3, turnCount: 2 },
+          ],
+        },
+      }),
+    );
+
+    // R2-H2: Mobile archive confirm displays topic + guards silent replacement (disc-1 gen 4 -> disc-2 gen 5).
+    env.document.getElementById("mobile-queue-btn").click();
+    const archText = env.document.getElementById("mobile-archive-confirm-text");
+    assert.ok(archText.textContent.includes("Storage engine") && archText.textContent.includes("disc-1"));
+
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true, agentSessionId: "agent-1" },
+        ],
+        agentQueue: {
+          openDiscussionId: "disc-1",
+          pendingArchiveDiscussionId: "disc-2",
+          pendingArchiveDiscussionGeneration: 5,
+          pendingArchiveDiscussionTopic: "Auth overhaul",
+          sessions: [
+            { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", state: "idle", stateLabel: "Idle" },
+            { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 3, turnCount: 2 },
+          ],
+        },
+      }),
+    );
+    assert.ok(archText.textContent.includes("Auth overhaul") && archText.textContent.includes("disc-2"));
+    assert.ok(archText.textContent.includes("changed"));
+
+    ws.sent.length = 0;
+    env.document.getElementById("mobile-archive-yes").click();
+    assert.equal(
+      env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive").length,
+      0,
+      "first mobile tap after archive target replacement must re-arm",
+    );
+    env.document.getElementById("mobile-archive-yes").click();
+    const mArchConfirmed = env.decodedFrames(ws).filter(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "confirmArchive",
+    );
+    assert.equal(mArchConfirmed.length, 1);
+    assertJsonEqual(mArchConfirmed[0].json, {
+      action: "confirmArchive",
+      discussionId: "disc-2",
+      confirmationGeneration: 5,
+      confirmed: true,
+    });
+    env.document.getElementById("mobile-queue-close-btn").click();
+
+    // Deliver disc-1 detail and test R2-M2 later-page reconnect + collapsed refresh on real reconnect timer!
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionDetail",
+        discussion: makeDetail({ id: "disc-1", summaryRevision: 3, turnCount: 2 }),
+      }),
+    );
+    const discBody = env.document.getElementById("mobile-discussion-body");
+    ws.sent.length = 0;
+    findButtonByText(discBody, "Show Full Transcript (2 turns)").click();
+    const mp1 = env.decodedFrames(ws).find(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadTranscript",
+    );
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionTranscriptPage",
+        discussionId: "disc-1",
+        requestId: mp1.json.requestId,
+        fromIndex: 0,
+        fromProseByteOffset: 0,
+        totalTurns: 2,
+        nextIndex: 1,
+        nextProseByteOffset: 0,
+        hasMore: true,
+        turns: [{ turnNumber: 1, provider: "antigravity", providerLabel: "Agy", role: "propose", verdict: "propose", prose: "MT1" }],
+      }),
+    );
+    findButtonByText(discBody, "Load more turns").click();
+
+    // Interrupt page 2 with close, await reconnect socket, open it -> must retry fromIndex: 1!
+    const prevSocketCount = env.sockets.length;
+    ws.simulateClose();
+    for (let i = 0; i < 20 && env.sockets.length === prevSocketCount; ++i) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(env.sockets.length > prevSocketCount, "mobile should open reconnect socket");
+    ws = env.sockets[env.sockets.length - 1];
+    ws.simulateOpen();
+    const retryPage2 = env.decodedFrames(ws).find(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadTranscript",
+    );
+    assert.ok(retryPage2, "mobile must retry interrupted page 2 after reconnect");
+    assert.equal(retryPage2.json.fromIndex, 1);
+
+    // Deliver page 2, collapse, receive turnCount=3, re-expand -> fetches fromIndex: 2!
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionTranscriptPage",
+        discussionId: "disc-1",
+        requestId: retryPage2.json.requestId,
+        fromIndex: 1,
+        fromProseByteOffset: 0,
+        totalTurns: 2,
+        nextIndex: 2,
+        nextProseByteOffset: 0,
+        hasMore: false,
+        turns: [{ turnNumber: 2, provider: "codex", providerLabel: "Codex", role: "critique", verdict: "agree", prose: "MT2" }],
+      }),
+    );
+    findButtonByText(discBody, "Hide Full Transcript (2 turns)").click();
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionDetail",
+        discussion: makeDetail({ id: "disc-1", summaryRevision: 4, turnCount: 3 }),
+      }),
+    );
+    ws.sent.length = 0;
+    findButtonByText(discBody, "Show Full Transcript (3 turns)").click();
+    const mCollapsedRefresh = env.decodedFrames(ws).find(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadTranscript",
+    );
+    assert.ok(mCollapsedRefresh, "mobile re-expand after new turns arrived must fetch next page");
+    assert.equal(mCollapsedRefresh.json.fromIndex, 2);
+
+    // R2-H3: Mobile handoff rejection preserves sheet & edited prompt, and detail/handoffResult
+    // arriving BEFORE parent.status STILL transitions cleanly once parent.status arrives!
+    const discBar = env.document.getElementById("mobile-discussion-bar");
+    findButtonByText(discBar, "Hand off").click();
+    const handoffSheet = env.document.getElementById("mobile-handoff-sheet");
+    const handoffPrompt = env.document.getElementById("mobile-handoff-prompt");
+    const handoffSubmit = env.document.getElementById("mobile-handoff-submit-btn");
+    assert.equal(handoffSheet.hidden, false);
+    handoffPrompt.value = "Edited mobile prompt\n";
+
+    ws.sent.length = 0;
+    handoffSubmit.click();
+    const mh1 = env.decodedFrames(ws).find(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff",
+    );
+    assert.ok(mh1 && typeof mh1.json.requestId === "string" && mh1.json.requestId.startsWith("mho-"));
+
+    // Server rejects handoff -> sheet stays open, prompt preserved, button re-enabled, error shown!
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionHandoffResult",
+        requestId: mh1.json.requestId,
+        discussionId: "disc-1",
+        ok: false,
+        error: "Directory not accessible",
+      }),
+    );
+    assert.equal(handoffSheet.hidden, false);
+    assert.equal(handoffPrompt.value, "Edited mobile prompt\n");
+    assert.equal(handoffSubmit.disabled, false);
+    assert.ok(env.document.getElementById("mobile-notice-bar").textContent.includes("Directory not accessible"));
+
+    // Re-submit handoff -> discussionHandoffResult + discussionDetail arrive BEFORE parent.status has agent-order2!
+    ws.sent.length = 0;
+    handoffSubmit.click();
+    const mh2 = env.decodedFrames(ws).find(
+      (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff",
+    );
+    assert.ok(mh2 && mh2.json.requestId !== mh1.json.requestId);
+
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionHandoffResult",
+        requestId: mh2.json.requestId,
+        discussionId: "disc-1",
+        ok: true,
+        sessionId: "agent-order2",
+      }),
+    );
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "discussionDetail",
+        discussion: makeDetail({ id: "disc-1", summaryRevision: 4, boundImplementerSessionId: "agent-order2" }),
+      }),
+    );
+    assert.equal(handoffSheet.hidden, true);
+    // Still viewing disc-1 briefly because agent-order2 is not in parent.status yet!
+    assert.equal(env.document.getElementById("mobile-discussion-view").hidden, false);
+
+    // Now parent.status arrives WITH agent-order2 -> mobile MUST transition automatically!
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: false, activeTray: true, agentSessionId: "agent-1" },
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "5", busy: false, focused: true, activeTray: true, agentSessionId: "agent-order2" },
+        ],
+        agentQueue: {
+          openDiscussionId: "",
+          sessions: [
+            { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", state: "idle", stateLabel: "Idle" },
+            { kind: "agent", id: "agent-order2", provider: "antigravity", providerLabel: "Agy", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "5", state: "working", stateLabel: "Working" },
+            { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "idle", stateLabel: "Idle", summaryRevision: 4, boundImplementerSessionId: "agent-order2" },
+          ],
+        },
+      }),
+    );
+    assert.equal(env.document.getElementById("mobile-discussion-view").hidden, true, "mobile must switch to implementer once parent.status arrives");
+    assert.ok(env.document.getElementById("mobile-active-title").textContent.includes("Agy"));
+
+    // R2-Section 8: Archiving the selected discussion removes it from status.agentQueue.sessions ->
+    // mobile reconciles selectedDiscussionId instead of stranding on a dead archived view!
+    ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+    assert.equal(env.document.getElementById("mobile-discussion-view").hidden, false);
+
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "5", busy: false, focused: true, activeTray: true, agentSessionId: "agent-order2" },
+        ],
+        agentQueue: {
+          openDiscussionId: "",
+          sessions: [
+            { kind: "agent", id: "agent-order2", provider: "antigravity", providerLabel: "Agy", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "5", state: "working", stateLabel: "Working" },
+          ],
+        },
+      }),
+    );
+    assert.equal(env.document.getElementById("mobile-discussion-view").hidden, true, "archived/removed discussion must clear cleanly on mobile");
+  } finally {
+    env.cleanup();
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
   await testDesktopClientIntegrationBehavior();
   testMobileDiscussionBehavior();
+  testDesktopRound2Hardening();
+  testMobileRound2Hardening();
+  await testMobileRound2HandoffArchiveAndReconnect();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

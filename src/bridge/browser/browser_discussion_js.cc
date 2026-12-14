@@ -56,15 +56,18 @@ std::string browser_discussion_js() {
       { key: "codex,claude", label: "Codex + Claude", list: ["codex", "claude"] },
     ];
 
+    const CLIENT_TAB_ID = Math.random().toString(36).slice(2, 10);
     let openId = null;
     let activeDetail = null;
     let selectedParticipantKey = PARTICIPANT_PRESETS[0].key;
     let handoffSelectedProvider = "";
     let handoffTarget = null;
+    let handoffRequestCounter = 0;
     let pendingHandoffSubmission = null;
-    let lastSeenQueueNotice = "";
     let transcriptExpanded = false;
     let transcriptLoading = false;
+    let transcriptRetryOnOpen = false;
+    let transcriptLoadedTurnCount = 0;
     let transcriptRequestCounter = 0;
     let pendingTranscriptRequest = null;
     let transcriptState = {
@@ -78,6 +81,7 @@ std::string browser_discussion_js() {
     let pendingScrollTurnNumber = null;
     let highlightedTurnNumber = null;
     const selectedDecisions = new Map();
+    const draftsByDiscussionId = new Map();
     const lastAckedRevisionById = new Map();
 
     function setComposerNotice(text) {
@@ -107,14 +111,20 @@ std::string browser_discussion_js() {
     }
 
     function composeNudgePayload(freeText, decisionMap) {
-      const answeredDecisionIds = Array.from(decisionMap.keys());
+      const trimmedFreeText = String(freeText || "").trim();
+      const answeredDecisionIds = [];
+      const unansweredCustomIds = [];
       const structuredLines = [];
       for (const [decId, chosen] of decisionMap.entries()) {
         if (chosen) {
           structuredLines.push(`${decId}: ${chosen}`);
+          answeredDecisionIds.push(decId);
+        } else if (trimmedFreeText.length > 0) {
+          answeredDecisionIds.push(decId);
+        } else {
+          unansweredCustomIds.push(decId);
         }
       }
-      const trimmedFreeText = String(freeText || "").trim();
       const parts = [];
       if (structuredLines.length > 0) {
         parts.push(structuredLines.join("\n"));
@@ -122,11 +132,8 @@ std::string browser_discussion_js() {
       if (trimmedFreeText) {
         parts.push(trimmedFreeText);
       }
-      let message = parts.join("\n\n");
-      if (!message && answeredDecisionIds.length > 0) {
-        message = `Answered decisions: ${answeredDecisionIds.join(", ")}`;
-      }
-      return { message, answeredDecisionIds };
+      const message = parts.join("\n\n");
+      return { message, answeredDecisionIds, unansweredCustomIds };
     }
 
     function isDetailHandoffEligible(detail) {
@@ -162,6 +169,8 @@ std::string browser_discussion_js() {
     function resetTranscript(discussionId) {
       transcriptExpanded = false;
       transcriptLoading = false;
+      transcriptRetryOnOpen = false;
+      transcriptLoadedTurnCount = 0;
       pendingTranscriptRequest = null;
       pendingScrollTurnNumber = null;
       highlightedTurnNumber = null;
@@ -173,6 +182,24 @@ std::string browser_discussion_js() {
         hasMore: false,
         turns: [],
       };
+    }
+
+    function saveCurrentDraft() {
+      if (!openId || !nudgeInput) {
+        return;
+      }
+      if (nudgeInput.value) {
+        draftsByDiscussionId.set(openId, nudgeInput.value);
+      } else {
+        draftsByDiscussionId.delete(openId);
+      }
+    }
+
+    function restoreDraftFor(discussionId) {
+      if (!nudgeInput) {
+        return;
+      }
+      nudgeInput.value = (discussionId && draftsByDiscussionId.get(discussionId)) || "";
     }
 
     function moveFocusIntoPanel() {
@@ -202,6 +229,7 @@ std::string browser_discussion_js() {
       panelEl.setAttribute("aria-hidden", String(!visible));
       if (wasHidden && visible) {
         moveFocusIntoPanel();
+        maybeMarkSeen();
       }
       if (wasHidden !== panelEl.hidden && typeof onPanelStateChange === "function") {
         onPanelStateChange(visible);
@@ -243,7 +271,7 @@ std::string browser_discussion_js() {
       if (!openId || transcriptLoading) {
         return;
       }
-      const requestId = `dtr-${++transcriptRequestCounter}-${Date.now()}`;
+      const requestId = `dtr-${CLIENT_TAB_ID}-${++transcriptRequestCounter}`;
       pendingTranscriptRequest = {
         requestId,
         discussionId: openId,
@@ -251,6 +279,7 @@ std::string browser_discussion_js() {
         fromProseByteOffset,
       };
       transcriptLoading = true;
+      transcriptRetryOnOpen = false;
       renderBody();
       const sent = sendDiscussionAction({
         action: "loadTranscript",
@@ -262,6 +291,7 @@ std::string browser_discussion_js() {
       });
       if (sent !== true) {
         transcriptLoading = false;
+        transcriptRetryOnOpen = true;
         pendingTranscriptRequest = null;
         renderBody();
       }
@@ -901,11 +931,16 @@ std::string browser_discussion_js() {
         : `Show Full Transcript (${totalTurns} turns)`;
       toggleBtn.addEventListener("click", () => {
         transcriptExpanded = !transcriptExpanded;
-        if (transcriptExpanded &&
-            (transcriptState.discussionId !== activeDetail.id ||
-             transcriptState.turns.length === 0) &&
-            totalTurns > 0) {
-          requestTranscriptPage(0);
+        const sameDisc = transcriptState.discussionId === activeDetail.id;
+        const needsFetch = !sameDisc ||
+          transcriptState.turns.length === 0 ||
+          totalTurns > transcriptLoadedTurnCount ||
+          transcriptState.nextProseByteOffset > 0;
+        if (transcriptExpanded && totalTurns > 0 && needsFetch) {
+          requestTranscriptPage(
+            sameDisc ? transcriptState.nextIndex : 0,
+            sameDisc ? transcriptState.nextProseByteOffset : 0,
+          );
           return;
         }
         renderBody();
@@ -1014,12 +1049,16 @@ std::string browser_discussion_js() {
         return;
       }
       const changed = openId !== discussionId;
+      if (changed) {
+        saveCurrentDraft();
+      }
       openId = discussionId;
       if (changed) {
         activeDetail = null;
         selectedDecisions.clear();
         setComposerNotice("");
         resetTranscript(discussionId);
+        restoreDraftFor(discussionId);
       }
       renderAll();
       moveFocusIntoPanel();
@@ -1028,6 +1067,7 @@ std::string browser_discussion_js() {
 
     function closePanel() {
       const prev = openId;
+      saveCurrentDraft();
       openId = null;
       syncPanelVisibility();
       if (prev) {
@@ -1040,11 +1080,19 @@ std::string browser_discussion_js() {
       if (!openId || !nudgeInput) {
         return;
       }
-      const { message, answeredDecisionIds } = composeNudgePayload(
+      if (!activeDetail || activeDetail.id !== openId) {
+        setComposerNotice("Loading discussion \u2014 wait a moment before sending your nudge.");
+        return;
+      }
+      const { message, answeredDecisionIds, unansweredCustomIds } = composeNudgePayload(
         nudgeInput.value,
         selectedDecisions,
       );
-      if (!message && answeredDecisionIds.length === 0) {
+      if (!message) {
+        if (unansweredCustomIds.length > 0) {
+          setComposerNotice("Type your answer in the nudge box before sending.");
+          nudgeInput.focus();
+        }
         return;
       }
       const sent = sendDiscussionAction({
@@ -1057,9 +1105,18 @@ std::string browser_discussion_js() {
         setComposerNotice("Disconnected \u2014 nudge not sent; your draft has been preserved.");
         return;
       }
-      setComposerNotice("");
       nudgeInput.value = "";
-      selectedDecisions.clear();
+      draftsByDiscussionId.delete(openId);
+      for (const decId of answeredDecisionIds) {
+        selectedDecisions.delete(decId);
+      }
+      if (unansweredCustomIds.length > 0) {
+        setComposerNotice(
+          `Custom decision(s) ${unansweredCustomIds.join(", ")} stayed open \u2014 type an answer to close them.`,
+        );
+      } else {
+        setComposerNotice("");
+      }
       renderComposerChips();
       renderBody();
     }
@@ -1200,7 +1257,7 @@ std::string browser_discussion_js() {
       }
     }
 
-    function bindHandoffTargetFromDetail(detail) {
+    function bindHandoffTargetFromDetail(detail, preferFreshPreview = false) {
       const participants = Array.isArray(detail.participants)
         ? detail.participants.map((p) => ({ wire: p.wire, label: p.label || p.wire }))
         : [];
@@ -1225,7 +1282,9 @@ std::string browser_discussion_js() {
         handoffReplaceCheckbox.checked = false;
       }
       if (handoffPromptInput) {
-        handoffPromptInput.value = detail.approvedHandoffPrompt || detail.handoffPromptPreview || "";
+        handoffPromptInput.value = preferFreshPreview
+          ? (detail.handoffPromptPreview || detail.approvedHandoffPrompt || "")
+          : (detail.approvedHandoffPrompt || detail.handoffPromptPreview || "");
       }
       setHandoffError("");
       renderHandoffProviders();
@@ -1237,7 +1296,7 @@ std::string browser_discussion_js() {
         return;
       }
       pendingHandoffSubmission = null;
-      bindHandoffTargetFromDetail(detail);
+      bindHandoffTargetFromDetail(detail, false);
       if (!handoffDialog.open) {
         handoffDialog.showModal();
       }
@@ -1256,7 +1315,7 @@ std::string browser_discussion_js() {
         return;
       }
       pendingHandoffSubmission = null;
-      bindHandoffTargetFromDetail(handoffTarget.latestDetail);
+      bindHandoffTargetFromDetail(handoffTarget.latestDetail, true);
     }
 
     function submitHandoffDialog() {
@@ -1284,6 +1343,7 @@ std::string browser_discussion_js() {
       }
       setHandoffError("");
       armPendingDesktopClaim();
+      const requestId = `dho-${CLIENT_TAB_ID}-${++handoffRequestCounter}`;
       const sent = sendDiscussionAction({
         action: "handoff",
         discussionId: handoffTarget.discussionId,
@@ -1291,15 +1351,16 @@ std::string browser_discussion_js() {
         provider: handoffSelectedProvider,
         prompt: promptValue,
         allowReplaceLiveImplementer: allowReplace,
+        requestId,
       });
       if (sent !== true) {
         setHandoffError("Disconnected \u2014 handoff not sent.");
         return;
       }
       pendingHandoffSubmission = {
+        requestId,
         discussionId: handoffTarget.discussionId,
         previousBoundSessionId: handoffTarget.boundImplementerSessionId || null,
-        noticeBefore: lastSeenQueueNotice,
       };
       syncHandoffDialogState();
     }
@@ -1311,6 +1372,7 @@ std::string browser_discussion_js() {
       });
     }
     if (nudgeInput) {
+      nudgeInput.addEventListener("input", saveCurrentDraft);
       nudgeInput.addEventListener("keydown", (event) => {
         if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
           event.preventDefault();
@@ -1403,6 +1465,22 @@ std::string browser_discussion_js() {
         openDiscussion(detail.discussionId);
         return;
       }
+      if (detail.event === "discussionHandoffResult") {
+        if (!pendingHandoffSubmission || detail.requestId !== pendingHandoffSubmission.requestId) {
+          return;
+        }
+        pendingHandoffSubmission = null;
+        if (detail.ok) {
+          handoffTarget = null;
+          if (handoffDialog && handoffDialog.open) {
+            handoffDialog.close();
+          }
+        } else {
+          setHandoffError(detail.error || "Handoff rejected by server.");
+          syncHandoffDialogState();
+        }
+        return;
+      }
       if (detail.event === "discussionDetail" && detail.discussion) {
         const next = detail.discussion;
         if (handoffDialog && handoffDialog.open && handoffTarget &&
@@ -1442,15 +1520,18 @@ std::string browser_discussion_js() {
         return;
       }
       if (detail.event === "discussionTranscriptPage" && detail.discussionId) {
+        const fromIdx = Number(detail.fromIndex ?? 0);
+        const fromOff = Number(detail.fromProseByteOffset ?? 0);
         if (!pendingTranscriptRequest || detail.discussionId !== openId ||
-            detail.requestId !== pendingTranscriptRequest.requestId) {
+            detail.requestId !== pendingTranscriptRequest.requestId ||
+            fromIdx !== pendingTranscriptRequest.fromIndex ||
+            fromOff !== pendingTranscriptRequest.fromProseByteOffset) {
           return;
         }
         pendingTranscriptRequest = null;
         transcriptLoading = false;
+        transcriptRetryOnOpen = false;
         const incoming = Array.isArray(detail.turns) ? detail.turns : [];
-        const fromIdx = Number(detail.fromIndex || 0);
-        const fromOff = Number(detail.fromProseByteOffset || 0);
         if (transcriptState.discussionId !== detail.discussionId ||
             (fromIdx === 0 && fromOff === 0)) {
           transcriptState = {
@@ -1479,6 +1560,10 @@ std::string browser_discussion_js() {
           transcriptState.nextProseByteOffset = Number(detail.nextProseByteOffset ?? 0);
           transcriptState.hasMore = Boolean(detail.hasMore);
         }
+        transcriptLoadedTurnCount = Math.max(
+          transcriptLoadedTurnCount,
+          transcriptState.turns.length,
+        );
         renderBody();
         if (pendingScrollTurnNumber !== null) {
           const found = transcriptState.turns.some(
@@ -1505,7 +1590,6 @@ std::string browser_discussion_js() {
     window.addEventListener("focus", maybeMarkSeen);
 
     function applyAgentQueueStatus(queue) {
-      const queueNotice = typeof queue?.notice === "string" ? queue.notice : "";
       const serverOpenId = typeof queue?.openDiscussionId === "string" &&
           queue.openDiscussionId.length > 0
         ? queue.openDiscussionId
@@ -1520,25 +1604,21 @@ std::string browser_discussion_js() {
           handoffRow && handoffRow.boundImplementerSessionId &&
           handoffRow.boundImplementerSessionId !== pendingHandoffSubmission.previousBoundSessionId,
         );
-        if (confirmedBound || serverOpenId !== pendingHandoffSubmission.discussionId) {
+        if (confirmedBound) {
           pendingHandoffSubmission = null;
           handoffTarget = null;
           if (handoffDialog && handoffDialog.open) {
             handoffDialog.close();
           }
-        } else if (queueNotice && queueNotice !== pendingHandoffSubmission.noticeBefore) {
-          pendingHandoffSubmission = null;
-          setHandoffError(queueNotice);
-          syncHandoffDialogState();
         }
       }
-      lastSeenQueueNotice = queueNotice;
 
       if (serverOpenId !== null && serverOpenId !== openId) {
         openDiscussion(serverOpenId);
         return;
       }
       if (serverOpenId === null && openId !== null) {
+        saveCurrentDraft();
         openId = null;
         activeDetail = null;
         syncPanelVisibility();
@@ -1558,6 +1638,9 @@ std::string browser_discussion_js() {
     }
 
     function onSocketClose() {
+      if (pendingTranscriptRequest !== null || transcriptLoading) {
+        transcriptRetryOnOpen = true;
+      }
       transcriptLoading = false;
       pendingTranscriptRequest = null;
       lastAckedRevisionById.clear();
@@ -1573,9 +1656,13 @@ std::string browser_discussion_js() {
       if (openId !== null) {
         sendDiscussionAction({ action: "refreshDetail", discussionId: openId });
         maybeMarkSeen();
-        if (transcriptExpanded && transcriptState.discussionId === openId &&
-            transcriptState.turns.length === 0 && !transcriptLoading) {
-          requestTranscriptPage(0, 0);
+        const needsTranscriptRetry = transcriptExpanded &&
+          transcriptState.discussionId === openId && !transcriptLoading &&
+          (transcriptRetryOnOpen || transcriptState.turns.length === 0 ||
+           transcriptState.nextProseByteOffset > 0);
+        if (needsTranscriptRetry) {
+          transcriptRetryOnOpen = false;
+          requestTranscriptPage(transcriptState.nextIndex, transcriptState.nextProseByteOffset);
         }
       }
     }

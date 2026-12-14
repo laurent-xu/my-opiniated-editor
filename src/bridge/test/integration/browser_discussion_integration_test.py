@@ -727,18 +727,22 @@ wait "$child_pid"
                 timeout_seconds=6.0,
             )
 
-            # 4. H10: Multi-client archive confirmation requires exact discussionId + generation!
+            # 4. H10 + R2-H2: Multi-client archive confirmation exposes topic, requires exact
+            # discussionId + generation, and refuses to overwrite active pending confirmation
+            # for another live working discussion!
             client1.send_discussion_action(
                 {"action": "archive", "discussionId": "disc-1"}
             )
             pending_status = client1.read_parent_status_where(
                 lambda s: s.get("agentQueue", {}).get("pendingArchiveDiscussionId")
                 == "disc-1"
+                and s.get("agentQueue", {}).get("pendingArchiveDiscussionTopic")
+                == "Quoted workspace safety test"
                 and int(
                     s.get("agentQueue", {}).get("pendingArchiveDiscussionGeneration", 0)
                 )
                 >= 1,
-                "working archive sets pendingArchiveDiscussionId and generation",
+                "working archive sets pendingArchiveDiscussionId, topic, and generation",
                 timeout_seconds=6.0,
             )
             gen = int(
@@ -1032,6 +1036,364 @@ printf '{{"session_id":"codex-resume-42","hook_event_name":"Stop","prompt":"Done
             if client is not None:
                 client.close()
             stop_bridge(process)
+
+    def test_ordinary_agent_cd_resume_failed_handoff_cd_and_unknown_tray_rejection(
+        self,
+    ):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r2-ws-{port}"
+        home_dir = tmp_dir / "home"
+        ordinary_subdir = tmp_dir / "ordinary-cd-subdir"
+        vanishing_dir = tmp_dir / "vanishing-external-proj"
+        valid_dir = tmp_dir / "valid-external-proj"
+        for d in (home_dir, ordinary_subdir, vanishing_dir, valid_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        home_dir = home_dir.resolve()
+        ordinary_subdir = ordinary_subdir.resolve()
+        vanishing_dir = vanishing_dir.resolve()
+        valid_dir = valid_dir.resolve()
+
+        codex_log = tmp_dir / "codex-r2.log"
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r2.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r2-1","status":"SUCCESS","response":"Proposal.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Keep it minimal.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Scope\\",\\"recommendation\\":\\"Minimal\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Simple\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r2.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Clean"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+
+printf 'PWD=%s|ARGS=%s\\n' "$(pwd)" "$*" >> "{codex_log}"
+printf '{{"session_id":"codex-ord-77","hook_event_name":"Stop","prompt":"Done"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            # 1. R2-H9: Unknown trayKey on discussion create MUST be rejected at ingress.
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Unknown tray rejection test",
+                    "trayKey": "worktree:/nonexistent/" + ("x" * 256),
+                    "workspacePath": str(valid_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: "unknown destination tray"
+                in (s.get("agentQueue", {}).get("notice") or "").lower(),
+                "unknown trayKey rejected cleanly at create ingress",
+                timeout_seconds=6.0,
+            )
+
+            # 2. R2-H10: Ordinary agent launch after cd into a subdir MUST resume in that subdir!
+            client.send_pane_input(
+                "anonymous:1",
+                1,
+                f"cd '{ordinary_subdir}' && printf '__IN_SUBDIR__\\n'\r".encode(
+                    "utf-8"
+                ),
+            )
+            client.read_pane_output_until("__IN_SUBDIR__", timeout_seconds=8.0)
+
+            client.send_agent_action({"action": "launch", "provider": "codex"})
+            ord_status = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion" and r.get("resumable") is True
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "ordinary Codex launched and recorded resumable session id",
+                timeout_seconds=12.0,
+            )
+            ord_id = next(
+                r["id"]
+                for r in ord_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion" and r.get("resumable") is True
+            )
+            first_log = wait_for_file(codex_log, timeout_seconds=8.0)
+            self.assertIn(f"PWD={ordinary_subdir}|", first_log)
+
+            # Archive ordinary agent, cd back to home_dir, then resume -> MUST run in ordinary_subdir!
+            client.send_agent_action({"action": "archive", "sessionId": ord_id})
+            client.read_parent_status_where(
+                lambda s: not any(
+                    r.get("id") == ord_id
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "ordinary Codex archived",
+                timeout_seconds=8.0,
+            )
+            client.send_pane_input(
+                "anonymous:1",
+                1,
+                f"cd '{home_dir}' && printf '__BACK_HOME__\\n'\r".encode("utf-8"),
+            )
+            client.read_pane_output_until("__BACK_HOME__", timeout_seconds=8.0)
+
+            client.send_agent_action({"action": "focus", "sessionId": ord_id})
+            deadline = time.monotonic() + 10.0
+            lines: list[str] = []
+            while time.monotonic() < deadline:
+                if codex_log.exists():
+                    lines = codex_log.read_text(encoding="utf-8").strip().splitlines()
+                    if len(lines) >= 2:
+                        break
+                time.sleep(0.05)
+            self.assertGreaterEqual(len(lines), 2, lines)
+            self.assertIn(f"PWD={ordinary_subdir}|", lines[1])
+            self.assertIn("resume codex-ord-77", lines[1])
+
+            # 3. R2-H11 + R2-H4: Failed workspace directory handoff emits correlated
+            # discussionHandoffResult(ok=False) and creates ZERO implementer binding or session!
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Vanishing directory handoff guard",
+                    "workspacePath": str(vanishing_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            vanish_settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled in vanishing_dir",
+                timeout_seconds=12.0,
+            )
+            vanish_rev = int(
+                next(
+                    r
+                    for r in vanish_settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+            vanishing_dir.rmdir()
+
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": vanish_rev,
+                    "provider": "codex",
+                    "prompt": "Should fail because workspace vanished",
+                    "requestId": "req-vanished-dir",
+                }
+            )
+            failed_result = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-vanished-dir",
+                "correlated discussionHandoffResult returned for vanished directory",
+                timeout_seconds=8.0,
+            )
+            self.assertIs(failed_result.get("ok"), False)
+            self.assertTrue(bool(failed_result.get("error")))
+            after_fail = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion" and r.get("id") == "disc-1"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "status after failed handoff",
+                timeout_seconds=6.0,
+            )
+            disc1_after_fail = next(
+                r
+                for r in after_fail["agentQueue"]["sessions"]
+                if r.get("id") == "disc-1"
+            )
+            self.assertFalse(bool(disc1_after_fail.get("boundImplementerSessionId")))
+
+            # 4. Successful handoff emits correlated discussionHandoffResult(ok=True, sessionId=...).
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Valid correlated handoff",
+                    "workspacePath": str(valid_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            valid_settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-2"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-2 settled in valid_dir",
+                timeout_seconds=12.0,
+            )
+            valid_rev = int(
+                next(
+                    r
+                    for r in valid_settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-2"
+                )["summaryRevision"]
+            )
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-2",
+                    "summaryRevision": valid_rev,
+                    "provider": "codex",
+                    "prompt": "Build valid service",
+                    "requestId": "req-valid-handoff",
+                }
+            )
+            ok_result = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-valid-handoff",
+                "correlated discussionHandoffResult(ok=True) emitted",
+                timeout_seconds=12.0,
+            )
+            self.assertIs(ok_result.get("ok"), True)
+            self.assertTrue(bool(ok_result.get("sessionId")))
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_shutdown_interrupts_prompt_wait_and_reaps_all_descendants(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r2-shutdown-{port}"
+        home_dir = tmp_dir / "home"
+        project_dir = tmp_dir / "proj"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        home_dir = home_dir.resolve()
+        project_dir = project_dir.resolve()
+
+        provider_pids_file = tmp_dir / "provider-pids.txt"
+        slow_shell_gate = tmp_dir / "slow-shell.gate"
+        slow_shell_pids_file = tmp_dir / "slow-shell-pids.txt"
+
+        # When slow_shell_gate exists, newly spawned bash/zsh panes block BEFORE _moe_prompt_ready
+        # while holding a sleep 60 descendant so wait_for_pane_prompt_ready() is genuinely active.
+        slow_rc = f"""if [ -f "{slow_shell_gate}" ]; then
+  sleep 60 &
+  slow_child=$!
+  printf '%s %s\\n' "$$" "$slow_child" > "{slow_shell_pids_file}"
+  wait "$slow_child"
+fi
+"""
+        (home_dir / ".bashrc").write_text(slow_rc, encoding="utf-8")
+        (home_dir / ".zshrc").write_text(slow_rc, encoding="utf-8")
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-shutdown.sh",
+            f"""#!/bin/sh
+sleep 60 &
+child_pid=$!
+printf '%s %s\\n' "$$" "$child_pid" > "{provider_pids_file}"
+wait "$child_pid"
+""",
+        )
+
+        extra_env = {
+            "HOME": str(home_dir),
+            "ZDOTDIR": str(home_dir),
+            "MOE_AGY_COMMAND": fake_agy,
+            "MOE_CODEX_COMMAND": "/bin/false",
+        }
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment=extra_env,
+        )
+        client = None
+        provider_pids: list[int] = []
+        slow_shell_pids: list[int] = []
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            # 1. Start a working discussion with a running headless provider + sleep 60 descendant.
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Shutdown during provider + prompt wait",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            provider_pids = [
+                int(tok)
+                for tok in wait_for_file(provider_pids_file, timeout_seconds=8.0)
+                .strip()
+                .split()
+            ]
+            self.assertEqual(len(provider_pids), 2)
+
+            # 2. Gate new shells so anonymous:2 never emits _moe_prompt_ready, then trigger a
+            # launch on anonymous:2 so parent enters wait_for_pane_prompt_ready().
+            slow_shell_gate.write_text("hold\n", encoding="utf-8")
+            client.send_tray_switch(2)
+            client.read_parent_status_until({"trayKey": "anonymous:2"})
+            slow_shell_pids = [
+                int(tok)
+                for tok in wait_for_file(slow_shell_pids_file, timeout_seconds=8.0)
+                .strip()
+                .split()
+            ]
+            self.assertEqual(len(slow_shell_pids), 2)
+
+            client.send_agent_action({"action": "launch", "provider": "codex"})
+            # launch_agent_in_tray publishes a status frame right before wait_for_pane_prompt_ready().
+            client.read_parent_status_until({"trayKey": "anonymous:2"})
+        finally:
+            if client is not None:
+                client.close()
+            t0 = time.monotonic()
+            stop_bridge(process)
+            shutdown_elapsed = time.monotonic() - t0
+
+        # R2-H8: Shutdown MUST interrupt wait_for_pane_prompt_ready() well before its 5s timeout
+        # and reap BOTH the headless provider tree AND the blocked shell tree cleanly!
+        self.assertLess(
+            shutdown_elapsed,
+            3.5,
+            f"bridge shutdown took {shutdown_elapsed:.2f}s (blocked in prompt wait)",
+        )
+        self.assertEqual(len(provider_pids), 2)
+        self.assertEqual(len(slow_shell_pids), 2)
+        for pid in provider_pids + slow_shell_pids:
+            wait_for_process_exit(pid, timeout_seconds=3.0)
 
 
 if __name__ == "__main__":

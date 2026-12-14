@@ -99,6 +99,7 @@ std::string browser_client_js() {
   let paneMode = "none";
   let paneSelectedNodes = 0;
   let agentQueue = null;
+  let armedArchiveConfirm = null;
   let clipboardStatus = null;
   let ledgerStatus = null;
   let latestRepositories = [];
@@ -266,7 +267,16 @@ std::string browser_client_js() {
     } else if (agentQueue?.pendingArchiveSessionId) {
       parts.push("Archive working agent? Y confirm; N or Esc cancel");
     } else if (agentQueue?.pendingArchiveDiscussionId) {
-      parts.push("Archive working discussion? Y confirm; N or Esc cancel");
+      const label = armedArchiveConfirm && armedArchiveConfirm.kind === "discussion"
+        ? (armedArchiveConfirm.topic
+            ? `"${armedArchiveConfirm.topic}" (${armedArchiveConfirm.discussionId})`
+            : armedArchiveConfirm.discussionId)
+        : agentQueue.pendingArchiveDiscussionId;
+      parts.push(
+        armedArchiveConfirm?.replaced
+          ? `Archive target changed to ${label} \u2014 press Y twice to confirm; N or Esc cancel`
+          : `Archive working discussion ${label}? Y confirm; N or Esc cancel`,
+      );
     } else if (activeOverlay === "clipboardPicker") {
       parts.push(
         "Clipboard",
@@ -362,14 +372,52 @@ std::string browser_client_js() {
     } else {
       agentSideNoticeElement.hidden = true;
     }
-    const hasPendingArchive = Boolean(
-      agentQueue?.pendingArchiveSessionId || agentQueue?.pendingArchiveDiscussionId,
-    );
+    const pendingDiscId = agentQueue?.pendingArchiveDiscussionId || "";
+    const pendingDiscGen = Number(agentQueue?.pendingArchiveDiscussionGeneration || 0);
+    const pendingDiscTopic = agentQueue?.pendingArchiveDiscussionTopic || "";
+    const pendingAgentId = agentQueue?.pendingArchiveSessionId || "";
+    const hasPendingArchive = Boolean(pendingDiscId || pendingAgentId);
+    if (!hasPendingArchive) {
+      armedArchiveConfirm = null;
+    } else if (pendingDiscId) {
+      const sameTarget = armedArchiveConfirm !== null &&
+        armedArchiveConfirm.kind === "discussion" &&
+        armedArchiveConfirm.discussionId === pendingDiscId &&
+        armedArchiveConfirm.generation === pendingDiscGen;
+      if (!sameTarget) {
+        const replaced = armedArchiveConfirm !== null;
+        armedArchiveConfirm = {
+          kind: "discussion",
+          discussionId: pendingDiscId,
+          generation: pendingDiscGen,
+          topic: pendingDiscTopic,
+          replaced,
+        };
+      }
+    } else {
+      const sameTarget = armedArchiveConfirm !== null &&
+        armedArchiveConfirm.kind === "agent" &&
+        armedArchiveConfirm.sessionId === pendingAgentId;
+      if (!sameTarget) {
+        armedArchiveConfirm = {
+          kind: "agent",
+          sessionId: pendingAgentId,
+          replaced: armedArchiveConfirm !== null,
+        };
+      }
+    }
     agentArchiveConfirmElement.hidden = !hasPendingArchive;
     if (agentArchiveConfirmTextElement) {
-      agentArchiveConfirmTextElement.textContent = agentQueue?.pendingArchiveDiscussionId
-        ? "Stop working discussion and archive?"
-        : "Stop working agent and archive?";
+      if (armedArchiveConfirm && armedArchiveConfirm.kind === "discussion") {
+        const label = armedArchiveConfirm.topic
+          ? `"${armedArchiveConfirm.topic}" (${armedArchiveConfirm.discussionId})`
+          : armedArchiveConfirm.discussionId;
+        agentArchiveConfirmTextElement.textContent = armedArchiveConfirm.replaced
+          ? `Archive target changed to ${label} \u2014 press Y again or click to confirm`
+          : `Stop working discussion ${label} and archive?`;
+      } else {
+        agentArchiveConfirmTextElement.textContent = "Stop working agent and archive?";
+      }
     }
 
     const sessions = agentQueue?.sessions || [];
@@ -1791,32 +1839,50 @@ std::string browser_client_js() {
     sendAgentAction({ action: "togglePicker" });
     focusActiveTerminal();
   });
-  agentArchiveConfirmYesButton.addEventListener("click", () => {
-    if (agentQueue?.pendingArchiveDiscussionId) {
+  function submitArmedArchiveConfirmation(confirmed) {
+    if (!armedArchiveConfirm) {
+      return false;
+    }
+    if (confirmed && armedArchiveConfirm.replaced) {
+      // A second client replaced the pending confirmation while the user was looking at the old
+      // target: require explicit re-confirmation so a stray 'Y' or click cannot archive the
+      // replacement target accidentally.
+      armedArchiveConfirm.replaced = false;
+      if (agentArchiveConfirmTextElement && armedArchiveConfirm.kind === "discussion") {
+        const label = armedArchiveConfirm.topic
+          ? `"${armedArchiveConfirm.topic}" (${armedArchiveConfirm.discussionId})`
+          : armedArchiveConfirm.discussionId;
+        agentArchiveConfirmTextElement.textContent =
+          `Confirm archive of ${label}? Press Y again or click Stop & Archive.`;
+      } else if (agentArchiveConfirmTextElement) {
+        agentArchiveConfirmTextElement.textContent =
+          "Confirm archive of working agent? Press Y again or click Stop & Archive.";
+      }
+      renderStatus();
+      return true;
+    }
+    const target = armedArchiveConfirm;
+    if (target.kind === "discussion") {
       sendDiscussionAction({
         action: "confirmArchive",
-        discussionId: agentQueue.pendingArchiveDiscussionId,
-        confirmationGeneration: Number(agentQueue.pendingArchiveDiscussionGeneration || 0),
-        confirmed: true,
+        discussionId: target.discussionId,
+        confirmationGeneration: target.generation,
+        confirmed,
       });
     } else {
-      sendAgentAction({ action: "confirmArchive", confirmed: true });
+      sendAgentAction({ action: "confirmArchive", confirmed });
     }
+    return true;
+  }
+
+  agentArchiveConfirmYesButton.addEventListener("click", () => {
+    submitArmedArchiveConfirmation(true);
     if (!discussionPanel.isOpen()) {
       focusActiveTerminal();
     }
   });
   agentArchiveConfirmNoButton.addEventListener("click", () => {
-    if (agentQueue?.pendingArchiveDiscussionId) {
-      sendDiscussionAction({
-        action: "confirmArchive",
-        discussionId: agentQueue.pendingArchiveDiscussionId,
-        confirmationGeneration: Number(agentQueue.pendingArchiveDiscussionGeneration || 0),
-        confirmed: false,
-      });
-    } else {
-      sendAgentAction({ action: "confirmArchive", confirmed: false });
-    }
+    submitArmedArchiveConfirmation(false);
     if (!discussionPanel.isOpen()) {
       focusActiveTerminal();
     }
@@ -2377,18 +2443,22 @@ std::string browser_client_js() {
       paneTextSelection.handleKey(event);
       return { type: KeyActionType.CONSUME };
     }
-    if ((agentQueue?.pendingArchiveSessionId || agentQueue?.pendingArchiveDiscussionId) &&
+    if (armedArchiveConfirm !== null &&
         !event.altKey && !event.ctrlKey && !event.metaKey) {
       if (!event.repeat) {
         const decision = trayActionConfirmationFromKey(event);
         if (decision !== null) {
-          if (agentQueue?.pendingArchiveDiscussionId) {
+          if (decision === "y" && armedArchiveConfirm.replaced) {
+            submitArmedArchiveConfirmation(true);
+            return { type: KeyActionType.CONSUME };
+          }
+          if (armedArchiveConfirm.kind === "discussion") {
             return {
               type: KeyActionType.DISCUSSION_ACTION,
               payload: {
                 action: "confirmArchive",
-                discussionId: agentQueue.pendingArchiveDiscussionId,
-                confirmationGeneration: Number(agentQueue.pendingArchiveDiscussionGeneration || 0),
+                discussionId: armedArchiveConfirm.discussionId,
+                confirmationGeneration: armedArchiveConfirm.generation,
                 confirmed: decision === "y",
               },
             };
@@ -2571,7 +2641,7 @@ std::string browser_client_js() {
         return dispatchKeyAction(event, action);
       }
     }
-    if ((agentQueue?.pendingArchiveSessionId || agentQueue?.pendingArchiveDiscussionId) &&
+    if (armedArchiveConfirm !== null &&
         !isEditableElement(document.activeElement) &&
         !event.altKey && !event.ctrlKey && !event.metaKey) {
       const decision = trayActionConfirmationFromKey(event);
@@ -2580,15 +2650,20 @@ std::string browser_client_js() {
           event.preventDefault();
           return true;
         }
+        if (decision === "y" && armedArchiveConfirm.replaced) {
+          event.preventDefault();
+          submitArmedArchiveConfirmation(true, true);
+          return true;
+        }
         return dispatchKeyAction(
           event,
-          agentQueue?.pendingArchiveDiscussionId
+          armedArchiveConfirm.kind === "discussion"
             ? {
               type: KeyActionType.DISCUSSION_ACTION,
               payload: {
                 action: "confirmArchive",
-                discussionId: agentQueue.pendingArchiveDiscussionId,
-                confirmationGeneration: Number(agentQueue.pendingArchiveDiscussionGeneration || 0),
+                discussionId: armedArchiveConfirm.discussionId,
+                confirmationGeneration: armedArchiveConfirm.generation,
                 confirmed: decision === "y",
               },
             }
