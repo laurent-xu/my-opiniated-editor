@@ -2016,6 +2016,9 @@ printf 'ran\\n' > "{live_marker}"
 if [ -f "{handoff_exit_flag}" ]; then
   exit 0
 fi
+if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
+  printf '{{"hook_event_name":"SessionStart"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
+fi
 exec sleep 30
 """,
         )
@@ -2433,6 +2436,9 @@ EOF
   printf '%s\\n' '{"type":"turn.completed"}'
   exit 0
 fi
+if [ -n "${MOE_AGENT_HOOK_FORWARDER:-}" ]; then
+  printf '{"hook_event_name":"SessionStart"}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
+fi
 exec sleep 30
 """,
         )
@@ -2649,6 +2655,9 @@ fi
 if [ -f "{closed_exit_flag}" ]; then
   printf '{{"session_id":"codex-r5-closed-99","hook_event_name":"Stop","prompt":"Done"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
   exit 0
+fi
+if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
+  printf '{{"hook_event_name":"SessionStart"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
 fi
 exec sleep 30
 """,
@@ -2883,6 +2892,9 @@ EOF
   exit 0
 fi
 printf 'ran\\n' > "{handoff_marker}"
+if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
+  printf '{{"hook_event_name":"SessionStart"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
+fi
 exec sleep 30
 """,
         )
@@ -3201,6 +3213,9 @@ if [ -f "{fast_hook_exit_flag}" ]; then
 fi
 if [ -f "{picker_archive_arm}" ]; then
   printf 'ran\\n' > "{picker_archive_ran}"
+fi
+if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
+  printf '{{"hook_event_name":"SessionStart"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
 fi
 exec sleep 30
 """,
@@ -3706,6 +3721,9 @@ fi
 if [ -f "{closed_exit_flag}" ]; then
   printf '{{"session_id":"codex-r7-closed-99","hook_event_name":"Stop","prompt":"Closing"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
   exit 0
+fi
+if [ -n "${{MOE_AGENT_HOOK_FORWARDER:-}}" ]; then
+  printf '{{"hook_event_name":"SessionStart"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null 2>&1 || true
 fi
 exec sleep 30
 """,

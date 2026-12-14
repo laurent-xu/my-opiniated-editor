@@ -263,6 +263,7 @@ void cleanup_verified_launch_files(VerifiedLaunchPaths const& paths) noexcept {
   std::filesystem::remove(paths.ticket_file, ignored);
   std::filesystem::remove(paths.claimed_file, ignored);
   std::filesystem::remove(paths.committed_file, ignored);
+  std::filesystem::remove(paths.committed_file.string() + ".ack", ignored);
   std::filesystem::remove(paths.status_file, ignored);
   std::filesystem::remove(paths.status_file.string() + ".tmp", ignored);
 }

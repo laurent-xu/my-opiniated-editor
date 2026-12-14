@@ -1,6 +1,8 @@
 #include "src/parent/agent/agent_provider_event_forwarder.h"
 
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -81,11 +83,53 @@ void try_send_to_socket(std::filesystem::path const& socket_path, std::string_vi
   }
 }
 
+bool is_valid_provider_hook_payload(std::string_view const payload) {
+  agent_wire::ProviderHookEnvelope envelope;
+  google::protobuf::json::ParseOptions options;
+  options.ignore_unknown_fields = true;
+  if (!google::protobuf::json::JsonStringToMessage(payload, &envelope, options).ok()) {
+    return false;
+  }
+  return !envelope.hook_event_name().empty() || !envelope.method().empty();
+}
+
+void try_send_verified_launch_ack(std::string_view const fifo_path, std::string_view const token) {
+  if (fifo_path.empty() || token.empty()) {
+    return;
+  }
+  std::string const path_str(fifo_path);
+  int const fd = ::open(path_str.c_str(), O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    return;
+  }
+  base::OwnedFileDescriptor const owned{base::FileDescriptor(fd)};
+  struct stat info{};
+  if (::fstat(owned.get().value(), &info) != 0 || !S_ISFIFO(info.st_mode)) {
+    return;
+  }
+  std::string line(token);
+  line.push_back('\n');
+  std::string_view remaining(line);
+  while (!remaining.empty()) {
+    ssize_t const written = ::write(owned.get().value(), remaining.data(), remaining.size());
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return;
+    }
+    remaining.remove_prefix(static_cast<std::size_t>(written));
+  }
+}
+
 }  // namespace
 
 int run_agent_provider_event_forwarder(std::istream& input, std::ostream& output) {
   std::string_view const socket_path = env_or_empty("MOE_AGENT_EVENT_SOCKET");
-  if (!socket_path.empty()) {
+  std::string_view const ack_fifo = env_or_empty("MOE_VERIFIED_LAUNCH_ACK_FIFO");
+  std::string_view const ack_token = env_or_empty("MOE_VERIFIED_LAUNCH_ACK_TOKEN");
+  bool const want_ack = !ack_fifo.empty() && !ack_token.empty();
+  if (!socket_path.empty() || want_ack) {
     std::string payload;
     payload.reserve(4096U);
     std::array<char, 4096> chunk{};
@@ -101,17 +145,23 @@ int run_agent_provider_event_forwarder(std::istream& input, std::ostream& output
     }
 
     if (!payload.empty()) {
-      agent_wire::ForwardedProviderEvent message;
-      message.set_launch_id(std::string(env_or_empty("MOE_AGENT_LAUNCH_ID")));
-      message.set_provider(std::string(env_or_empty("MOE_AGENT_PROVIDER")));
-      message.set_tray_key(std::string(env_or_empty("MOE_TRAY_KEY")));
-      message.set_pane_id(parse_u64_or_zero(env_or_empty("MOE_PANE_ID")));
-      message.set_payload(std::move(payload));
+      bool const valid_hook = want_ack && is_valid_provider_hook_payload(payload);
+      if (!socket_path.empty()) {
+        agent_wire::ForwardedProviderEvent message;
+        message.set_launch_id(std::string(env_or_empty("MOE_AGENT_LAUNCH_ID")));
+        message.set_provider(std::string(env_or_empty("MOE_AGENT_PROVIDER")));
+        message.set_tray_key(std::string(env_or_empty("MOE_TRAY_KEY")));
+        message.set_pane_id(parse_u64_or_zero(env_or_empty("MOE_PANE_ID")));
+        message.set_payload(std::move(payload));
 
-      std::string serialized;
-      if (google::protobuf::json::MessageToJsonString(message, &serialized).ok()) {
-        serialized.push_back('\n');
-        try_send_to_socket(std::filesystem::path(socket_path), serialized);
+        std::string serialized;
+        if (google::protobuf::json::MessageToJsonString(message, &serialized).ok()) {
+          serialized.push_back('\n');
+          try_send_to_socket(std::filesystem::path(socket_path), serialized);
+        }
+      }
+      if (valid_hook) {
+        try_send_verified_launch_ack(ack_fifo, ack_token);
       }
     }
   }

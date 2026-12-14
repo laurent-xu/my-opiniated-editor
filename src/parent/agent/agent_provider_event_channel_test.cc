@@ -1,8 +1,12 @@
 #include "src/parent/agent/agent_provider_event_channel.h"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -656,6 +660,65 @@ TEST(AgentProviderEventChannelTest, ScopesRepoWidePermissionsAcrossWorktreesForA
           .workspace_path = wt_one,
       });
   EXPECT_EQ(claude_explicit, (std::vector<std::string>{"claude", "--settings", "/tmp/mine.json"}));
+}
+
+TEST(AgentProviderEventChannelTest, ForwarderEmitsVerifiedLaunchAckForValidHookOnly) {
+  std::filesystem::path const base =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-verified-launch-ack";
+  std::error_code ignored;
+  std::filesystem::remove_all(base, ignored);
+  std::filesystem::create_directories(base);
+  std::filesystem::path const fifo_path = base / "launch.ack";
+  ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+  int const fifo_fd = ::open(fifo_path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+  ASSERT_GE(fifo_fd, 0);
+
+  test_support::EnvironmentGuard const sock_guard("MOE_AGENT_EVENT_SOCKET");
+  test_support::EnvironmentGuard const fifo_guard("MOE_VERIFIED_LAUNCH_ACK_FIFO");
+  test_support::EnvironmentGuard const token_guard("MOE_VERIFIED_LAUNCH_ACK_TOKEN");
+  static_cast<void>(::unsetenv("MOE_AGENT_EVENT_SOCKET"));
+  static_cast<void>(::setenv("MOE_VERIFIED_LAUNCH_ACK_FIFO", fifo_path.c_str(), 1));
+  static_cast<void>(::setenv("MOE_VERIFIED_LAUNCH_ACK_TOKEN", "r11-test-token-42", 1));
+
+  // Empty JSON object and malformed payloads must NOT emit an ack token.
+  {
+    std::istringstream empty_obj("{}");
+    std::ostringstream out;
+    EXPECT_EQ(run_agent_provider_event_forwarder(empty_obj, out), 0);
+    EXPECT_EQ(out.str(), "{}\n");
+  }
+  {
+    std::istringstream garbage("not json");
+    std::ostringstream out;
+    EXPECT_EQ(run_agent_provider_event_forwarder(garbage, out), 0);
+    EXPECT_EQ(out.str(), "{}\n");
+  }
+  std::array<char, 64> buf{};
+  EXPECT_EQ(::read(fifo_fd, buf.data(), buf.size()), -1);
+
+  // Valid SessionStart hook emits exact "<token>\n" even without MOE_AGENT_EVENT_SOCKET.
+  {
+    std::istringstream hook(R"({"hook_event_name":"SessionStart"})");
+    std::ostringstream out;
+    EXPECT_EQ(run_agent_provider_event_forwarder(hook, out), 0);
+    EXPECT_EQ(out.str(), "{}\n");
+  }
+  ssize_t const n = ::read(fifo_fd, buf.data(), buf.size());
+  ASSERT_GT(n, 0);
+  EXPECT_EQ(std::string(buf.data(), static_cast<std::size_t>(n)), "r11-test-token-42\n");
+
+  // Antigravity camelCase hookEventName also emits the exact token.
+  {
+    std::istringstream agy_hook(R"({"hookEventName":"SessionStart","conversationId":"c-1"})");
+    std::ostringstream out;
+    EXPECT_EQ(run_agent_provider_event_forwarder(agy_hook, out), 0);
+    EXPECT_EQ(out.str(), "{}\n");
+  }
+  ssize_t const n2 = ::read(fifo_fd, buf.data(), buf.size());
+  ASSERT_GT(n2, 0);
+  EXPECT_EQ(std::string(buf.data(), static_cast<std::size_t>(n2)), "r11-test-token-42\n");
+
+  ::close(fifo_fd);
 }
 
 }  // namespace
