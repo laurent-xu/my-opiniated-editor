@@ -36,10 +36,12 @@ py_test(
         "$(rootpath @nixpkgs_nodejs//:node)",
         "$(rootpath :discussion_ui_behavior_test.mjs)",
         "$(rootpath :dump_browser_assets)",
+        "$(rootpath //src/parent:dump_discussion_wire_pagination)",
     ],
     data = [
         ":discussion_ui_behavior_test.mjs",
         ":dump_browser_assets",
+        "//src/parent:dump_discussion_wire_pagination",
         "@nixpkgs_nodejs//:node",
     ],
     size = "small",

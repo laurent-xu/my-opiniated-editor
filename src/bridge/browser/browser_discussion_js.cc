@@ -252,6 +252,9 @@ std::string browser_discussion_js() {
           }
         }
       } else if (incomingOpts.length > 0) {
+        if (fromDecisionsPage && (optStart < 0 || optStart > mergedOpts.length)) {
+          inconsistent = true;
+        }
         if (optStart === 0 && !existingDec) {
           mergedOpts.length = 0;
           mergedTokens.length = 0;
@@ -2537,9 +2540,16 @@ std::string browser_discussion_js() {
           const serverNextField = String(detail.nextField ?? "");
           const serverNextByteOffset = Number(detail.nextByteOffset ?? 0);
           const totalDecisions = Number(detail.totalDecisions ?? activeDetail.totalBatchedUserDecisions ?? incoming.length);
-          const mergedIncoming = [];
+          const serverHasMore = Boolean(detail.hasMore);
+          const mergedEntries = [];
           let anyInconsistent = false;
-          if (expectedReq.fromByteOffset > 0 && incoming.length === 0) {
+
+          // R12-H1 + R12-M1: Validate cursor range, field ownership, and legal field-start vs
+          // mid-field continuation transitions BEFORE committing any merged decisions.
+          if (!Number.isInteger(totalDecisions) || totalDecisions < 0 ||
+              !Number.isInteger(serverNextIdx) || serverNextIdx < 0 ||
+              !Number.isInteger(serverNextOptIdx) || serverNextOptIdx < 0 ||
+              !Number.isInteger(serverNextByteOffset) || serverNextByteOffset < 0) {
             anyInconsistent = true;
           }
           if (serverNextField &&
@@ -2548,31 +2558,60 @@ std::string browser_discussion_js() {
               serverNextField !== "recommendation") {
             anyInconsistent = true;
           }
-          if (!anyInconsistent && serverNextField && serverNextByteOffset <= 0) {
+          if (serverNextByteOffset > 0 && !serverNextField) {
             anyInconsistent = true;
           }
+          if (!anyInconsistent && incoming.length === 0) {
+            if (expectedReq.fromByteOffset > 0 || expectedReq.fromField ||
+                fromIdx < totalDecisions || serverNextField || serverNextOptIdx > 0 ||
+                serverNextByteOffset > 0 || serverNextIdx !== totalDecisions || serverHasMore) {
+              anyInconsistent = true;
+            }
+          }
+          if (!anyInconsistent && incoming.length > 0 && (fromIdx + incoming.length) > totalDecisions) {
+            anyInconsistent = true;
+          }
+
           for (let offset = 0; !anyInconsistent && offset < incoming.length; ++offset) {
             const dec = incoming[offset];
             if (!dec || !dec.id) {
-              continue;
+              anyInconsistent = true;
+              break;
             }
-            if (offset === 0 && expectedReq.fromByteOffset > 0) {
+            if (offset === 0) {
               const incomingOpts0 = Array.isArray(dec.options) ? dec.options : [];
-              if ((expectedReq.fromField === "option" &&
-                   (Number(dec.optionByteOffset || 0) !== expectedReq.fromByteOffset ||
-                    incomingOpts0.length === 0 ||
-                    utf8ByteLength(incomingOpts0[0] || "") <= 0 ||
-                    Number(dec.optionTotalBytes || 0) <= expectedReq.fromByteOffset)) ||
-                  (expectedReq.fromField === "question" &&
-                   (Number(dec.questionByteOffset || 0) !== expectedReq.fromByteOffset ||
-                    utf8ByteLength(dec.question || "") <= 0 ||
-                    Number(dec.questionTotalBytes || 0) <= expectedReq.fromByteOffset)) ||
-                  (expectedReq.fromField === "recommendation" &&
-                   (Number(dec.recommendationByteOffset || 0) !== expectedReq.fromByteOffset ||
-                    utf8ByteLength(dec.recommendation || "") <= 0 ||
-                    Number(dec.recommendationTotalBytes || 0) <= expectedReq.fromByteOffset))) {
-                anyInconsistent = true;
-                break;
+              if (expectedReq.fromByteOffset > 0) {
+                if ((expectedReq.fromField === "option" &&
+                     (Number(dec.optionByteOffset || 0) !== expectedReq.fromByteOffset ||
+                      incomingOpts0.length === 0 ||
+                      utf8ByteLength(incomingOpts0[0] || "") <= 0 ||
+                      Number(dec.optionTotalBytes || 0) <= expectedReq.fromByteOffset)) ||
+                    (expectedReq.fromField === "question" &&
+                     (Number(dec.questionByteOffset || 0) !== expectedReq.fromByteOffset ||
+                      utf8ByteLength(dec.question || "") <= 0 ||
+                      Number(dec.questionTotalBytes || 0) <= expectedReq.fromByteOffset)) ||
+                    (expectedReq.fromField === "recommendation" &&
+                     (Number(dec.recommendationByteOffset || 0) !== expectedReq.fromByteOffset ||
+                      utf8ByteLength(dec.recommendation || "") <= 0 ||
+                      Number(dec.recommendationTotalBytes || 0) <= expectedReq.fromByteOffset))) {
+                  anyInconsistent = true;
+                  break;
+                }
+              } else if (expectedReq.fromField === "recommendation") {
+                if (Number(dec.recommendationByteOffset || 0) !== 0 ||
+                    utf8ByteLength(dec.recommendation || "") <= 0) {
+                  anyInconsistent = true;
+                  break;
+                }
+              } else if (expectedReq.fromField === "option") {
+                const expectedTotalOpts = Number(dec.totalOptions || 0);
+                if (Number(dec.optionByteOffset || 0) !== 0 ||
+                    (expectedReq.fromOptionIndex < expectedTotalOpts &&
+                     (Number(dec.optionStartIndex || 0) !== expectedReq.fromOptionIndex ||
+                      incomingOpts0.length === 0))) {
+                  anyInconsistent = true;
+                  break;
+                }
               }
             }
             const serverIdx = fromIdx + offset;
@@ -2582,62 +2621,144 @@ std::string browser_discussion_js() {
               anyInconsistent = true;
               break;
             }
-            // R11-M2: Cross-check the page continuation cursor against actual merged field bounds
-            // and non-empty option tokens so contradictory partial metadata can never enable
-            // selection of an incomplete option or truncated question/recommendation.
-            if (serverIdx === serverNextIdx && (serverNextField || serverNextByteOffset > 0)) {
-              if (serverNextField === "option") {
-                const targetOpt = merged.options[serverNextOptIdx];
-                const targetTok = typeof merged.optionTokens[serverNextOptIdx] === "string"
-                  ? merged.optionTokens[serverNextOptIdx]
-                  : "";
-                const trackedOptTotal = Number(
-                  (merged._optionTotalBytesByIndex &&
-                   merged._optionTotalBytesByIndex[serverNextOptIdx]) || 0,
-                );
-                if (typeof targetOpt !== "string" || !targetTok ||
-                    utf8ByteLength(targetOpt) !== serverNextByteOffset ||
-                    trackedOptTotal <= serverNextByteOffset ||
-                    !merged.partialOptionIndices.includes(serverNextOptIdx)) {
-                  anyInconsistent = true;
-                  break;
-                }
-              } else if (serverNextField === "question") {
-                if (utf8ByteLength(merged.question || "") !== serverNextByteOffset ||
-                    Number(merged._qTotalBytes || 0) <= serverNextByteOffset ||
-                    !merged.textTruncated) {
-                  anyInconsistent = true;
-                  break;
-                }
-              } else if (serverNextField === "recommendation") {
-                if (utf8ByteLength(merged.recommendation || "") !== serverNextByteOffset ||
-                    Number(merged._rTotalBytes || 0) <= serverNextByteOffset ||
-                    !merged.textTruncated) {
-                  anyInconsistent = true;
-                  break;
-                }
-              } else {
-                anyInconsistent = true;
-                break;
-              }
-            }
             if (merged.optionsTruncated && !merged.optionsElided &&
                 merged.options.length >= merged.totalOptions &&
                 merged.partialOptionIndices.length === 0) {
               anyInconsistent = true;
               break;
             }
-            decisionsPagination.fullById.set(dec.id, merged);
-            decisionsPagination.orderByIndex.set(serverIdx, dec.id);
-            const decisionComplete = !merged.optionsElided && !merged.optionsTruncated && !merged.textTruncated &&
-              (serverIdx < serverNextIdx ||
-               (serverIdx === serverNextIdx && serverNextOptIdx === 0 &&
-                !serverNextField && serverNextByteOffset === 0));
-            if (decisionComplete) {
-              decisionsPagination.coveredIndices.add(serverIdx);
-            }
-            mergedIncoming.push(merged);
+            mergedEntries.push({ serverIdx, decId: dec.id, merged });
           }
+
+          if (!anyInconsistent && mergedEntries.length > 0) {
+            const lastEntry = mergedEntries[mergedEntries.length - 1];
+            const lastIdx = lastEntry.serverIdx;
+            const lastMerged = lastEntry.merged;
+            const isMidDecisionCursor = Boolean(serverNextField) ||
+              serverNextOptIdx > 0 || serverNextByteOffset > 0;
+            const isDecisionComplete = (m) => (
+              !m.optionsElided && !m.optionsTruncated && !m.textTruncated &&
+              m.partialOptionIndices.length === 0
+            );
+            if (!isMidDecisionCursor) {
+              if (serverNextIdx !== fromIdx + mergedEntries.length ||
+                  serverNextIdx > totalDecisions ||
+                  (serverNextIdx === totalDecisions && serverHasMore)) {
+                anyInconsistent = true;
+              } else {
+                for (const entry of mergedEntries) {
+                  if (!isDecisionComplete(entry.merged)) {
+                    anyInconsistent = true;
+                    break;
+                  }
+                }
+              }
+            } else {
+              if (serverNextIdx !== lastIdx || serverNextIdx >= totalDecisions || !serverHasMore) {
+                anyInconsistent = true;
+              }
+              for (let i = 0; !anyInconsistent && i < mergedEntries.length - 1; ++i) {
+                if (!isDecisionComplete(mergedEntries[i].merged)) {
+                  anyInconsistent = true;
+                  break;
+                }
+              }
+              if (!anyInconsistent && !serverNextField) {
+                // Advancing to the next whole option index on lastMerged.
+                const madeOptionProgress = !(
+                  expectedReq.fromIndex === serverNextIdx &&
+                  !expectedReq.fromField &&
+                  expectedReq.fromByteOffset === 0 &&
+                  serverNextOptIdx <= expectedReq.fromOptionIndex
+                );
+                if (!madeOptionProgress ||
+                    serverNextOptIdx >= lastMerged.totalOptions ||
+                    serverNextOptIdx !== lastMerged.options.length ||
+                    lastMerged.partialOptionIndices.length > 0 ||
+                    lastMerged.textTruncated ||
+                    !lastMerged.optionsTruncated) {
+                  anyInconsistent = true;
+                }
+              } else if (!anyInconsistent && serverNextByteOffset === 0) {
+                // R12-H1: Valid zero-offset field-start transition onto recommendation@0 or option@0.
+                const qTotal = Number(lastMerged._qTotalBytes || 0);
+                const rTotal = Number(lastMerged._rTotalBytes || 0);
+                const qComplete = qTotal === 0 || utf8ByteLength(lastMerged.question || "") === qTotal;
+                const rComplete = rTotal === 0 || utf8ByteLength(lastMerged.recommendation || "") === rTotal;
+                if (serverNextField === "recommendation") {
+                  const repeatedStart = expectedReq.fromIndex === serverNextIdx &&
+                    expectedReq.fromField === "recommendation" &&
+                    expectedReq.fromByteOffset === 0;
+                  if (repeatedStart || serverNextOptIdx !== 0 || !qComplete ||
+                      !lastMerged.textTruncated ||
+                      utf8ByteLength(lastMerged.recommendation || "") !== 0 ||
+                      rTotal !== 0 ||
+                      lastMerged.options.length !== 0 ||
+                      lastMerged.partialOptionIndices.length !== 0) {
+                    anyInconsistent = true;
+                  }
+                } else if (serverNextField === "option") {
+                  const repeatedStart = expectedReq.fromIndex === serverNextIdx &&
+                    expectedReq.fromField === "option" &&
+                    expectedReq.fromOptionIndex === serverNextOptIdx &&
+                    expectedReq.fromByteOffset === 0;
+                  if (repeatedStart || !qComplete || !rComplete ||
+                      lastMerged.textTruncated ||
+                      !lastMerged.optionsTruncated ||
+                      lastMerged.partialOptionIndices.length !== 0 ||
+                      serverNextOptIdx >= lastMerged.totalOptions ||
+                      serverNextOptIdx !== lastMerged.options.length) {
+                    anyInconsistent = true;
+                  }
+                } else {
+                  anyInconsistent = true;
+                }
+              } else if (!anyInconsistent) {
+                // Mid-field positive-offset byte continuation on lastMerged.
+                const repeatedOrRegressed = expectedReq.fromIndex === serverNextIdx &&
+                  expectedReq.fromField === serverNextField &&
+                  expectedReq.fromOptionIndex === serverNextOptIdx &&
+                  serverNextByteOffset <= expectedReq.fromByteOffset;
+                if (repeatedOrRegressed) {
+                  anyInconsistent = true;
+                } else if (serverNextField === "option") {
+                  const targetOpt = lastMerged.options[serverNextOptIdx];
+                  const targetTok = typeof lastMerged.optionTokens[serverNextOptIdx] === "string"
+                    ? lastMerged.optionTokens[serverNextOptIdx]
+                    : "";
+                  const trackedOptTotal = Number(
+                    (lastMerged._optionTotalBytesByIndex &&
+                     lastMerged._optionTotalBytesByIndex[serverNextOptIdx]) || 0,
+                  );
+                  if (serverNextOptIdx >= lastMerged.totalOptions ||
+                      typeof targetOpt !== "string" || !targetTok ||
+                      utf8ByteLength(targetOpt) !== serverNextByteOffset ||
+                      trackedOptTotal <= serverNextByteOffset ||
+                      !lastMerged.partialOptionIndices.includes(serverNextOptIdx) ||
+                      !lastMerged.optionsTruncated) {
+                    anyInconsistent = true;
+                  }
+                } else if (serverNextField === "question") {
+                  if (serverNextOptIdx !== 0 ||
+                      utf8ByteLength(lastMerged.question || "") !== serverNextByteOffset ||
+                      Number(lastMerged._qTotalBytes || 0) <= serverNextByteOffset ||
+                      !lastMerged.textTruncated) {
+                    anyInconsistent = true;
+                  }
+                } else if (serverNextField === "recommendation") {
+                  if (serverNextOptIdx !== 0 ||
+                      utf8ByteLength(lastMerged.recommendation || "") !== serverNextByteOffset ||
+                      Number(lastMerged._rTotalBytes || 0) <= serverNextByteOffset ||
+                      !lastMerged.textTruncated) {
+                    anyInconsistent = true;
+                  }
+                } else {
+                  anyInconsistent = true;
+                }
+              }
+            }
+          }
+
           if (anyInconsistent) {
             resetDecisionsPagination(activeDetail.id, 0);
             activeDetail = {
@@ -2658,6 +2779,19 @@ std::string browser_discussion_js() {
             renderComposerChips();
             renderBody();
             return;
+          }
+          const mergedIncoming = [];
+          for (const { serverIdx, decId, merged } of mergedEntries) {
+            decisionsPagination.fullById.set(decId, merged);
+            decisionsPagination.orderByIndex.set(serverIdx, decId);
+            const decisionComplete = !merged.optionsElided && !merged.optionsTruncated && !merged.textTruncated &&
+              (serverIdx < serverNextIdx ||
+               (serverIdx === serverNextIdx && serverNextOptIdx === 0 &&
+                !serverNextField && serverNextByteOffset === 0));
+            if (decisionComplete) {
+              decisionsPagination.coveredIndices.add(serverIdx);
+            }
+            mergedIncoming.push(merged);
           }
           decisionsPagination.discussionId = activeDetail.id;
           decisionsPagination.summaryRevision = Number(activeDetail.summaryRevision || 0);

@@ -37,6 +37,18 @@ cc_test(
     ],
 )
 
+cc_binary(
+    name = "dump_discussion_wire_pagination",
+    testonly = True,
+    srcs = ["dump_discussion_wire_pagination.cc"],
+    visibility = ["//src/bridge/browser:__pkg__"],
+    deps = [
+        ":workspace_parent_wire",
+        "//src/parent/discussion:discussion_model",
+        "//src/parent/discussion:discussion_reducer",
+    ],
+)
+
 cc_library(
     name = "parent_lib",
     srcs = [
