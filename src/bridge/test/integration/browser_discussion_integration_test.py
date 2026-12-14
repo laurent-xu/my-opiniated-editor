@@ -473,11 +473,13 @@ sleep 30
                         "requestId": req_id,
                     }
                 )
+                interleaved_handoff_statuses: list[dict] = []
                 handoff_res = client2.read_ui_event_where(
                     lambda e, rid=req_id: e.get("event") == "discussionHandoffResult"
                     and e.get("requestId") == rid,
                     "e2e handoff result",
                     timeout_seconds=10.0,
+                    captured_statuses=interleaved_handoff_statuses,
                 )
                 if handoff_res.get("ok") is True:
                     break
@@ -499,16 +501,26 @@ sleep 30
             )
 
             # Discussion + bound implementer MUST be counted separately in agentQueue.counts!
-            post_handoff = client2.read_parent_status_where(
-                lambda s: s.get("agentQueue", {}).get("counts", {}).get("agents") == 2
+            post_handoff_pred = lambda s: (
+                s.get("agentQueue", {}).get("counts", {}).get("agents") == 2
                 and any(
                     r.get("kind") == "discussion"
                     and r.get("id") == "disc-1"
                     and bool(r.get("boundImplementerSessionId"))
                     for r in s.get("agentQueue", {}).get("sessions", [])
-                ),
-                "discussion and bound implementer both present with separate counts",
-                timeout_seconds=10.0,
+                )
+            )
+            matched_post_handoff = [
+                s for s in interleaved_handoff_statuses if post_handoff_pred(s)
+            ]
+            post_handoff = (
+                matched_post_handoff[-1]
+                if matched_post_handoff
+                else client2.read_parent_status_where(
+                    post_handoff_pred,
+                    "discussion and bound implementer both present with separate counts",
+                    timeout_seconds=10.0,
+                )
             )
             disc_after = next(
                 r
@@ -2171,23 +2183,35 @@ sleep 30
                     "requestId": "req-r4-bind",
                 }
             )
+            interleaved_bound_statuses: list[dict] = []
             bound_evt = client.read_ui_event_where(
                 lambda e: e.get("event") == "discussionHandoffResult"
                 and e.get("requestId") == "req-r4-bind",
                 "handoff binds agent-1",
                 timeout_seconds=10.0,
+                captured_statuses=interleaved_bound_statuses,
             )
             self.assertIs(bound_evt.get("ok"), True)
             bound_session_id = str(bound_evt.get("sessionId", ""))
             self.assertTrue(bound_session_id.startswith("agent-"))
-            client.read_parent_status_where(
-                lambda s: not any(
-                    r.get("id") == bound_session_id and r.get("state") != "closed"
-                    for r in s.get("agentQueue", {}).get("sessions", [])
-                ),
-                "bound implementer exits cleanly before bridge restart",
-                timeout_seconds=8.0,
+            bound_closed_pred = lambda s: not any(
+                r.get("id") == bound_session_id and r.get("state") != "closed"
+                for r in s.get("agentQueue", {}).get("sessions", [])
             )
+            if not any(
+                bound_closed_pred(s)
+                and any(
+                    r.get("id") == "disc-1"
+                    and r.get("boundImplementerSessionId") == bound_session_id
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                )
+                for s in interleaved_bound_statuses
+            ):
+                client.read_parent_status_where(
+                    bound_closed_pred,
+                    "bound implementer exits cleanly before bridge restart",
+                    timeout_seconds=8.0,
+                )
         finally:
             if client is not None:
                 client.close()
@@ -2635,6 +2659,15 @@ sleep 30
                 if r.get("id") == "disc-1"
             )
             self.assertFalse(bool(disc_row.get("boundImplementerSessionId")))
+
+            # Ensure pane 1 shell prompt is ready after watcher-failure cleanup before launching Codex.
+            focused_pane_id = int(after_watcher["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1",
+                focused_pane_id,
+                shell_marker_command("R5_AFTER_WATCHER_READY"),
+            )
+            client.read_pane_output_until("R5_AFTER_WATCHER_READY", timeout_seconds=5.0)
 
             # R5-H1 Live server-side check: launch a resumable Codex session that exits back to
             # shell (remaining in registry as state="closed"), then send injectPrompt for that
@@ -3355,22 +3388,32 @@ sleep 30
                 timeout_seconds=6.0,
             )
             pause_flag.unlink()
+            interleaved_focus_statuses: list[dict] = []
             focus_res = client.read_ui_event_where(
                 lambda e: e.get("event") == "discussionHandoffResult"
                 and e.get("requestId") == "req-r6-focus-guard",
                 "held handoff succeeds after navigation",
                 timeout_seconds=10.0,
+                captured_statuses=interleaved_focus_statuses,
             )
             self.assertIs(focus_res.get("ok"), True)
-            after_focus = client.read_parent_status_where(
-                lambda s: any(
-                    r.get("kind") == "discussion"
-                    and r.get("id") == "disc-1"
-                    and bool(r.get("boundImplementerSessionId"))
-                    for r in s.get("agentQueue", {}).get("sessions", [])
-                ),
-                "disc-1 bound after handoff",
-                timeout_seconds=8.0,
+            focus_bound_pred = lambda s: any(
+                r.get("kind") == "discussion"
+                and r.get("id") == "disc-1"
+                and bool(r.get("boundImplementerSessionId"))
+                for r in s.get("agentQueue", {}).get("sessions", [])
+            )
+            matched_focus = [
+                s for s in interleaved_focus_statuses if focus_bound_pred(s)
+            ]
+            after_focus = (
+                matched_focus[-1]
+                if matched_focus
+                else client.read_parent_status_where(
+                    focus_bound_pred,
+                    "disc-1 bound after handoff",
+                    timeout_seconds=8.0,
+                )
             )
             self.assertEqual(
                 str(after_focus.get("paneView", {}).get("focusedPane")),
@@ -3427,6 +3470,425 @@ sleep 30
                 ],
                 [],
                 "R6-M2: natural shell exit during held Git probe must cancel pending discussion create",
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_round7_exec_rlimit_provisional_archive_nul_prompt_and_tray_navigation(
+        self,
+    ):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"disc-r7-{port}"
+        home_dir = tmp_dir / "home"
+        project_dir = tmp_dir / "project"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        parent_bin = runfile_path("src/parent/workspace_parent")
+
+        # 1. R7-H2 Direct --verified-launch verification:
+        #    (a) Post-begin_new_exec dynamic-loader SIGSEGV under RLIMIT_AS=65536 MUST emit exec_fail:
+        rlimit_ticket = tmp_dir / "rlimit.ticket"
+        rlimit_claimed = tmp_dir / "rlimit.claimed"
+        rlimit_committed = tmp_dir / "rlimit.committed"
+        rlimit_status = tmp_dir / "rlimit.status"
+        rlimit_ticket.write_text("launch\n", encoding="utf-8")
+        rlimit_env = dict(os.environ)
+        rlimit_env["MOE_TEST_VERIFIED_LAUNCH_RLIMIT_AS_BYTES"] = "65536"
+        rlimit_proc = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(rlimit_ticket),
+                str(rlimit_claimed),
+                str(rlimit_committed),
+                str(rlimit_status),
+                str(project_dir),
+                "--",
+                "/bin/sh",
+                "-c",
+                "exit 0",
+            ],
+            env=rlimit_env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertNotEqual(rlimit_proc.returncode, 0)
+        self.assertTrue(rlimit_committed.exists())
+        rlimit_status_text = wait_for_file(rlimit_status, timeout_seconds=5.0).strip()
+        self.assertTrue(
+            rlimit_status_text.startswith("exec_fail:"),
+            f"R7-H2: post-begin_new_exec RLIMIT_AS crash must emit exec_fail, got: {rlimit_status_text!r}",
+        )
+
+        #    (b) prctl(PR_SET_NAME) failure MUST emit exec_fail: (never 'A' or "ok")!
+        prctl_flag = tmp_dir / "prctl-fail.flag"
+        prctl_flag.write_text("fail\n", encoding="utf-8")
+        prctl_ticket = tmp_dir / "prctl.ticket"
+        prctl_claimed = tmp_dir / "prctl.claimed"
+        prctl_committed = tmp_dir / "prctl.committed"
+        prctl_status = tmp_dir / "prctl.status"
+        prctl_ticket.write_text("launch\n", encoding="utf-8")
+        prctl_env = dict(os.environ)
+        prctl_env["MOE_TEST_VERIFIED_LAUNCH_FAIL_PRCTL_FILE"] = str(prctl_flag)
+        prctl_proc = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(prctl_ticket),
+                str(prctl_claimed),
+                str(prctl_committed),
+                str(prctl_status),
+                str(project_dir),
+                "--",
+                "/bin/sh",
+                "-c",
+                "exit 0",
+            ],
+            env=prctl_env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertNotEqual(prctl_proc.returncode, 0)
+        prctl_status_text = wait_for_file(prctl_status, timeout_seconds=5.0).strip()
+        self.assertTrue(
+            prctl_status_text.startswith("exec_fail:"),
+            f"R7-H2: prctl failure must emit exec_fail, got: {prctl_status_text!r}",
+        )
+
+        #    (c) Fast `exit 0` provider still succeeds with "ok".
+        fast_ticket = tmp_dir / "r7-fast.ticket"
+        fast_claimed = tmp_dir / "r7-fast.claimed"
+        fast_committed = tmp_dir / "r7-fast.committed"
+        fast_status = tmp_dir / "r7-fast.status"
+        fast_ticket.write_text("launch\n", encoding="utf-8")
+        fast_proc = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(fast_ticket),
+                str(fast_claimed),
+                str(fast_committed),
+                str(fast_status),
+                str(project_dir),
+                "--",
+                "/bin/sh",
+                "-c",
+                "exit 0",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(fast_proc.returncode, 0)
+        self.assertEqual(wait_for_file(fast_status, timeout_seconds=5.0).strip(), "ok")
+
+        # 2. Live bridge checks for R7-H6, R7-H7, R7-H5, and R7-H1.
+        watcher_fail_flag = tmp_dir / "r7-watcher-fail.flag"
+        pause_flag = tmp_dir / "r7-pause.flag"
+        fast_hook_exit_flag = tmp_dir / "r7-fast-hook-exit.flag"
+        closed_exit_flag = tmp_dir / "r7-closed-exit.flag"
+        hook_exit_marker = tmp_dir / "r7-hook-exit.done"
+        unrelated_pid_file = tmp_dir / "r7-unrelated-sleep.pid"
+
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r7.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r7-1","status":"SUCCESS","response":"Proposal.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Round 7 hardening brief.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Safety\\",\\"recommendation\\":\\"Scope PGID, reject NUL, track epoch\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Clean\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r7.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Clean"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+if [ -f "{fast_hook_exit_flag}" ]; then
+  printf '{{"session_id":"codex-r7-provisional-77","hook_event_name":"Stop","prompt":"Provisional"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  printf 'done\\n' > "{hook_exit_marker}"
+  exit 0
+fi
+if [ -f "{closed_exit_flag}" ]; then
+  printf '{{"session_id":"codex-r7-closed-99","hook_event_name":"Stop","prompt":"Closing"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  exit 0
+fi
+sleep 30
+""",
+        )
+
+        runtime_dir = (tmp_dir / "runtime").resolve()
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        verified_dir = runtime_dir / f"moe-verified-launch-{os.getuid()}"
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "XDG_RUNTIME_DIR": str(runtime_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_TEST_VERIFIED_LAUNCH_WATCHER_FAIL_FILE": str(watcher_fail_flag),
+                "MOE_TEST_VERIFIED_LAUNCH_PAUSE_FILE": str(pause_flag),
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R7_WARMUP")
+            )
+            client.read_pane_output_until("R7_WARMUP", timeout_seconds=5.0)
+
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Round 7 live bridge checks",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled for R7 checks",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # Check 2 (R7-H6): Handoff prompt containing embedded NUL MUST be rejected cleanly!
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "first\x00last",
+                    "requestId": "req-r7-nul-handoff",
+                }
+            )
+            nul_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r7-nul-handoff",
+                "R7-H6 embedded NUL handoff rejected",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(nul_res.get("ok"), False)
+            self.assertIn("nul", str(nul_res.get("error", "")).lower())
+
+            # Check 3 (R7-H7): Archiving a provisional identified agent during WAITING_FOR_COMMITTED_STATUS
+            # MUST revoke the pending handoff WITHOUT killing an unrelated foreground job in the pane!
+            watcher_fail_flag.write_text("drop-status\n", encoding="utf-8")
+            fast_hook_exit_flag.write_text("identify-and-exit\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Provisional archive PGID check",
+                    "requestId": "req-r7-h7-provisional-archive",
+                }
+            )
+            wait_for_file(hook_exit_marker, timeout_seconds=8.0)
+            provisional_status = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion" and r.get("provider") == "codex"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "provisional agent visible in agentQueue during WAITING_FOR_COMMITTED_STATUS",
+                timeout_seconds=6.0,
+            )
+            provisional_id = next(
+                r["id"]
+                for r in provisional_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion" and r.get("provider") == "codex"
+            )
+            time.sleep(0.15)
+            client.send_pane_input(
+                "anonymous:1",
+                pane1_id,
+                f'sh -c \'printf "%s\\n" "$$" > "{unrelated_pid_file}"; exec sleep 30\'\r'.encode(
+                    "utf-8"
+                ),
+            )
+            unrelated_pid = int(
+                wait_for_file(unrelated_pid_file, timeout_seconds=5.0).strip()
+            )
+            client.send_agent_action({"action": "archive", "sessionId": provisional_id})
+            h7_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r7-h7-provisional-archive",
+                "R7-H7 archiving provisional agent fails pending handoff cleanly",
+                timeout_seconds=8.0,
+            )
+            self.assertIs(h7_res.get("ok"), False)
+            watcher_fail_flag.unlink()
+            fast_hook_exit_flag.unlink()
+            time.sleep(0.2)
+            os.kill(unrelated_pid, 0)  # Must still be alive!
+
+            client.send_pane_input("anonymous:1", pane1_id, b"\x03")
+            wait_for_process_exit(unrelated_pid, timeout_seconds=4.0)
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R7_AFTER_H7")
+            )
+            client.read_pane_output_until("R7_AFTER_H7", timeout_seconds=5.0)
+
+            # Check 4 (R7-H5): Anonymous tray keyboard switch (tray 2) while handoff is held
+            # MUST NOT allow handoff completion to hijack user back to tray 1!
+            pause_flag.write_text("hold\n", encoding="utf-8")
+            client.send_discussion_action({"action": "open", "discussionId": "disc-1"})
+            client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("openDiscussionId") == "disc-1",
+                "reopened disc-1 for R7-H5 tray navigation check",
+                timeout_seconds=6.0,
+            )
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Held handoff while switching to tray 2",
+                    "requestId": "req-r7-h5-tray-switch",
+                }
+            )
+            claim_deadline = time.monotonic() + 6.0
+            while time.monotonic() < claim_deadline:
+                if verified_dir.exists() and list(verified_dir.glob("*.claimed")):
+                    break
+                time.sleep(0.02)
+            self.assertTrue(
+                verified_dir.exists() and bool(list(verified_dir.glob("*.claimed"))),
+                "expected claimed ticket before anonymous tray switch",
+            )
+            client.send_tray_switch(2)
+            client.read_parent_status_where(
+                lambda s: s.get("trayKey") == "anonymous:2"
+                and not s.get("agentQueue", {}).get("openDiscussionId"),
+                "switched to anonymous:2 while handoff held",
+                timeout_seconds=6.0,
+            )
+            pause_flag.unlink()
+            interleaved_h5_statuses: list[dict] = []
+            h5_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r7-h5-tray-switch",
+                "held handoff succeeds while user stays on tray 2",
+                timeout_seconds=10.0,
+                captured_statuses=interleaved_h5_statuses,
+            )
+            self.assertIs(h5_res.get("ok"), True)
+            h5_bound_pred = lambda s: any(
+                r.get("kind") == "discussion"
+                and r.get("id") == "disc-1"
+                and bool(r.get("boundImplementerSessionId"))
+                for r in s.get("agentQueue", {}).get("sessions", [])
+            )
+            matched_h5 = [s for s in interleaved_h5_statuses if h5_bound_pred(s)]
+            after_h5 = (
+                matched_h5[-1]
+                if matched_h5
+                else client.read_parent_status_where(
+                    h5_bound_pred,
+                    "disc-1 bound after tray-switch handoff",
+                    timeout_seconds=8.0,
+                )
+            )
+            self.assertEqual(
+                after_h5.get("trayKey"),
+                "anonymous:2",
+                "R7-H5: completed handoff must NOT hijack active tray back from anonymous:2 to anonymous:1",
+            )
+
+            # Check 5 (R7-H1): Server-side session-scoped sendInput targeting a closed agent
+            # MUST be rejected with zero bytes reaching the shell!
+            tray2_pane_id = int(after_h5["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:2", tray2_pane_id, shell_marker_command("R7_TRAY2_READY")
+            )
+            client.read_pane_output_until("R7_TRAY2_READY", timeout_seconds=5.0)
+            closed_exit_flag.write_text("exit\n", encoding="utf-8")
+            client.send_agent_action({"action": "launch", "provider": "codex"})
+            closed_status = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion"
+                    and r.get("trayKey") == "anonymous:2"
+                    and r.get("state") == "closed"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "codex session on tray 2 exited to closed state",
+                timeout_seconds=12.0,
+            )
+            closed_agent = next(
+                r
+                for r in closed_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion"
+                and r.get("trayKey") == "anonymous:2"
+                and r.get("state") == "closed"
+            )
+            closed_id = closed_agent["id"]
+            closed_pane_id = int(closed_agent["paneId"])
+            shell_leak_file = tmp_dir / "r7-send-input-leak.txt"
+            client.send_agent_action(
+                {
+                    "action": "sendInput",
+                    "sessionId": closed_id,
+                    "initialPrompt": f"printf leaked > {shell_leak_file}\r",
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: "closed"
+                in str(s.get("agentQueue", {}).get("notice", "")).lower(),
+                "server rejects sendInput for closed agent",
+                timeout_seconds=6.0,
+            )
+            client.send_pane_input(
+                "anonymous:2",
+                closed_pane_id,
+                shell_marker_command("R7_AFTER_SEND_INPUT_REJECT"),
+            )
+            client.read_pane_output_until(
+                "R7_AFTER_SEND_INPUT_REJECT", timeout_seconds=5.0
+            )
+            self.assertFalse(
+                shell_leak_file.exists(),
+                "R7-H1: rejected sendInput for closed agent must never leak bytes into the shell",
             )
         finally:
             if client is not None:

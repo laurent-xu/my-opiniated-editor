@@ -428,6 +428,8 @@ class WorkspaceParentPtyTest(unittest.TestCase):
         focused_preview = read_until(
             master_fd, "export MOE_WORKTREE_TRAY_MARKER=reused"
         )
+        if "Preview: repository:main" not in focused_preview:
+            focused_preview += read_until(master_fd, "Preview: repository:main")
         self.assertIn("Preview: repository:main", focused_preview)
         os.write(master_fd, b"\r")
         read_until(master_fd, "\x1b[H\x1b[2J")

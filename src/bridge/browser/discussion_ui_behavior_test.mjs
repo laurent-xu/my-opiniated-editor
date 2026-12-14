@@ -5555,6 +5555,819 @@ async function testDesktopAndMobileRound6Hardening() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 11. Round 7 Hardening Regressions (R7-H1, R7-H3, R7-H5, R7-H6, R7-M1, R7-M2, R7-M3)
+// ---------------------------------------------------------------------------
+async function testDesktopAndMobileRound7Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+  const BROWSER_SWITCH_ANONYMOUS_TRAY = "2";
+
+  // --- Part A: Desktop Client (R7-M1 partial queue guard + R7-H5 Esc+2 tray switch) ---
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          paneView: {
+            trayKey: "anonymous:1",
+            focusedPane: "1",
+            maximized: false,
+            selection: null,
+            move: null,
+            layout: { id: "leaf-1", pane: "1" },
+          },
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            sessions: [
+              {
+                kind: "discussion",
+                id: "disc-1",
+                topic: "Round 7 partial queue check",
+                state: "unread",
+                stateLabel: "Unread",
+                summaryRevision: 3,
+                turnCount: 2,
+              },
+            ],
+          },
+        }),
+      );
+      env.flushRaf();
+      const discPanel = env.document.getElementById("discussion-panel");
+      const nudgeInput = env.document.getElementById("discussion-nudge-input");
+      assert.equal(discPanel.hidden, false);
+      nudgeInput.focus();
+      assert.equal(env.document.activeElement, nudgeInput);
+
+      // R7-M1: Partial truncated queue frame omitting openDiscussionId MUST preserve open panel & focus!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          paneView: {
+            trayKey: "anonymous:1",
+            focusedPane: "1",
+            maximized: false,
+            selection: null,
+            move: null,
+            layout: { id: "leaf-1", pane: "1" },
+          },
+          agentQueue: {
+            sessionsTruncated: true,
+            sessions: [],
+          },
+        }),
+      );
+      env.flushRaf();
+      assert.equal(discPanel.hidden, false, "R7-M1 desktop: partial truncated queue must NOT close discussion panel");
+      assert.equal(env.document.activeElement, nudgeInput, "R7-M1 desktop: partial truncated queue must preserve composer focus");
+      ws.sent.length = 0;
+      env.terminals[0].emitData("primary-blocked\r");
+      env.terminals[1].emitData("pane-blocked\r");
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_TERMINAL_INPUT || f.kind === BROWSER_PANE_INPUT).length,
+        0,
+        "R7-M1 desktop: terminal inputs must stay suppressed under partial truncated queue",
+      );
+
+      // R7-H5: Esc+2 while discussion is open closes discussion panel AND switches to tray 2!
+      discPanel.focus();
+      ws.sent.length = 0;
+      env.document.dispatchEvent(new FakeEvent("keydown", { key: "Escape", code: "Escape" }));
+      env.document.dispatchEvent(new FakeEvent("keydown", { key: "2", code: "Digit2" }));
+      env.document.dispatchEvent(new FakeEvent("keyup", { key: "2", code: "Digit2" }));
+      env.document.dispatchEvent(new FakeEvent("keyup", { key: "Escape", code: "Escape" }));
+      const frames = env.decodedFrames(ws);
+      assert.ok(
+        frames.some((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "close"),
+        "R7-H5 desktop: Esc+2 must emit discussion close action",
+      );
+      assert.ok(
+        frames.some((f) => f.kind === BROWSER_SWITCH_ANONYMOUS_TRAY),
+        "R7-H5 desktop: Esc+2 must emit SWITCH_ANONYMOUS_TRAY",
+      );
+      assert.equal(discPanel.hidden, true, "R7-H5 desktop: Esc+2 must hide discussion panel");
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // --- Part B: Desktop Controller (R7-H3 textTruncated + byte-offset option streaming, R7-M2, R7-M3, R7-H6) ---
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(
+        `${BROWSER_DISCUSSION_JS}\nwindow.__createDiscussionController = createDiscussionController;`,
+        env.ctx,
+      );
+      const sentDiscussion = [];
+      const controller = env.window.__createDiscussionController({
+        getActiveOverlay: () => "none",
+        getAgentQueue: () => ({ activeWorkspacePath: "/tmp/proj", activeWorkspaceIsGit: true }),
+        sendDiscussionAction: (p) => {
+          sentDiscussion.push(p);
+          return true;
+        },
+        sendAgentAction: () => true,
+        focusActiveTerminal: () => {},
+        revealLedgerItem: () => {},
+        armPendingDesktopClaim: () => {},
+        onPanelStateChange: () => {},
+      });
+      const bodyEl = env.document.getElementById("discussion-body");
+      const headerActions = env.document.getElementById("discussion-header-actions");
+      const handoffDialog = env.document.getElementById("discussion-handoff-dialog");
+      const handoffPrompt = env.document.getElementById("discussion-handoff-prompt");
+      const handoffSubmit = env.document.getElementById("discussion-handoff-submit");
+      const handoffError = env.document.getElementById("discussion-handoff-error");
+
+      // R7-H3 Case 1 + R7-M3: 32 text-compacted decisions (full options) + final-turn alternative Pending badge!
+      const decisions32 = [];
+      for (let i = 0; i < 32; ++i) {
+        decisions32.push({
+          id: `u-${i}`,
+          question: `Compact question ${i}...`,
+          recommendation: "Opt A",
+          options: ["Opt A", "Opt B"],
+          optionTokens: [`tok-${i}-a`, `tok-${i}-b`],
+          optionsTruncated: false,
+          textTruncated: true,
+        });
+      }
+      controller.openDiscussion("disc-r7");
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-r7",
+              summaryRevision: 15,
+              turnCount: 2,
+              points: [
+                {
+                  pointId: "p1",
+                  title: "Storage",
+                  revision: 1,
+                  consensus: "controversial",
+                  consensusLabel: "Controversial",
+                  recommendation: "Option A",
+                  stances: [
+                    { provider: "antigravity", providerLabel: "Agy", stance: "support", stanceLabel: "Support", rationale: "Simple", turnNumber: 1 },
+                    {
+                      provider: "codex",
+                      providerLabel: "Codex",
+                      stance: "dissent",
+                      stanceLabel: "Dissent",
+                      rationale: "Prefer B",
+                      alternative: "Use Option B",
+                      alternativePendingProviders: [{ wire: "antigravity", label: "Agy" }],
+                      turnNumber: 2,
+                    },
+                  ],
+                },
+              ],
+              batchedUserDecisions: decisions32,
+              totalBatchedUserDecisions: 32,
+              decisionsTruncated: false,
+            }),
+          },
+        }),
+      );
+      assert.ok(
+        bodyEl.textContent.includes("Agy: Pending"),
+        `R7-M3 desktop: final-turn alternative must show explicit Pending badge (got: ${bodyEl.textContent})`,
+      );
+      const loadFullBtn = bodyEl.querySelectorAll("button").find((b) => b.textContent.includes("Load full decisions"));
+      assert.ok(loadFullBtn, "R7-H3 desktop: textTruncated decisions with full options must show Load full decisions button");
+
+      // R7-H3 Case 2: Single oversized UTF-8 option streamed via optionByteOffset chunks!
+      sentDiscussion.length = 0;
+      loadFullBtn.click();
+      const reqOpt1 = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(reqOpt1);
+      assert.equal(reqOpt1.fromIndex, 0);
+      // Deliver chunk 1 ("caf\u00e9-" = 6 UTF-8 bytes out of 10 total bytes!) -> option MUST stay disabled!
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-r7",
+            requestId: reqOpt1.requestId,
+            fromIndex: 0,
+            fromOptionIndex: 0,
+            fromField: "",
+            fromByteOffset: 0,
+            nextIndex: 0,
+            nextOptionIndex: 0,
+            nextField: "option",
+            nextByteOffset: 6,
+            totalDecisions: 1,
+            hasMore: true,
+            decisions: [{
+              id: "u-giant",
+              question: "Pick giant UTF-8 option",
+              recommendation: "Full",
+              options: ["caf\u00e9-"],
+              optionTokens: ["tok-giant-full"],
+              optionStartIndex: 0,
+              totalOptions: 1,
+              optionByteOffset: 0,
+              optionTotalBytes: 10,
+              optionsTruncated: true,
+              textTruncated: false,
+            }],
+          },
+        }),
+      );
+      const partialOptBtn = bodyEl.querySelectorAll("button").find((b) => b.textContent.includes("caf\u00e9-"));
+      assert.ok(partialOptBtn, "R7-H3 desktop: partial option button rendered");
+      assert.equal(partialOptBtn.disabled, true, "R7-H3 desktop: partial option button MUST be disabled until final chunk arrives");
+      const loadRemOptBtn = bodyEl.querySelectorAll("button").find((b) => b.textContent.includes("Load remaining decision text"));
+      assert.ok(loadRemOptBtn, "R7-H3 desktop: Load remaining decision text button must render");
+      sentDiscussion.length = 0;
+      loadRemOptBtn.click();
+      const reqOpt2 = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(reqOpt2);
+      assert.equal(reqOpt2.fromField, "option");
+      assert.equal(reqOpt2.fromByteOffset, 6);
+      // Deliver chunk 2 ("TAIL" = 4 UTF-8 bytes, total 10/10) -> option enables & selects!
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-r7",
+            requestId: reqOpt2.requestId,
+            fromIndex: 0,
+            fromOptionIndex: 0,
+            fromField: "option",
+            fromByteOffset: 6,
+            nextIndex: 1,
+            nextOptionIndex: 0,
+            nextField: "",
+            nextByteOffset: 0,
+            totalDecisions: 1,
+            hasMore: false,
+            decisions: [{
+              id: "u-giant",
+              question: "",
+              recommendation: "",
+              options: ["TAIL"],
+              optionTokens: ["tok-giant-full"],
+              optionStartIndex: 0,
+              totalOptions: 1,
+              optionByteOffset: 6,
+              optionTotalBytes: 10,
+              optionsTruncated: false,
+              textTruncated: false,
+            }],
+          },
+        }),
+      );
+      const fullOptBtn = findButtonByText(bodyEl, "caf\u00e9-TAIL");
+      assert.ok(fullOptBtn, "R7-H3 desktop: full UTF-8 option text must reassemble losslessly");
+      assert.equal(fullOptBtn.disabled, false, "R7-H3 desktop: completed option button must be enabled");
+
+      // R7-M2: Ordinary unfragmented turn (NO auxContinuation) renders brief, hardBlockReason, refs, workingAssumptions!
+      sentDiscussion.length = 0;
+      env.document.getElementById("discussion-transcript-toggle").click();
+      const tReq = sentDiscussion.find((a) => a.action === "loadTranscript");
+      assert.ok(tReq);
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionTranscriptPage",
+            discussionId: "disc-r7",
+            requestId: tReq.requestId,
+            fromIndex: 0,
+            fromProseByteOffset: 0,
+            totalTurns: 1,
+            nextIndex: 1,
+            nextProseByteOffset: 0,
+            hasMore: false,
+            turns: [{
+              turnNumber: 1,
+              burstNumber: 1,
+              provider: "antigravity",
+              providerLabel: "Agy",
+              role: "propose",
+              verdict: "propose",
+              prose: "Ordinary unfragmented prose",
+              brief: "Turn-level executive brief",
+              hardBlockReason: "Waiting on schema approval",
+              disputedDecision: "p1",
+              evidence: "Benchmarked 2x throughput",
+              resolutionCondition: "Confirm WAL mode",
+              workingAssumptions: ["Single-writer process"],
+              refs: ["src/store.cc:42"],
+              stderrDiagnostics: "stderr warning line",
+            }],
+          },
+        }),
+      );
+      for (const expected of [
+        "Turn-level executive brief",
+        "Waiting on schema approval",
+        "Benchmarked 2x throughput",
+        "Confirm WAL mode",
+        "Single-writer process",
+        "src/store.cc:42",
+        "stderr warning line",
+      ]) {
+        assert.ok(bodyEl.textContent.includes(expected), `R7-M2 desktop: ordinary turn must render ${expected}`);
+      }
+
+      // R7-H6: Embedded NUL character in handoff prompt rejected client-side with ZERO handoff action!
+      findButtonByText(headerActions, "Hand off").click();
+      assert.equal(handoffDialog.open, true);
+      handoffPrompt.value = "first\0last";
+      sentDiscussion.length = 0;
+      handoffSubmit.click();
+      assert.equal(
+        sentDiscussion.filter((a) => a.action === "handoff").length,
+        0,
+        "R7-H6 desktop: embedded NUL in handoff prompt must emit zero handoff actions",
+      );
+      assert.equal(handoffError.hidden, false);
+      assert.ok(handoffError.textContent.toLowerCase().includes("nul"));
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // --- Part C: Mobile Client (R7-H1, R7-H3, R7-H6, R7-M1, R7-M2, R7-M3) ---
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const activeTitle = env.document.getElementById("mobile-active-title");
+      const discBody = env.document.getElementById("mobile-discussion-body");
+      const keybar = env.document.getElementById("mobile-keybar");
+      const tabBtn = keybar.querySelector('button[data-key="tab"]');
+      const enterBtn = keybar.querySelector('button[data-key="enter"]');
+      const termSlot = env.document.getElementById("mobile-terminal-slot");
+      const queueList = env.document.getElementById("mobile-queue-list");
+      const queueTabs = env.document.getElementById("mobile-queue-tabs");
+
+      // R7-H1 Case 1: busy:false pane with stale matching agentSessionId MUST block PANE_INPUT, sendInput, injectPrompt!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true, agentSessionId: "agent-1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      ws.sent.length = 0;
+      enterBtn.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }));
+      tabBtn.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }));
+      composeInput.value = "should-not-run";
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_PANE_INPUT || (f.kind === BROWSER_AGENT_ACTION && (f.json?.action === "injectPrompt" || f.json?.action === "sendInput"))).length,
+        0,
+        "R7-H1 mobile: busy:false pane with matching agentSessionId must emit ZERO PANE_INPUT/sendInput/injectPrompt",
+      );
+      composeInput.value = "";
+
+      // R7-H1 Case 2: Live busy:true agent routes raw keys (Tab/Enter) via session-scoped sendInput (ZERO untagged PANE_INPUT)!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      ws.sent.length = 0;
+      tabBtn.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }));
+      const liveTabFrames = env.decodedFrames(ws);
+      assert.equal(
+        liveTabFrames.filter((f) => f.kind === BROWSER_PANE_INPUT).length,
+        0,
+        "R7-H1 mobile: live agent raw keys must NEVER emit untagged PANE_INPUT",
+      );
+      const sendInputFrame = liveTabFrames.find(
+        (f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "sendInput",
+      );
+      assert.ok(sendInputFrame, "R7-H1 mobile: live agent raw keys must route through session-scoped sendInput");
+      assert.equal(sendInputFrame.json.sessionId, "agent-1");
+      assert.equal(sendInputFrame.json.initialPrompt, "\t");
+
+      // R7-H1 Case 4: Disconnect + reconnect with minimal statusTruncated:true (omitting agentQueue)
+      // MUST block Enter/Tab/injectPrompt until full authoritative status arrives!
+      const prevSockCount = env.sockets.length;
+      ws.simulateClose();
+      for (let i = 0; i < 60 && env.sockets.length === prevSockCount; ++i) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.ok(env.sockets.length > prevSockCount, "R7-H1 mobile: expected reconnect socket after close");
+      const ws2 = env.sockets[env.sockets.length - 1];
+      ws2.simulateOpen();
+      ws2.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          statusTruncated: true,
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+        }),
+      );
+      ws2.sent.length = 0;
+      enterBtn.dispatchEvent(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }));
+      composeInput.value = "reconnect-draft";
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws2).filter((f) => f.kind === BROWSER_PANE_INPUT || (f.kind === BROWSER_AGENT_ACTION && (f.json?.action === "injectPrompt" || f.json?.action === "sendInput"))).length,
+        0,
+        "R7-H1 mobile: reconnect with minimal truncated status must block all pane/agent writes until authoritative status",
+      );
+      assert.equal(composeInput.value, "reconnect-draft", "R7-H1 mobile: reconnect block must preserve draft");
+      // Now deliver full authoritative status with agent-1 live -> authority unlocks!
+      ws2.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      composeInput.value = "";
+      const activeWs = ws2;
+
+      // R7-H1 Case 3: Alternate-screen touch drag AFTER destinationInvalidated MUST emit ZERO PANE_INPUT!
+      const paneTerm = env.terminals.find((t) => t.element !== null) || env.terminals[0];
+      assert.ok(paneTerm);
+      paneTerm.buffer.active.type = "alternate";
+      activeWs.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "closed", stateLabel: "Closed" },
+            ],
+          },
+        }),
+      );
+      assert.ok(activeTitle.textContent.includes("Session ended"));
+      activeWs.sent.length = 0;
+      termSlot.dispatchEvent(new FakeEvent("touchstart", { touches: [{ clientX: 50, clientY: 200 }] }));
+      termSlot.dispatchEvent(new FakeEvent("touchmove", { touches: [{ clientX: 50, clientY: 120 }] }));
+      termSlot.dispatchEvent(new FakeEvent("touchend", { touches: [] }));
+      assert.equal(
+        env.decodedFrames(activeWs).filter((f) => f.kind === BROWSER_PANE_INPUT || (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "sendInput")).length,
+        0,
+        "R7-H1 mobile: alternate-screen touch drag after destinationInvalidated must emit ZERO PANE_INPUT/sendInput",
+      );
+
+      // R7-H1 Case 5: Involuntary shell -> agent attachment must NOT activate agent-2's saved draft!
+      activeWs.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: false, activeTray: true, agentSessionId: "agent-2" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-2", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      // Save draft on agent-2 first, then explicitly select shell pane 2.
+      env.document.getElementById("mobile-queue-btn").click();
+      queueTabs.querySelectorAll("button").find((b) => b.dataset.tab === "agents").click();
+      queueList.children.find((el) => el.textContent.includes("Codex")).click();
+      composeInput.value = "secret-agent-2-draft";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      env.document.getElementById("mobile-queue-btn").click();
+      queueTabs.querySelectorAll("button").find((b) => b.dataset.tab === "panes").click();
+      queueList.children.find((el) => el.textContent.includes("pane 2")).click();
+      composeInput.value = "ls -la";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Now agent-2 involuntarily takes over pane 2!
+      activeWs.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-2" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-2", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      assert.equal(composeInput.value, "", "R7-H1 mobile: involuntary shell->agent takeover must clear composer, not restore agent-2 draft");
+      assert.ok(activeTitle.textContent.includes("Pane ownership changed"));
+      activeWs.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(activeWs).filter((f) => f.kind === BROWSER_PANE_INPUT || (f.kind === BROWSER_AGENT_ACTION && (f.json?.action === "injectPrompt" || f.json?.action === "sendInput"))).length,
+        0,
+        "R7-H1 mobile: submit after involuntary shell->agent takeover must emit ZERO frames",
+      );
+
+      // R7-M1 + R7-M2 + R7-M3 + R7-H3 + R7-H6 on Mobile Discussion View!
+      activeWs.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+          agentQueue: {
+            openDiscussionId: "disc-m7",
+            sessions: [
+              { kind: "discussion", id: "disc-m7", topic: "Mobile R7 checks", state: "unread", stateLabel: "Unread", summaryRevision: 20, turnCount: 1 },
+            ],
+          },
+        }),
+      );
+      env.document.getElementById("mobile-queue-btn").click();
+      queueTabs.querySelectorAll("button").find((b) => b.dataset.tab === "agents").click();
+      queueList.children.find((el) => el.textContent.includes("Mobile R7 checks")).click();
+      activeWs.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-m7",
+            topic: "Mobile R7 checks",
+            summaryRevision: 20,
+            turnCount: 1,
+            workingAssumptions: ["Mobile assumption alpha"],
+            currentRefs: ["src/mobile.cc:99"],
+            points: [
+              {
+                pointId: "p1",
+                title: "Protocol",
+                revision: 1,
+                consensus: "controversial",
+                consensusLabel: "Controversial",
+                recommendation: "JSON",
+                stances: [
+                  { provider: "antigravity", providerLabel: "Agy", stance: "support", stanceLabel: "Support", rationale: "Simple", turnNumber: 1 },
+                  {
+                    provider: "codex",
+                    providerLabel: "Codex",
+                    stance: "dissent",
+                    stanceLabel: "Dissent",
+                    rationale: "Prefer protobuf",
+                    alternative: "Binary wire",
+                    alternativePendingProviders: [{ wire: "antigravity", label: "Agy" }],
+                    turnNumber: 2,
+                  },
+                ],
+              },
+            ],
+            batchedUserDecisions: [{
+              id: "u-m7",
+              question: "Compact mobile question...",
+              recommendation: "Choice A",
+              options: ["Choice A", "Choice B"],
+              optionTokens: ["mt-a", "mt-b"],
+              optionsTruncated: false,
+              textTruncated: true,
+            }],
+            totalBatchedUserDecisions: 1,
+            decisionsTruncated: false,
+          }),
+        }),
+      );
+      // R7-M1 mobile: partial truncated queue omitting openDiscussionId keeps disc-m7 open!
+      activeWs.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+          agentQueue: { sessionsTruncated: true, sessions: [] },
+        }),
+      );
+      assert.equal(env.document.getElementById("mobile-discussion-view").hidden, false, "R7-M1 mobile: partial queue must keep discussion open");
+      // R7-M2 mobile summary: workingAssumptions & currentRefs rendered!
+      assert.ok(discBody.textContent.includes("Mobile assumption alpha"), "R7-M2 mobile: summary must render workingAssumptions");
+      assert.ok(discBody.textContent.includes("src/mobile.cc:99"), "R7-M2 mobile: summary must render currentRefs");
+      // R7-M3 mobile: explicit Pending badge alongside alternative!
+      assert.ok(discBody.textContent.includes("Agy: Pending"), "R7-M3 mobile: alternative must show explicit Agy: Pending pill");
+      // R7-H3 mobile: textTruncated shows Load full decisions & streams oversized option chunks!
+      const mLoadFull = discBody.querySelectorAll("button").find((b) => b.textContent.includes("Load full decisions"));
+      assert.ok(mLoadFull, "R7-H3 mobile: textTruncated decision must show Load full decisions");
+      activeWs.sent.length = 0;
+      mLoadFull.click();
+      const mReq1 = env.decodedFrames(activeWs).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mReq1);
+      activeWs.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "disc-m7",
+          requestId: mReq1.json.requestId,
+          fromIndex: 0,
+          fromOptionIndex: 0,
+          fromField: "",
+          fromByteOffset: 0,
+          nextIndex: 0,
+          nextOptionIndex: 0,
+          nextField: "option",
+          nextByteOffset: 5,
+          totalDecisions: 1,
+          hasMore: true,
+          decisions: [{
+            id: "u-m7",
+            question: "Full mobile question",
+            recommendation: "Full",
+            options: ["PART1"],
+            optionTokens: ["mt-giant"],
+            optionStartIndex: 0,
+            totalOptions: 1,
+            optionByteOffset: 0,
+            optionTotalBytes: 10,
+            optionsTruncated: true,
+            textTruncated: false,
+          }],
+        }),
+      );
+      const mPartialBtn = discBody.querySelectorAll("button").find((b) => b.textContent.includes("PART1"));
+      assert.ok(mPartialBtn && mPartialBtn.disabled === true, "R7-H3 mobile: partial option must be disabled");
+      const mLoadRem = discBody.querySelectorAll("button").find((b) => b.textContent.includes("Load remaining decision text"));
+      assert.ok(mLoadRem);
+      activeWs.sent.length = 0;
+      mLoadRem.click();
+      const mReq2 = env.decodedFrames(activeWs).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mReq2 && mReq2.json.fromField === "option" && mReq2.json.fromByteOffset === 5);
+      activeWs.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "disc-m7",
+          requestId: mReq2.json.requestId,
+          fromIndex: 0,
+          fromOptionIndex: 0,
+          fromField: "option",
+          fromByteOffset: 5,
+          nextIndex: 1,
+          nextOptionIndex: 0,
+          nextField: "",
+          nextByteOffset: 0,
+          totalDecisions: 1,
+          hasMore: false,
+          decisions: [{
+            id: "u-m7",
+            question: "",
+            recommendation: "",
+            options: ["PART2"],
+            optionTokens: ["mt-giant"],
+            optionStartIndex: 0,
+            totalOptions: 1,
+            optionByteOffset: 5,
+            optionTotalBytes: 10,
+            optionsTruncated: false,
+            textTruncated: false,
+          }],
+        }),
+      );
+      const mFullOpt = findButtonByText(discBody, "PART1PART2");
+      assert.ok(mFullOpt && mFullOpt.disabled === false, "R7-H3 mobile: full streamed option must reassemble and enable");
+
+      // R7-M2 mobile ordinary turn metadata!
+      activeWs.sent.length = 0;
+      discBody.querySelectorAll("button").find((b) => b.textContent.includes("Show Full Transcript")).click();
+      const mTReq = env.decodedFrames(activeWs).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadTranscript");
+      assert.ok(mTReq);
+      activeWs.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionTranscriptPage",
+          discussionId: "disc-m7",
+          requestId: mTReq.json.requestId,
+          fromIndex: 0,
+          fromProseByteOffset: 0,
+          totalTurns: 1,
+          nextIndex: 1,
+          nextProseByteOffset: 0,
+          hasMore: false,
+          turns: [{
+            turnNumber: 1,
+            burstNumber: 1,
+            provider: "antigravity",
+            providerLabel: "Agy",
+            role: "propose",
+            verdict: "propose",
+            prose: "Mobile ordinary prose",
+            brief: "Mobile turn brief",
+            hardBlockReason: "Mobile block reason",
+            disputedDecision: "p1",
+            evidence: "Mobile evidence",
+            resolutionCondition: "Mobile condition",
+            workingAssumptions: ["Mobile turn assumption"],
+            refs: ["src/turn.cc:7"],
+            stderrDiagnostics: "mobile stderr line",
+          }],
+        }),
+      );
+      for (const expected of [
+        "Mobile turn brief",
+        "Mobile block reason",
+        "Mobile evidence",
+        "Mobile condition",
+        "Mobile turn assumption",
+        "src/turn.cc:7",
+        "mobile stderr line",
+      ]) {
+        assert.ok(discBody.textContent.includes(expected), `R7-M2 mobile: ordinary turn must render ${expected}`);
+      }
+
+      // R7-H6 mobile: embedded NUL in handoff prompt rejected client-side!
+      const mHandoffBtn = findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off");
+      assert.ok(mHandoffBtn);
+      mHandoffBtn.click();
+      const mHandoffPrompt = env.document.getElementById("mobile-handoff-prompt");
+      const mHandoffSubmit = env.document.getElementById("mobile-handoff-submit-btn");
+      mHandoffPrompt.value = "first\0last";
+      activeWs.sent.length = 0;
+      mHandoffSubmit.click();
+      assert.equal(
+        env.decodedFrames(activeWs).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff").length,
+        0,
+        "R7-H6 mobile: embedded NUL in handoff prompt must emit zero handoff actions",
+      );
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -5567,6 +6380,7 @@ async function main() {
   await testDesktopAndMobileRound4Hardening();
   await testDesktopAndMobileRound5Hardening();
   await testDesktopAndMobileRound6Hardening();
+  await testDesktopAndMobileRound7Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 
