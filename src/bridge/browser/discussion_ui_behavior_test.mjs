@@ -4613,6 +4613,936 @@ async function testDesktopAndMobileRound5Hardening() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 10. Round 6 Hardening Regressions (R6-H1, R6-H3, R6-H4, R6-H5, R6-H7, R6-M4)
+// ---------------------------------------------------------------------------
+async function testDesktopAndMobileRound6Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+  const makeCompacted = (i) => ({
+    id: `u${i}`,
+    question: `Question ${i}`,
+    options: [`ShortA-${i}...`, `ShortB-${i}...`],
+    optionTokens: [`tokA-${i}`, `tokB-${i}`],
+    optionsTruncated: true,
+    recommendation: `ShortA-${i}...`,
+  });
+  const makeFull = (i) => ({
+    id: `u${i}`,
+    question: `Question ${i}`,
+    options: [`FullOptA-${i}`, `FullOptB-${i}`],
+    optionTokens: [`tokA-${i}`, `tokB-${i}`],
+    optionsTruncated: false,
+    recommendation: `FullOptA-${i}`,
+  });
+
+  // --- Part A: Desktop R6-H3 (concurrent detail refresh), R6-H4 (multi-page options), R6-M4 (auxContinuation) ---
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(
+        `${BROWSER_DISCUSSION_JS}\nwindow.__createDiscussionController = createDiscussionController;`,
+        env.ctx,
+      );
+      const sentDiscussion = [];
+      const controller = env.window.__createDiscussionController({
+        getActiveOverlay: () => "none",
+        getAgentQueue: () => ({ activeWorkspacePath: "/tmp/proj", activeWorkspaceIsGit: true }),
+        sendDiscussionAction: (action) => {
+          sentDiscussion.push(action);
+          return true;
+        },
+        sendAgentAction: () => true,
+        revealLedgerItem: () => {},
+        armPendingDesktopClaim: () => {},
+        focusActiveTerminal: () => {},
+        onPanelStateChange: () => {},
+      });
+      const bodyEl = env.document.getElementById("discussion-body");
+      controller.openDiscussion("disc-1");
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-1",
+              summaryRevision: 10,
+              totalBatchedUserDecisions: 12,
+              decisionsTruncated: true,
+              batchedUserDecisions: [1, 2, 3, 4, 5, 6].map(makeCompacted),
+            }),
+          },
+        }),
+      );
+
+      // Pages 1..3 sequentially (0->3->6->9)
+      for (const [fromIdx, nextIdx, nums] of [[0, 3, [1, 2, 3]], [3, 6, [4, 5, 6]], [6, 9, [7, 8, 9]]]) {
+        sentDiscussion.length = 0;
+        const btn = bodyEl.querySelectorAll("button").find(
+          (b) => b.textContent.includes("Load full decisions") || b.textContent.includes("Load more decisions"),
+        );
+        assert.ok(btn, `R6-H3 desktop: expected load button before fromIndex=${fromIdx}`);
+        btn.click();
+        const req = sentDiscussion.find((a) => a.action === "loadDecisions");
+        assert.ok(req);
+        assert.equal(req.fromIndex, fromIdx);
+        env.window.dispatchEvent(
+          new FakeCustomEvent("moe-ui-event", {
+            detail: {
+              event: "discussionDecisionsPage",
+              discussionId: "disc-1",
+              requestId: req.requestId,
+              fromIndex: fromIdx,
+              totalDecisions: 12,
+              nextIndex: nextIdx,
+              hasMore: true,
+              decisions: nums.map(makeFull),
+            },
+          }),
+        );
+      }
+
+      // Request Page 4 (fromIndex: 9), then deliver a CONCURRENT same-revision compacted detail BEFORE Page 4 arrives!
+      sentDiscussion.length = 0;
+      const btn4 = bodyEl.querySelectorAll("button").find((b) => b.textContent.includes("Load more decisions"));
+      assert.ok(btn4);
+      btn4.click();
+      const req4 = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(req4);
+      assert.equal(req4.fromIndex, 9);
+
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-1",
+              summaryRevision: 10,
+              totalBatchedUserDecisions: 12,
+              decisionsTruncated: true,
+              batchedUserDecisions: [1, 2, 3, 4, 5, 6].map(makeCompacted),
+            }),
+          },
+        }),
+      );
+      assert.ok(bodyEl.textContent.includes("FullOptA-7"), "R6-H3 desktop: concurrent same-revision detail must NOT discard already-loaded u7..u9");
+      assert.ok(bodyEl.textContent.includes("FullOptA-1"), "R6-H3 desktop: concurrent same-revision detail must NOT downgrade u1..u6 to compacted");
+
+      // Now deliver Page 4 -> ALL 12 decisions (u1..u12) with full options MUST remain rendered and button disappears!
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-1",
+            requestId: req4.requestId,
+            fromIndex: 9,
+            totalDecisions: 12,
+            nextIndex: 12,
+            hasMore: false,
+            decisions: [10, 11, 12].map(makeFull),
+          },
+        }),
+      );
+      for (let i = 1; i <= 12; ++i) {
+        assert.ok(bodyEl.textContent.includes(`FullOptA-${i}`), `R6-H3 desktop: missing FullOptA-${i} after concurrent refresh + page 4`);
+        assert.ok(bodyEl.textContent.includes(`FullOptB-${i}`), `R6-H3 desktop: missing FullOptB-${i} after concurrent refresh + page 4`);
+      }
+      assert.equal(
+        bodyEl.querySelectorAll("button").some((b) => b.textContent.includes("Load more decisions") || b.textContent.includes("Load full decisions")),
+        false,
+        "R6-H3 desktop: button must disappear once all 12 decisions are contiguously covered",
+      );
+
+      // Newer summaryRevision MUST invalidate in-flight older-revision page requests!
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({
+              id: "disc-1",
+              summaryRevision: 11,
+              totalBatchedUserDecisions: 1,
+              decisionsTruncated: true,
+              batchedUserDecisions: [
+                {
+                  id: "u-big",
+                  question: "Choose from 4 large choices",
+                  options: ["Choice-0-short..."],
+                  optionTokens: ["tok-0"],
+                  optionsTruncated: true,
+                  optionStartIndex: 0,
+                  totalOptions: 4,
+                  recommendation: "Choice-0",
+                },
+              ],
+            }),
+          },
+        }),
+      );
+      sentDiscussion.length = 0;
+      const optBtn1 = bodyEl.querySelectorAll("button").find((b) => b.textContent.includes("Load full decisions"));
+      assert.ok(optBtn1);
+      optBtn1.click();
+      const optReq1 = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(optReq1);
+      assert.equal(optReq1.fromIndex, 0);
+
+      // R6-H4: Deliver option chunk 1 (indices 0..1, nextOptionIndex=2), then chunk 2 (indices 2..3)!
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-1",
+            requestId: optReq1.requestId,
+            fromIndex: 0,
+            fromOptionIndex: 0,
+            totalDecisions: 1,
+            nextIndex: 0,
+            nextOptionIndex: 2,
+            hasMore: true,
+            decisions: [
+              {
+                id: "u-big",
+                question: "Choose from 4 large choices",
+                options: ["Choice-0", "Choice-1"],
+                optionTokens: ["tok-0", "tok-1"],
+                optionStartIndex: 0,
+                totalOptions: 4,
+                optionsTruncated: true,
+                recommendation: "Choice-0",
+              },
+            ],
+          },
+        }),
+      );
+      sentDiscussion.length = 0;
+      const optBtn2 = bodyEl.querySelectorAll("button").find((b) => b.textContent.includes("Load more options"));
+      assert.ok(optBtn2, "R6-H4 desktop: expected Load more options button");
+      optBtn2.click();
+      const optReq2 = sentDiscussion.find((a) => a.action === "loadDecisions");
+      assert.ok(optReq2);
+      assert.equal(optReq2.fromIndex, 0);
+      assert.equal(optReq2.fromOptionIndex, 2);
+
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDecisionsPage",
+            discussionId: "disc-1",
+            requestId: optReq2.requestId,
+            fromIndex: 0,
+            fromOptionIndex: 2,
+            totalDecisions: 1,
+            nextIndex: 1,
+            nextOptionIndex: 0,
+            hasMore: false,
+            decisions: [
+              {
+                id: "u-big",
+                question: "Choose from 4 large choices",
+                options: ["Choice-2", "Choice-3"],
+                optionTokens: ["tok-2", "tok-3"],
+                optionStartIndex: 2,
+                totalOptions: 4,
+                optionsTruncated: false,
+                recommendation: "Choice-0",
+              },
+            ],
+          },
+        }),
+      );
+      for (const label of ["Choice-0", "Choice-1", "Choice-2", "Choice-3"]) {
+        assert.ok(findButtonByText(bodyEl, label), `R6-H4 desktop: missing choice ${label}`);
+      }
+      findButtonByText(bodyEl, "Choice-3").click();
+      sentDiscussion.length = 0;
+      env.document.getElementById("discussion-nudge-send").click();
+      const nudgeChoice3 = sentDiscussion.find((a) => a.action === "nudge");
+      assert.ok(nudgeChoice3);
+      assertJsonEqual(nudgeChoice3.selectedOptions, [
+        { decisionId: "u-big", optionIndex: 3, optionToken: "tok-3" },
+      ]);
+
+      // R6-M4: Transcript auxContinuation streaming renders full metadata & diagnostics!
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionDetail",
+            discussion: makeDetail({ id: "disc-1", summaryRevision: 11, turnCount: 1 }),
+          },
+        }),
+      );
+      sentDiscussion.length = 0;
+      env.document.getElementById("discussion-transcript-toggle").click();
+      const tReq1 = sentDiscussion.find((a) => a.action === "loadTranscript");
+      assert.ok(tReq1);
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionTranscriptPage",
+            discussionId: "disc-1",
+            requestId: tReq1.requestId,
+            fromIndex: 0,
+            fromProseByteOffset: 0,
+            fromAuxContinuation: false,
+            fromAuxByteOffset: 0,
+            totalTurns: 1,
+            nextIndex: 0,
+            nextProseByteOffset: 0,
+            nextAuxContinuation: true,
+            nextAuxByteOffset: 0,
+            hasMore: true,
+            turns: [{
+              turnNumber: 1,
+              burstNumber: 1,
+              provider: "antigravity",
+              providerLabel: "Agy",
+              role: "propose",
+              verdict: "propose",
+              prose: "Turn prose",
+              diagnosticsTruncated: true,
+            }],
+          },
+        }),
+      );
+      sentDiscussion.length = 0;
+      const auxBtn = bodyEl.querySelectorAll("button").find((b) => b.textContent.includes("Load remaining metadata"));
+      assert.ok(auxBtn, "R6-M4 desktop: expected Load remaining metadata button");
+      auxBtn.click();
+      const tReq2 = sentDiscussion.find((a) => a.action === "loadTranscript");
+      assert.ok(tReq2);
+      assert.equal(tReq2.fromAuxContinuation, true);
+      assert.equal(tReq2.fromAuxByteOffset, 0);
+      env.window.dispatchEvent(
+        new FakeCustomEvent("moe-ui-event", {
+          detail: {
+            event: "discussionTranscriptPage",
+            discussionId: "disc-1",
+            requestId: tReq2.requestId,
+            fromIndex: 0,
+            fromProseByteOffset: 0,
+            fromAuxContinuation: true,
+            fromAuxByteOffset: 0,
+            totalTurns: 1,
+            nextIndex: 1,
+            nextProseByteOffset: 0,
+            nextAuxContinuation: false,
+            nextAuxByteOffset: 0,
+            hasMore: false,
+            turns: [{
+              turnNumber: 1,
+              burstNumber: 1,
+              provider: "antigravity",
+              providerLabel: "Agy",
+              role: "propose",
+              verdict: "propose",
+              prose: "",
+              auxContinuation: "[Evidence]\nFull uncompacted evidence payload",
+              diagnosticsTruncated: false,
+            }],
+          },
+        }),
+      );
+      assert.ok(bodyEl.textContent.includes("Full uncompacted evidence payload"), "R6-M4 desktop: full aux metadata must render");
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // --- Part B: Full Desktop client R6-H7 (minimal statusTruncated keeps discussion open & blocks terminal input) ---
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneMode: "none",
+          paneView: {
+            trayKey: "anonymous:1",
+            focusedPane: "1",
+            maximized: false,
+            selection: null,
+            move: null,
+            layout: { id: "leaf-1", pane: "1" },
+          },
+          agentQueue: {
+            openDiscussionId: "disc-1",
+            sessions: [
+              { kind: "discussion", id: "disc-1", topic: "Storage engine", state: "unread", stateLabel: "Unread", summaryRevision: 2, turnCount: 2 },
+            ],
+          },
+        }),
+      );
+      env.flushRaf();
+      const panelEl = env.document.getElementById("discussion-panel");
+      const nudgeInput = env.document.getElementById("discussion-nudge-input");
+      assert.equal(panelEl.hidden, false);
+      nudgeInput.focus();
+      assert.equal(env.document.activeElement, nudgeInput);
+
+      // Deliver minimal statusTruncated frame (no agentQueue, no paneView) -> panel MUST stay open,
+      // nudgeInput MUST stay focused, and primary/pane terminal input MUST stay completely suppressed!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          commandMode: false,
+          trayKey: "",
+          trayLabel: "",
+          statusTruncated: true,
+          overlay: "none",
+          paneMode: "none",
+          paneSelectedNodes: 0,
+        }),
+      );
+      env.flushRaf();
+      assert.equal(panelEl.hidden, false, "R6-H7: minimal statusTruncated must NOT close desktop discussion panel");
+      assert.equal(env.document.activeElement, nudgeInput, "R6-H7: minimal statusTruncated must NOT steal focus from nudge input");
+      ws.sent.length = 0;
+      env.terminals[0].emitData("after");
+      if (env.terminals.length > 1) {
+        env.terminals[1].emitData("after");
+      }
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_TERMINAL_INPUT || f.kind === BROWSER_PANE_INPUT).length,
+        0,
+        "R6-H7: minimal statusTruncated must NOT restore terminal input forwarding while discussion is open",
+      );
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // --- Part C: Mobile R6-H1 (saved destination draft & missing pane), R6-H5 (late handoff), R6-H3/H4/M4 ---
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const activeTitle = env.document.getElementById("mobile-active-title");
+      const discBody = env.document.getElementById("mobile-discussion-body");
+      const queueList = env.document.getElementById("mobile-queue-list");
+      const queueTabs = env.document.getElementById("mobile-queue-tabs");
+
+      // R6-H1 Scenario 1: Save shell draft on pane 2 -> attach Codex agent-1 with private draft ->
+      // Codex closes and pane 2 returns to shell -> composer clears, submit emits ZERO PANE_INPUT
+      // (neither saved shell draft nor raw Enter) and ZERO injectPrompt!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true },
+          ],
+          agentQueue: { openDiscussionId: "", sessions: [] },
+        }),
+      );
+      composeInput.value = "echo saved-shell-draft";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Attach Codex agent-1 to pane 2 and enter private draft.
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-1" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      composeInput.value = "private codex draft";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Close Codex and return pane 2 to shell!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: true, activeTray: true },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "closed", stateLabel: "Closed" },
+            ],
+          },
+        }),
+      );
+      assert.equal(composeInput.value, "", "R6-H1: must NOT auto-restore saved shell draft on involuntary agent exit");
+      assert.ok(activeTitle.textContent.includes("Session ended"));
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_PANE_INPUT || (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt")).length,
+        0,
+        "R6-H1: submit after involuntary exit to shell must emit ZERO PANE_INPUT and ZERO injectPrompt",
+      );
+
+      // Explicitly select pane 2 in Panes tab -> saved shell draft restores and submits cleanly!
+      env.document.getElementById("mobile-queue-btn").click();
+      queueTabs.querySelectorAll("button").find((b) => b.dataset.tab === "panes").click();
+      queueList.children.find((el) => el.textContent.includes("pane 2")).click();
+      assert.equal(composeInput.value, "echo saved-shell-draft", "R6-H1: explicit pane selection must restore shell draft");
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_PANE_INPUT).length,
+        1,
+        "R6-H1: explicit pane selection allows submitting restored shell draft",
+      );
+
+      // R6-H1 Scenario 2: Replacement agent with saved draft must NOT be auto-submitted either!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-1" },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", busy: true, focused: false, activeTray: true, agentSessionId: "agent-2" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+              { kind: "agent", id: "agent-2", provider: "antigravity", providerLabel: "Agy", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "3", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      // Save draft for agent-2, then switch to agent-1!
+      env.document.getElementById("mobile-queue-btn").click();
+      queueTabs.querySelectorAll("button").find((b) => b.dataset.tab === "agents").click();
+      queueList.children.find((el) => el.textContent.includes("Agy")).click();
+      composeInput.value = "saved OTHER agent message";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      env.document.getElementById("mobile-queue-btn").click();
+      queueList.children.find((el) => el.textContent.includes("Codex")).click();
+      composeInput.value = "only for codex";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      // Close Codex and let Agy agent-2 take pane 2!
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          paneView: { focusedPane: "2" },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "agent-2" },
+          ],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "closed", stateLabel: "Closed" },
+              { kind: "agent", id: "agent-2", provider: "antigravity", providerLabel: "Agy", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+            ],
+          },
+        }),
+      );
+      assert.equal(composeInput.value, "", "R6-H1: must NOT auto-restore replacement agent draft on involuntary ownership swap");
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_PANE_INPUT || (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt")).length,
+        0,
+        "R6-H1: submit after involuntary replacement must emit ZERO frames",
+      );
+
+      // R6-H1 Scenario 3: Explicitly select agent-2, then remove its pane while session row stays idle -> MUST block injectPrompt!
+      env.document.getElementById("mobile-queue-btn").click();
+      queueList.children.find((el) => el.textContent.includes("Agy")).click();
+      assert.equal(composeInput.value, "saved OTHER agent message");
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [],
+          agentQueue: {
+            openDiscussionId: "",
+            sessions: [
+              { kind: "agent", id: "agent-2", provider: "antigravity", providerLabel: "Agy", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", state: "idle", stateLabel: "Idle" },
+              { kind: "discussion", id: "disc-1", topic: "Old handoff", state: "unread", stateLabel: "Unread", summaryRevision: 4, turnCount: 2 },
+              { kind: "discussion", id: "disc-2", topic: "New selection", state: "unread", stateLabel: "Unread", summaryRevision: 1, turnCount: 1 },
+            ],
+          },
+        }),
+      );
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_PANE_INPUT || (f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt")).length,
+        0,
+        "R6-H1: surviving session row with missing pane MUST block injectPrompt and PANE_INPUT",
+      );
+
+      // R6-H5: Mobile submits handoff for disc-1 -> switches to disc-2 -> late handoffResult(ok=true, agent-9)
+      // + status with agent-9 MUST NOT yank Mobile away from disc-2!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-1" }));
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({ id: "disc-1", topic: "Old handoff", summaryRevision: 4, handoffEligible: true, handoffPromptPreview: "Ship old\n" }),
+        }),
+      );
+      findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off").click();
+      ws.sent.length = 0;
+      env.document.getElementById("mobile-handoff-submit-btn").click();
+      const hoAction = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff");
+      assert.ok(hoAction && hoAction.json.requestId);
+
+      // Switch to disc-2 BEFORE handoff result arrives!
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "disc-2" }));
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({ id: "disc-2", topic: "New selection", summaryRevision: 1 }),
+        }),
+      );
+      assert.ok(activeTitle.textContent.includes("Discuss \u00b7 New selection"));
+
+      // Deliver late handoffResult(ok=true) for disc-1 + status with agent-9!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          requestId: hoAction.json.requestId,
+          discussionId: "disc-1",
+          ok: true,
+          sessionId: "agent-9",
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "One", paneId: "9", busy: true, focused: true, activeTray: true, agentSessionId: "agent-9" },
+          ],
+          agentQueue: {
+            openDiscussionId: "disc-2",
+            sessions: [
+              { kind: "agent", id: "agent-9", provider: "codex", providerLabel: "codex", trayKey: "anonymous:1", trayLabel: "One", paneId: "9", state: "working", stateLabel: "Working" },
+              { kind: "discussion", id: "disc-1", topic: "Old handoff", state: "idle", stateLabel: "Idle", summaryRevision: 4, turnCount: 2, boundImplementerSessionId: "agent-9" },
+              { kind: "discussion", id: "disc-2", topic: "New selection", state: "unread", stateLabel: "Unread", summaryRevision: 1, turnCount: 1 },
+            ],
+          },
+        }),
+      );
+      assert.ok(
+        activeTitle.textContent.includes("Discuss \u00b7 New selection"),
+        `R6-H5 mobile: late handoff result for disc-1 must NOT hijack focus from disc-2 (got: ${activeTitle.textContent})`,
+      );
+
+      // R6-H3 + R6-H4 on Mobile: concurrent same-revision detail during Page 4 + multi-page options!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-2",
+            topic: "New selection",
+            summaryRevision: 10,
+            totalBatchedUserDecisions: 12,
+            decisionsTruncated: true,
+            batchedUserDecisions: [1, 2, 3, 4, 5, 6].map(makeCompacted),
+          }),
+        }),
+      );
+      for (const [fromIdx, nextIdx, nums] of [[0, 3, [1, 2, 3]], [3, 6, [4, 5, 6]], [6, 9, [7, 8, 9]]]) {
+        ws.sent.length = 0;
+        const btn = discBody.querySelectorAll("button").find(
+          (b) => b.textContent.includes("Load full decisions") || b.textContent.includes("Load more decisions"),
+        );
+        assert.ok(btn);
+        btn.click();
+        const req = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+        assert.ok(req);
+        assert.equal(req.json.fromIndex, fromIdx);
+        ws.simulateFrame(
+          BRIDGE_UI_EVENT,
+          JSON.stringify({
+            event: "discussionDecisionsPage",
+            discussionId: "disc-2",
+            requestId: req.json.requestId,
+            fromIndex: fromIdx,
+            totalDecisions: 12,
+            nextIndex: nextIdx,
+            hasMore: true,
+            decisions: nums.map(makeFull),
+          }),
+        );
+      }
+      ws.sent.length = 0;
+      const mBtn4 = discBody.querySelectorAll("button").find((b) => b.textContent.includes("Load more decisions"));
+      assert.ok(mBtn4);
+      mBtn4.click();
+      const mReq4 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mReq4);
+      assert.equal(mReq4.json.fromIndex, 9);
+
+      // Concurrent same-revision compacted detail before Page 4 arrives!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-2",
+            topic: "New selection",
+            summaryRevision: 10,
+            totalBatchedUserDecisions: 12,
+            decisionsTruncated: true,
+            batchedUserDecisions: [1, 2, 3, 4, 5, 6].map(makeCompacted),
+          }),
+        }),
+      );
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "disc-2",
+          requestId: mReq4.json.requestId,
+          fromIndex: 9,
+          totalDecisions: 12,
+          nextIndex: 12,
+          hasMore: false,
+          decisions: [10, 11, 12].map(makeFull),
+        }),
+      );
+      for (let i = 1; i <= 12; ++i) {
+        assert.ok(discBody.textContent.includes(`FullOptA-${i}`), `R6-H3 mobile: missing FullOptA-${i}`);
+      }
+      assert.equal(
+        discBody.querySelectorAll("button").some((b) => b.textContent.includes("Load more decisions") || b.textContent.includes("Load full decisions")),
+        false,
+      );
+
+      // R6-H4 on Mobile: Multi-page option continuation merges all options & submits option index 3!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "disc-2",
+            topic: "New selection",
+            summaryRevision: 11,
+            totalBatchedUserDecisions: 1,
+            decisionsTruncated: true,
+            batchedUserDecisions: [
+              {
+                id: "u-mbig",
+                question: "Choose mobile choice",
+                options: ["MChoice-0-short..."],
+                optionTokens: ["mtok-0"],
+                optionsTruncated: true,
+                optionStartIndex: 0,
+                totalOptions: 4,
+                recommendation: "MChoice-0",
+              },
+            ],
+          }),
+        }),
+      );
+      ws.sent.length = 0;
+      const mOptBtn1 = discBody.querySelectorAll("button").find((b) => b.textContent.includes("Load full decisions"));
+      assert.ok(mOptBtn1);
+      mOptBtn1.click();
+      const mOptReq1 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mOptReq1);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "disc-2",
+          requestId: mOptReq1.json.requestId,
+          fromIndex: 0,
+          fromOptionIndex: 0,
+          totalDecisions: 1,
+          nextIndex: 0,
+          nextOptionIndex: 2,
+          hasMore: true,
+          decisions: [
+            {
+              id: "u-mbig",
+              question: "Choose mobile choice",
+              options: ["MChoice-0", "MChoice-1"],
+              optionTokens: ["mtok-0", "mtok-1"],
+              optionStartIndex: 0,
+              totalOptions: 4,
+              optionsTruncated: true,
+              recommendation: "MChoice-0",
+            },
+          ],
+        }),
+      );
+      ws.sent.length = 0;
+      const mOptBtn2 = discBody.querySelectorAll("button").find((b) => b.textContent.includes("Load more options"));
+      assert.ok(mOptBtn2, "R6-H4 mobile: expected Load more options button");
+      mOptBtn2.click();
+      const mOptReq2 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions");
+      assert.ok(mOptReq2);
+      assert.equal(mOptReq2.json.fromIndex, 0);
+      assert.equal(mOptReq2.json.fromOptionIndex, 2);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "disc-2",
+          requestId: mOptReq2.json.requestId,
+          fromIndex: 0,
+          fromOptionIndex: 2,
+          totalDecisions: 1,
+          nextIndex: 1,
+          nextOptionIndex: 0,
+          hasMore: false,
+          decisions: [
+            {
+              id: "u-mbig",
+              question: "Choose mobile choice",
+              options: ["MChoice-2", "MChoice-3"],
+              optionTokens: ["mtok-2", "mtok-3"],
+              optionStartIndex: 2,
+              totalOptions: 4,
+              optionsTruncated: false,
+              recommendation: "MChoice-0",
+            },
+          ],
+        }),
+      );
+      for (const label of ["MChoice-0", "MChoice-1", "MChoice-2", "MChoice-3"]) {
+        assert.ok(findButtonByText(discBody, label), `R6-H4 mobile: missing choice ${label}`);
+      }
+      findButtonByText(discBody, "MChoice-3").click();
+      ws.sent.length = 0;
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const mNudgeChoice3 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge");
+      assert.ok(mNudgeChoice3);
+      assertJsonEqual(mNudgeChoice3.json.selectedOptions, [
+        { decisionId: "u-mbig", optionIndex: 3, optionToken: "mtok-3" },
+      ]);
+
+      // R6-M4 on Mobile: Transcript auxContinuation streaming renders full metadata!
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({ id: "disc-2", topic: "New selection", summaryRevision: 11, turnCount: 1 }),
+        }),
+      );
+      ws.sent.length = 0;
+      const mTranscriptToggle = discBody.querySelectorAll("button").find((b) => b.textContent.includes("Show Full Transcript"));
+      assert.ok(mTranscriptToggle, "R6-M4 mobile: expected Show Full Transcript button");
+      mTranscriptToggle.click();
+      const mTReq1 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadTranscript");
+      assert.ok(mTReq1);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionTranscriptPage",
+          discussionId: "disc-2",
+          requestId: mTReq1.json.requestId,
+          fromIndex: 0,
+          fromProseByteOffset: 0,
+          fromAuxContinuation: false,
+          fromAuxByteOffset: 0,
+          totalTurns: 1,
+          nextIndex: 0,
+          nextProseByteOffset: 0,
+          nextAuxContinuation: true,
+          nextAuxByteOffset: 0,
+          hasMore: true,
+          turns: [{
+            turnNumber: 1,
+            burstNumber: 1,
+            provider: "antigravity",
+            providerLabel: "Agy",
+            role: "propose",
+            verdict: "propose",
+            prose: "Mobile turn prose",
+            diagnosticsTruncated: true,
+          }],
+        }),
+      );
+      ws.sent.length = 0;
+      const mAuxBtn = discBody.querySelectorAll("button").find((b) => b.textContent.includes("Load remaining metadata"));
+      assert.ok(mAuxBtn, "R6-M4 mobile: expected Load remaining metadata button");
+      mAuxBtn.click();
+      const mTReq2 = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadTranscript");
+      assert.ok(mTReq2);
+      assert.equal(mTReq2.json.fromAuxContinuation, true);
+      assert.equal(mTReq2.json.fromAuxByteOffset, 0);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionTranscriptPage",
+          discussionId: "disc-2",
+          requestId: mTReq2.json.requestId,
+          fromIndex: 0,
+          fromProseByteOffset: 0,
+          fromAuxContinuation: true,
+          fromAuxByteOffset: 0,
+          totalTurns: 1,
+          nextIndex: 1,
+          nextProseByteOffset: 0,
+          nextAuxContinuation: false,
+          nextAuxByteOffset: 0,
+          hasMore: false,
+          turns: [{
+            turnNumber: 1,
+            burstNumber: 1,
+            provider: "antigravity",
+            providerLabel: "Agy",
+            role: "propose",
+            verdict: "propose",
+            prose: "",
+            auxContinuation: "[Evidence]\nMobile full uncompacted evidence",
+            diagnosticsTruncated: false,
+          }],
+        }),
+      );
+      assert.ok(discBody.textContent.includes("Mobile full uncompacted evidence"), "R6-M4 mobile: full aux metadata must render");
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -4624,6 +5554,7 @@ async function main() {
   await testDesktopAndMobileRound3Hardening();
   await testDesktopAndMobileRound4Hardening();
   await testDesktopAndMobileRound5Hardening();
+  await testDesktopAndMobileRound6Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

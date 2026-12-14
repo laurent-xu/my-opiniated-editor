@@ -1899,7 +1899,6 @@ std::string mobile_js() {
 
   function selectDiscussion(discussionId, openServer = true, options = {}) {
     const { skipSaveDraft = false } = options;
-    destinationInvalidated = null;
     if (openServer) {
       pendingConfirmedMobileHandoffSessionId = null;
       mobileReconnectSyncPending = false;
@@ -1911,6 +1910,7 @@ std::string mobile_js() {
     if (!skipSaveDraft) {
       saveCurrentMobileDraft();
     }
+    destinationInvalidated = null;
     selectedDiscussionId = discussionId;
     selectedDiscussionSeenInStatus = Boolean(discussionId && findDiscussion(discussionId));
     selectedSessionId = null;
@@ -2035,7 +2035,6 @@ std::string mobile_js() {
 
   function selectSession(sessionId, focusParent = true, options = {}) {
     const { skipSaveDraft = false } = options;
-    destinationInvalidated = null;
     pendingConfirmedMobileHandoffSessionId = null;
     if (focusParent) {
       mobileReconnectSyncPending = false;
@@ -2043,6 +2042,7 @@ std::string mobile_js() {
     if (!skipSaveDraft) {
       saveCurrentMobileDraft();
     }
+    destinationInvalidated = null;
     selectedDiscussionId = null;
     selectedDiscussionSeenInStatus = false;
     activeDiscussionDetail = null;
@@ -2075,7 +2075,6 @@ std::string mobile_js() {
 
   function selectPane(trayKey, paneId, focusParent = true, options = {}) {
     const { skipSaveDraft = false } = options;
-    destinationInvalidated = null;
     pendingConfirmedMobileHandoffSessionId = null;
     if (focusParent) {
       mobileReconnectSyncPending = false;
@@ -2088,6 +2087,7 @@ std::string mobile_js() {
     if (!skipSaveDraft) {
       saveCurrentMobileDraft();
     }
+    destinationInvalidated = null;
     selectedDiscussionId = null;
     selectedDiscussionSeenInStatus = false;
     activeDiscussionDetail = null;

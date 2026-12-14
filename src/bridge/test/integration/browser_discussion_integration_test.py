@@ -2936,6 +2936,503 @@ sleep 30
                 client.close()
             stop_bridge(process)
 
+    def test_round6_exec_proof_pgid_cleanup_picker_archive_and_nudge_validation(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r6-{port}"
+        home_dir = (tmp_dir / "fake-home").resolve()
+        project_dir = (tmp_dir / "r6-project").resolve()
+        git_project = (tmp_dir / "r6-git-tray2").resolve()
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        (git_project / ".git" / "objects").mkdir(parents=True, exist_ok=True)
+        (git_project / ".git" / "refs").mkdir(parents=True, exist_ok=True)
+        (git_project / ".git" / "HEAD").write_text(
+            "ref: refs/heads/main\n", encoding="utf-8"
+        )
+        parent_bin = runfile_path("src/parent/workspace_parent")
+
+        # 1. R6-H2 Direct --verified-launch test: child dies AFTER Phase 2 commit and AFTER
+        # writing armed byte 'A' but BEFORE execvp() -> kernel /proc/<child>/comm still holds
+        # the arm sentinel, so supervisor MUST publish exec_fail:... (NEVER false-positive "ok")!
+        arm_ticket = tmp_dir / "arm.ticket"
+        arm_claimed = tmp_dir / "arm.claimed"
+        arm_committed = tmp_dir / "arm.committed"
+        arm_status = tmp_dir / "arm.status"
+        arm_kill_flag = tmp_dir / "arm.kill"
+        arm_marker = tmp_dir / "arm.provider.ran"
+        arm_ticket.write_text("launch\n", encoding="utf-8")
+        arm_kill_flag.write_text("die\n", encoding="utf-8")
+
+        arm_proc = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(arm_ticket),
+                str(arm_claimed),
+                str(arm_committed),
+                str(arm_status),
+                str(project_dir),
+                "--",
+                "/bin/sh",
+                "-c",
+                f'printf ran > "{arm_marker}"',
+            ],
+            env={
+                **os.environ,
+                "MOE_TEST_VERIFIED_LAUNCH_KILL_AFTER_ARM_FILE": str(arm_kill_flag),
+            },
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(arm_proc.returncode, 98)
+        self.assertTrue(arm_committed.exists())
+        self.assertFalse(arm_marker.exists())
+        arm_status_text = wait_for_file(arm_status, timeout_seconds=5.0).strip()
+        self.assertTrue(
+            arm_status_text.startswith("exec_fail:"),
+            f"R6-H2: post-arm pre-exec death must emit exec_fail, got: {arm_status_text!r}",
+        )
+
+        # Also verify fast-exiting `exit 0` provider still succeeds with "ok" via unreaped
+        # zombie /proc/<child>/comm check!
+        fast_ticket = tmp_dir / "fast.ticket"
+        fast_claimed = tmp_dir / "fast.claimed"
+        fast_committed = tmp_dir / "fast.committed"
+        fast_status = tmp_dir / "fast.status"
+        fast_ticket.write_text("launch\n", encoding="utf-8")
+        fast_proc = subprocess.run(
+            [
+                parent_bin,
+                "--verified-launch",
+                str(fast_ticket),
+                str(fast_claimed),
+                str(fast_committed),
+                str(fast_status),
+                str(project_dir),
+                "--",
+                "/bin/sh",
+                "-c",
+                "exit 0",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(fast_proc.returncode, 0)
+        self.assertTrue(fast_committed.exists())
+        self.assertEqual(wait_for_file(fast_status, timeout_seconds=5.0).strip(), "ok")
+
+        # 2. Live bridge checks for R6-H6, R6-H8, R6-H5, and R6-M2.
+        watcher_fail_flag = tmp_dir / "r6-watcher-fail.flag"
+        pause_flag = tmp_dir / "r6-pause.flag"
+        fast_hook_exit_flag = tmp_dir / "r6-fast-hook-exit.flag"
+        hook_exit_marker = tmp_dir / "r6-hook-exit.done"
+        picker_archive_arm = tmp_dir / "r6-picker-archive.arm"
+        picker_archive_ran = tmp_dir / "r6-picker-archive.ran"
+        unrelated_pid_file = tmp_dir / "r6-unrelated-sleep.pid"
+        git_probe_started = tmp_dir / "r6-git-probe.started"
+        git_probe_release = tmp_dir / "r6-git-probe.release"
+
+        fake_slow_git = write_executable_script(
+            tmp_dir / "fake-slow-git-r6.sh",
+            f"""#!/bin/sh
+printf 'started\\n' > "{git_probe_started}"
+while [ ! -f "{git_probe_release}" ]; do
+  sleep 0.02
+done
+printf 'true\\n'
+""",
+        )
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r6.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r6-1","status":"SUCCESS","response":"Proposal.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Round 6 hardening brief.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Safety\\",\\"recommendation\\":\\"Scope PGID and picker archive\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Safe\\"}]}\\n```"}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r6.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Safe"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+if [ -f "{fast_hook_exit_flag}" ]; then
+  printf '{{"session_id":"codex-r6-identified-88","hook_event_name":"Stop","prompt":"Identified"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  printf 'done\\n' > "{hook_exit_marker}"
+  exit 0
+fi
+if [ -f "{picker_archive_arm}" ]; then
+  printf 'ran\\n' > "{picker_archive_ran}"
+fi
+sleep 30
+""",
+        )
+
+        runtime_dir = (tmp_dir / "runtime").resolve()
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        verified_dir = runtime_dir / f"moe-verified-launch-{os.getuid()}"
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "XDG_RUNTIME_DIR": str(runtime_dir),
+                "MOE_DISCUSSION_GIT_EXECUTABLE": fake_slow_git,
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_TEST_VERIFIED_LAUNCH_WATCHER_FAIL_FILE": str(watcher_fail_flag),
+                "MOE_TEST_VERIFIED_LAUNCH_PAUSE_FILE": str(pause_flag),
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R6_WARMUP")
+            )
+            client.read_pane_output_until("R6_WARMUP", timeout_seconds=5.0)
+
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Round 6 end-to-end checks",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled for R6 checks",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # Check A (R6-H6): Reject browser answeredDecisionIds with embedded control chars!
+            client.send_discussion_action(
+                {
+                    "action": "nudge",
+                    "discussionId": "disc-1",
+                    "message": "Proceed",
+                    "answeredDecisionIds": ["u1\nlegacy"],
+                    "requestId": "req-r6-bad-ans",
+                }
+            )
+            bad_nudge = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionNudgeResult"
+                and e.get("requestId") == "req-r6-bad-ans",
+                "invalid control-char answeredDecisionId rejected",
+                timeout_seconds=6.0,
+            )
+            self.assertIs(bad_nudge.get("ok"), False)
+
+            # Check B (R6-H8): Watcher publication failure + fast provider hook identification +
+            # immediate exit -> user starts unrelated `sleep 30` in that pane -> timeout MUST
+            # fail closed (ok=False), discard the already-identified provisional session (ZERO
+            # phantom agents!), AND leave the unrelated `sleep 30` alive!
+            watcher_fail_flag.write_text("drop\n", encoding="utf-8")
+            fast_hook_exit_flag.write_text("exit\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Must abort cleanly without killing unrelated foreground",
+                    "requestId": "req-r6-h8",
+                }
+            )
+            wait_for_file(hook_exit_marker, timeout_seconds=8.0)
+            time.sleep(0.2)
+            client.send_pane_input(
+                "anonymous:1",
+                pane1_id,
+                f'sh -c \'printf "%s\\n" "$$" > "{unrelated_pid_file}"; exec sleep 30\'\r'.encode(
+                    "utf-8"
+                ),
+            )
+            unrelated_pid = int(
+                wait_for_file(unrelated_pid_file, timeout_seconds=5.0).strip()
+            )
+            h8_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r6-h8",
+                "R6-H8 watcher timeout aborts handoff",
+                timeout_seconds=12.0,
+            )
+            self.assertIs(h8_res.get("ok"), False)
+            watcher_fail_flag.unlink()
+            fast_hook_exit_flag.unlink()
+
+            before_side = bool(settled.get("agentQueue", {}).get("sidePaneOpen", False))
+            client.send_agent_action({"action": "toggleSidePane"})
+            after_h8 = client.read_parent_status_where(
+                lambda s: bool(s.get("agentQueue", {}).get("sidePaneOpen", False))
+                != before_side,
+                "unconditional status after R6-H8 timeout",
+                timeout_seconds=6.0,
+            )
+            self.assertEqual(
+                [
+                    r
+                    for r in after_h8.get("agentQueue", {}).get("sessions", [])
+                    if r.get("kind") != "discussion"
+                ],
+                [],
+                "R6-H8: identified provisional launch must be discarded on watcher timeout",
+            )
+            time.sleep(0.2)
+            os.kill(unrelated_pid, 0)  # Must NOT raise ProcessLookupError!
+
+            # Cleanly terminate unrelated sleep so pane 1 returns to shell prompt.
+            client.send_pane_input("anonymous:1", pane1_id, b"\x03")
+            wait_for_process_exit(unrelated_pid, timeout_seconds=4.0)
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R6_AFTER_H8")
+            )
+            client.read_pane_output_until("R6_AFTER_H8", timeout_seconds=5.0)
+
+            # Check C (R6-H5 Part 1): Recent picker archive (agent action archive without
+            # sessionId) MUST revoke a pending claimed-ticket handoff before Phase 2 commit!
+            pause_flag.write_text("hold\n", encoding="utf-8")
+            picker_archive_arm.write_text("arm\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "Must be revoked by Recent picker archive",
+                    "requestId": "req-r6-picker-archive",
+                }
+            )
+            claim_deadline = time.monotonic() + 6.0
+            while time.monotonic() < claim_deadline:
+                if verified_dir.exists() and list(verified_dir.glob("*.claimed")):
+                    break
+                time.sleep(0.02)
+            self.assertTrue(
+                verified_dir.exists() and bool(list(verified_dir.glob("*.claimed"))),
+                "expected live claimed launch ticket before picker archive",
+            )
+            client.send_agent_action({"action": "togglePicker"})
+            client.read_parent_status_where(
+                lambda s: s.get("overlay") == "agentPicker",
+                "agent picker opened",
+                timeout_seconds=6.0,
+            )
+            client.send_agent_action({"action": "archive"})
+            picker_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r6-picker-archive",
+                "Recent picker archive revokes pending handoff",
+                timeout_seconds=8.0,
+            )
+            self.assertIs(picker_res.get("ok"), False)
+            pause_flag.unlink()
+            picker_archive_arm.unlink()
+            time.sleep(0.3)
+            self.assertFalse(
+                picker_archive_ran.exists(),
+                "R6-H5: Recent picker archive must prevent provider exec after pause release",
+            )
+
+            # Check D (R6-H5 Part 2): Navigating to another pane while handoff is in flight
+            # MUST preserve user focus on that pane once handoff completes!
+            client.send_agent_action({"action": "launchShell"})
+            two_panes = client.read_parent_status_where(
+                lambda s: len(
+                    [p for p in s.get("panes", []) if p.get("trayKey") == "anonymous:1"]
+                )
+                >= 2,
+                "second shell pane opened in anonymous:1",
+                timeout_seconds=8.0,
+            )
+            other_pane_id = int(
+                next(
+                    p["paneId"]
+                    for p in two_panes["panes"]
+                    if p.get("trayKey") == "anonymous:1"
+                    and int(p["paneId"]) != pane1_id
+                )
+            )
+            client.send_agent_action(
+                {
+                    "action": "focusPane",
+                    "trayKey": "anonymous:1",
+                    "panes": [pane1_id],
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: str(s.get("paneView", {}).get("focusedPane"))
+                == str(pane1_id),
+                "focused pane 1 before reopening disc-1",
+                timeout_seconds=6.0,
+            )
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R6_PANE1_READY")
+            )
+            client.read_pane_output_until("R6_PANE1_READY", timeout_seconds=5.0)
+
+            client.send_discussion_action(
+                {"action": "reopen", "discussionId": "disc-1"}
+            )
+            reopened = client.read_parent_status_where(
+                lambda s: s.get("agentQueue", {}).get("openDiscussionId") == "disc-1",
+                "disc-1 reopened for focus guard check",
+                timeout_seconds=8.0,
+            )
+            reopen_rev = int(
+                next(
+                    r
+                    for r in reopened["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+            pause_flag.write_text("hold\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": reopen_rev,
+                    "provider": "codex",
+                    "prompt": "Focus guard handoff",
+                    "requestId": "req-r6-focus-guard",
+                }
+            )
+            claim_deadline = time.monotonic() + 6.0
+            while time.monotonic() < claim_deadline:
+                if verified_dir.exists() and list(verified_dir.glob("*.claimed")):
+                    break
+                time.sleep(0.02)
+            self.assertTrue(
+                verified_dir.exists() and bool(list(verified_dir.glob("*.claimed"))),
+                "expected claimed ticket before focus navigation",
+            )
+            client.send_agent_action(
+                {
+                    "action": "focusPane",
+                    "trayKey": "anonymous:1",
+                    "panes": [other_pane_id],
+                }
+            )
+            client.read_parent_status_where(
+                lambda s: str(s.get("paneView", {}).get("focusedPane"))
+                == str(other_pane_id)
+                and not s.get("agentQueue", {}).get("openDiscussionId"),
+                "navigated to other pane while handoff held",
+                timeout_seconds=6.0,
+            )
+            pause_flag.unlink()
+            focus_res = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r6-focus-guard",
+                "held handoff succeeds after navigation",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(focus_res.get("ok"), True)
+            after_focus = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and bool(r.get("boundImplementerSessionId"))
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 bound after handoff",
+                timeout_seconds=8.0,
+            )
+            self.assertEqual(
+                str(after_focus.get("paneView", {}).get("focusedPane")),
+                str(other_pane_id),
+                "R6-H5: completed handoff must NOT steal focus away from pane user navigated to",
+            )
+
+            # Check E (R6-M2): Natural shell `exit` on anonymous:2 during held Git probe MUST
+            # cancel pending discussion creation across all event-loop poll sites!
+            client.send_tray_switch(2)
+            tray2_status = client.read_parent_status_until({"trayKey": "anonymous:2"})
+            tray2_pane_id = int(tray2_status["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:2", tray2_pane_id, shell_marker_command("R6_TRAY2_READY")
+            )
+            client.read_pane_output_until("R6_TRAY2_READY", timeout_seconds=5.0)
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Must cancel on natural exit during Git probe",
+                    "trayKey": "anonymous:2",
+                    "workspacePath": str(git_project),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            wait_for_file(git_probe_started, timeout_seconds=5.0)
+            client.send_pane_input("anonymous:2", tray2_pane_id, b"exit\r")
+            exited_status = client.read_parent_status_where(
+                lambda s: not any(
+                    t.get("key") == "anonymous:2" and t.get("live") is True
+                    for t in s.get("trays", [])
+                ),
+                "anonymous:2 exited naturally while Git probe held",
+                timeout_seconds=8.0,
+            )
+            git_probe_release.write_text("go\n", encoding="utf-8")
+            time.sleep(0.3)
+            before_side2 = bool(
+                exited_status.get("agentQueue", {}).get("sidePaneOpen", False)
+            )
+            client.send_agent_action({"action": "toggleSidePane"})
+            after_exit = client.read_parent_status_where(
+                lambda s: bool(s.get("agentQueue", {}).get("sidePaneOpen", False))
+                != before_side2,
+                "unconditional status after releasing probe on naturally exited tray",
+                timeout_seconds=6.0,
+            )
+            self.assertEqual(
+                [
+                    r
+                    for r in after_exit.get("agentQueue", {}).get("sessions", [])
+                    if r.get("kind") == "discussion"
+                    and r.get("trayKey") == "anonymous:2"
+                ],
+                [],
+                "R6-M2: natural shell exit during held Git probe must cancel pending discussion create",
+            )
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()
