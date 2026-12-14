@@ -104,6 +104,8 @@ std::string browser_discussion_js() {
       totalDecisions: 0,
     };
     const selectedDecisionsByDiscussionId = new Map();
+    let activeDecisions = new Map();
+    let draftActiveForCurrentTarget = true;
     const composerNoticeByDiscussionId = new Map();
     const draftsByDiscussionId = new Map();
     const lastAckedRevisionById = new Map();
@@ -146,31 +148,62 @@ std::string browser_discussion_js() {
       const rTotalBytes = Number(incomingDec.recommendationTotalBytes || 0);
 
       let inconsistent = false;
+      const prevQTotalBytes = existingDec ? Number(existingDec._qTotalBytes || 0) : 0;
+      const prevRTotalBytes = existingDec ? Number(existingDec._rTotalBytes || 0) : 0;
+      const optionTotalBytesByIndex = existingDec && existingDec._optionTotalBytesByIndex
+        ? { ...existingDec._optionTotalBytesByIndex }
+        : {};
       let mergedQuestion = existingDec ? (existingDec.question || "") : "";
+      let trackedQTotalBytes = prevQTotalBytes;
       if (qOffset > 0 && incomingDec.question) {
-        if (!existingDec || qOffset !== utf8ByteLength(mergedQuestion)) {
+        const nextQEnd = qOffset + utf8ByteLength(incomingDec.question);
+        if (!existingDec || qOffset !== utf8ByteLength(mergedQuestion) ||
+            (prevQTotalBytes > 0 && qTotalBytes !== prevQTotalBytes) ||
+            (qTotalBytes > 0 && nextQEnd > qTotalBytes)) {
           inconsistent = true;
         } else {
           mergedQuestion = `${mergedQuestion}${incomingDec.question}`;
+          if (qTotalBytes > 0) {
+            trackedQTotalBytes = qTotalBytes;
+          }
         }
       } else if (incomingDec.question) {
         if (optStart > 0 && existingDec && existingDec.question &&
             incomingDec.question !== existingDec.question) {
           inconsistent = true;
+        } else if (qTotalBytes > 0 && utf8ByteLength(incomingDec.question) > qTotalBytes) {
+          inconsistent = true;
         } else {
           mergedQuestion = incomingDec.question;
+          if (qTotalBytes > 0) {
+            trackedQTotalBytes = qTotalBytes;
+          }
         }
       }
 
       let mergedRec = existingDec ? (existingDec.recommendation || "") : "";
+      let trackedRTotalBytes = prevRTotalBytes;
       if (rOffset > 0 && incomingDec.recommendation) {
-        if (!existingDec || rOffset !== utf8ByteLength(mergedRec)) {
+        const nextREnd = rOffset + utf8ByteLength(incomingDec.recommendation);
+        if (!existingDec || rOffset !== utf8ByteLength(mergedRec) ||
+            (prevRTotalBytes > 0 && rTotalBytes !== prevRTotalBytes) ||
+            (rTotalBytes > 0 && nextREnd > rTotalBytes)) {
           inconsistent = true;
         } else {
           mergedRec = `${mergedRec}${incomingDec.recommendation}`;
+          if (rTotalBytes > 0) {
+            trackedRTotalBytes = rTotalBytes;
+          }
         }
       } else if (incomingDec.recommendation) {
-        mergedRec = incomingDec.recommendation;
+        if (rTotalBytes > 0 && utf8ByteLength(incomingDec.recommendation) > rTotalBytes) {
+          inconsistent = true;
+        } else {
+          mergedRec = incomingDec.recommendation;
+          if (rTotalBytes > 0) {
+            trackedRTotalBytes = rTotalBytes;
+          }
+        }
       }
 
       const partialOpts = new Set(
@@ -189,11 +222,17 @@ std::string browser_discussion_js() {
           ? mergedTokens[optStart]
           : "";
         const incomingToken = typeof incomingTokens[0] === "string" ? incomingTokens[0] : "";
+        const prevOptTotal = Number(optionTotalBytesByIndex[optStart] || 0);
+        const nextOptEnd = optByteOffset + utf8ByteLength(incomingOpts[0]);
         const contiguousOffset = existingDec !== null &&
           optByteOffset === utf8ByteLength(existingOpt);
-        const tokenMatches = Boolean(incomingToken) &&
-          (!existingToken || existingToken === incomingToken);
-        if (!contiguousOffset || !tokenMatches) {
+        // R10-M5: Both initial and continuation tokens must exist and match identically, and
+        // advertised optionTotalBytes must remain consistent without exceeding total bounds.
+        const tokenMatches = Boolean(existingToken) && Boolean(incomingToken) &&
+          existingToken === incomingToken;
+        const totalBytesConsistent = (prevOptTotal === 0 || optTotalBytes === prevOptTotal) &&
+          (optTotalBytes === 0 || nextOptEnd <= optTotalBytes);
+        if (!contiguousOffset || !tokenMatches || !totalBytesConsistent) {
           inconsistent = true;
           mergedOpts[optStart] = "";
           mergedTokens[optStart] = "";
@@ -201,7 +240,10 @@ std::string browser_discussion_js() {
         } else {
           mergedOpts[optStart] = `${existingOpt}${incomingOpts[0] || ""}`;
           mergedTokens[optStart] = incomingToken;
-          if (optTotalBytes > 0 && (optByteOffset + utf8ByteLength(incomingOpts[0])) < optTotalBytes) {
+          if (optTotalBytes > 0) {
+            optionTotalBytesByIndex[optStart] = optTotalBytes;
+          }
+          if (optTotalBytes > 0 && nextOptEnd < optTotalBytes) {
             partialOpts.add(optStart);
           } else {
             partialOpts.delete(optStart);
@@ -213,14 +255,28 @@ std::string browser_discussion_js() {
           mergedTokens.length = 0;
         }
         for (let k = 0; k < incomingOpts.length; ++k) {
-          mergedOpts[optStart + k] = incomingOpts[k];
-          mergedTokens[optStart + k] = typeof incomingTokens[k] === "string"
+          const optIdx = optStart + k;
+          const incomingToken = typeof incomingTokens[k] === "string"
             ? incomingTokens[k]
             : "";
-          if (k === 0 && optTotalBytes > 0 && utf8ByteLength(incomingOpts[0]) < optTotalBytes) {
-            partialOpts.add(optStart);
+          mergedOpts[optIdx] = incomingOpts[k];
+          mergedTokens[optIdx] = incomingToken;
+          if (k === 0 && optTotalBytes > 0) {
+            const firstChunkBytes = utf8ByteLength(incomingOpts[0]);
+            if (firstChunkBytes > optTotalBytes ||
+                (firstChunkBytes < optTotalBytes && !incomingToken)) {
+              inconsistent = true;
+              partialOpts.add(optStart);
+            } else {
+              optionTotalBytesByIndex[optStart] = optTotalBytes;
+              if (firstChunkBytes < optTotalBytes) {
+                partialOpts.add(optStart);
+              } else {
+                partialOpts.delete(optStart);
+              }
+            }
           } else {
-            partialOpts.delete(optStart + k);
+            partialOpts.delete(optIdx);
           }
         }
       }
@@ -256,6 +312,9 @@ std::string browser_discussion_js() {
         optionsElided,
         optionsTruncated: optsTruncated,
         loadedFromDecisionsPage,
+        _qTotalBytes: trackedQTotalBytes,
+        _rTotalBytes: trackedRTotalBytes,
+        _optionTotalBytesByIndex: optionTotalBytesByIndex,
         _inconsistent: inconsistent,
       };
     }
@@ -472,21 +531,51 @@ std::string browser_discussion_js() {
     }
 
     function saveCurrentDraft() {
-      if (!openId || !nudgeInput) {
+      if (!openId) {
         return;
       }
-      if (nudgeInput.value) {
-        draftsByDiscussionId.set(openId, nudgeInput.value);
-      } else {
-        draftsByDiscussionId.delete(openId);
+      const hasText = Boolean(nudgeInput && nudgeInput.value);
+      const hasDecisions = activeDecisions.size > 0;
+      if (!draftActiveForCurrentTarget && !hasText && !hasDecisions) {
+        return;
+      }
+      if (hasText || hasDecisions) {
+        draftActiveForCurrentTarget = true;
+      }
+      if (nudgeInput) {
+        if (nudgeInput.value) {
+          draftsByDiscussionId.set(openId, nudgeInput.value);
+        } else if (draftActiveForCurrentTarget) {
+          draftsByDiscussionId.delete(openId);
+        }
+      }
+      if (activeDecisions.size > 0) {
+        selectedDecisionsByDiscussionId.set(openId, new Map(activeDecisions));
+      } else if (draftActiveForCurrentTarget) {
+        selectedDecisionsByDiscussionId.delete(openId);
       }
     }
 
     function restoreDraftFor(discussionId) {
-      if (!nudgeInput) {
-        return;
+      draftActiveForCurrentTarget = true;
+      if (nudgeInput) {
+        nudgeInput.value = (discussionId && draftsByDiscussionId.get(discussionId)) || "";
       }
-      nudgeInput.value = (discussionId && draftsByDiscussionId.get(discussionId)) || "";
+      const parked = discussionId ? selectedDecisionsByDiscussionId.get(discussionId) : null;
+      activeDecisions = parked ? new Map(parked) : new Map();
+    }
+
+    function deactivateCurrentDraftAndBlur() {
+      // R10-H1: External/server-driven switches must never auto-activate a parked draft or leave
+      // focus on the composer textarea where an in-flight Enter could submit an unintended nudge.
+      draftActiveForCurrentTarget = false;
+      activeDecisions = new Map();
+      if (nudgeInput) {
+        if (document.activeElement === nudgeInput && typeof nudgeInput.blur === "function") {
+          nudgeInput.blur();
+        }
+        nudgeInput.value = "";
+      }
     }
 
     function moveFocusIntoPanel() {
@@ -695,7 +784,7 @@ std::string browser_discussion_js() {
         return;
       }
       composerChipsEl.replaceChildren();
-      const selectedDecisions = decisionsMapFor(openId);
+      const selectedDecisions = activeDecisions;
       if (selectedDecisions.size === 0) {
         composerChipsEl.hidden = true;
         return;
@@ -713,7 +802,9 @@ std::string browser_discussion_js() {
         chip.textContent = chosenLabel ? `${decId}: ${chosenLabel} \u00d7` : `${decId} \u00d7`;
         chip.title = "Click to remove decision answer";
         chip.addEventListener("click", () => {
-          selectedDecisions.delete(decId);
+          draftActiveForCurrentTarget = true;
+          activeDecisions.delete(decId);
+          saveCurrentDraft();
           renderComposerChips();
           renderBody();
         });
@@ -1139,7 +1230,7 @@ std::string browser_discussion_js() {
         hasIncompleteDecision ||
         totalDecisions > decisions.length;
       if (decisions.length > 0 || totalDecisions > 0) {
-        const selectedDecisions = decisionsMapFor(openId);
+        const selectedDecisions = activeDecisions;
         const decSection = document.createElement("section");
         decSection.className = "disc-section";
         decSection.setAttribute("aria-label", "Batched user decisions");
@@ -1206,17 +1297,19 @@ std::string browser_discussion_js() {
               if (optionDisabled) {
                 return;
               }
-              const existing = selectedDecisions.get(dec.id);
+              draftActiveForCurrentTarget = true;
+              const existing = activeDecisions.get(dec.id);
               if (existing && existing.optionIndex === optIdx) {
-                selectedDecisions.delete(dec.id);
+                activeDecisions.delete(dec.id);
               } else {
-                selectedDecisions.set(dec.id, {
+                activeDecisions.set(dec.id, {
                   optionIndex: optIdx,
                   optionToken: optToken,
                   label: opt,
                   wasTruncated: Boolean(dec.optionsTruncated),
                 });
               }
+              saveCurrentDraft();
               setComposerNotice("");
               renderComposerChips();
               renderBody();
@@ -1239,12 +1332,14 @@ std::string browser_discussion_js() {
             if (customDisabled) {
               return;
             }
-            if (selectedDecisions.has(dec.id)) {
-              selectedDecisions.delete(dec.id);
+            draftActiveForCurrentTarget = true;
+            if (activeDecisions.has(dec.id)) {
+              activeDecisions.delete(dec.id);
             } else {
-              selectedDecisions.set(dec.id, { optionIndex: null, label: "" });
+              activeDecisions.set(dec.id, { optionIndex: null, label: "" });
               nudgeInput?.focus();
             }
+            saveCurrentDraft();
             setComposerNotice("");
             renderComposerChips();
             renderBody();
@@ -1537,10 +1632,11 @@ std::string browser_discussion_js() {
       maybeMarkSeen();
     }
 
-    function openDiscussion(discussionId) {
+    function openDiscussion(discussionId, options = {}) {
       if (!discussionId) {
         return;
       }
+      const localInitiated = options?.localInitiated !== false;
       const changed = openId !== discussionId;
       if (changed) {
         saveCurrentDraft();
@@ -1552,11 +1648,19 @@ std::string browser_discussion_js() {
         pendingDecisionsRequest = null;
         resetDecisionsPagination(discussionId, 0);
         resetTranscript(discussionId);
-        restoreDraftFor(discussionId);
+        if (localInitiated) {
+          restoreDraftFor(discussionId);
+        } else {
+          deactivateCurrentDraftAndBlur();
+        }
         renderComposerNoticeFor(discussionId);
+      } else if (localInitiated && !draftActiveForCurrentTarget) {
+        restoreDraftFor(discussionId);
       }
       renderAll();
-      moveFocusIntoPanel();
+      if (localInitiated || changed) {
+        moveFocusIntoPanel();
+      }
       sendDiscussionAction({ action: "refreshDetail", discussionId });
     }
 
@@ -1564,6 +1668,7 @@ std::string browser_discussion_js() {
       const prev = openId;
       saveCurrentDraft();
       openId = null;
+      deactivateCurrentDraftAndBlur();
       syncPanelVisibility();
       if (prev) {
         sendDiscussionAction({ action: "close", discussionId: prev });
@@ -1588,7 +1693,7 @@ std::string browser_discussion_js() {
         setComposerNotice("Loading discussion \u2014 wait a moment before sending your nudge.");
         return;
       }
-      const selectedDecisions = decisionsMapFor(openId);
+      const selectedDecisions = activeDecisions;
       const { message, answeredDecisionIds, selectedOptions, unansweredCustomIds } =
         composeNudgePayload(nudgeInput.value, selectedDecisions);
       if (!message && selectedOptions.length === 0) {
@@ -1768,7 +1873,14 @@ std::string browser_discussion_js() {
       }
     }
 
-    function requestHandoffPromptPage(discussionId, summaryRevision, field, byteOffset = 0, existingChunks = []) {
+    function requestHandoffPromptPage(
+      discussionId,
+      summaryRevision,
+      field,
+      byteOffset = 0,
+      existingChunks = [],
+      expectedTotalBytes = null,
+    ) {
       const requestId = `dhp-${CLIENT_TAB_ID}-${++handoffPromptRequestCounter}`;
       pendingHandoffPromptLoad = {
         requestId,
@@ -1777,6 +1889,7 @@ std::string browser_discussion_js() {
         field,
         chunks: existingChunks,
         nextByteOffset: Number(byteOffset || 0),
+        expectedTotalBytes: expectedTotalBytes === null ? null : Number(expectedTotalBytes),
       };
       const sent = sendDiscussionAction({
         action: "loadHandoffPrompt",
@@ -1952,7 +2065,12 @@ std::string browser_discussion_js() {
       });
     }
     if (nudgeInput) {
-      nudgeInput.addEventListener("input", saveCurrentDraft);
+      nudgeInput.addEventListener("input", () => {
+        if (!draftActiveForCurrentTarget) {
+          draftActiveForCurrentTarget = true;
+        }
+        saveCurrentDraft();
+      });
       nudgeInput.addEventListener("keydown", (event) => {
         if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
           event.preventDefault();
@@ -2044,7 +2162,7 @@ std::string browser_discussion_js() {
         return;
       }
       if (detail.event === "openDiscussion" && detail.discussionId) {
-        openDiscussion(detail.discussionId);
+        openDiscussion(detail.discussionId, { localInitiated: false });
         return;
       }
       if (detail.event === "discussionHandoffResult") {
@@ -2074,6 +2192,12 @@ std::string browser_discussion_js() {
           const targetDecisions = decisionsMapFor(pending.discussionId);
           for (const decId of pending.answeredDecisionIds) {
             targetDecisions.delete(decId);
+            if (openId === pending.discussionId) {
+              activeDecisions.delete(decId);
+            }
+          }
+          if (targetDecisions.size === 0) {
+            selectedDecisionsByDiscussionId.delete(pending.discussionId);
           }
           if (openId === pending.discussionId) {
             if (nudgeInput && nudgeInput.value === pending.submittedDraft) {
@@ -2184,22 +2308,32 @@ std::string browser_discussion_js() {
             decisionsTruncated: decisionsPagination.hasMore,
           };
         }
-        const selectedDecisions = decisionsMapFor(next.id);
         const effectiveDecisions = Array.isArray(activeDetail.batchedUserDecisions)
           ? activeDetail.batchedUserDecisions
           : [];
         const byId = new Map(effectiveDecisions.map((d) => [d.id, d]));
         const changedIds = [];
-        for (const [id, entry] of Array.from(selectedDecisions.entries())) {
-          const matched = byId.get(id);
-          if (matched) {
-            if (reconcileSelectedDecisionOption(selectedDecisions, id, entry, matched)) {
-              changedIds.push(id);
-            }
-          } else if (!activeDetail.decisionsTruncated) {
-            // Only prune missing decision IDs when the detail contains the full decision list.
-            selectedDecisions.delete(id);
+        const reconcileMap = (map, recordChanges) => {
+          if (!map) {
+            return;
           }
+          for (const [id, entry] of Array.from(map.entries())) {
+            const matched = byId.get(id);
+            if (matched) {
+              if (reconcileSelectedDecisionOption(map, id, entry, matched) && recordChanges) {
+                changedIds.push(id);
+              }
+            } else if (!activeDetail.decisionsTruncated) {
+              // Only prune missing decision IDs when the detail contains the full decision list.
+              map.delete(id);
+            }
+          }
+        };
+        reconcileMap(activeDecisions, true);
+        if (draftActiveForCurrentTarget) {
+          saveCurrentDraft();
+        } else {
+          reconcileMap(selectedDecisionsByDiscussionId.get(next.id), false);
         }
         if (changedIds.length > 0) {
           setComposerNotice(
@@ -2226,52 +2360,73 @@ std::string browser_discussion_js() {
           return;
         }
         const pendingLoad = pendingHandoffPromptLoad;
-        const pageRev = Number(detail.summaryRevision || 0);
-        const pageOffset = Number(detail.byteOffset || 0);
+        const hasPageRev = detail.summaryRevision !== undefined &&
+          Number.isInteger(Number(detail.summaryRevision)) &&
+          Number(detail.summaryRevision) >= 0;
+        const pageRev = hasPageRev ? Number(detail.summaryRevision) : -1;
+        const revMatches = pendingLoad.summaryRevision > 0
+          ? (hasPageRev && pageRev === pendingLoad.summaryRevision)
+          : (!hasPageRev || pageRev === 0);
+        const pageOffset = detail.byteOffset === undefined ? 0 : Number(detail.byteOffset);
         const pageField = String(detail.field || "");
-        if (detail.staleRevision ||
-            (pageRev > 0 && pendingLoad.summaryRevision > 0 && pageRev !== pendingLoad.summaryRevision) ||
-            pageField !== pendingLoad.field ||
-            pageOffset !== pendingLoad.nextByteOffset) {
+        const rawTotalBytes = detail.totalBytes === undefined ? 0 : Number(detail.totalBytes);
+        const totalBytesValid = Number.isInteger(rawTotalBytes) && rawTotalBytes >= 0;
+        const expectedTotalBytes = pendingLoad.expectedTotalBytes === null
+          ? rawTotalBytes
+          : pendingLoad.expectedTotalBytes;
+        const chunkText = typeof detail.chunk === "string" ? detail.chunk : "";
+        const expectedNextOffset = pageOffset + utf8ByteLength(chunkText);
+        const reportedNextOffset = detail.nextByteOffset === undefined
+          ? 0
+          : Number(detail.nextByteOffset);
+        const offsetValid = Number.isInteger(pageOffset) &&
+          pageOffset === pendingLoad.nextByteOffset &&
+          Number.isInteger(reportedNextOffset) &&
+          reportedNextOffset === expectedNextOffset;
+        const failPromptLoad = (errMsg, markStale) => {
           pendingHandoffPromptLoad = null;
           if (handoffTarget && handoffTarget.discussionId === pendingLoad.discussionId) {
             handoffTarget.promptLoading = false;
             handoffTarget.promptIncomplete = true;
-            handoffTarget.stale = true;
-            setHandoffError("Discussion changed while loading full prompt; click Refresh Preview.");
+            if (markStale) {
+              handoffTarget.stale = true;
+            }
+            setHandoffError(errMsg);
             syncHandoffDialogState();
           }
           sendDiscussionAction({ action: "refreshDetail", discussionId: pendingLoad.discussionId });
+        };
+        if (detail.staleRevision || !revMatches || pageField !== pendingLoad.field ||
+            !totalBytesValid || rawTotalBytes !== expectedTotalBytes || !offsetValid) {
+          failPromptLoad("Discussion changed while loading full prompt; click Refresh Preview.", true);
           return;
         }
-        const chunkText = typeof detail.chunk === "string" ? detail.chunk : "";
         const nextChunks = pendingLoad.chunks.concat([chunkText]);
-        const nextOff = Number(detail.nextByteOffset || (pageOffset + utf8ByteLength(chunkText)));
         if (detail.hasMore) {
-          if (nextOff <= pageOffset) {
-            pendingHandoffPromptLoad = null;
-            if (handoffTarget && handoffTarget.discussionId === pendingLoad.discussionId) {
-              handoffTarget.promptLoading = false;
-              handoffTarget.promptIncomplete = true;
-              setHandoffError("Unable to load complete handoff prompt; click Refresh Preview.");
-              syncHandoffDialogState();
-            }
+          if (expectedNextOffset <= pageOffset || expectedNextOffset >= expectedTotalBytes) {
+            failPromptLoad("Unable to load complete handoff prompt; click Refresh Preview.", true);
             return;
           }
           requestHandoffPromptPage(
             pendingLoad.discussionId,
             pendingLoad.summaryRevision,
             pendingLoad.field,
-            nextOff,
+            expectedNextOffset,
             nextChunks,
+            expectedTotalBytes,
           );
+          return;
+        }
+        const fullPrompt = nextChunks.join("");
+        if (expectedNextOffset !== expectedTotalBytes ||
+            utf8ByteLength(fullPrompt) !== expectedTotalBytes) {
+          failPromptLoad("Received incomplete handoff prompt; click Refresh Preview.", true);
           return;
         }
         pendingHandoffPromptLoad = null;
         if (handoffTarget &&
             handoffTarget.discussionId === pendingLoad.discussionId &&
             handoffTarget.summaryRevision === pendingLoad.summaryRevision) {
-          const fullPrompt = nextChunks.join("");
           handoffTarget.promptLoading = false;
           handoffTarget.promptIncomplete = false;
           if (handoffPromptInput) {
@@ -2292,14 +2447,20 @@ std::string browser_discussion_js() {
           return;
         }
         const expectedReq = pendingDecisionsRequest;
-        const pageRev = Number(detail.summaryRevision || 0);
+        const hasPageRev = detail.summaryRevision !== undefined &&
+          Number.isInteger(Number(detail.summaryRevision)) &&
+          Number(detail.summaryRevision) >= 0;
+        const pageRev = hasPageRev ? Number(detail.summaryRevision) : -1;
         const cursorMismatch = fromIdx !== expectedReq.fromIndex ||
           fromOptIdx !== expectedReq.fromOptionIndex ||
           fromField !== String(expectedReq.fromField || "") ||
           fromByteOffset !== Number(expectedReq.fromByteOffset || 0);
+        const revMatches = expectedReq.summaryRevision > 0
+          ? (hasPageRev && pageRev === expectedReq.summaryRevision)
+          : (!hasPageRev || pageRev === 0);
         const revisionMismatch = Boolean(detail.staleRevision) ||
           cursorMismatch ||
-          (pageRev > 0 && expectedReq.summaryRevision > 0 && pageRev !== expectedReq.summaryRevision) ||
+          !revMatches ||
           (activeDetail && Number(activeDetail.summaryRevision || 0) !== expectedReq.summaryRevision);
         if (revisionMismatch) {
           pendingDecisionsRequest = null;
@@ -2415,13 +2576,23 @@ std::string browser_discussion_js() {
             totalBatchedUserDecisions: totalDecisions,
             decisionsTruncated: decisionsPagination.hasMore,
           };
-          const selectedDecisions = decisionsMapFor(activeDetail.id);
           const changedIds = [];
-          for (const dec of mergedIncoming) {
-            const sel = selectedDecisions.get(dec.id);
-            if (sel && reconcileSelectedDecisionOption(selectedDecisions, dec.id, sel, dec)) {
-              changedIds.push(dec.id);
+          const reconcilePageMap = (map, recordChanges) => {
+            if (!map) {
+              return;
             }
+            for (const dec of mergedIncoming) {
+              const sel = map.get(dec.id);
+              if (sel && reconcileSelectedDecisionOption(map, dec.id, sel, dec) && recordChanges) {
+                changedIds.push(dec.id);
+              }
+            }
+          };
+          reconcilePageMap(activeDecisions, true);
+          if (draftActiveForCurrentTarget) {
+            saveCurrentDraft();
+          } else {
+            reconcilePageMap(selectedDecisionsByDiscussionId.get(activeDetail.id), false);
           }
           if (changedIds.length > 0) {
             setComposerNotice(
@@ -2534,13 +2705,14 @@ std::string browser_discussion_js() {
         : null;
 
       if (serverOpenId !== null && serverOpenId !== openId) {
-        openDiscussion(serverOpenId);
+        openDiscussion(serverOpenId, { localInitiated: false });
         return;
       }
       if (serverOpenId === null && openId !== null) {
         saveCurrentDraft();
         openId = null;
         activeDetail = null;
+        deactivateCurrentDraftAndBlur();
         syncPanelVisibility();
         focusActiveTerminal();
         return;

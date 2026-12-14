@@ -477,6 +477,7 @@ std::string browser_client_js() {
             row.classList.add("agent-row-focused");
           }
           row.addEventListener("click", () => {
+            discussionPanel.openDiscussion(session.id, { localInitiated: true });
             sendDiscussionAction({ action: "open", discussionId: session.id });
           });
 
