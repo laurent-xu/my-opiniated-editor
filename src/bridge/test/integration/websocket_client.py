@@ -132,6 +132,10 @@ class WebSocketClient:
         encoded = json.dumps(payload, separators=(",", ":")).encode()
         self.send_binary(b"G" + encoded)
 
+    def send_discussion_action(self, payload: dict):
+        encoded = json.dumps(payload, separators=(",", ":")).encode()
+        self.send_binary(b"H" + encoded)
+
     def _send_frame(self, opcode: int, payload: bytes):
         mask = os.urandom(4)
         first_byte = 0x80 | opcode
