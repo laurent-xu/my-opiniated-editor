@@ -157,7 +157,8 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
 
   DiscussionSubprocess process =
       DiscussionSubprocess::start(built.argv, location.workspace_path, built.stdin_payload);
-  SubprocessRunOutcome const outcome = process.wait_for_completion(timeout_budget, cancel_flag);
+  SubprocessRunOutcome const outcome =
+      process.wait_for_completion(timeout_budget, cancel_flag, config.cancel_grace_period);
 
   SingleAttemptResult attempt;
   attempt.stderr_diagnostics = outcome.stderr_bytes;
@@ -765,7 +766,8 @@ void DiscussionSubprocess::request_cancel(std::chrono::milliseconds const grace_
 }
 
 SubprocessRunOutcome DiscussionSubprocess::wait_for_completion(
-    std::chrono::milliseconds const timeout, std::atomic<bool> const* const cancel_flag) {
+    std::chrono::milliseconds const timeout, std::atomic<bool> const* const cancel_flag,
+    std::chrono::milliseconds const cancel_grace_period) {
   auto const deadline = std::chrono::steady_clock::now() + timeout;
   bool timed_out = false;
 
@@ -777,14 +779,14 @@ SubprocessRunOutcome DiscussionSubprocess::wait_for_completion(
     }
 
     if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
-      request_cancel();
+      request_cancel(cancel_grace_period);
       break;
     }
 
     auto const now = std::chrono::steady_clock::now();
     if (now >= deadline) {
       timed_out = true;
-      request_cancel();
+      request_cancel(cancel_grace_period);
       canceled = false;
       break;
     }

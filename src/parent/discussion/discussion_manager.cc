@@ -1,6 +1,7 @@
 #include "src/parent/discussion/discussion_manager.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -10,6 +11,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -58,8 +60,13 @@ std::size_t json_char_bytes(unsigned char const byte) noexcept {
       byte == '\f') {
     return 2U;
   }
-  if (byte < 0x20U) {
+  // Protobuf JSON escapes control chars and HTML-sensitive chars ('<', '>', '&') as 6-byte \uXXXX
+  // sequences; non-ASCII UTF-8 bytes can expand up to 3x if escaped.
+  if (byte < 0x20U || byte == '<' || byte == '>' || byte == '&' || byte == 0x7FU) {
     return 6U;
+  }
+  if (byte >= 0x80U) {
+    return 3U;
   }
   return 1U;
 }
@@ -227,7 +234,12 @@ bool is_valid_git_metadata_dir(std::filesystem::path const& git_dir) {
 }
 
 bool probe_git_worktree_capability(std::filesystem::path const& workspace_path,
-                                   bool const structural_fallback) {
+                                   bool const structural_fallback,
+                                   DiscussionShutdownCheckFn const shutdown_check,
+                                   std::chrono::milliseconds const timeout) {
+  if (shutdown_check != nullptr && shutdown_check()) {
+    return false;
+  }
   std::array<int, 2> raw_pipe{-1, -1};
   if (::pipe2(raw_pipe.data(), O_CLOEXEC) != 0) {
     return structural_fallback;
@@ -235,60 +247,143 @@ bool probe_git_worktree_capability(std::filesystem::path const& workspace_path,
   base::OwnedFileDescriptor read_end{base::FileDescriptor(raw_pipe[0])};
   base::OwnedFileDescriptor write_end{base::FileDescriptor(raw_pipe[1])};
 
+  // Prepare all exec arguments strictly before fork() so the child performs only async-signal-safe
+  // syscalls in a potentially multithreaded parent process.
+  char const* const git_env = std::getenv("MOE_DISCUSSION_GIT_EXECUTABLE");
+  std::string git_exe = (git_env != nullptr && git_env[0] != '\0') ? std::string(git_env) : "git";
+  std::string arg_c = "-C";
+  std::string path_arg = workspace_path.string();
+  std::string arg_rev_parse = "rev-parse";
+  std::string arg_work_tree = "--is-inside-work-tree";
+  std::array<char*, 6> argv = {git_exe.data(),       arg_c.data(),         path_arg.data(),
+                               arg_rev_parse.data(), arg_work_tree.data(), nullptr};
+  int const child_read_fd = read_end.get().value();
+  int const child_write_fd = write_end.get().value();
+
   base::ProcessId const child(::fork());
   if (child.is_error()) {
     return structural_fallback;
   }
   if (child.is_child_process()) {
-    read_end.reset();
+    static_cast<void>(::setpgid(0, 0));
+    static_cast<void>(::close(child_read_fd));
     int const devnull = ::open("/dev/null", O_RDWR);
     if (devnull >= 0) {
       static_cast<void>(::dup2(devnull, STDIN_FILENO));
       static_cast<void>(::dup2(devnull, STDERR_FILENO));
       if (devnull > STDERR_FILENO) {
-        ::close(devnull);
+        static_cast<void>(::close(devnull));
       }
     }
-    static_cast<void>(::dup2(write_end.get().value(), STDOUT_FILENO));
-    write_end.reset();
-    std::string const path_arg = workspace_path.string();
-    std::string arg0 = "git";
-    std::string arg1 = "-C";
-    std::string arg2 = path_arg;
-    std::string arg3 = "rev-parse";
-    std::string arg4 = "--is-inside-work-tree";
-    std::array<char*, 6> argv = {arg0.data(), arg1.data(), arg2.data(),
-                                 arg3.data(), arg4.data(), nullptr};
-    ::execvp("git", argv.data());
-    _exit(127);
+    static_cast<void>(::dup2(child_write_fd, STDOUT_FILENO));
+    static_cast<void>(::close(child_write_fd));
+    ::execvp(argv[0], argv.data());
+    ::_exit(127);
   }
 
+  static_cast<void>(::setpgid(child.value(), child.value()));
   write_end.reset();
+  int const flags = ::fcntl(read_end.get().value(), F_GETFL, 0);
+  if (flags >= 0) {
+    static_cast<void>(::fcntl(read_end.get().value(), F_SETFL, flags | O_NONBLOCK));
+  }
+
+  auto terminate_and_reap = [&]() {
+    read_end.reset();
+    static_cast<void>(::kill(-child.value(), SIGTERM));
+    auto const kill_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+    int ignored_status = 0;
+    while (std::chrono::steady_clock::now() < kill_deadline) {
+      pid_t const w = ::waitpid(child.value(), &ignored_status, WNOHANG);
+      if (w == child.value() || (w < 0 && errno != EINTR)) {
+        return;
+      }
+      ::poll(nullptr, 0, 5);
+    }
+    static_cast<void>(::kill(-child.value(), SIGKILL));
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      pid_t const w = ::waitpid(child.value(), &ignored_status, WNOHANG);
+      if (w == child.value() || (w < 0 && errno != EINTR)) {
+        return;
+      }
+      ::poll(nullptr, 0, 5);
+    }
+    static_cast<void>(::waitpid(child.value(), &ignored_status, 0));
+  };
+
+  std::chrono::milliseconds const bounded_timeout =
+      std::clamp(timeout, std::chrono::milliseconds(50), std::chrono::milliseconds(5000));
+  auto const deadline = std::chrono::steady_clock::now() + bounded_timeout;
+
   std::string output;
   std::array<char, 128> buffer{};
-  while (true) {
-    ssize_t const count = ::read(read_end.get().value(), buffer.data(), buffer.size());
-    if (count > 0) {
-      if (output.size() < 256U) {
-        output.append(buffer.data(), static_cast<std::size_t>(count));
+  bool pipe_eof = false;
+  while (!pipe_eof) {
+    if (shutdown_check != nullptr && shutdown_check()) {
+      terminate_and_reap();
+      return false;
+    }
+    auto const now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      terminate_and_reap();
+      return false;
+    }
+    auto const remaining_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    int const wait_ms = static_cast<int>(std::clamp<std::int64_t>(remaining_ms, 1, 25));
+    pollfd pfd{.fd = read_end.get().value(), .events = POLLIN, .revents = 0};
+    int const polled = ::poll(&pfd, 1U, wait_ms);
+    if (polled < 0) {
+      if (errno == EINTR) {
+        continue;
       }
+      terminate_and_reap();
+      return false;
+    }
+    if (polled == 0) {
       continue;
     }
-    if (count == 0) {
-      break;
-    }
-    if (errno != EINTR) {
+    while (true) {
+      ssize_t const count = ::read(read_end.get().value(), buffer.data(), buffer.size());
+      if (count > 0) {
+        if (output.size() < 256U) {
+          output.append(buffer.data(), static_cast<std::size_t>(count));
+        }
+        continue;
+      }
+      if (count == 0) {
+        pipe_eof = true;
+        break;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        break;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      pipe_eof = true;
       break;
     }
   }
   read_end.reset();
 
   int status = 0;
-  base::ProcessId waited;
-  do {
-    waited = base::ProcessId(::waitpid(child.value(), &status, 0));
-  } while (waited.is_error() && errno == EINTR);
-  if (waited != child || !WIFEXITED(status)) {
+  while (true) {
+    pid_t const w = ::waitpid(child.value(), &status, WNOHANG);
+    if (w == child.value()) {
+      break;
+    }
+    if (w < 0 && errno != EINTR) {
+      return false;
+    }
+    if ((shutdown_check != nullptr && shutdown_check()) ||
+        std::chrono::steady_clock::now() >= deadline) {
+      terminate_and_reap();
+      return false;
+    }
+    ::poll(nullptr, 0, 5);
+  }
+  if (!WIFEXITED(status)) {
     return false;
   }
   int const code = WEXITSTATUS(status);
@@ -431,7 +526,9 @@ DiscussionLocationResolution resolve_discussion_location(DiscussionLocationInput
               .tray_label = std::move(label),
               .workspace_path = resolved,
               .is_git_repository =
-                  detect_git_repository(resolved) && probe_git_worktree_capability(resolved, true),
+                  detect_git_repository(resolved) &&
+                  probe_git_worktree_capability(resolved, true, input.shutdown_check,
+                                                input.git_probe_timeout),
           },
       .error = std::nullopt,
   };
@@ -474,8 +571,10 @@ DiscussionTranscriptPage slice_discussion_transcript(
     DiscussionTurn copy = original;
     copy.prose.clear();
     bool stderr_truncated = false;
-    std::size_t const max_aux_total =
-        std::max<std::size_t>(1024U, (clamped_bytes - ENVELOPE_OVERHEAD_BYTES) / 2U);
+    std::size_t const available_page_bytes =
+        clamped_bytes > ENVELOPE_OVERHEAD_BYTES ? (clamped_bytes - ENVELOPE_OVERHEAD_BYTES) : 512U;
+    std::size_t const max_aux_total = std::min<std::size_t>(
+        available_page_bytes / 3U, std::max<std::size_t>(256U, available_page_bytes / 3U));
     if (is_continuation) {
       copy.stderr_diagnostics.clear();
       copy.brief.reset();
@@ -540,7 +639,7 @@ DiscussionTranscriptPage slice_discussion_transcript(
       };
 
       std::size_t const field_cap = std::min<std::size_t>(
-          MAX_SINGLE_TRANSCRIPT_TURN_BYTES / 8U, std::max<std::size_t>(512U, max_aux_total / 4U));
+          MAX_SINGLE_TRANSCRIPT_TURN_BYTES / 8U, std::max<std::size_t>(256U, max_aux_total / 4U));
       cap_string_field(copy.stderr_diagnostics, field_cap, stderr_truncated);
       cap_optional_field(copy.brief, field_cap);
       cap_optional_field(copy.disputed_decision, field_cap);
@@ -551,16 +650,30 @@ DiscussionTranscriptPage slice_discussion_transcript(
       cap_string_list(copy.working_assumptions, std::min<std::size_t>(field_cap, 512U));
     }
 
-    std::size_t const non_prose_bytes = estimate_turn_json_bytes(copy);
+    std::size_t non_prose_bytes = estimate_turn_json_bytes(copy);
     if (!page.turns.empty() && used_bytes + non_prose_bytes + 512U > clamped_bytes) {
       break;
     }
+    if (page.turns.empty() && used_bytes + non_prose_bytes + 256U > clamped_bytes) {
+      copy.stderr_diagnostics.clear();
+      if (!original.stderr_diagnostics.empty()) {
+        stderr_truncated = true;
+      }
+      copy.brief.reset();
+      copy.disputed_decision.reset();
+      copy.evidence.reset();
+      copy.resolution_condition.reset();
+      copy.hard_block_reason.reset();
+      copy.refs.clear();
+      copy.working_assumptions.clear();
+      non_prose_bytes = estimate_turn_json_bytes(copy);
+    }
 
+    std::size_t const budget_left = (used_bytes + non_prose_bytes < clamped_bytes)
+                                        ? (clamped_bytes - used_bytes - non_prose_bytes)
+                                        : 16U;
     std::size_t const remaining_for_prose =
-        (used_bytes + non_prose_bytes < clamped_bytes)
-            ? std::min<std::size_t>(MAX_SINGLE_TRANSCRIPT_TURN_BYTES,
-                                    clamped_bytes - used_bytes - non_prose_bytes)
-            : 256U;
+        std::min<std::size_t>(MAX_SINGLE_TRANSCRIPT_TURN_BYTES, budget_left);
     std::size_t end_offset = prose_offset;
     copy.prose =
         slice_utf8_for_json_budget(original.prose, prose_offset, remaining_for_prose, end_offset);
@@ -839,6 +952,9 @@ bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTi
                                                         .blocking_tool_denial = false,
                                                     },
                                                     now));
+    if (pending_archive.has_value() && pending_archive->id == discussion.id) {
+      pending_archive.reset();
+    }
     return false;
   }
   try {
@@ -863,6 +979,9 @@ bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTi
                                                         .blocking_tool_denial = false,
                                                     },
                                                     now));
+    if (pending_archive.has_value() && pending_archive->id == discussion.id) {
+      pending_archive.reset();
+    }
     notice = start_error;
     static_cast<void>(try_persist("worker start failure"));
     return false;
@@ -1028,6 +1147,9 @@ bool DiscussionManager::cancel_active_turn(DiscussionId const& id, DiscussionTim
   }
   worker->cancel(id);
   cancel_active_discussion_turn(*discussion, now);
+  if (pending_archive.has_value() && pending_archive->id == id) {
+    pending_archive.reset();
+  }
   static_cast<void>(try_persist("cancel"));
   return true;
 }
@@ -1201,6 +1323,7 @@ bool DiscussionManager::record_handoff(DiscussionId const& id, AgentProvider con
   discussion->bound_implementer_session_id = std::move(session_id);
   discussion->last_activity_at = now;
   ++discussion->summary_revision;
+  discussion->handoff_summary_revision = discussion->summary_revision;
   if (discussion->state == AgentSessionState::SEEN_IDLE) {
     discussion->last_seen_summary_revision = discussion->summary_revision;
   }

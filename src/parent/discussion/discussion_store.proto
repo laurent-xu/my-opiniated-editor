@@ -177,6 +177,8 @@ message DiscussionRecord {
   DiscussionProviderProto bound_implementer_provider = 39;
   string approved_handoff_prompt = 40;
   string ledger_item_id = 41;
+  bool settled_before_archive = 42;
+  uint64 handoff_summary_revision = 43;
 }
 
 message DiscussionStoreRecord {

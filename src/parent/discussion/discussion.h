@@ -180,12 +180,14 @@ struct Discussion {
   std::optional<std::string> status_detail = std::nullopt;
   bool paused = false;
   bool burst_in_progress = true;
+  bool settled_before_archive = false;
   std::uint32_t burst_number = 1U;
   std::uint32_t burst_turns_completed = 0U;
   std::uint32_t brief_revision = 0U;
   std::uint32_t brief_nudge_sequence = 0U;
   std::uint64_t summary_revision = 1U;
   std::uint64_t last_seen_summary_revision = 0U;
+  std::uint64_t handoff_summary_revision = 0U;
   std::uint64_t next_attempt_id = 1U;
   std::uint64_t active_attempt_id = 0U;
   std::optional<AgentProvider> active_turn_provider = std::nullopt;

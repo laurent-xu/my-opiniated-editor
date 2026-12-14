@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -27,6 +28,8 @@ inline constexpr std::size_t MAX_SINGLE_TRANSCRIPT_TURN_BYTES = std::size_t{64} 
 inline constexpr std::int64_t DISCUSSION_IDLE_EXPIRY_MS =
     std::int64_t{14} * std::int64_t{24} * std::int64_t{60} * std::int64_t{60} * std::int64_t{1000};
 
+using DiscussionShutdownCheckFn = bool (*)();
+
 [[nodiscard]] DiscussionTimestamp current_discussion_timestamp();
 [[nodiscard]] DiscussionProviderCommandConfig configured_discussion_provider_config();
 [[nodiscard]] bool detect_git_repository(std::filesystem::path const& workspace_path);
@@ -35,6 +38,8 @@ struct DiscussionLocationInput {
   std::string_view tray_key;
   std::string_view tray_label;
   std::string_view workspace_path;
+  DiscussionShutdownCheckFn shutdown_check = nullptr;
+  std::chrono::milliseconds git_probe_timeout = std::chrono::milliseconds(1500);
 };
 
 struct DiscussionLocationResolution {

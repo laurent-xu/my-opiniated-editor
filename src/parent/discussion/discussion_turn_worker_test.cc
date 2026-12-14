@@ -151,6 +151,7 @@ TEST(DiscussionTurnWorkerTest, CancelsInFlightTurnWithoutEmittingStaleCompletion
   DiscussionProviderCommandConfig config;
   config.commands.antigravity = {slow_agy.string()};
   config.commands.codex = {slow_agy.string()};
+  config.cancel_grace_period = std::chrono::seconds(5);
   config.scratch_directory = dir / "scratch";
 
   Discussion discussion = make_started_discussion("disc-cancel", workspace);

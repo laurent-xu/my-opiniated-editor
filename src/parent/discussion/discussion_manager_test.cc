@@ -808,10 +808,15 @@ TEST(DiscussionManagerTest, EnforcesEmptyNudgePausedDissentReopenAndPendingArchi
   EXPECT_EQ(pending2.id, id1);
   EXPECT_EQ(pending2.generation, gen1);
 
+  // Cancelling id1 clears its pending archive confirmation cleanly (R3-H8).
+  ASSERT_TRUE(manager.cancel_active_turn(id1, DiscussionTimestamp(1145)));
+  EXPECT_FALSE(manager.pending_archive_details().has_value());
+
   // Clean up running workers before verifying paused dissent & reopen eligibility.
   manager.shutdown();
 
-  // Paused RECOMMENDATION_WITH_DISSENT invalidated by new user nudge -> blocks handoff!
+  // Paused RECOMMENDATION_WITH_DISSENT invalidated by new user nudge -> blocks handoff while
+  // preserving historical approved_handoff_prompt provenance for its original revision (R3-M5)!
   Discussion dissent = create_discussion(
       DiscussionCreateRequest{
           .id = DiscussionId("disc-dissent"),
@@ -825,47 +830,110 @@ TEST(DiscussionManagerTest, EnforcesEmptyNudgePausedDissentReopenAndPendingArchi
   dissent.resolution_status = DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
   dissent.current_brief = "Recommendation with dissent";
   dissent.approved_handoff_prompt = "Old approved prompt";
+  dissent.handoff_summary_revision = dissent.summary_revision;
   EXPECT_FALSE(discussion_handoff_ineligible_reason(dissent).has_value());
 
   append_discussion_nudge(dissent, "Actually reconsider point p1", DiscussionTimestamp(2100));
   EXPECT_EQ(dissent.resolution_status, DiscussionResolutionStatus::UNVERIFIED_PENDING);
-  EXPECT_FALSE(dissent.approved_handoff_prompt.has_value());
+  EXPECT_EQ(dissent.approved_handoff_prompt, std::optional<std::string>("Old approved prompt"));
+  EXPECT_NE(dissent.handoff_summary_revision, dissent.summary_revision);
   EXPECT_TRUE(discussion_handoff_ineligible_reason(dissent).has_value());
 
-  // Reopening an archived unfinished discussion (only 1 turn / incomplete stances) MUST NOT
-  // fabricate settled RECOMMENDATION_WITH_DISSENT eligibility.
-  Discussion unfinished = create_discussion(
+  // R3-H6: Complete 2-turn disagreement (Agy PROPOSE + Codex PUSHBACK, burst still in progress)
+  // archived mid-burst MUST NOT fabricate settled RECOMMENDATION_WITH_DISSENT on reopen!
+  Discussion two_turn_unfinished = create_discussion(
       DiscussionCreateRequest{
-          .id = DiscussionId("disc-unfinished"),
-          .topic = "Unfinished",
+          .id = DiscussionId("disc-two-turn-unfinished"),
+          .topic = "Two-turn unfinished disagreement",
           .location = loc,
       },
       DiscussionTimestamp(3000));
-  unfinished.current_brief = "Partial brief";
-  unfinished.current_points = {
+  DiscussionDispatchPlan const p1_plan =
+      require_value(next_discussion_dispatch(two_turn_unfinished));
+  mark_turn_dispatched(two_turn_unfinished, p1_plan, DiscussionTimestamp(3010));
+  ParsedDiscussionTurnPayload prop_payload;
+  prop_payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+  prop_payload.brief = "Use approach A";
+  prop_payload.points = {
       DiscussionDecisionPoint{
           .id = DecisionPointId("p1"),
           .revision = 1U,
-          .title = "Choice",
-          .recommendation = "Option A",
+          .title = "Approach",
+          .recommendation = "Approach A",
           .raised_by = AgentProvider::ANTIGRAVITY,
       },
   };
-  unfinished.current_stances = {
+  prop_payload.point_stances = {
+      DiscussionPointStance{
+          .point_id = DecisionPointId("p1"),
+          .revision = 1U,
+          .provider = AgentProvider::ANTIGRAVITY,
+          .stance = DiscussionPointStanceKind::SUPPORT,
+          .rationale = "Simple",
+      },
+  };
+  ASSERT_TRUE(apply_discussion_turn(two_turn_unfinished,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = p1_plan.attempt_id,
+                                        .provider = p1_plan.provider,
+                                        .role = p1_plan.role,
+                                        .payload = std::move(prop_payload),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = p1_plan.max_nudge_sequence,
+                                    },
+                                    DiscussionTimestamp(3020)));
+
+  DiscussionDispatchPlan const p2_plan =
+      require_value(next_discussion_dispatch(two_turn_unfinished));
+  mark_turn_dispatched(two_turn_unfinished, p2_plan, DiscussionTimestamp(3030));
+  ParsedDiscussionTurnPayload push_payload;
+  push_payload.verdict = DiscussionTurnVerdict::PUSHBACK;
+  push_payload.disputed_decision = "p1";
+  push_payload.point_stances = {
       DiscussionPointStance{
           .point_id = DecisionPointId("p1"),
           .revision = 1U,
           .provider = AgentProvider::CODEX,
           .stance = DiscussionPointStanceKind::DISSENT,
-          .rationale = "Incomplete exchange",
+          .rationale = "Needs benchmarking",
+          .alternative = "Approach B",
       },
   };
-  archive_discussion(unfinished, DiscussionTimestamp(3100));
-  ASSERT_TRUE(reopen_archived_discussion(unfinished, DiscussionTimestamp(3200)));
-  EXPECT_EQ(unfinished.resolution_status, DiscussionResolutionStatus::UNVERIFIED_PENDING);
-  EXPECT_TRUE(discussion_handoff_ineligible_reason(unfinished).has_value());
+  ASSERT_TRUE(apply_discussion_turn(two_turn_unfinished,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = p2_plan.attempt_id,
+                                        .provider = p2_plan.provider,
+                                        .role = p2_plan.role,
+                                        .payload = std::move(push_payload),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = p2_plan.max_nudge_sequence,
+                                    },
+                                    DiscussionTimestamp(3040)));
+  // After Turn 2, both providers have stances on p1 with dissent, and burst_in_progress is true!
+  ASSERT_EQ(two_turn_unfinished.turns.size(), 2U);
+  ASSERT_TRUE(two_turn_unfinished.burst_in_progress);
+  archive_discussion(two_turn_unfinished, DiscussionTimestamp(3100));
+  EXPECT_FALSE(two_turn_unfinished.settled_before_archive);
+  ASSERT_TRUE(reopen_archived_discussion(two_turn_unfinished, DiscussionTimestamp(3200)));
+  EXPECT_EQ(two_turn_unfinished.resolution_status, DiscussionResolutionStatus::UNVERIFIED_PENDING);
+  EXPECT_TRUE(discussion_handoff_ineligible_reason(two_turn_unfinished).has_value());
 
-  // Transcript pagination enforces byte budget on Turn 1 even with huge evidence/refs/diagnostics.
+  // Conversely, a genuinely settled RECOMMENDATION_WITH_DISSENT discussion archived and reopened
+  // preserves its settled status and remains handoff-eligible!
+  Discussion settled_dissent = two_turn_unfinished;
+  settled_dissent.burst_in_progress = false;
+  settled_dissent.resolution_status = DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
+  archive_discussion(settled_dissent, DiscussionTimestamp(3300));
+  EXPECT_TRUE(settled_dissent.settled_before_archive);
+  ASSERT_TRUE(reopen_archived_discussion(settled_dissent, DiscussionTimestamp(3400)));
+  EXPECT_EQ(settled_dissent.resolution_status,
+            DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT);
+  EXPECT_FALSE(discussion_handoff_ineligible_reason(settled_dissent).has_value());
+
+  // Transcript pagination enforces byte budget on Turn 1 even with huge evidence/refs/diagnostics
+  // and 20,000 protobuf-HTML-escaped '<' characters (R3-M1).
   Discussion huge_aux = create_discussion(
       DiscussionCreateRequest{
           .id = DiscussionId("disc-aux"),
@@ -879,12 +947,12 @@ TEST(DiscussionManagerTest, EnforcesEmptyNudgePausedDissentReopenAndPendingArchi
   t1.provider = AgentProvider::ANTIGRAVITY;
   t1.role = DiscussionTurnRole::PROPOSER;
   t1.verdict = DiscussionTurnVerdict::PROPOSAL;
-  t1.prose = std::string(20000U, 'P');
-  t1.brief = std::string(30000U, 'B');
-  t1.evidence = std::string(30000U, 'E');
-  t1.stderr_diagnostics = std::string(30000U, 'D');
+  t1.prose = std::string(20000U, '<');
+  t1.brief = std::string(30000U, '<');
+  t1.evidence = std::string(30000U, '>');
+  t1.stderr_diagnostics = std::string(30000U, '&');
   for (int i = 0; i < 200; ++i) {
-    t1.refs.push_back("path/to/file_" + std::to_string(i) + "_" + std::string(120U, 'r'));
+    t1.refs.push_back("path/to/file_" + std::to_string(i) + "_" + std::string(120U, '<'));
   }
   huge_aux.turns.push_back(std::move(t1));
 
@@ -895,9 +963,63 @@ TEST(DiscussionManagerTest, EnforcesEmptyNudgePausedDissentReopenAndPendingArchi
   EXPECT_TRUE(p.has_more);
   EXPECT_EQ(p.next_index, 0U);
   EXPECT_GT(p.next_prose_byte_offset, 0U);
-  EXPECT_LE(p.turns[0].turn.evidence.value_or("").size(), 4096U);
-  EXPECT_LE(p.turns[0].turn.brief.value_or("").size(), 4096U);
-  EXPECT_LE(p.turns[0].turn.stderr_diagnostics.size(), 4096U);
+  // Each '<' expands to 6 bytes (\u003c) in protobuf JSON, so prose must be well below 1400 chars!
+  EXPECT_LE(p.turns[0].turn.prose.size(), 1400U);
+  EXPECT_LE(p.turns[0].turn.evidence.value_or("").size(), 1024U);
+  EXPECT_LE(p.turns[0].turn.brief.value_or("").size(), 1024U);
+  EXPECT_LE(p.turns[0].turn.stderr_diagnostics.size(), 1024U);
+}
+
+TEST(DiscussionManagerTest, HangingGitProbeTimesOutBoundedlyAndReapsChild) {
+  std::filesystem::path const dir = unique_temp_dir("git_probe_timeout");
+  std::filesystem::path const fake_repo = dir / "repo";
+  std::filesystem::create_directories(fake_repo / ".git" / "objects");
+  std::filesystem::create_directories(fake_repo / ".git" / "refs");
+  {
+    std::ofstream head(fake_repo / ".git" / "HEAD");
+    head << "ref: refs/heads/main\n";
+  }
+  std::filesystem::path const pid_file = dir / "git.pid";
+  std::filesystem::path const hung_git = write_executable_script(dir / "hung_git.sh",
+                                                                 "#!/bin/sh\n"
+                                                                 "printf '%s\\n' \"$$\" > '" +
+                                                                     pid_file.string() +
+                                                                     "'\n"
+                                                                     "exec sleep 60\n");
+
+  char const* const prev_env = std::getenv("MOE_DISCUSSION_GIT_EXECUTABLE");
+  std::optional<std::string> saved_env =
+      prev_env != nullptr ? std::optional<std::string>(prev_env) : std::nullopt;
+  ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", hung_git.c_str(), 1), 0);
+
+  auto const t0 = std::chrono::steady_clock::now();
+  std::string const repo_str = fake_repo.string();
+  DiscussionLocationResolution const res = resolve_discussion_location(DiscussionLocationInput{
+      .tray_key = "anonymous:1",
+      .tray_label = "repo",
+      .workspace_path = repo_str,
+      .git_probe_timeout = std::chrono::milliseconds(150),
+  });
+  auto const elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+
+  if (saved_env.has_value()) {
+    ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", saved_env->c_str(), 1), 0);
+  } else {
+    ASSERT_EQ(::unsetenv("MOE_DISCUSSION_GIT_EXECUTABLE"), 0);
+  }
+
+  DiscussionLocation const resolved_loc = require_value(res.location);
+  EXPECT_FALSE(resolved_loc.is_git_repository);
+  EXPECT_LT(elapsed.count(), 1500);
+  if (std::filesystem::exists(pid_file)) {
+    std::ifstream in(pid_file);
+    int child_pid = 0;
+    in >> child_pid;
+    if (child_pid > 1) {
+      EXPECT_EQ(::kill(child_pid, 0), -1);
+    }
+  }
 }
 
 }  // namespace

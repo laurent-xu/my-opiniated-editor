@@ -453,6 +453,32 @@ std::optional<QueueItemTarget> UnifiedQueueCoordinator::quick_jump_next(
 std::vector<AgentSessionPickerRow> UnifiedQueueCoordinator::build_unified_picker_rows(
     AgentSessionRuntime const& agents, DiscussionManager const& discussions,
     AgentPickerView const view, std::int64_t const now_ms) const {
+  if (view == AgentPickerView::RECENT) {
+    // Product contract (agent-session-queue.md): Recent picker shows active agents and
+    // discussions in exact queue order (category -> priority rank -> entry time -> id).
+    std::vector<ProjectedQueueRow> const projected = project_active_queue(agents, discussions);
+    std::vector<AgentSessionPickerRow> out;
+    out.reserve(projected.size());
+    for (ProjectedQueueRow const& row : projected) {
+      if (row.kind == QueueItemKind::AGENT_SESSION && row.agent_session != nullptr) {
+        out.push_back(AgentSessionPickerRow{
+            .id = row.agent_session->id,
+            .display_line =
+                format_agent_picker_line(*row.agent_session, row.priority_rank, view, now_ms),
+            .discussion_id = std::nullopt,
+        });
+      } else if (row.kind == QueueItemKind::DISCUSSION && row.discussion != nullptr) {
+        out.push_back(AgentSessionPickerRow{
+            .id = std::nullopt,
+            .display_line =
+                format_discussion_picker_line(*row.discussion, row.priority_rank, view, now_ms),
+            .discussion_id = row.discussion->id.value(),
+        });
+      }
+    }
+    return out;
+  }
+
   std::vector<QueueItemKey> const effective_order = effective_priority_order(agents, discussions);
   auto rank_for = [&effective_order](QueueItemKey const& key) -> std::optional<std::size_t> {
     auto const it = std::ranges::find(effective_order, key);
@@ -470,12 +496,8 @@ std::vector<AgentSessionPickerRow> UnifiedQueueCoordinator::build_unified_picker
   };
 
   std::vector<Candidate> candidates;
-  std::vector<AgentSession const*> const agent_list =
-      view == AgentPickerView::RECENT ? agents.ordered_active_sessions_by_recency()
-                                      : agents.ordered_archived_sessions();
-  std::vector<Discussion const*> const disc_list = view == AgentPickerView::RECENT
-                                                       ? discussions.active_discussions()
-                                                       : discussions.archived_discussions();
+  std::vector<AgentSession const*> const agent_list = agents.ordered_archived_sessions();
+  std::vector<Discussion const*> const disc_list = discussions.archived_discussions();
   candidates.reserve(agent_list.size() + disc_list.size());
 
   for (AgentSession const* const session : agent_list) {
@@ -489,8 +511,8 @@ std::vector<AgentSessionPickerRow> UnifiedQueueCoordinator::build_unified_picker
                 .display_line = format_agent_picker_line(*session, rank_for(key), view, now_ms),
                 .discussion_id = std::nullopt,
             },
-        .primary_ts = view == AgentPickerView::RECENT ? last_ms : entered_ms,
-        .secondary_ts = view == AgentPickerView::RECENT ? entered_ms : last_ms,
+        .primary_ts = entered_ms,
+        .secondary_ts = last_ms,
         .tie_id = session->id.value(),
     });
   }
@@ -507,8 +529,8 @@ std::vector<AgentSessionPickerRow> UnifiedQueueCoordinator::build_unified_picker
                     format_discussion_picker_line(*discussion, rank_for(key), view, now_ms),
                 .discussion_id = discussion->id.value(),
             },
-        .primary_ts = view == AgentPickerView::RECENT ? last_ms : entered_ms,
-        .secondary_ts = view == AgentPickerView::RECENT ? entered_ms : last_ms,
+        .primary_ts = entered_ms,
+        .secondary_ts = last_ms,
         .tie_id = discussion->id.value(),
     });
   }

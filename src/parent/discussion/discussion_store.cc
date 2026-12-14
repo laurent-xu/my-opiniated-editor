@@ -54,15 +54,13 @@ void write_all_bytes(base::FileDescriptor const descriptor, std::string_view byt
   }
 }
 
-void sync_directory(std::filesystem::path const& directory) {
+void best_effort_sync_directory(std::filesystem::path const& directory) noexcept {
   int const fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (fd < 0) {
-    throw_errno("open discussion store directory for sync");
+    return;
   }
   base::OwnedFileDescriptor const owned{base::FileDescriptor(fd)};
-  if (::fsync(owned.get().value()) != 0) {
-    throw_errno("fsync discussion store directory");
-  }
+  static_cast<void>(::fsync(owned.get().value()));
 }
 
 discussion_persistence::DiscussionProviderProto to_proto(AgentProvider const provider) {
@@ -573,12 +571,14 @@ std::vector<Discussion> DiscussionStore::load() const {
           .status_detail = optional_string(entry.status_detail()),
           .paused = entry.paused(),
           .burst_in_progress = entry.burst_in_progress(),
+          .settled_before_archive = entry.settled_before_archive(),
           .burst_number = entry.burst_number(),
           .burst_turns_completed = entry.burst_turns_completed(),
           .brief_revision = entry.brief_revision(),
           .brief_nudge_sequence = entry.brief_nudge_sequence(),
           .summary_revision = entry.summary_revision(),
           .last_seen_summary_revision = entry.last_seen_summary_revision(),
+          .handoff_summary_revision = entry.handoff_summary_revision(),
           .next_attempt_id = entry.next_attempt_id(),
           .active_attempt_id = entry.active_attempt_id(),
           .active_turn_provider = from_optional_provider(entry.active_turn_provider()),
@@ -752,12 +752,14 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
     }
     entry->set_paused(discussion.paused);
     entry->set_burst_in_progress(discussion.burst_in_progress);
+    entry->set_settled_before_archive(discussion.settled_before_archive);
     entry->set_burst_number(discussion.burst_number);
     entry->set_burst_turns_completed(discussion.burst_turns_completed);
     entry->set_brief_revision(discussion.brief_revision);
     entry->set_brief_nudge_sequence(discussion.brief_nudge_sequence);
     entry->set_summary_revision(discussion.summary_revision);
     entry->set_last_seen_summary_revision(discussion.last_seen_summary_revision);
+    entry->set_handoff_summary_revision(discussion.handoff_summary_revision);
     entry->set_next_attempt_id(discussion.next_attempt_id);
     entry->set_active_attempt_id(discussion.active_attempt_id);
     if (std::optional<AgentProvider> const provider = discussion.active_turn_provider;
@@ -924,7 +926,10 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions) const {
     std::filesystem::remove(temp_path, remove_error);
     throw std::system_error(saved_errno, std::generic_category(), "rename discussion store file");
   }
-  sync_directory(directory);
+  // Once rename succeeds, the new store file is atomically installed on disk. Directory sync is
+  // best-effort so a post-rename dir-sync failure can never cause callers to roll back memory out
+  // of sync with the committed file.
+  best_effort_sync_directory(directory);
 }
 
 }  // namespace moe::parent

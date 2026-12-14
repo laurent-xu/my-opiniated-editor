@@ -26,6 +26,7 @@ namespace moe::parent {
 struct DiscussionProviderCommandConfig {
   AgentProviderCommands commands;
   std::chrono::milliseconds turn_timeout = std::chrono::seconds(180);
+  std::chrono::milliseconds cancel_grace_period = std::chrono::milliseconds(200);
   std::optional<std::filesystem::path> scratch_directory = std::nullopt;
 };
 
@@ -89,7 +90,8 @@ class DiscussionSubprocess {
   void request_cancel(std::chrono::milliseconds grace_period = std::chrono::milliseconds(200));
 
   [[nodiscard]] SubprocessRunOutcome wait_for_completion(
-      std::chrono::milliseconds timeout, std::atomic<bool> const* cancel_flag = nullptr);
+      std::chrono::milliseconds timeout, std::atomic<bool> const* cancel_flag = nullptr,
+      std::chrono::milliseconds cancel_grace_period = std::chrono::milliseconds(200));
 
  private:
   DiscussionSubprocess(base::ProcessId child_pid_value, base::OwnedFileDescriptor stdin_fd_value,

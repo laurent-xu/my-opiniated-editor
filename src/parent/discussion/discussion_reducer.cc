@@ -1013,7 +1013,6 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
   discussion.active_turn_role = std::nullopt;
   discussion.active_turn_started_at = std::nullopt;
   discussion.last_failure_diagnostics.clear();
-  discussion.approved_handoff_prompt.reset();
   ++discussion.summary_revision;
   discussion.last_activity_at = now;
 
@@ -1175,7 +1174,6 @@ void append_discussion_nudge(Discussion& discussion, std::string message,
       .created_at = now,
       .addressed = false,
   });
-  discussion.approved_handoff_prompt.reset();
   ++discussion.summary_revision;
   discussion.last_activity_at = now;
 
@@ -1333,6 +1331,13 @@ bool retry_discussion_turn(Discussion& discussion, DiscussionTimestamp const now
 }
 
 void archive_discussion(Discussion& discussion, DiscussionTimestamp const now) {
+  // Record whether this discussion genuinely reached a settled burst boundary before archiving
+  // so reopening an interrupted/unfinished exchange can never fabricate settlement eligibility.
+  discussion.settled_before_archive =
+      !discussion.burst_in_progress && !has_unaddressed_nudges(discussion) &&
+      !base::trim_ascii_whitespace(discussion.current_brief).empty() &&
+      (discussion.resolution_status == DiscussionResolutionStatus::VERIFIED ||
+       discussion.resolution_status == DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT);
   discussion.active_attempt_id = 0U;
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
@@ -1350,6 +1355,8 @@ bool reopen_archived_discussion(Discussion& discussion, DiscussionTimestamp cons
   if (discussion.state != AgentSessionState::ARCHIVED) {
     return false;
   }
+  bool const was_settled = discussion.settled_before_archive;
+  discussion.settled_before_archive = false;
   discussion.active_attempt_id = 0U;
   discussion.active_turn_provider = std::nullopt;
   discussion.active_turn_role = std::nullopt;
@@ -1372,14 +1379,14 @@ bool reopen_archived_discussion(Discussion& discussion, DiscussionTimestamp cons
           return summary.pending_providers.empty();
         });
     bool const settled_dissent_ready =
-        !has_unaddressed_nudges(discussion) &&
+        was_settled && !has_unaddressed_nudges(discussion) &&
         !base::trim_ascii_whitespace(discussion.current_brief).empty() &&
         discussion.turns.size() >= discussion.participants.size() &&
         all_points_have_complete_stances && any_point_has_dissent(summaries);
     if (has_unaddressed_nudges(discussion)) {
       discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
       discussion.status_detail = "Pending re-review after user nudge";
-    } else if (is_brief_fully_verified(discussion)) {
+    } else if (was_settled && is_brief_fully_verified(discussion)) {
       discussion.resolution_status = DiscussionResolutionStatus::VERIFIED;
       discussion.status_detail = "Verified";
     } else if (settled_dissent_ready) {

@@ -367,6 +367,31 @@ TEST(DiscussionQueueProjectionTest, QuickJumpPreservesCycleAcrossUnreadSeenAckno
   QueueItemTarget const r2 = require_value(queue.quick_jump_next(agents, discussions, key_action));
   ASSERT_TRUE(std::holds_alternative<QueuePaneTarget>(r2));
   EXPECT_EQ(std::get<QueuePaneTarget>(r2).session_id, s_u1);
+
+  // R3-M4: Recent picker MUST follow main queue order (Category -> Priority -> Entry time),
+  // NOT raw recency (so older NEEDS_ACTION s_action appears ahead of a brand-new WORKING agent
+  // at t=9999!).
+  PaneId const pane_five = require_value(PaneId::from_value(5U));
+  AgentSessionId const s_fresh_working = agents.register_cli_launch(AgentProvider::CODEX,
+                                                                    AgentSessionLocation{
+                                                                        .tray_key = "anonymous:1",
+                                                                        .tray_label = "ws",
+                                                                        .workspace_path = workspace,
+                                                                        .pane_id = pane_five,
+                                                                    },
+                                                                    AgentSessionTimestamp(9999));
+  ASSERT_TRUE(agents.handle_program_status(
+      "anonymous:1", pane_five,
+      OscProgramStatusEvent{.state = OscProgramState::WORKING, .app = "codex"},
+      /*pane_visible=*/false, AgentSessionTimestamp(9999)));
+  std::vector<AgentSessionPickerRow> const picker_recent =
+      queue.build_unified_picker_rows(agents, discussions, AgentPickerView::RECENT, 10000);
+  ASSERT_EQ(picker_recent.size(), 5U);
+  EXPECT_EQ(picker_recent[0].id, s_action);
+  EXPECT_EQ(picker_recent[1].id, s_u1);
+  EXPECT_EQ(picker_recent[2].id, s_working);
+  EXPECT_EQ(picker_recent[3].id, s_fresh_working);
+  EXPECT_EQ(picker_recent[4].id, s_unread);
 }
 
 }  // namespace
