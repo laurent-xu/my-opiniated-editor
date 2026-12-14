@@ -550,106 +550,75 @@ sleep 30
             self.assertIn("Top priority picker item", preview_result.stdout)
             self.assertIn("Second logged item for fzf picker", preview_result.stdout)
 
+            def wait_for_picker_ready(predicate, description: str, prompt: str) -> dict:
+                captured_terminal = bytearray()
+                status = client.read_parent_status_where(
+                    predicate,
+                    description,
+                    captured_terminal=captured_terminal,
+                )
+                if prompt not in captured_terminal.decode(errors="replace"):
+                    client.read_terminal_output_until(prompt)
+                return status
+
             # 1. Open fuzzy ledger picker overlay (starts in Active view).
             client.send_ledger_action({"action": "togglePicker"})
-            picker_open = client.read_parent_status_where(
+            picker_open = wait_for_picker_ready(
                 lambda s: s.get("overlay") == "ledgerPicker"
                 and s.get("ledger", {}).get("pickerView") == "active",
                 "ledger picker opened in active view",
+                "Ledger (Active)> ",
             )
             self.assertIsNotNone(picker_open.get("worktreeOverlayStartRow"))
-            client.read_terminal_output_until("Ledger (Active)> ")
 
             # 2. Tab switches Active -> All view.
             client.send_worktree_overlay_navigation("tab")
-            picker_all = client.read_parent_status_where(
+            picker_all = wait_for_picker_ready(
                 lambda s: s.get("overlay") == "ledgerPicker"
                 and s.get("ledger", {}).get("pickerView") == "all",
                 "ledger picker switched to all view",
+                "Ledger (All)> ",
             )
             self.assertEqual(picker_all["ledger"]["pickerView"], "all")
-            client.read_terminal_output_until("Ledger (All)> ")
 
             # 3. pickerToggleDone marks highlighted item Done, then toggles it back to Open.
             client.send_ledger_action({"action": "pickerToggleDone"})
-            toggled_done = client.read_parent_status_where(
+            toggled_done = wait_for_picker_ready(
                 lambda s: s.get("overlay") == "ledgerPicker"
                 and s.get("ledger", {}).get("counts", {}).get("done") == 1,
                 "highlighted picker item marked done",
+                "Ledger (All)> ",
             )
             self.assertEqual(toggled_done["ledger"]["counts"]["open"], 1)
-            client.read_terminal_output_until("Ledger (All)> ")
 
             client.send_ledger_action({"action": "pickerToggleDone"})
-            toggled_open = None
-            picker_prompt_ready = False
-            picker_terminal_output = ""
-            reopen_deadline = time.monotonic() + 8.0
-            while (
-                toggled_open is None or not picker_prompt_ready
-            ) and time.monotonic() < reopen_deadline:
-                client.sock.settimeout(max(0.1, reopen_deadline - time.monotonic()))
-                try:
-                    opcode, payload = client.read_frame()
-                except TimeoutError:
-                    break
-                if opcode == 0x8:
-                    break
-                if opcode not in (0x1, 0x2) or not payload:
-                    continue
-                if payload[:1] == b"1":
-                    status = json.loads(payload[1:].decode())
-                    if (
-                        status.get("overlay") == "ledgerPicker"
-                        and status.get("ledger", {}).get("counts", {}).get("open") == 2
-                    ):
-                        toggled_open = status
-                elif payload[:1] == b"0":
-                    picker_terminal_output += payload[1:].decode(
-                        "utf-8", errors="replace"
-                    )
-                    if "Ledger (All)> " in picker_terminal_output:
-                        picker_prompt_ready = True
-            self.assertIsNotNone(toggled_open, "highlighted picker item reopened")
-            self.assertTrue(
-                picker_prompt_ready,
-                f"reloaded ledger picker prompt rendered; output was {picker_terminal_output!r}",
+            toggled_open = wait_for_picker_ready(
+                lambda s: s.get("overlay") == "ledgerPicker"
+                and s.get("ledger", {}).get("counts", {}).get("open") == 2,
+                "highlighted picker item reopened",
+                "Ledger (All)> ",
             )
             self.assertEqual(toggled_open["ledger"]["counts"]["done"], 0)
-            client.read_terminal_output_until("Ledger (All)> ")
 
             # 4. Enter closes picker and emits openLedgerDispatch UI event for the selected item.
-            client.read_terminal_output_until("Ledger (All)> ")
             client.send_worktree_overlay_navigation("enter")
-            dispatch_event = None
-            closed = None
-            enter_deadline = time.monotonic() + 8.0
-            while (
-                dispatch_event is None or closed is None
-            ) and time.monotonic() < enter_deadline:
-                client.sock.settimeout(max(0.1, enter_deadline - time.monotonic()))
-                try:
-                    opcode, payload = client.read_frame()
-                except TimeoutError:
-                    break
-                if opcode == 0x8:
-                    break
-                if opcode not in (0x1, 0x2) or not payload:
-                    continue
-                if payload[:1] == b"4":
-                    event = json.loads(payload[1:].decode())
-                    if event.get("event") == "openLedgerDispatch":
-                        dispatch_event = event
-                elif payload[:1] == b"1":
-                    status = json.loads(payload[1:].decode())
-                    if status.get("overlay") == "none":
-                        closed = status
-            self.assertIsNotNone(
-                dispatch_event,
+            interleaved_statuses: list[dict] = []
+            dispatch_event = client.read_ui_event_where(
+                lambda e: e.get("event") == "openLedgerDispatch",
                 "openLedgerDispatch event emitted after Enter in picker",
+                captured_statuses=interleaved_statuses,
             )
-            self.assertIsNotNone(closed, "ledger picker closed after Enter")
             self.assertEqual(dispatch_event.get("itemId"), "ldg-2")
+            closed_matches = [
+                s for s in interleaved_statuses if s.get("overlay") == "none"
+            ]
+            if closed_matches:
+                closed = closed_matches[-1]
+            else:
+                closed = client.read_parent_status_where(
+                    lambda s: s.get("overlay") == "none",
+                    "ledger picker closed after Enter",
+                )
             self.assertNotIn("pickerView", closed.get("ledger", {}))
 
             # 5. Re-open picker and quick-dispatch highlighted item to Codex in active tray.
@@ -658,11 +627,11 @@ sleep 30
             client.read_pane_output_until("PICKER_PROMPT_READY")
 
             client.send_ledger_action({"action": "togglePicker"})
-            client.read_parent_status_where(
+            wait_for_picker_ready(
                 lambda s: s.get("overlay") == "ledgerPicker",
                 "ledger picker reopened for quick dispatch",
+                "Ledger (Active)> ",
             )
-            client.read_terminal_output_until("Ledger (Active)> ")
             client.send_ledger_action(
                 {"action": "pickerQuickDispatch", "provider": "codex"}
             )
@@ -682,11 +651,11 @@ sleep 30
             client.send_tray_switch(2)
             client.read_parent_status_until({"trayKey": "anonymous:2"})
             client.send_ledger_action({"action": "togglePicker"})
-            client.read_parent_status_where(
+            wait_for_picker_ready(
                 lambda s: s.get("overlay") == "ledgerPicker",
                 "ledger picker opened on tray 2",
+                "Ledger (Active)> ",
             )
-            client.read_terminal_output_until("Ledger (Active)> ")
             client.send_ledger_action({"action": "pickerJump"})
             jumped = client.read_parent_status_where(
                 lambda s: s.get("overlay") == "none"
@@ -697,11 +666,11 @@ sleep 30
 
             # 7. Open picker and archive highlighted item (ldg-2).
             client.send_ledger_action({"action": "togglePicker"})
-            client.read_parent_status_where(
+            wait_for_picker_ready(
                 lambda s: s.get("overlay") == "ledgerPicker",
                 "ledger picker opened for archive",
+                "Ledger (Active)> ",
             )
-            client.read_terminal_output_until("Ledger (Active)> ")
             client.send_ledger_action({"action": "pickerArchive"})
             archived = client.read_parent_status_where(
                 lambda s: s.get("overlay") == "ledgerPicker"

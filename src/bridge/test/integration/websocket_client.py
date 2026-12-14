@@ -279,7 +279,11 @@ class WebSocketClient:
         )
 
     def read_parent_status_where(
-        self, predicate, description: str, timeout_seconds: float = 8.0
+        self,
+        predicate,
+        description: str,
+        timeout_seconds: float = 8.0,
+        captured_terminal: bytearray | None = None,
     ) -> dict:
         deadline = time.monotonic() + timeout_seconds
         statuses = []
@@ -292,7 +296,13 @@ class WebSocketClient:
                 break
             if opcode == 0x8:
                 break
-            if opcode not in (0x1, 0x2) or not payload or payload[:1] != b"1":
+            if opcode not in (0x1, 0x2) or not payload:
+                continue
+            if payload[:1] == b"0":
+                if captured_terminal is not None:
+                    captured_terminal.extend(payload[1:])
+                continue
+            if payload[:1] != b"1":
                 continue
 
             status = json.loads(payload[1:].decode())
