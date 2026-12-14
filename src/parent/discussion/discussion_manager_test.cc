@@ -1254,6 +1254,44 @@ TEST(DiscussionManagerTest, NoisyGitProbeAndGrandchildAreBoundedAndReaped) {
   }
   EXPECT_LT(cancel_elapsed.count(), 100);
   EXPECT_FALSE(require_value(cancel_reap));
+
+  // R8-M3: Move-assigning over a live AsyncGitWorktreeProbe AND batch shutdown across multiple live
+  // probes MUST definitively reap child PIDs (no unreaped zombies left behind) under one shared
+  // bounded deadline!
+  ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", noisy_git.c_str(), 1), 0);
+  {
+    AsyncGitWorktreeProbe replaced =
+        AsyncGitWorktreeProbe::start(fake_repo, true, std::chrono::milliseconds(3000));
+    AsyncGitWorktreeProbe replacement =
+        AsyncGitWorktreeProbe::start(fake_repo, true, std::chrono::milliseconds(3000));
+    replaced = std::move(replacement);
+    replaced.force_kill_and_reap_on_shutdown();
+  }
+  int zombie_status = 0;
+  EXPECT_LE(::waitpid(-1, &zombie_status, WNOHANG), 0);
+
+  std::vector<AsyncGitWorktreeProbe> batch;
+  batch.reserve(6U);
+  for (int i = 0; i < 6; ++i) {
+    batch.push_back(AsyncGitWorktreeProbe::start(fake_repo, true, std::chrono::milliseconds(3000)));
+  }
+  std::vector<AsyncGitWorktreeProbe*> batch_ptrs;
+  batch_ptrs.reserve(batch.size());
+  for (AsyncGitWorktreeProbe& p : batch) {
+    batch_ptrs.push_back(&p);
+  }
+  auto const batch_start = std::chrono::steady_clock::now();
+  AsyncGitWorktreeProbe::force_kill_and_reap_all_on_shutdown(batch_ptrs);
+  auto const batch_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - batch_start);
+  batch.clear();
+  if (saved_env.has_value()) {
+    ASSERT_EQ(::setenv("MOE_DISCUSSION_GIT_EXECUTABLE", saved_env->c_str(), 1), 0);
+  } else {
+    ASSERT_EQ(::unsetenv("MOE_DISCUSSION_GIT_EXECUTABLE"), 0);
+  }
+  EXPECT_LT(batch_elapsed.count(), 250);
+  EXPECT_LE(::waitpid(-1, &zombie_status, WNOHANG), 0);
 }
 
 }  // namespace

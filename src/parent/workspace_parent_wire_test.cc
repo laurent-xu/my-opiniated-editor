@@ -876,6 +876,33 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   EXPECT_EQ(rev_stance.alternative(), "Option B");
   ASSERT_EQ(rev_stance.alternative_pending_providers_size(), 1);
   EXPECT_EQ(rev_stance.alternative_pending_providers(0).wire(), "antigravity");
+
+  // R8-H3: When Pass 4 middle-elides long decision options in the detail summary event, the wire
+  // payload MUST explicitly set options_elided=true so clients disable blind option selection until
+  // full lossless decisions are loaded.
+  Discussion elided_disc = disc;
+  elided_disc.batched_user_decisions.clear();
+  for (int i = 0; i < 32; ++i) {
+    elided_disc.batched_user_decisions.push_back(DiscussionUserDecision{
+        .id = "elide-" + std::to_string(i),
+        .question = "Decision question " + std::to_string(i),
+        .options =
+            {
+                std::string(90U, 'P') + "MIDDLE_ALPHA_" + std::to_string(i) + std::string(90U, 'S'),
+                std::string(90U, 'P') + "MIDDLE_BETA_" + std::to_string(i) + std::string(90U, 'S'),
+            },
+        .recommendation = "Option A",
+    });
+  }
+  std::optional<std::string> const elided_json =
+      serialize_discussion_detail_event(elided_disc, std::nullopt, false, std::size_t{12U} * 1024U);
+  ASSERT_TRUE(elided_json.has_value());
+  discussion_wire::DiscussionDetailEvent elided_msg;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*elided_json, &elided_msg).ok());
+  EXPECT_TRUE(elided_msg.discussion().decisions_truncated());
+  ASSERT_GT(elided_msg.discussion().batched_user_decisions_size(), 0);
+  EXPECT_TRUE(elided_msg.discussion().batched_user_decisions(0).options_elided());
+  EXPECT_TRUE(elided_msg.discussion().batched_user_decisions(0).options_truncated());
 }
 
 }  // namespace

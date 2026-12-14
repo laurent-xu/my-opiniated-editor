@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "src/base/ascii_whitespace.h"
+#include "src/parent/agent/agent_resume_command.h"
 #include "src/parent/agent/agent_session.h"
 #include "src/parent/discussion/discussion.h"
 #include "src/parent/discussion/discussion_id.h"
@@ -337,10 +338,13 @@ bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher
 }
 
 void cancel_pending_discussion_creates(WorkspaceServices& services) {
+  std::vector<AsyncGitWorktreeProbe*> probes;
+  probes.reserve(services.discussion.pending_creates.size());
   for (PendingDiscussionCreate& pending : services.discussion.pending_creates) {
     pending.cancelled = true;
-    pending.probe.force_kill_and_reap_on_shutdown();
+    probes.push_back(&pending.probe);
   }
+  AsyncGitWorktreeProbe::force_kill_and_reap_all_on_shutdown(probes);
   services.discussion.pending_creates.clear();
 }
 
@@ -990,6 +994,10 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
           fail_handoff("Select one of the discussion participants as implementer.");
         } else if (action.prompt.find('\0') != std::string::npos) {
           fail_handoff("Handoff prompt must not contain embedded NUL bytes.");
+        } else if (action.prompt.size() > MAX_EXECVE_AGENT_PROMPT_BYTES) {
+          fail_handoff("Handoff prompt exceeds the 120 KiB exact direct-delivery limit (" +
+                       std::to_string(action.prompt.size()) + " bytes; maximum " +
+                       std::to_string(MAX_EXECVE_AGENT_PROMPT_BYTES) + " bytes).");
         } else if (base::trim_ascii_whitespace(action.prompt).empty()) {
           fail_handoff("Handoff prompt must not be empty.");
         } else if (has_live_implementer && !action.allow_replace_live_implementer) {

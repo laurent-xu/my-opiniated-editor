@@ -64,9 +64,9 @@ The user-visible order is fixed:
 | Order | State | Meaning | Status-line group |
 | --- | --- | --- | --- |
 | A | Needs action | The current turn is open but cannot advance without the user, or recovery is required | Action |
-| B | Unread finished | The turn ended normally but its pane has not been visible since completion | Unread |
+| B | Unread finished | The turn ended normally and its completion has not yet been acknowledged | Unread |
 | C | Working | The agent is actively working or waiting on work that will resume automatically | Working |
-| D | Seen idle | The agent is idle and its latest completion has been visible | Active total only |
+| D | Seen idle | The agent is idle and its latest completion has been acknowledged | Active total only |
 | - | Archived | The session is outside the active queue but may be resumed through its provider | Not counted |
 
 `Action + Unread` is the conceptual attention total, but the status line shows

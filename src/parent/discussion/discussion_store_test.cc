@@ -727,5 +727,76 @@ TEST(DiscussionStoreTest, LegacyIdentifierMigrationAvoidsCollisionsWithExistingV
   EXPECT_EQ(reloaded, loaded);
 }
 
+TEST(DiscussionStoreTest, HistoricalWhitespaceDecisionIdsDoNotAliasWhenAnswered) {
+  std::filesystem::path const dir = unique_temp_dir("r8_h5_whitespace_decision_ids");
+  std::filesystem::create_directories(dir);
+  std::filesystem::path const store_file = dir / "discussions.pb";
+
+  // R8-H5: Historical persisted discussion containing two distinct valid IDs (" u" and "u").
+  // Answering " u" must close ONLY " u", keep "u" open, and survive save + reload identically.
+  discussion_persistence::DiscussionStoreRecord rec;
+  rec.set_format_version(DiscussionStore::FORMAT_VERSION);
+  auto* const disc = rec.add_discussions();
+  disc->set_id("disc-ws");
+  disc->set_topic("Whitespace decision ID preservation");
+  disc->set_tray_key("anonymous:1");
+  disc->set_tray_label("tray 1");
+  disc->set_workspace_path("/tmp/ws-r8-h5");
+  disc->set_state(discussion_persistence::DISCUSSION_STATE_NEEDS_ACTION);
+  disc->set_needs_action_reason(
+      discussion_persistence::DISCUSSION_NEEDS_ACTION_REASON_BATCHED_USER_DECISION);
+  disc->set_resolution_status(
+      discussion_persistence::DISCUSSION_RESOLUTION_STATUS_NEEDS_USER_DECISION);
+  disc->add_participants(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+  disc->add_participants(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  disc->set_burst_number(1U);
+  disc->set_next_attempt_id(2U);
+
+  auto* const dec_spaced = disc->add_batched_user_decisions();
+  dec_spaced->set_id(" u");
+  dec_spaced->set_question("Spaced decision question");
+  dec_spaced->add_options("Spaced A");
+  dec_spaced->set_recommendation("Spaced A");
+  dec_spaced->set_raised_at_nudge_sequence(0U);
+
+  auto* const dec_plain = disc->add_batched_user_decisions();
+  dec_plain->set_id("u");
+  dec_plain->set_question("Plain decision question");
+  dec_plain->add_options("Plain B");
+  dec_plain->set_recommendation("Plain B");
+  dec_plain->set_raised_at_nudge_sequence(0U);
+
+  std::string bytes;
+  ASSERT_TRUE(rec.SerializeToString(&bytes));
+  {
+    std::ofstream out(store_file, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  }
+
+  DiscussionStore const store(store_file);
+  std::vector<Discussion> loaded = store.load();
+  ASSERT_EQ(loaded.size(), 1U);
+  ASSERT_EQ(loaded[0].batched_user_decisions.size(), 2U);
+  EXPECT_EQ(loaded[0].batched_user_decisions[0].id, " u");
+  EXPECT_EQ(loaded[0].batched_user_decisions[1].id, "u");
+
+  append_discussion_nudge(loaded[0], "Choose Spaced A", DiscussionTimestamp(2000), {" u"});
+  ASSERT_EQ(loaded[0].batched_user_decisions.size(), 1U);
+  EXPECT_EQ(loaded[0].batched_user_decisions[0].id, "u");
+  ASSERT_EQ(loaded[0].nudges.size(), 1U);
+  ASSERT_EQ(loaded[0].nudges[0].answered_decision_ids.size(), 1U);
+  EXPECT_EQ(loaded[0].nudges[0].answered_decision_ids[0], " u");
+
+  store.save(loaded);
+  std::vector<Discussion> const reloaded = store.load();
+  EXPECT_EQ(reloaded, loaded);
+  ASSERT_EQ(reloaded.size(), 1U);
+  ASSERT_EQ(reloaded[0].batched_user_decisions.size(), 1U);
+  EXPECT_EQ(reloaded[0].batched_user_decisions[0].id, "u");
+  ASSERT_EQ(reloaded[0].nudges.size(), 1U);
+  ASSERT_EQ(reloaded[0].nudges[0].answered_decision_ids.size(), 1U);
+  EXPECT_EQ(reloaded[0].nudges[0].answered_decision_ids[0], " u");
+}
+
 }  // namespace
 }  // namespace moe::parent

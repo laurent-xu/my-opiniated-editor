@@ -1,10 +1,13 @@
 #include "src/parent/workspace_parent.h"
 
+#include <elf.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/resource.h>
-#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/user.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -633,18 +636,18 @@ void write_verified_launch_status_atomic(char const* const status_path,
   }
 }
 
-std::optional<std::string> read_proc_comm(pid_t const pid) {
-  std::string const proc_path = "/proc/" + std::to_string(pid) + "/comm";
+std::optional<std::uintptr_t> read_proc_auxv_at_entry(pid_t const pid) {
+  std::string const proc_path = "/proc/" + std::to_string(pid) + "/auxv";
   int const fd = ::open(proc_path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     return std::nullopt;
   }
-  std::array<char, 64> buf{};
-  std::size_t total = 0U;
-  while (total < buf.size()) {
-    ssize_t const n = ::read(fd, buf.data() + total, buf.size() - total);
+  std::vector<unsigned char> raw;
+  std::array<unsigned char, 512> chunk{};
+  while (true) {
+    ssize_t const n = ::read(fd, chunk.data(), chunk.size());
     if (n > 0) {
-      total += static_cast<std::size_t>(n);
+      raw.insert(raw.end(), chunk.begin(), chunk.begin() + n);
       continue;
     }
     if (n == 0) {
@@ -657,48 +660,111 @@ std::optional<std::string> read_proc_comm(pid_t const pid) {
     return std::nullopt;
   }
   ::close(fd);
-  std::string comm(buf.data(), total);
-  while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) {
-    comm.pop_back();
+  constexpr std::size_t ENTRY_SIZE = sizeof(unsigned long) * 2U;
+  for (std::size_t offset = 0U; offset + ENTRY_SIZE <= raw.size(); offset += ENTRY_SIZE) {
+    unsigned long a_type = 0UL;
+    unsigned long a_val = 0UL;
+    std::memcpy(&a_type, raw.data() + offset, sizeof(unsigned long));
+    std::memcpy(&a_val, raw.data() + offset + sizeof(unsigned long), sizeof(unsigned long));
+    if (a_type == AT_NULL) {
+      break;
+    }
+    if (a_type == AT_ENTRY) {
+      return static_cast<std::uintptr_t>(a_val);
+    }
   }
-  return comm;
+  return std::nullopt;
 }
 
-std::optional<long> read_proc_syscall_number(pid_t const pid) {
-  std::string const proc_path = "/proc/" + std::to_string(pid) + "/syscall";
-  int const fd = ::open(proc_path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
+struct TraceEntryBreakpoint {
+  std::uintptr_t entry_addr = 0U;
+  std::uintptr_t aligned_addr = 0U;
+  unsigned long original_word = 0UL;
+  bool armed = false;
+};
+
+std::optional<std::uintptr_t> read_tracee_instruction_pointer(pid_t const child) {
+#ifdef __x86_64__
+  user_regs_struct regs{};
+  iovec iov{.iov_base = &regs, .iov_len = sizeof(regs)};
+  if (::ptrace(PTRACE_GETREGSET, child, static_cast<unsigned long>(NT_PRSTATUS), &iov) != 0) {
     return std::nullopt;
   }
-  std::array<char, 64> buf{};
-  std::size_t total = 0U;
-  while (total < buf.size()) {
-    ssize_t const n = ::read(fd, buf.data() + total, buf.size() - total);
-    if (n > 0) {
-      total += static_cast<std::size_t>(n);
-      continue;
-    }
-    if (n == 0) {
-      break;
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    ::close(fd);
+  return static_cast<std::uintptr_t>(regs.rip);
+#elifdef __aarch64__
+  user_pt_regs regs{};
+  iovec iov{.iov_base = &regs, .iov_len = sizeof(regs)};
+  if (::ptrace(PTRACE_GETREGSET, child, static_cast<unsigned long>(NT_PRSTATUS), &iov) != 0) {
     return std::nullopt;
   }
-  ::close(fd);
-  std::string_view text(buf.data(), total);
-  std::size_t const space = text.find_first_of(" \t\r\n");
-  if (space != std::string_view::npos) {
-    text = text.substr(0U, space);
+  return static_cast<std::uintptr_t>(regs.pc);
+#else
+  static_cast<void>(child);
+  return std::nullopt;
+#endif
+}
+
+bool install_trace_entry_breakpoint(pid_t const child, TraceEntryBreakpoint& bp) {
+  std::uintptr_t const entry_addr = bp.entry_addr;
+  std::uintptr_t const aligned = entry_addr & ~(sizeof(unsigned long) - 1U);
+  errno = 0;
+  long const raw_orig = ::ptrace(PTRACE_PEEKTEXT, child, static_cast<unsigned long>(aligned), 0UL);
+  if (raw_orig == -1L && errno != 0) {
+    return false;
   }
-  long number = -1;
-  auto const [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), number);
-  if (ec != std::errc{} || ptr != text.data() + text.size()) {
-    return std::nullopt;
+  auto const orig_word = static_cast<unsigned long>(raw_orig);
+  auto const shift = static_cast<unsigned>((entry_addr - aligned) * 8U);
+#ifdef __x86_64__
+  unsigned long const mask = ~(0xFFUL << shift);
+  unsigned long const patched = (orig_word & mask) | (0xCCUL << shift);
+#elifdef __aarch64__
+  unsigned long const mask = ~(0xFFFFFFFFUL << shift);
+  unsigned long const patched = (orig_word & mask) | (0xD4200000UL << shift);
+#else
+  static_cast<void>(orig_word);
+  static_cast<void>(shift);
+  return false;
+#endif
+  if (::ptrace(PTRACE_POKETEXT, child, static_cast<unsigned long>(aligned), patched) != 0) {
+    return false;
   }
-  return number;
+  bp.aligned_addr = aligned;
+  bp.original_word = orig_word;
+  bp.armed = true;
+  return true;
+}
+
+bool is_trace_entry_breakpoint_hit(std::uintptr_t const current_ip,
+                                   TraceEntryBreakpoint const& bp) noexcept {
+#ifdef __x86_64__
+  return current_ip == bp.entry_addr + 1U;
+#elifdef __aarch64__
+  return current_ip == bp.entry_addr;
+#else
+  static_cast<void>(current_ip);
+  static_cast<void>(bp);
+  return false;
+#endif
+}
+
+bool restore_trace_entry_breakpoint(pid_t const child, TraceEntryBreakpoint& bp) {
+  if (::ptrace(PTRACE_POKETEXT, child, static_cast<unsigned long>(bp.aligned_addr),
+               bp.original_word) != 0) {
+    return false;
+  }
+#ifdef __x86_64__
+  user_regs_struct regs{};
+  iovec iov{.iov_base = &regs, .iov_len = sizeof(regs)};
+  if (::ptrace(PTRACE_GETREGSET, child, static_cast<unsigned long>(NT_PRSTATUS), &iov) != 0) {
+    return false;
+  }
+  regs.rip = static_cast<unsigned long long>(bp.entry_addr);
+  if (::ptrace(PTRACE_SETREGSET, child, static_cast<unsigned long>(NT_PRSTATUS), &iov) != 0) {
+    return false;
+  }
+#endif
+  bp.armed = false;
+  return true;
 }
 
 int run_verified_launch_command(std::span<char*> const arguments) {
@@ -889,9 +955,11 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       static_cast<void>(::unlink(prompt_file_to_unlink->c_str()));
     }
 
-    // Arm kernel comm sentinel strictly AFTER Phase 2 commit and BEFORE writing 'A' and execvp().
-    // R7-H2: On prctl failure, write a single atomic 'E' + errno message WITHOUT ever emitting the
-    // armed 'A' prefix so child death between writes can never masquerade as success.
+    // Arm kernel comm sentinel and ptrace tracee attachment strictly AFTER Phase 2 commit and
+    // BEFORE writing 'A' and execvp(). R7-H2/R8-H2: On failure, write a single atomic 'E' + errno
+    // message WITHOUT ever emitting the armed 'A' prefix; on success, synchronize via SIGSTOP so
+    // the supervisor configures PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL before execvp() and proves
+    // the dynamic loader reached the provider executable's ELF AT_ENTRY before publishing "ok".
     constexpr char EXEC_ERROR_BYTE = 'E';
     auto write_atomic_error = [&](int const err_code) noexcept {
       std::array<char, 1U + sizeof(int)> err_msg{};
@@ -908,10 +976,17 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       ::close(exec_pipe[1]);
       ::_exit(127);
     }
+    if (::ptrace(PTRACE_TRACEME, 0, 0UL, 0UL) != 0) {
+      int const ptrace_err = errno;
+      write_atomic_error(ptrace_err);
+      ::close(exec_pipe[1]);
+      ::_exit(127);
+    }
     if (::write(exec_pipe[1], &EXEC_ARMED_BYTE, 1U) != 1) {
       ::close(exec_pipe[1]);
       ::_exit(127);
     }
+    static_cast<void>(::raise(SIGSTOP));
 
     // Deterministic Round 6 test hook: simulates child dying AFTER writing 'A' and BEFORE execvp()!
     if (char const* const kill_arm = std::getenv("MOE_TEST_VERIFIED_LAUNCH_KILL_AFTER_ARM_FILE");
@@ -919,7 +994,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       ::_exit(98);
     }
 
-    // Deterministic Round 7 test hook: constrains child address space immediately before execvp()
+    // Deterministic Round 7/8 test hook: constrains child address space immediately before execvp()
     // so kernel/loader fatal ELF mapping failure after begin_new_exec() can be verified.
     if (char const* const rlimit_str = std::getenv("MOE_TEST_VERIFIED_LAUNCH_RLIMIT_AS_BYTES");
         has_value(rlimit_str)) {
@@ -944,28 +1019,148 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   }
 
   // Supervisor keeps running through SIGINT/SIGTERM so the provider child handles signals directly
-  // and this supervisor always inspects /proc/<child>/comm, verifies execve completion, publishes
-  // status, and reaps child before returning control to the pane's interactive shell.
+  // and this supervisor verifies PTRACE_EVENT_EXEC + ELF AT_ENTRY completion, detaches cleanly,
+  // publishes status, and reaps child before returning control to the pane's interactive shell.
   static_cast<void>(std::signal(SIGINT, SIG_IGN));
   static_cast<void>(std::signal(SIGTERM, SIG_IGN));
   static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
   ::close(exec_pipe[1]);
 
-  std::array<char, 1U + sizeof(int)> pipe_buf{};
-  std::size_t received = 0U;
-  while (received < pipe_buf.size()) {
-    ssize_t const n = ::read(exec_pipe[0], pipe_buf.data() + received, pipe_buf.size() - received);
-    if (n > 0) {
-      received += static_cast<std::size_t>(n);
-      continue;
+  bool child_reaped = false;
+  int wstatus = 0;
+  bool ptrace_options_set = false;
+  bool armed_stop_seen = false;
+  bool exec_event_seen = false;
+  bool entry_reached = false;
+  bool wait_failed = false;
+  std::optional<std::string> trace_error;
+  TraceEntryBreakpoint entry_bp{};
+
+  auto abort_traced_child = [&](std::string reason) {
+    trace_error = std::move(reason);
+    static_cast<void>(::kill(child, SIGKILL));
+    while (::waitpid(child, &wstatus, 0) < 0) {
+      if (errno != EINTR) {
+        break;
+      }
     }
-    if (n == 0) {
+    child_reaped = true;
+  };
+
+  while (!entry_reached && !child_reaped) {
+    pid_t const w = ::waitpid(child, &wstatus, 0);
+    if (w < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      trace_error = "exec_fail:waitpid failed during launch verification";
+      wait_failed = true;
+      child_reaped = true;
       break;
     }
-    if (errno == EINTR) {
+    if (WIFEXITED(wstatus) || WIFSIGNALED(wstatus)) {
+      child_reaped = true;
+      break;
+    }
+    if (!WIFSTOPPED(wstatus)) {
       continue;
     }
-    break;
+
+    int const stop_sig = WSTOPSIG(wstatus);
+    unsigned int const ptrace_event = static_cast<unsigned int>(wstatus) >> 16U;
+
+    if (!ptrace_options_set) {
+      if (::ptrace(PTRACE_SETOPTIONS, child, 0UL,
+                   static_cast<unsigned long>(PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL)) != 0) {
+        abort_traced_child("exec_fail:unable to configure launch verification trace");
+        break;
+      }
+      ptrace_options_set = true;
+    }
+
+    if (!armed_stop_seen && stop_sig == SIGSTOP && ptrace_event == 0U) {
+      armed_stop_seen = true;
+      if (::ptrace(PTRACE_CONT, child, 0UL, 0UL) != 0) {
+        abort_traced_child("exec_fail:unable to resume child for exec");
+        break;
+      }
+      continue;
+    }
+
+    if (!exec_event_seen && stop_sig == SIGTRAP && ptrace_event == PTRACE_EVENT_EXEC) {
+      exec_event_seen = true;
+      std::optional<std::uintptr_t> const at_entry = read_proc_auxv_at_entry(child);
+      std::optional<std::uintptr_t> const current_ip = read_tracee_instruction_pointer(child);
+      if (!at_entry.has_value() || *at_entry == 0U || !current_ip.has_value()) {
+        abort_traced_child("exec_fail:unable to verify provider ELF entry point");
+        break;
+      }
+      if (*current_ip == *at_entry) {
+        // Static ELF binary (no dynamic loader): already stopped at provider entry.
+        if (::ptrace(PTRACE_DETACH, child, 0UL, 0UL) != 0) {
+          abort_traced_child("exec_fail:unable to detach after static entry verification");
+          break;
+        }
+        entry_reached = true;
+        break;
+      }
+      // Dynamic ELF binary stopped at ld-linux _start: place a one-shot software breakpoint at
+      // the main executable's AT_ENTRY so ld-linux MUST finish shared-library mapping and
+      // relocation before launch confirmation can succeed (even if ld-linux stalls in writev!).
+      entry_bp.entry_addr = *at_entry;
+      if (!install_trace_entry_breakpoint(child, entry_bp)) {
+        abort_traced_child("exec_fail:unable to arm provider entry verification");
+        break;
+      }
+      if (::ptrace(PTRACE_CONT, child, 0UL, 0UL) != 0) {
+        abort_traced_child("exec_fail:unable to continue dynamic loader");
+        break;
+      }
+      continue;
+    }
+
+    if (entry_bp.armed && stop_sig == SIGTRAP && ptrace_event == 0U) {
+      std::optional<std::uintptr_t> const current_ip = read_tracee_instruction_pointer(child);
+      if (current_ip.has_value() && is_trace_entry_breakpoint_hit(*current_ip, entry_bp)) {
+        if (!restore_trace_entry_breakpoint(child, entry_bp) ||
+            ::ptrace(PTRACE_DETACH, child, 0UL, 0UL) != 0) {
+          abort_traced_child("exec_fail:unable to restore and detach at provider entry");
+          break;
+        }
+        entry_reached = true;
+        break;
+      }
+    }
+
+    unsigned long const deliver_sig =
+        (ptrace_event == 0U) ? static_cast<unsigned long>(stop_sig) : 0UL;
+    if (::ptrace(PTRACE_CONT, child, 0UL, deliver_sig) != 0) {
+      if (errno == ESRCH) {
+        continue;
+      }
+      abort_traced_child("exec_fail:unable to forward signal during launch verification");
+      break;
+    }
+  }
+
+  std::array<char, 1U + sizeof(int)> pipe_buf{};
+  std::size_t received = 0U;
+  if (!wait_failed) {
+    while (received < pipe_buf.size()) {
+      ssize_t const n =
+          ::read(exec_pipe[0], pipe_buf.data() + received, pipe_buf.size() - received);
+      if (n > 0) {
+        received += static_cast<std::size_t>(n);
+        continue;
+      }
+      if (n == 0) {
+        break;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
   }
   ::close(exec_pipe[0]);
 
@@ -973,67 +1168,16 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   bool const canceled = (received >= 1U && pipe_buf[0] == EXEC_CANCELED_BYTE);
   char const* const watcher_fail_env = std::getenv("MOE_TEST_VERIFIED_LAUNCH_WATCHER_FAIL_FILE");
   bool const suppress_status = has_value(watcher_fail_env) && ::access(watcher_fail_env, F_OK) == 0;
-  bool child_reaped = false;
-  int wstatus = 0;
 
   if (canceled || suppress_status) {
     ::close(status_fd);
     static_cast<void>(::unlink(tmp_status_path.c_str()));
   } else {
     std::string payload;
-    if (received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE) {
-      // Inspect /proc/<child>/comm BEFORE waitpid(child) so child is guaranteed present (live or
-      // zombie). Then wait until the kernel exits SYS_execve AND observe child liveness across a
-      // brief post-exec window so post-begin_new_exec fatal ELF/loader failures (SIGSEGV/SIGBUS/
-      // SIGKILL or ld.so exit 126/127) NEVER masquerade as "ok", while genuine fast-exiting
-      // commands (exit 0) and live providers succeed cleanly.
-      std::optional<std::string> const observed_comm = read_proc_comm(child);
-      if (!observed_comm.has_value()) {
-        payload = "exec_fail:unable to verify provider exec";
-      } else if (*observed_comm == arm_comm) {
-        payload = "exec_fail:helper exited after arm before exec";
-      } else {
-        auto const syscall_deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-        while (std::chrono::steady_clock::now() < syscall_deadline) {
-          std::optional<long> const sc = read_proc_syscall_number(child);
-          if (!sc.has_value() || *sc != SYS_execve) {
-            break;
-          }
-          ::poll(nullptr, 0, 1);
-        }
-        auto const settle_deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
-        while (true) {
-          pid_t const w = ::waitpid(child, &wstatus, WNOHANG);
-          if (w == child) {
-            child_reaped = true;
-            break;
-          }
-          if (w < 0 && errno == EINTR) {
-            continue;
-          }
-          if (w < 0) {
-            break;
-          }
-          if (std::chrono::steady_clock::now() >= settle_deadline) {
-            break;
-          }
-          ::poll(nullptr, 0, 1);
-        }
-        if (child_reaped && WIFSIGNALED(wstatus)) {
-          payload = "exec_fail:provider terminated by signal " + std::to_string(WTERMSIG(wstatus)) +
-                    " during launch";
-        } else if (child_reaped && WIFEXITED(wstatus) &&
-                   (WEXITSTATUS(wstatus) == 126 || WEXITSTATUS(wstatus) == 127)) {
-          payload =
-              "exec_fail:provider loader failed with exit " + std::to_string(WEXITSTATUS(wstatus));
-        } else if (!child_reaped || WIFEXITED(wstatus)) {
-          payload = "ok";
-        } else {
-          payload = "exec_fail:unexpected child launch state";
-        }
-      }
+    if (entry_reached && received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE) {
+      payload = "ok";
+    } else if (trace_error.has_value()) {
+      payload = *trace_error;
     } else if (received == 1U + sizeof(int) &&
                (pipe_buf[0] == EXEC_ARMED_BYTE || pipe_buf[0] == EXEC_ERROR_BYTE)) {
       int exec_errno = 0;
@@ -1041,6 +1185,16 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       payload = std::string("exec_fail:") + std::strerror(exec_errno);
     } else if (received >= 1U && pipe_buf[0] == EXEC_ERROR_BYTE) {
       payload = "exec_fail:helper failed while arming exec";
+    } else if (received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE) {
+      if (child_reaped && WIFSIGNALED(wstatus)) {
+        payload = "exec_fail:provider terminated by signal " + std::to_string(WTERMSIG(wstatus)) +
+                  " during launch";
+      } else if (exec_event_seen && child_reaped && WIFEXITED(wstatus)) {
+        payload =
+            "exec_fail:provider loader failed with exit " + std::to_string(WEXITSTATUS(wstatus));
+      } else {
+        payload = "exec_fail:helper exited after arm before exec";
+      }
     } else {
       payload = "exec_fail:helper exited before commit";
     }

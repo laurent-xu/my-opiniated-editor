@@ -207,6 +207,7 @@ message DiscussionUserDecisionEvent {
   uint32 recommendation_total_bytes = 13;
   uint32 option_byte_offset = 14;
   uint32 option_total_bytes = 15;
+  bool options_elided = 16;
 }
 
 message DiscussionUserNudgeEvent {

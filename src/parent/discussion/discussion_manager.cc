@@ -564,18 +564,8 @@ AsyncGitWorktreeProbe::AsyncGitWorktreeProbe(AsyncGitWorktreeProbe&& other) noex
 
 AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& other) noexcept {
   if (this != &other) {
-    stdout_fd.reset();
-    pipe_eof = true;
-    if (child_pid.value() > 0) {
-      pid_t const pid = child_pid.value();
-      static_cast<void>(::kill(-pid, SIGKILL));
-      int ignored_status = 0;
-      pid_t w = -1;
-      do {
-        w = ::waitpid(pid, &ignored_status, WNOHANG);
-      } while (w < 0 && errno == EINTR);
-      child_pid = base::ProcessId(-1);
-    }
+    // R8-M3: Never abandon a live probe child PID after a single nonblocking waitpid().
+    force_kill_and_reap_on_shutdown();
     child_pid = other.child_pid;
     stdout_fd = std::move(other.stdout_fd);
     deadline = other.deadline;
@@ -593,43 +583,63 @@ AsyncGitWorktreeProbe& AsyncGitWorktreeProbe::operator=(AsyncGitWorktreeProbe&& 
   return *this;
 }
 
-AsyncGitWorktreeProbe::~AsyncGitWorktreeProbe() {
+AsyncGitWorktreeProbe::~AsyncGitWorktreeProbe() { force_kill_and_reap_on_shutdown(); }
+
+void AsyncGitWorktreeProbe::begin_shutdown_kill() noexcept {
   stdout_fd.reset();
   pipe_eof = true;
+  terminating = true;
   if (child_pid.value() > 0) {
-    pid_t const pid = child_pid.value();
-    static_cast<void>(::kill(-pid, SIGKILL));
-    int ignored_status = 0;
-    pid_t w = -1;
-    do {
-      w = ::waitpid(pid, &ignored_status, WNOHANG);
-    } while (w < 0 && errno == EINTR);
-    if (w == pid || (w < 0 && errno == ECHILD)) {
-      child_pid = base::ProcessId(-1);
+    static_cast<void>(::kill(-child_pid.value(), SIGKILL));
+  }
+}
+
+bool AsyncGitWorktreeProbe::try_reap_nonblocking() noexcept {
+  if (child_pid.value() <= 0) {
+    return true;
+  }
+  pid_t const pid = child_pid.value();
+  int ignored_status = 0;
+  pid_t w = -1;
+  do {
+    w = ::waitpid(pid, &ignored_status, WNOHANG);
+  } while (w < 0 && errno == EINTR);
+  if (w == pid || (w < 0 && errno == ECHILD)) {
+    child_pid = base::ProcessId(-1);
+    return true;
+  }
+  return false;
+}
+
+void AsyncGitWorktreeProbe::force_kill_and_reap_all_on_shutdown(
+    std::vector<AsyncGitWorktreeProbe*> const& probes) noexcept {
+  for (AsyncGitWorktreeProbe* const probe : probes) {
+    if (probe != nullptr) {
+      probe->begin_shutdown_kill();
     }
+  }
+  auto const shared_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  while (true) {
+    bool all_reaped = true;
+    for (AsyncGitWorktreeProbe* const probe : probes) {
+      if (probe != nullptr && !probe->try_reap_nonblocking()) {
+        all_reaped = false;
+      }
+    }
+    if (all_reaped || std::chrono::steady_clock::now() >= shared_deadline) {
+      return;
+    }
+    ::poll(nullptr, 0, 2);
   }
 }
 
 void AsyncGitWorktreeProbe::force_kill_and_reap_on_shutdown() noexcept {
-  stdout_fd.reset();
-  pipe_eof = true;
-  terminating = true;
-  if (child_pid.value() <= 0) {
+  begin_shutdown_kill();
+  if (try_reap_nonblocking()) {
     return;
   }
-  pid_t const pid = child_pid.value();
-  static_cast<void>(::kill(-pid, SIGKILL));
-  int ignored_status = 0;
   auto const wait_limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-  while (true) {
-    pid_t const w = ::waitpid(pid, &ignored_status, WNOHANG);
-    if (w == pid || (w < 0 && errno == ECHILD)) {
-      child_pid = base::ProcessId(-1);
-      return;
-    }
-    if (w < 0 && errno == EINTR) {
-      continue;
-    }
+  while (!try_reap_nonblocking()) {
     if (std::chrono::steady_clock::now() >= wait_limit) {
       return;
     }

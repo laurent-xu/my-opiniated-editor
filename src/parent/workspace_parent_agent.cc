@@ -1586,6 +1586,8 @@ bool cancel_pending_launch_on_archive(TrayManager& trays, ParentCommandDispatche
     committed_pgid = read_committed_pgid_nonblocking(cancelled.verified_paths->committed_file);
     cleanup_verified_launch_files(*cancelled.verified_paths);
   }
+  // R8-M4: Always clean up any generated private prompt file when revoking a provisional launch.
+  cleanup_prompt_file_from_command(cancelled.plan_command);
   if (committed_pgid.has_value()) {
     std::optional<base::ProcessId> const current_fg =
         trays.pane_foreground_process_group(cancelled.tray_key, cancelled.pane_id);
@@ -1636,6 +1638,14 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     }
     return std::nullopt;
   };
+  // R8-M5: Destination-sensitive input actions (injectPrompt, sendInput) require a valid explicit
+  // sessionId and MUST NEVER fall back to an implicitly highlighted picker row.
+  auto resolve_explicit_session_id = [&]() -> std::optional<AgentSessionId> {
+    if (is_valid_agent_identifier(action.session_id)) {
+      return AgentSessionId(action.session_id);
+    }
+    return std::nullopt;
+  };
 
   if (kind == "toggleSidePane") {
     static_cast<void>(agent.runtime.toggle_side_pane());
@@ -1681,9 +1691,14 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       publish = true;
     }
   } else if (kind == "injectPrompt") {
-    if (std::optional<AgentSessionId> const id = resolve_target_session_id();
-        id.has_value() && !action.initial_prompt.empty()) {
-      if (AgentSession const* const existing = agent.runtime.find(*id); existing != nullptr) {
+    if (!action.initial_prompt.empty()) {
+      std::optional<AgentSessionId> const id = resolve_explicit_session_id();
+      if (!id.has_value()) {
+        services.discussion.manager.clear_status_notice();
+        agent.runtime.set_status_notice("Cannot send prompt: explicit sessionId is required");
+        publish = true;
+      } else if (AgentSession const* const existing = agent.runtime.find(*id);
+                 existing != nullptr) {
         AgentSession const session = *existing;
         if (pane_owned_by_live_agent_session(agent, trays, session.location.tray_key,
                                              session.location.pane_id, session.id)) {
@@ -1716,11 +1731,17 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       }
     }
   } else if (kind == "sendInput") {
-    // R7-H1: Agent-directed raw input (keys, Enter, Tab, touch scroll) carries explicit sessionId
-    // and enforces the exact same live-ownership + foreground-process check as injectPrompt!
-    if (std::optional<AgentSessionId> const id = resolve_target_session_id();
-        id.has_value() && !action.initial_prompt.empty()) {
-      if (AgentSession const* const existing = agent.runtime.find(*id); existing != nullptr) {
+    // R7-H1 + R8-M5: Agent-directed raw input (keys, Enter, Tab, touch scroll) requires an
+    // explicit valid sessionId (no picker fallback) and enforces live-ownership + foreground
+    // checks.
+    if (!action.initial_prompt.empty()) {
+      std::optional<AgentSessionId> const id = resolve_explicit_session_id();
+      if (!id.has_value()) {
+        services.discussion.manager.clear_status_notice();
+        agent.runtime.set_status_notice("Cannot send input: explicit sessionId is required");
+        publish = true;
+      } else if (AgentSession const* const existing = agent.runtime.find(*id);
+                 existing != nullptr) {
         AgentSession const session = *existing;
         if (pane_owned_by_live_agent_session(agent, trays, session.location.tray_key,
                                              session.location.pane_id, session.id)) {

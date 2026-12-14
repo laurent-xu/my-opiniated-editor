@@ -826,10 +826,12 @@ std::optional<std::string> serialize_discussion_detail_event(
     dec->set_question(compact_q);
     dec->set_recommendation(compact_rec);
     dec->set_text_truncated(text_was_truncated);
-    bool opts_truncated = dec->options_truncated();
+    bool opts_elided = dec->options_elided();
     for (int j = 0; j < dec->options_size(); ++j) {
-      dec->set_options(j, middle_elide_utf8_wire_text(dec->options(j), 128U, opts_truncated));
+      dec->set_options(j, middle_elide_utf8_wire_text(dec->options(j), 128U, opts_elided));
     }
+    bool const opts_truncated = dec->options_truncated() || opts_elided;
+    dec->set_options_elided(opts_elided);
     dec->set_options_truncated(opts_truncated);
     if (text_was_truncated || opts_truncated) {
       out->set_decisions_truncated(true);

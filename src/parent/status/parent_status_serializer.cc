@@ -500,10 +500,12 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
     output.append(R"(,"pendingArchiveDiscussionTopic":)");
     append_json_string(output, *queue.pending_archive_discussion_topic);
   }
-  if (queue.open_discussion_id.has_value()) {
-    output.append(R"(,"openDiscussionId":)");
-    append_json_string(output, *queue.open_discussion_id);
-  }
+  // R8-M1: Always emit openDiscussionId ("" when closed) whenever agentQueue is serialized so
+  // clients can distinguish authoritative closure during session compaction from partial omission.
+  output.append(R"(,"openDiscussionId":)");
+  append_json_string(output, queue.open_discussion_id.has_value()
+                                 ? std::string_view(*queue.open_discussion_id)
+                                 : std::string_view{});
   if (queue.archived_discussions_count > 0U) {
     output.append(R"(,"archivedDiscussionsCount":)");
     output.append(std::to_string(queue.archived_discussions_count));

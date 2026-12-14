@@ -1180,8 +1180,10 @@ void append_discussion_nudge(Discussion& discussion, std::string message,
   if (trimmed.empty()) {
     throw std::invalid_argument("discussion nudge must not be empty");
   }
+  // R8-H5: Treat validated historical and active decision IDs as opaque identifiers without
+  // trimming whitespace so distinct IDs like " u" and "u" never alias when answered.
   std::vector<std::string> normalized_answered;
-  for (std::string const& candidate : normalize_string_list(answered_decision_ids)) {
+  for (std::string const& candidate : answered_decision_ids) {
     if (!is_valid_discussion_identifier(candidate)) {
       continue;
     }

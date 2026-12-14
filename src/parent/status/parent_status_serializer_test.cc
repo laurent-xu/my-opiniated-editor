@@ -859,6 +859,9 @@ TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtecte
   EXPECT_LE(attached_bounded.size(), ATTACHED_BUDGET);
   EXPECT_NE(attached_bounded.find(R"("id":"agent-40")"), std::string::npos);
   EXPECT_NE(attached_bounded.find(R"("sessionsTruncated":true)"), std::string::npos);
+  // R8-M1: Authoritatively closed discussion emits explicit "openDiscussionId":"" even when
+  // sessionsTruncated is true so clients distinguish real closure from omitted partial fields.
+  EXPECT_NE(attached_bounded.find(R"("openDiscussionId":"")"), std::string::npos);
 
   // R7-M1: Serializer MUST NEVER emit a half-stripped agentQueue with openDiscussionId removed!
   moe::parent::AgentQueueStatus partial_queue;
