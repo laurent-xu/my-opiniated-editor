@@ -277,11 +277,17 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
     return false;
   }
 
+  bool closed_open_discussion_on_nav = false;
   if (std::holds_alternative<SwitchAnonymousTrayCommand>(command) ||
       std::holds_alternative<SwitchPreviousTrayCommand>(command) ||
       std::holds_alternative<ToggleWorktreeOverlayCommand>(command)) {
     agent.runtime.cancel_archive_confirmation();
     agent.pending_tray_launch.reset();
+    ++services.user_navigation_epoch;
+    if (services.discussion.manager.open_discussion_id().has_value()) {
+      services.discussion.manager.set_open_discussion(std::nullopt);
+      closed_open_discussion_on_nav = true;
+    }
   }
   if (std::holds_alternative<EscapeCommand>(command) &&
       trays.active_worktree_management_overlay() != nullptr) {
@@ -301,6 +307,13 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
           : std::nullopt);
   std::string const after_tray_key = trays.active_id().key();
   PaneId const after_focused_pane = trays.active_focused_pane_id();
+  if (after_tray_key != before_tray_key || after_focused_pane != before_focused_pane) {
+    ++services.user_navigation_epoch;
+    if (services.discussion.manager.open_discussion_id().has_value()) {
+      services.discussion.manager.set_open_discussion(std::nullopt);
+      closed_open_discussion_on_nav = true;
+    }
+  }
   bool const focused_onto_pane =
       (after_tray_key != before_tray_key || after_focused_pane != before_focused_pane) &&
       agent.overlay == nullptr && clipboard.overlay == nullptr &&
@@ -308,7 +321,7 @@ bool dispatch_parent_command(TrayManager& trays, ParentCommandDispatcher& comman
   bool const acknowledged =
       focused_onto_pane && agent.runtime.acknowledge_focused_pane(
                                after_tray_key, after_focused_pane, current_agent_timestamp());
-  if (effects.publish_status || reconciled || acknowledged) {
+  if (effects.publish_status || reconciled || acknowledged || closed_open_discussion_on_nav) {
     publish_parent_status(trays, command_dispatcher, agent, services, status_descriptor);
     status_published = true;
   }

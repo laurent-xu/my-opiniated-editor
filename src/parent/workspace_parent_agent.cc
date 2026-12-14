@@ -1557,6 +1557,57 @@ bool open_tray_selector_for_agent(TrayManager& trays, ParentCommandDispatcher& d
   return true;
 }
 
+namespace {
+
+// R7-H7: When archiving a provisional agent session whose verified launch is still pending,
+// inspect the committed PGID BEFORE revoking/unlinking launch files, fail any associated handoff,
+// and ONLY signal -committed_pgid when the pane's current foreground PGID still matches (never
+// blindly closing the pane or killing an unrelated foreground command).
+bool cancel_pending_launch_on_archive(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
+                                      AgentContext& agent, WorkspaceServices& services,
+                                      AgentSessionId const& session_id,
+                                      ParentChannels const channels) {
+  auto const it = std::ranges::find_if(agent.pending_launches, [&](PendingAgentLaunch const& p) {
+    return p.launched_session_id.has_value() && *p.launched_session_id == session_id;
+  });
+  if (it == agent.pending_launches.end()) {
+    return false;
+  }
+  PendingAgentLaunch cancelled = std::move(*it);
+  agent.pending_launches.erase(it);
+
+  std::optional<base::ProcessId> committed_pgid;
+  if (cancelled.verified_paths.has_value()) {
+    // Revoke ticket/claimed first if not yet committed, then read committed_pgid before cleanup.
+    static_cast<void>(::unlink(cancelled.verified_paths->ticket_file.c_str()));
+    static_cast<void>(::unlink(cancelled.verified_paths->claimed_file.c_str()));
+    committed_pgid = read_committed_pgid_nonblocking(cancelled.verified_paths->committed_file);
+    cleanup_verified_launch_files(*cancelled.verified_paths);
+  }
+  if (committed_pgid.has_value()) {
+    std::optional<base::ProcessId> const current_fg =
+        trays.pane_foreground_process_group(cancelled.tray_key, cancelled.pane_id);
+    if (current_fg.has_value() && *current_fg == *committed_pgid) {
+      static_cast<void>(::kill(-committed_pgid->value(), SIGTERM));
+      agent.pending_kills.push_back(PendingProcessKill{
+          .tray_key = cancelled.tray_key,
+          .pane_id = cancelled.pane_id,
+          .process_group = *committed_pgid,
+          .escalate_at = std::chrono::steady_clock::now() + ARCHIVE_STOP_GRACE_PERIOD,
+      });
+    }
+  }
+  if (cancelled.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+      cancelled.handoff.has_value()) {
+    fail_discussion_handoff_launch(trays, dispatcher, agent, services, *cancelled.handoff,
+                                   "Implementer session was archived before launch completed.",
+                                   channels);
+  }
+  return true;
+}
+
+}  // namespace
+
 bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                  AgentContext& agent, WorkspaceServices& services,
                                  std::string_view const payload, TerminalSize const size,
@@ -1662,6 +1713,28 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         }
       }
     }
+  } else if (kind == "sendInput") {
+    // R7-H1: Agent-directed raw input (keys, Enter, Tab, touch scroll) carries explicit sessionId
+    // and enforces the exact same live-ownership + foreground-process check as injectPrompt!
+    if (std::optional<AgentSessionId> const id = resolve_target_session_id();
+        id.has_value() && !action.initial_prompt.empty()) {
+      if (AgentSession const* const existing = agent.runtime.find(*id); existing != nullptr) {
+        AgentSession const session = *existing;
+        if (pane_owned_by_live_agent_session(agent, trays, session.location.tray_key,
+                                             session.location.pane_id, session.id)) {
+          if (trays.write_pane_input(session.location.tray_key, session.location.pane_id,
+                                     action.initial_prompt)) {
+            agent.runtime.record_pane_activity(session.location.tray_key, session.location.pane_id,
+                                               now);
+          }
+        } else {
+          services.discussion.manager.clear_status_notice();
+          agent.runtime.set_status_notice(
+              "Cannot send input: agent session is closed or no longer active on that pane");
+          publish = true;
+        }
+      }
+    }
   } else if (kind == "quickJump") {
     agent.runtime.cancel_archive_confirmation();
     services.discussion.manager.cancel_archive_confirmation();
@@ -1710,6 +1783,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         } else if (auto const* const pane_target = std::get_if<QueuePaneTarget>(&*target);
                    pane_target != nullptr) {
           services.discussion.manager.set_open_discussion(std::nullopt);
+          ++services.user_navigation_epoch;
           FocusOrResumeResult const focused = focus_or_resume_session(
               pane_target->session_id, trays, agent, services, channels.view, open_disc.has_value());
           sources_invalidated = focused.sources_invalidated || sources_invalidated;
@@ -1858,6 +1932,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         }
         if (trays.focus_tray_pane(action.tray_key, *pane_id)) {
           services.discussion.manager.set_open_discussion(std::nullopt);
+          ++services.user_navigation_epoch;
           static_cast<void>(agent.runtime.acknowledge_focused_pane(action.tray_key, *pane_id, now));
           publish = true;
           redraw = true;
@@ -1870,6 +1945,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       agent.runtime.cancel_archive_confirmation();
       services.discussion.manager.cancel_archive_confirmation();
       services.discussion.manager.set_open_discussion(std::nullopt);
+      ++services.user_navigation_epoch;
       dispatcher.cancel_pending_pane_close();
       if (clipboard.overlay != nullptr) {
         clipboard.overlay.reset();
@@ -1958,7 +2034,9 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       }
       AgentArchiveOutcome const outcome = agent.runtime.request_archive(*id, now);
       if (outcome == AgentArchiveOutcome::ARCHIVED) {
-        if (location.has_value()) {
+        bool const handled_pending_launch =
+            cancel_pending_launch_on_archive(trays, dispatcher, agent, services, *id, channels);
+        if (!handled_pending_launch && location.has_value()) {
           ArchivePaneTeardownResult const teardown =
               close_or_stop_archived_session_pane(trays, agent, *location);
           if (teardown.closed_pane) {
@@ -2007,7 +2085,9 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
         if (resolved.rejected) {
           agent.runtime.set_status_notice("Archive confirmation ignored: pending agent changed.");
         } else if (resolved.archived) {
-          if (resolved.location_to_interrupt.has_value()) {
+          bool const handled_pending_launch = cancel_pending_launch_on_archive(
+              trays, dispatcher, agent, services, AgentSessionId(action.session_id), channels);
+          if (!handled_pending_launch && resolved.location_to_interrupt.has_value()) {
             ArchivePaneTeardownResult const teardown =
                 close_or_stop_archived_session_pane(trays, agent, *resolved.location_to_interrupt);
             if (teardown.closed_pane) {
@@ -2084,6 +2164,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
       agent.runtime.set_status_notice("Target tray is unavailable");
     } else {
       services.discussion.manager.set_open_discussion(std::nullopt);
+      ++services.user_navigation_epoch;
       static_cast<void>(agent.runtime.acknowledge_focused_pane(
           trays.active_id().key(), trays.active_focused_pane_id(), now));
       sources_invalidated = true;

@@ -238,6 +238,7 @@ bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatch
   trays.clear_active_worktree_management_overlay();
 
   services.discussion.manager.set_open_discussion(id);
+  ++services.user_navigation_epoch;
   send_open_discussion_event(channels.view, id);
   send_discussion_detail_event(channels.view, *existing, services.discussion.queue, agent.runtime);
   return true;
@@ -483,9 +484,11 @@ void finalize_discussion_handoff_launch(
     }
   }
 
-  // R6-H5: Only steal focus to the launched pane when the initiating discussion is STILL open
-  // (neither switched to another discussion nor navigated away to an ordinary pane/agent/tray).
+  // R6-H5 + R7-H5: Only steal focus to the launched pane when no intervening user navigation
+  // (tray switch, previous tray, worktree switch, focusPane, openTray, discussion switch) occurred
+  // since handoff started AND the initiating discussion is STILL open.
   bool const initiating_discussion_still_open =
+      services.user_navigation_epoch == handoff.initiating_navigation_epoch &&
       manager.open_discussion_id() == handoff.discussion_id;
   if (launched_pane_id.has_value() && initiating_discussion_still_open) {
     static_cast<void>(trays.focus_tray_pane(launched_tray_key, *launched_pane_id));
@@ -632,6 +635,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     std::optional<DiscussionId> const target = parse_discussion_id(action.discussion_id);
     if (!target.has_value() || manager.open_discussion_id() == target) {
       manager.set_open_discussion(std::nullopt);
+      ++services.user_navigation_epoch;
       publish = true;
     }
   } else if (kind == "refreshDetail") {
@@ -982,6 +986,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
         if (!chosen.has_value() ||
             std::ranges::find(snapshot.participants, *chosen) == snapshot.participants.end()) {
           fail_handoff("Select one of the discussion participants as implementer.");
+        } else if (action.prompt.find('\0') != std::string::npos) {
+          fail_handoff("Handoff prompt must not contain embedded NUL bytes.");
         } else if (base::trim_ascii_whitespace(action.prompt).empty()) {
           fail_handoff("Handoff prompt must not be empty.");
         } else if (has_live_implementer && !action.allow_replace_live_implementer) {
@@ -1014,6 +1020,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                 .approved_summary_revision = snapshot.summary_revision,
                 .allow_replace_live_implementer = action.allow_replace_live_implementer,
                 .ledger_item_id = snapshot.ledger_item_id,
+                .initiating_navigation_epoch = services.user_navigation_epoch,
             };
             AgentLaunchResult const launched = launch_agent_in_tray(
                 trays, dispatcher, agent, services, launch_tray_key, *chosen, approved_prompt,

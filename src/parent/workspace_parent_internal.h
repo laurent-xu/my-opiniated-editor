@@ -159,6 +159,7 @@ struct WorkspaceServices {
   std::map<std::filesystem::path, std::string> known_live_worktree_branches;
   std::vector<PendingTrayProvision> pending_tray_provisions;
   HostResourceSampler host_resources;
+  std::uint64_t user_navigation_epoch = 0U;
 };
 
 struct PendingTrayAgentLaunch {
@@ -215,6 +216,7 @@ struct PendingDiscussionHandoffInfo {
   bool allow_replace_live_implementer = false;
   std::optional<std::string> ledger_item_id = std::nullopt;
   std::optional<std::string> invalidated_reason = std::nullopt;
+  std::uint64_t initiating_navigation_epoch = 0U;
 };
 
 struct PendingAgentLaunch {

@@ -3,6 +3,8 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -557,6 +559,8 @@ void poll_worktree_overlays(TrayManager& trays, ParentCommandDispatcher const& c
         } else {
           static_cast<void>(trays.switch_to_worktree(tray_to_open->worktree_root()));
         }
+        services.discussion.manager.set_open_discussion(std::nullopt);
+        ++services.user_navigation_epoch;
         std::string const after_tray_key = trays.active_id().key();
         PaneId const after_focused_pane = trays.active_focused_pane_id();
         if (after_tray_key != before_tray_key || after_focused_pane != before_focused_pane) {
@@ -658,6 +662,43 @@ std::optional<std::string> read_proc_comm(pid_t const pid) {
     comm.pop_back();
   }
   return comm;
+}
+
+std::optional<long> read_proc_syscall_number(pid_t const pid) {
+  std::string const proc_path = "/proc/" + std::to_string(pid) + "/syscall";
+  int const fd = ::open(proc_path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  std::array<char, 64> buf{};
+  std::size_t total = 0U;
+  while (total < buf.size()) {
+    ssize_t const n = ::read(fd, buf.data() + total, buf.size() - total);
+    if (n > 0) {
+      total += static_cast<std::size_t>(n);
+      continue;
+    }
+    if (n == 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    ::close(fd);
+    return std::nullopt;
+  }
+  ::close(fd);
+  std::string_view text(buf.data(), total);
+  std::size_t const space = text.find_first_of(" \t\r\n");
+  if (space != std::string_view::npos) {
+    text = text.substr(0U, space);
+  }
+  long number = -1;
+  auto const [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), number);
+  if (ec != std::errc{} || ptr != text.data() + text.size()) {
+    return std::nullopt;
+  }
+  return number;
 }
 
 int run_verified_launch_command(std::span<char*> const arguments) {
@@ -849,10 +890,21 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     }
 
     // Arm kernel comm sentinel strictly AFTER Phase 2 commit and BEFORE writing 'A' and execvp().
-    if (::prctl(PR_SET_NAME, arm_comm.c_str(), 0UL, 0UL, 0UL) != 0) {
-      int const prctl_err = errno;
-      static_cast<void>(::write(exec_pipe[1], &EXEC_ARMED_BYTE, 1U));
-      static_cast<void>(::write(exec_pipe[1], &prctl_err, sizeof(prctl_err)));
+    // R7-H2: On prctl failure, write a single atomic 'E' + errno message WITHOUT ever emitting the
+    // armed 'A' prefix so child death between writes can never masquerade as success.
+    constexpr char EXEC_ERROR_BYTE = 'E';
+    auto write_atomic_error = [&](int const err_code) noexcept {
+      std::array<char, 1U + sizeof(int)> err_msg{};
+      err_msg[0] = EXEC_ERROR_BYTE;
+      std::memcpy(err_msg.data() + 1U, &err_code, sizeof(err_code));
+      static_cast<void>(::write(exec_pipe[1], err_msg.data(), err_msg.size()));
+    };
+    char const* const fail_prctl_file = std::getenv("MOE_TEST_VERIFIED_LAUNCH_FAIL_PRCTL_FILE");
+    bool const simulate_prctl_fail =
+        has_value(fail_prctl_file) && ::access(fail_prctl_file, F_OK) == 0;
+    if (simulate_prctl_fail || ::prctl(PR_SET_NAME, arm_comm.c_str(), 0UL, 0UL, 0UL) != 0) {
+      int const prctl_err = simulate_prctl_fail ? EPERM : errno;
+      write_atomic_error(prctl_err);
       ::close(exec_pipe[1]);
       ::_exit(127);
     }
@@ -867,6 +919,23 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       ::_exit(98);
     }
 
+    // Deterministic Round 7 test hook: constrains child address space immediately before execvp()
+    // so kernel/loader fatal ELF mapping failure after begin_new_exec() can be verified.
+    if (char const* const rlimit_str = std::getenv("MOE_TEST_VERIFIED_LAUNCH_RLIMIT_AS_BYTES");
+        has_value(rlimit_str)) {
+      std::uint64_t limit_bytes = 0U;
+      std::string_view const limit_view(rlimit_str);
+      auto const [ptr, ec] =
+          std::from_chars(limit_view.data(), limit_view.data() + limit_view.size(), limit_bytes);
+      if (ec == std::errc{} && ptr == limit_view.data() + limit_view.size() && limit_bytes > 0U) {
+        rlimit const lim{
+            .rlim_cur = static_cast<rlim_t>(limit_bytes),
+            .rlim_max = static_cast<rlim_t>(limit_bytes),
+        };
+        static_cast<void>(::setrlimit(RLIMIT_AS, &lim));
+      }
+    }
+
     ::execvp(exec_argv[0], exec_argv.data());
     int const exec_err = errno;
     static_cast<void>(::write(exec_pipe[1], &exec_err, sizeof(exec_err)));
@@ -875,8 +944,8 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   }
 
   // Supervisor keeps running through SIGINT/SIGTERM so the provider child handles signals directly
-  // and this supervisor always inspects /proc/<child>/comm, publishes status, and reaps child
-  // before returning control to the pane's interactive shell.
+  // and this supervisor always inspects /proc/<child>/comm, verifies execve completion, publishes
+  // status, and reaps child before returning control to the pane's interactive shell.
   static_cast<void>(std::signal(SIGINT, SIG_IGN));
   static_cast<void>(std::signal(SIGTERM, SIG_IGN));
   static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
@@ -900,9 +969,13 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   }
   ::close(exec_pipe[0]);
 
+  constexpr char EXEC_ERROR_BYTE = 'E';
   bool const canceled = (received >= 1U && pipe_buf[0] == EXEC_CANCELED_BYTE);
   char const* const watcher_fail_env = std::getenv("MOE_TEST_VERIFIED_LAUNCH_WATCHER_FAIL_FILE");
   bool const suppress_status = has_value(watcher_fail_env) && ::access(watcher_fail_env, F_OK) == 0;
+  bool child_reaped = false;
+  int wstatus = 0;
+
   if (canceled || suppress_status) {
     ::close(status_fd);
     static_cast<void>(::unlink(tmp_status_path.c_str()));
@@ -910,19 +983,64 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     std::string payload;
     if (received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE) {
       // Inspect /proc/<child>/comm BEFORE waitpid(child) so child is guaranteed present (live or
-      // zombie) and kernel-overwritten comm != arm_comm positively proves execve() succeeded.
+      // zombie). Then wait until the kernel exits SYS_execve AND observe child liveness across a
+      // brief post-exec window so post-begin_new_exec fatal ELF/loader failures (SIGSEGV/SIGBUS/
+      // SIGKILL or ld.so exit 126/127) NEVER masquerade as "ok", while genuine fast-exiting
+      // commands (exit 0) and live providers succeed cleanly.
       std::optional<std::string> const observed_comm = read_proc_comm(child);
       if (!observed_comm.has_value()) {
         payload = "exec_fail:unable to verify provider exec";
       } else if (*observed_comm == arm_comm) {
         payload = "exec_fail:helper exited after arm before exec";
       } else {
-        payload = "ok";
+        auto const syscall_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        while (std::chrono::steady_clock::now() < syscall_deadline) {
+          std::optional<long> const sc = read_proc_syscall_number(child);
+          if (!sc.has_value() || *sc != SYS_execve) {
+            break;
+          }
+          ::poll(nullptr, 0, 1);
+        }
+        auto const settle_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+        while (true) {
+          pid_t const w = ::waitpid(child, &wstatus, WNOHANG);
+          if (w == child) {
+            child_reaped = true;
+            break;
+          }
+          if (w < 0 && errno == EINTR) {
+            continue;
+          }
+          if (w < 0) {
+            break;
+          }
+          if (std::chrono::steady_clock::now() >= settle_deadline) {
+            break;
+          }
+          ::poll(nullptr, 0, 1);
+        }
+        if (child_reaped && WIFSIGNALED(wstatus)) {
+          payload = "exec_fail:provider terminated by signal " + std::to_string(WTERMSIG(wstatus)) +
+                    " during launch";
+        } else if (child_reaped && WIFEXITED(wstatus) &&
+                   (WEXITSTATUS(wstatus) == 126 || WEXITSTATUS(wstatus) == 127)) {
+          payload =
+              "exec_fail:provider loader failed with exit " + std::to_string(WEXITSTATUS(wstatus));
+        } else if (!child_reaped || WIFEXITED(wstatus)) {
+          payload = "ok";
+        } else {
+          payload = "exec_fail:unexpected child launch state";
+        }
       }
-    } else if (received == 1U + sizeof(int) && pipe_buf[0] == EXEC_ARMED_BYTE) {
+    } else if (received == 1U + sizeof(int) &&
+               (pipe_buf[0] == EXEC_ARMED_BYTE || pipe_buf[0] == EXEC_ERROR_BYTE)) {
       int exec_errno = 0;
       std::memcpy(&exec_errno, pipe_buf.data() + 1U, sizeof(exec_errno));
       payload = std::string("exec_fail:") + std::strerror(exec_errno);
+    } else if (received >= 1U && pipe_buf[0] == EXEC_ERROR_BYTE) {
+      payload = "exec_fail:helper failed while arming exec";
     } else {
       payload = "exec_fail:helper exited before commit";
     }
@@ -933,12 +1051,13 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     }
   }
 
-  int wstatus = 0;
-  while (::waitpid(child, &wstatus, 0) < 0) {
-    if (errno == EINTR) {
-      continue;
+  if (!child_reaped) {
+    while (::waitpid(child, &wstatus, 0) < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return 1;
     }
-    return 1;
   }
   if (WIFEXITED(wstatus)) {
     return WEXITSTATUS(wstatus);
