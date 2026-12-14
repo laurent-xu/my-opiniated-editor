@@ -131,6 +131,7 @@ struct AgentStaleWorkingCheck {
 struct AgentSessionRegistrySnapshot {
   std::vector<AgentSession> sessions;
   std::vector<AgentSessionId> priorities;
+  std::uint64_t next_session_sequence = 1U;
 };
 
 [[nodiscard]] constexpr std::string_view agent_provider_display_name(

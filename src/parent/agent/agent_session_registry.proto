@@ -67,4 +67,5 @@ message AgentSessionRegistryRecord {
   uint32 format_version = 1;
   repeated AgentSessionRecord sessions = 2;
   repeated string priority_session_ids = 3;
+  uint64 next_session_sequence = 4;
 }

@@ -601,7 +601,7 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
               if (snapshot.ledger_item_id.has_value() &&
                   is_valid_ledger_item_id(*snapshot.ledger_item_id)) {
                 try {
-                  static_cast<void>(services.ledger.manager.record_dispatch(
+                  LedgerMutationResult const dispatch_res = services.ledger.manager.record_dispatch(
                       LedgerDispatchRecord{
                           .id = LedgerItemId(*snapshot.ledger_item_id),
                           .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
@@ -610,8 +610,17 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                           .session_id = launched.session_id->value(),
                           .discussion_id = snapshot.id.value(),
                       },
-                      current_ledger_timestamp_ms()));
-                  send_ledger_snapshot_event(channels.view, services.ledger.manager);
+                      current_ledger_timestamp_ms());
+                  if (!dispatch_res.ok) {
+                    ledger_persisted = false;
+                    if (!warning_detail.empty()) {
+                      warning_detail += "; ";
+                    }
+                    warning_detail += "ledger save failed: " +
+                                      dispatch_res.error.value_or("record_dispatch returned false");
+                  } else {
+                    send_ledger_snapshot_event(channels.view, services.ledger.manager);
+                  }
                 } catch (std::exception const& error) {
                   ledger_persisted = false;
                   if (!warning_detail.empty()) {

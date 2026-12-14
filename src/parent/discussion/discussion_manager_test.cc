@@ -920,17 +920,131 @@ TEST(DiscussionManagerTest, EnforcesEmptyNudgePausedDissentReopenAndPendingArchi
   EXPECT_EQ(two_turn_unfinished.resolution_status, DiscussionResolutionStatus::UNVERIFIED_PENDING);
   EXPECT_TRUE(discussion_handoff_ineligible_reason(two_turn_unfinished).has_value());
 
-  // Conversely, a genuinely settled RECOMMENDATION_WITH_DISSENT discussion archived and reopened
-  // preserves its settled status and remains handoff-eligible!
-  Discussion settled_dissent = two_turn_unfinished;
-  settled_dissent.burst_in_progress = false;
-  settled_dissent.resolution_status = DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
-  archive_discussion(settled_dissent, DiscussionTimestamp(3300));
-  EXPECT_TRUE(settled_dissent.settled_before_archive);
-  ASSERT_TRUE(reopen_archived_discussion(settled_dissent, DiscussionTimestamp(3400)));
-  EXPECT_EQ(settled_dissent.resolution_status,
+  // R4-H4: Genuine 6-turn capped dissent containing a pending point survives archive, store
+  // reload, and reopen as handoff-eligible RECOMMENDATION_WITH_DISSENT (and post-steering
+  // re-settlement preserves historical handoff provenance!).
+  Discussion capped_dissent = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-capped-dissent"),
+          .topic = "Capped mixed-stance dissent",
+          .location = loc,
+          .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+      },
+      DiscussionTimestamp(3300));
+  for (std::uint32_t turn = 1U; turn <= 6U; ++turn) {
+    DiscussionDispatchPlan const plan = require_value(next_discussion_dispatch(capped_dissent));
+    mark_turn_dispatched(capped_dissent, plan, DiscussionTimestamp(3300 + (turn * 20)));
+    ParsedDiscussionTurnPayload payload;
+    if (plan.role == DiscussionTurnRole::PROPOSER) {
+      payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+      payload.brief = "Capped brief v" + std::to_string(turn);
+      payload.refs = {"src/file.cc:" + std::to_string(turn)};
+      payload.points = {
+          DiscussionDecisionPoint{
+              .id = DecisionPointId("p_agreed"),
+              .revision = 1U,
+              .title = "Agreed",
+              .recommendation = "Option A",
+          },
+          DiscussionDecisionPoint{
+              .id = DecisionPointId("p_pending"),
+              .revision = 1U,
+              .title = "Pending point",
+              .recommendation = "TBD",
+          },
+          DiscussionDecisionPoint{
+              .id = DecisionPointId("p_split"),
+              .revision = 1U,
+              .title = "Controversial",
+              .recommendation = "Socket",
+          },
+      };
+      payload.point_stances = {
+          DiscussionPointStance{
+              .point_id = DecisionPointId("p_agreed"),
+              .revision = 1U,
+              .provider = plan.provider,
+              .stance = DiscussionPointStanceKind::SUPPORT,
+              .rationale = "Clean",
+          },
+          DiscussionPointStance{
+              .point_id = DecisionPointId("p_split"),
+              .revision = 1U,
+              .provider = plan.provider,
+              .stance = DiscussionPointStanceKind::SUPPORT,
+              .rationale = "Local",
+          },
+      };
+    } else {
+      payload.verdict = DiscussionTurnVerdict::PUSHBACK;
+      payload.disputed_decision = "p_split";
+      payload.evidence = "src/other.cc:" + std::to_string(turn);
+      payload.resolution_condition = "Compare latency";
+      payload.point_stances = {
+          DiscussionPointStance{
+              .point_id = DecisionPointId("p_agreed"),
+              .revision = 1U,
+              .provider = plan.provider,
+              .stance = DiscussionPointStanceKind::SUPPORT,
+              .rationale = "Agreed",
+          },
+          DiscussionPointStance{
+              .point_id = DecisionPointId("p_split"),
+              .revision = 1U,
+              .provider = plan.provider,
+              .stance = DiscussionPointStanceKind::DISSENT,
+              .rationale = "Prefer pipe",
+              .alternative = "Use stdin pipe",
+          },
+      };
+    }
+    ASSERT_TRUE(apply_discussion_turn(capped_dissent,
+                                      DiscussionTurnCommitInput{
+                                          .attempt_id = plan.attempt_id,
+                                          .provider = plan.provider,
+                                          .role = plan.role,
+                                          .payload = std::move(payload),
+                                          .stderr_diagnostics = {},
+                                          .tool_denial_detected = false,
+                                          .dispatched_nudge_sequence = plan.max_nudge_sequence,
+                                      },
+                                      DiscussionTimestamp(3310 + (turn * 20))));
+  }
+  ASSERT_EQ(capped_dissent.resolution_status,
             DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT);
-  EXPECT_FALSE(discussion_handoff_ineligible_reason(settled_dissent).has_value());
+  ASSERT_FALSE(discussion_handoff_ineligible_reason(capped_dissent).has_value());
+
+  // Record a historical handoff, then archive, persist, reload, and reopen!
+  capped_dissent.approved_handoff_prompt =
+      "Historical approved prompt rev " + std::to_string(capped_dissent.summary_revision);
+  std::uint64_t const orig_handoff_rev = capped_dissent.summary_revision;
+  capped_dissent.handoff_summary_revision = orig_handoff_rev;
+
+  std::filesystem::path const persist_dir = unique_temp_dir("capped_dissent_reopen");
+  DiscussionStore const persist_store(persist_dir / "discussions.pb");
+  archive_discussion(capped_dissent, DiscussionTimestamp(3600));
+  EXPECT_TRUE(capped_dissent.settled_before_archive);
+  persist_store.save(std::vector<Discussion>{capped_dissent});
+
+  std::vector<Discussion> const reloaded_list = persist_store.load();
+  ASSERT_EQ(reloaded_list.size(), 1U);
+  Discussion reloaded_dissent = reloaded_list.front();
+  EXPECT_TRUE(reloaded_dissent.settled_before_archive);
+  ASSERT_TRUE(reopen_archived_discussion(reloaded_dissent, DiscussionTimestamp(3700)));
+  EXPECT_EQ(reloaded_dissent.resolution_status,
+            DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT);
+  EXPECT_FALSE(discussion_handoff_ineligible_reason(reloaded_dissent).has_value());
+  EXPECT_EQ(reloaded_dissent.handoff_summary_revision, orig_handoff_rev);
+  EXPECT_EQ(reloaded_dissent.approved_handoff_prompt,
+            "Historical approved prompt rev " + std::to_string(orig_handoff_rev));
+  EXPECT_NE(reloaded_dissent.summary_revision, orig_handoff_rev);
+
+  // Steering via nudge preserves historical handoff provenance while requiring re-settlement.
+  append_discussion_nudge(reloaded_dissent, "Settle p_pending too", DiscussionTimestamp(3750));
+  EXPECT_EQ(reloaded_dissent.approved_handoff_prompt,
+            "Historical approved prompt rev " + std::to_string(orig_handoff_rev));
+  EXPECT_EQ(reloaded_dissent.handoff_summary_revision, orig_handoff_rev);
+  EXPECT_TRUE(discussion_handoff_ineligible_reason(reloaded_dissent).has_value());
 
   // Transcript pagination enforces byte budget on Turn 1 even with huge evidence/refs/diagnostics
   // and 20,000 protobuf-HTML-escaped '<' characters (R3-M1).

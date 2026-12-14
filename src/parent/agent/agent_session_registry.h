@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
@@ -65,6 +66,10 @@ class AgentSessionRegistry {
   [[nodiscard]] std::vector<AgentSession const*> ordered_active_sessions_by_recency() const;
   [[nodiscard]] std::vector<AgentSession const*> ordered_archived_sessions() const;
   [[nodiscard]] AgentAttentionCounts attention_counts() const;
+  [[nodiscard]] std::uint64_t next_session_sequence() const noexcept {
+    return next_session_sequence_value;
+  }
+  void advance_next_session_sequence(std::uint64_t min_next) noexcept;
   [[nodiscard]] AgentSessionRegistrySnapshot snapshot() const;
 
  private:
@@ -75,6 +80,7 @@ class AgentSessionRegistry {
 
   std::map<AgentSessionId, AgentSession> sessions;
   std::vector<AgentSessionId> priorities;
+  std::uint64_t next_session_sequence_value = 1U;
 };
 
 }  // namespace moe::parent

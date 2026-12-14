@@ -240,6 +240,20 @@ TEST(DiscussionReducerTest, SixTurnTechnicalCapLandsInBWithOrderedStancesAndTurn
   EXPECT_EQ(summaries[2].point.raised_by, AgentProvider::CODEX);
   EXPECT_EQ(summaries[3].point.id, DecisionPointId("p_agreed"));
   EXPECT_EQ(summaries[3].consensus, DiscussionPointConsensus::AGREED);
+
+  // R4-H4: Archiving and reopening genuine capped dissent with pending points preserves
+  // RECOMMENDATION_WITH_DISSENT and all point classifications!
+  archive_discussion(discussion, DiscussionTimestamp(3000));
+  EXPECT_TRUE(discussion.settled_before_archive);
+  ASSERT_TRUE(reopen_archived_discussion(discussion, DiscussionTimestamp(3100)));
+  EXPECT_EQ(discussion.resolution_status, DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT);
+  std::vector<DiscussionPointSummary> const reopened_summaries =
+      compute_point_summaries(discussion);
+  ASSERT_EQ(reopened_summaries.size(), 4U);
+  EXPECT_EQ(reopened_summaries[0].consensus, DiscussionPointConsensus::CONTROVERSIAL);
+  EXPECT_EQ(reopened_summaries[1].consensus, DiscussionPointConsensus::PENDING);
+  EXPECT_EQ(reopened_summaries[2].consensus, DiscussionPointConsensus::PENDING);
+  EXPECT_EQ(reopened_summaries[3].consensus, DiscussionPointConsensus::AGREED);
 }
 
 TEST(DiscussionReducerTest, StopsEarlyOnDiminishingReturnsWhenExchangeAddsNoNewEvidence) {

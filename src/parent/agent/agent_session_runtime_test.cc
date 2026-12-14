@@ -577,5 +577,57 @@ TEST(AgentSessionRuntimeTest, ArchiveConfirmationEnforcesTargetGenerationAndLife
   EXPECT_FALSE(runtime.pending_archive_confirmation_generation().has_value());
 }
 
+TEST(AgentSessionRuntimeTest, SessionIdsAreMonotonicAcrossUnidentifiedExitAndRestart) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-monotonic-ids";
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent");
+
+  // Launch agent-1 without recording a provider session ID, then restart (which reconciles and
+  // discards unidentified launches so zero sessions remain on disk!).
+  {
+    AgentSessionRuntime runtime =
+        AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+    AgentSessionId const s1 = require_session_id(
+        runtime
+            .prepare_launch(AgentProvider::CODEX, location("anonymous:1", 1, temp_dir), true,
+                            *channel, AgentSessionTimestamp(1100))
+            .session_id);
+    ASSERT_EQ(s1, AgentSessionId("agent-1"));
+  }
+
+  // Reloading after restart discards unidentified agent-1, yet the next allocated ID MUST be
+  // agent-2 (never reusing historical agent-1)!
+  {
+    AgentSessionRuntime restarted =
+        AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(2000));
+    EXPECT_TRUE(restarted.ordered_active_sessions().empty());
+    AgentSessionId const s2 = require_session_id(
+        restarted
+            .prepare_launch(AgentProvider::CODEX, location("anonymous:1", 1, temp_dir), true,
+                            *channel, AgentSessionTimestamp(2100))
+            .session_id);
+    EXPECT_EQ(s2, AgentSessionId("agent-2"));
+
+    // Exiting unidentified agent-2 also preserves monotonic sequence across a second restart!
+    ASSERT_TRUE(restarted.reconcile_pane_returned_to_prompt("anonymous:1", pane(1),
+                                                            AgentSessionTimestamp(2200)));
+  }
+
+  {
+    AgentSessionRuntime restarted_again =
+        AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(3000));
+    EXPECT_TRUE(restarted_again.ordered_active_sessions().empty());
+    AgentSessionId const s3 = require_session_id(
+        restarted_again
+            .prepare_launch(AgentProvider::CODEX, location("anonymous:1", 1, temp_dir), true,
+                            *channel, AgentSessionTimestamp(3100))
+            .session_id);
+    EXPECT_EQ(s3, AgentSessionId("agent-3"));
+  }
+}
+
 }  // namespace
 }  // namespace moe::parent

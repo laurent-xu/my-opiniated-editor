@@ -1,17 +1,37 @@
 #include "src/parent/agent/agent_session_registry.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace moe::parent {
 namespace {
+
+std::optional<std::uint64_t> parse_agent_sequence_number(std::string_view const id) noexcept {
+  constexpr std::string_view PREFIX = "agent-";
+  if (!id.starts_with(PREFIX)) {
+    return std::nullopt;
+  }
+  std::string_view const suffix = id.substr(PREFIX.size());
+  if (suffix.empty()) {
+    return std::nullopt;
+  }
+  std::uint64_t value = 0U;
+  auto const [ptr, ec] = std::from_chars(suffix.data(), suffix.data() + suffix.size(), value);
+  if (ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
+    return std::nullopt;
+  }
+  return value;
+}
 
 constexpr int category_order(AgentSessionState const state) noexcept {
   switch (state) {
@@ -71,11 +91,16 @@ void validate_session_invariants(AgentSession const& session) {
 AgentSessionRegistry AgentSessionRegistry::from_snapshot(
     AgentSessionRegistrySnapshot const& snapshot) {
   AgentSessionRegistry registry;
+  registry.advance_next_session_sequence(snapshot.next_session_sequence);
   for (AgentSession const& session : snapshot.sessions) {
     validate_session_invariants(session);
     if (session.provider_session_id.has_value() &&
         registry.find(session.provider, *session.provider_session_id) != nullptr) {
       throw std::invalid_argument("duplicate provider session id in snapshot");
+    }
+    if (std::optional<std::uint64_t> const seq = parse_agent_sequence_number(session.id.value());
+        seq.has_value()) {
+      registry.advance_next_session_sequence(*seq + 1U);
     }
     AgentSession sanitized = session;
     if (sanitized.prompt_snippet.has_value()) {
@@ -111,6 +136,10 @@ void AgentSessionRegistry::add(AgentSessionRegistration const& registration,
       find(registration.provider, *registration.provider_session_id) != nullptr) {
     throw std::invalid_argument("duplicate provider session id: " +
                                 registration.provider_session_id->value());
+  }
+  if (std::optional<std::uint64_t> const seq = parse_agent_sequence_number(registration.id.value());
+      seq.has_value()) {
+    advance_next_session_sequence(*seq + 1U);
   }
 
   AgentSession session{
@@ -605,6 +634,10 @@ AgentAttentionCounts AgentSessionRegistry::attention_counts() const {
   return counts;
 }
 
+void AgentSessionRegistry::advance_next_session_sequence(std::uint64_t const min_next) noexcept {
+  next_session_sequence_value = std::max(next_session_sequence_value, min_next);
+}
+
 AgentSessionRegistrySnapshot AgentSessionRegistry::snapshot() const {
   AgentSessionRegistrySnapshot result;
   result.sessions.reserve(sessions.size());
@@ -612,6 +645,7 @@ AgentSessionRegistrySnapshot AgentSessionRegistry::snapshot() const {
     result.sessions.push_back(session);
   }
   result.priorities = priorities;
+  result.next_session_sequence = next_session_sequence_value;
   return result;
 }
 

@@ -4,10 +4,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 #include <optional>
 #include <stdexcept>
@@ -48,14 +50,15 @@ void write_all_bytes(base::FileDescriptor const descriptor, std::string_view byt
   }
 }
 
-void sync_directory(std::filesystem::path const& directory) {
+void best_effort_sync_directory(std::filesystem::path const& directory) noexcept {
   int const fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (fd < 0) {
-    throw_errno("open agent session registry directory for sync");
+    return;
   }
   base::OwnedFileDescriptor const owned{base::FileDescriptor(fd)};
   if (::fsync(owned.get().value()) != 0) {
-    throw_errno("fsync agent session registry directory");
+    std::cerr << "agent_session_registry_store: post-rename directory fsync warning for "
+              << directory.string() << '\n';
   }
 }
 
@@ -325,6 +328,7 @@ AgentSessionRegistry AgentSessionRegistryStore::load() const {
   for (std::string const& id : record.priority_session_ids()) {
     snapshot.priorities.emplace_back(id);
   }
+  snapshot.next_session_sequence = std::max<std::uint64_t>(1U, record.next_session_sequence());
   return AgentSessionRegistry::from_snapshot(snapshot);
 }
 
@@ -365,6 +369,7 @@ void AgentSessionRegistryStore::save(AgentSessionRegistry const& registry) const
   for (AgentSessionId const& id : snapshot.priorities) {
     record.add_priority_session_ids(id.value());
   }
+  record.set_next_session_sequence(std::max<std::uint64_t>(1U, snapshot.next_session_sequence));
 
   std::string serialized;
   if (!record.SerializeToString(&serialized)) {
@@ -403,7 +408,7 @@ void AgentSessionRegistryStore::save(AgentSessionRegistry const& registry) const
     throw std::system_error(saved_errno, std::generic_category(),
                             "rename agent session registry file");
   }
-  sync_directory(directory);
+  best_effort_sync_directory(directory);
 }
 
 }  // namespace moe::parent

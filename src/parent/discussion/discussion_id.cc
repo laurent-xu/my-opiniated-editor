@@ -19,8 +19,10 @@ std::string validated_identifier(std::string value, char const* const label) {
 
 }  // namespace
 
+constexpr std::size_t MAX_DISCUSSION_IDENTIFIER_LENGTH = 128U;
+
 bool is_valid_discussion_identifier(std::string_view const value) noexcept {
-  if (value.empty()) {
+  if (value.empty() || value.size() > MAX_DISCUSSION_IDENTIFIER_LENGTH) {
     return false;
   }
   return std::ranges::none_of(value, [](char const character) {

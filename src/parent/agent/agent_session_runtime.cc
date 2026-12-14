@@ -133,12 +133,19 @@ AgentSessionRuntime AgentSessionRuntime::load(std::filesystem::path store_path,
                                               AgentSessionTimestamp const now) {
   AgentSessionRegistryStore store(std::move(store_path));
   AgentSessionRegistry registry = store.load();
+  // Preserve pre-reconciliation monotonic sequence so discarded unidentified launches can never
+  // cause historical agent IDs (e.g. discussion implementer bindings) to alias new sessions.
+  std::uint64_t const pre_reconcile_next =
+      std::max(registry.next_session_sequence(), next_sequence_from_registry(registry));
+  registry.advance_next_session_sequence(pre_reconcile_next);
   std::size_t const reconciled = registry.reconcile_after_restart(now);
   std::size_t const expired = registry.archive_idle_sessions(AgentIdleExpiry{
       .cutoff = AgentSessionTimestamp(now.milliseconds_since_epoch() - AGENT_IDLE_EXPIRY_MS),
       .archived_at = now,
   });
-  std::uint64_t const next_seq = next_sequence_from_registry(registry);
+  std::uint64_t const next_seq =
+      std::max(registry.next_session_sequence(), next_sequence_from_registry(registry));
+  registry.advance_next_session_sequence(next_seq);
   AgentSessionRuntime runtime(std::move(store), std::move(registry), std::move(commands), next_seq);
   if (reconciled > 0U || expired > 0U) {
     runtime.persist();
@@ -175,7 +182,9 @@ AgentSessionRuntime::AgentSessionRuntime(AgentSessionRegistryStore store_value,
       next_session_sequence(next_sequence_value) {}
 
 AgentSessionId AgentSessionRuntime::allocate_session_id() {
-  return AgentSessionId("agent-" + std::to_string(next_session_sequence++));
+  std::uint64_t const seq = next_session_sequence++;
+  registry.advance_next_session_sequence(next_session_sequence);
+  return AgentSessionId("agent-" + std::to_string(seq));
 }
 
 void AgentSessionRuntime::persist() { store.save(registry); }
@@ -234,6 +243,7 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
   try {
     persist();
   } catch (std::exception const& error) {
+    cleanup_prompt_file_from_command(instrumented);
     static_cast<void>(registry.discard_unidentified_launch(session_id));
     navigator.invalidate();
     notice = std::string("Failed to save agent registry: ") + error.what();

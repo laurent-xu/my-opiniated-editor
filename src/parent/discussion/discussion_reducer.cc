@@ -1373,16 +1373,11 @@ bool reopen_archived_discussion(Discussion& discussion, DiscussionTimestamp cons
     std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
     discussion.state = AgentSessionState::SEEN_IDLE;
     discussion.needs_action_reason = std::nullopt;
-    bool const all_points_have_complete_stances =
-        !summaries.empty() &&
-        std::ranges::all_of(summaries, [](DiscussionPointSummary const& summary) {
-          return summary.pending_providers.empty();
-        });
     bool const settled_dissent_ready =
         was_settled && !has_unaddressed_nudges(discussion) &&
         !base::trim_ascii_whitespace(discussion.current_brief).empty() &&
         discussion.turns.size() >= discussion.participants.size() &&
-        all_points_have_complete_stances && any_point_has_dissent(summaries);
+        any_point_has_dissent(summaries);
     if (has_unaddressed_nudges(discussion)) {
       discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
       discussion.status_detail = "Pending re-review after user nudge";
