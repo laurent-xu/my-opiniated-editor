@@ -208,6 +208,7 @@ AgentQueueStatus build_agent_queue_status(TrayManager const& trays, AgentContext
           agent.runtime.pending_archive_confirmation().has_value()
               ? std::optional<std::string>(agent.runtime.pending_archive_confirmation()->value())
               : std::nullopt,
+      .pending_archive_session_generation = agent.runtime.pending_archive_confirmation_generation(),
       .picker_view =
           agent.overlay == nullptr
               ? std::nullopt

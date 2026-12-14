@@ -235,6 +235,8 @@ message DiscussionDetailPayload {
   bool handoff_eligible = 40;
   optional string handoff_ineligible_reason = 41;
   bool has_live_implementer = 42;
+  uint64 handoff_summary_revision = 43;
+  bool summary_truncated = 44;
 }
 
 message DiscussionDetailEvent {
@@ -288,4 +290,12 @@ message DiscussionHandoffResultEvent {
   bool ok = 4;
   optional string session_id = 5;
   optional string error = 6;
+}
+
+message DiscussionNudgeResultEvent {
+  string event = 1;
+  string request_id = 2;
+  string discussion_id = 3;
+  bool ok = 4;
+  optional string error = 5;
 }

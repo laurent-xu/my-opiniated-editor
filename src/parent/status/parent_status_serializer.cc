@@ -350,6 +350,13 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
     output.append(R"(,"pendingArchiveSessionId":)");
     append_json_string(output, *queue.pending_archive_session_id);
   }
+  if (queue.pending_archive_session_generation.has_value()) {
+    output.append(R"(,"pendingArchiveSessionGeneration":)");
+    output.append(std::to_string(*queue.pending_archive_session_generation));
+  }
+  if (queue.sessions_truncated) {
+    output.append(R"(,"sessionsTruncated":true)");
+  }
   if (queue.picker_view.has_value()) {
     output.append(R"(,"pickerView":)");
     append_json_string(output, *queue.picker_view);
@@ -789,7 +796,8 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
     return serialized;
   }
 
-  // Pass 1: compact verbose optional previews while keeping all queue rows intact.
+  // Pass 1: compact verbose optional display previews while keeping all rows and routing keys
+  // (session.id, session.tray_key) intact.
   if (status.agent_queue.has_value()) {
     AgentQueueStatus& queue = *status.agent_queue;
     if (queue.notice.has_value()) {
@@ -803,7 +811,6 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
       item.prompt_snippet.reset();
       item.spawned_by.reset();
       item.ledger_item_id.reset();
-      item.tray_key = truncate_utf8_status_field(item.tray_key, 128U);
       item.tray_label = truncate_utf8_status_field(item.tray_label, 80U);
       if (item.discussion.has_value()) {
         item.discussion->topic = truncate_utf8_status_field(item.discussion->topic, 80U);
@@ -830,6 +837,7 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
       if (removable == 0U) {
         break;
       }
+      queue.sessions_truncated = true;
       std::size_t to_drop = std::max<std::size_t>(1U, (removable + 3U) / 4U);
       for (std::size_t idx = queue.sessions.size(); idx > 0U && to_drop > 0U; --idx) {
         if (!is_protected_queue_item(queue, queue.sessions[idx - 1U])) {
@@ -853,13 +861,14 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
     return serialized;
   }
 
-  // Pass 4: hard final size invariant — bound remaining top-level & protected-row string fields
-  // and drop optional sections so the serialized payload never exceeds max_bytes.
+  // Pass 4: compact remaining display fields without corrupting surviving routing identifiers
+  // (session.id and session.tray_key remain verbatim or the row is omitted with sessionsTruncated).
   status.trays.clear();
   status.panes.clear();
   status.clipboard.reset();
   status.file_search.reset();
   status.tray_operation.reset();
+  status.worktree_overlay_controls.reset();
   if (status.ledger.has_value()) {
     status.ledger->notice.reset();
   }
@@ -876,8 +885,6 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
           truncate_utf8_status_field(*queue.pending_archive_discussion_topic, 64U);
     }
     for (AgentQueueStatusItem& item : queue.sessions) {
-      item.id = truncate_utf8_status_field(item.id, 64U);
-      item.tray_key = truncate_utf8_status_field(item.tray_key, 64U);
       item.tray_label = truncate_utf8_status_field(item.tray_label, 48U);
       item.age_label = truncate_utf8_status_field(item.age_label, 24U);
       if (item.discussion.has_value()) {
@@ -893,12 +900,45 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
     if (serialized.size() <= max_bytes) {
       return serialized;
     }
-    queue.sessions.clear();
+    if (!queue.sessions.empty()) {
+      queue.sessions.clear();
+      queue.sessions_truncated = true;
+    }
     queue.active_workspace_path.reset();
     queue.notice.reset();
     queue.pending_archive_discussion_topic.reset();
-    serialized = serialize_parent_status(status, pane_view);
   }
+  status.ledger.reset();
+  serialized = serialize_parent_status(status, pane_view);
+  if (serialized.size() <= max_bytes) {
+    return serialized;
+  }
+
+  // Pass 5: unconditional final budget invariant — drop paneView and oversized top-level fields
+  // if they alone exceed max_bytes.
+  serialized = serialize_parent_status(status);
+  if (serialized.size() <= max_bytes) {
+    return serialized;
+  }
+  if (status.agent_queue.has_value()) {
+    status.agent_queue->open_discussion_id.reset();
+    status.agent_queue->pending_archive_discussion_id.reset();
+    status.agent_queue->pending_archive_discussion_generation.reset();
+    status.agent_queue->pending_archive_session_id.reset();
+    status.agent_queue->pending_archive_session_generation.reset();
+    serialized = serialize_parent_status(status);
+    if (serialized.size() <= max_bytes) {
+      return serialized;
+    }
+  }
+  status.agent_queue.reset();
+  status.worktree_launch_provider.reset();
+  serialized = serialize_parent_status(status);
+  if (serialized.size() <= max_bytes) {
+    return serialized;
+  }
+  status.active_tray = TrayId::anonymous(TrayNumber::one());
+  serialized = serialize_parent_status(status);
   return serialized;
 }
 

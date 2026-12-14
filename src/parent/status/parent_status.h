@@ -72,9 +72,11 @@ struct AgentQueueStatus {
   std::size_t archived_count = 0U;
   std::optional<std::string> notice = std::nullopt;
   std::optional<std::string> pending_archive_session_id = std::nullopt;
+  std::optional<std::uint64_t> pending_archive_session_generation = std::nullopt;
   std::optional<std::string> picker_view = std::nullopt;
   std::optional<std::string> picker_mode = std::nullopt;
   std::vector<AgentQueueStatusItem> sessions;
+  bool sessions_truncated = false;
   std::optional<std::string> open_discussion_id = std::nullopt;
   std::optional<std::string> pending_archive_discussion_id = std::nullopt;
   std::optional<std::uint64_t> pending_archive_discussion_generation = std::nullopt;

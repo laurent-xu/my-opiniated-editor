@@ -66,6 +66,7 @@ struct BrowserAgentActionPayload {
   std::string branch;
   std::string ledger_item_id;
   std::string nickname;
+  std::uint64_t confirmation_generation = 0U;
 };
 
 struct BrowserLedgerPriorityScorePayload {
@@ -185,5 +186,15 @@ struct DiscussionHandoffResultEventInput {
 
 std::optional<std::string> serialize_discussion_handoff_result_event(
     DiscussionHandoffResultEventInput const& input);
+
+struct DiscussionNudgeResultEventInput {
+  std::string_view request_id;
+  std::string_view discussion_id;
+  bool ok = false;
+  std::optional<std::string_view> error = std::nullopt;
+};
+
+std::optional<std::string> serialize_discussion_nudge_result_event(
+    DiscussionNudgeResultEventInput const& input);
 
 }  // namespace moe::parent

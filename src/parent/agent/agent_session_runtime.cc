@@ -231,7 +231,14 @@ AgentLaunchPlan AgentSessionRuntime::prepare_launch(AgentProvider const provider
     static_cast<void>(registry.update_prompt_snippet(session_id, *initial_prompt));
   }
   navigator.invalidate();
-  persist();
+  try {
+    persist();
+  } catch (std::exception const& error) {
+    static_cast<void>(registry.discard_unidentified_launch(session_id));
+    navigator.invalidate();
+    notice = std::string("Failed to save agent registry: ") + error.what();
+    return {.session_id = std::nullopt, .command = {}, .error = notice};
+  }
   return {.session_id = session_id, .command = std::move(instrumented), .error = std::nullopt};
 }
 
@@ -268,6 +275,7 @@ AgentProviderEventRouteResult AgentSessionRuntime::handle_provider_event(
   AgentProviderEventRouteResult const result =
       route_forwarded_provider_event(registry, raw_message, enriched);
   if (result.state_changed) {
+    clear_pending_archive_if_not_working();
     navigator.invalidate();
     persist();
   }
@@ -325,6 +333,7 @@ bool AgentSessionRuntime::handle_program_status(std::string_view const tray_key,
   }
 
   if (changed) {
+    clear_pending_archive_if_not_working();
     navigator.invalidate();
     persist();
   }
@@ -410,6 +419,17 @@ bool AgentSessionRuntime::move_priority(AgentSessionId const& id,
   return true;
 }
 
+void AgentSessionRuntime::clear_pending_archive_if_not_working() noexcept {
+  if (!pending_archive_id.has_value()) {
+    return;
+  }
+  AgentSession const* const pending = registry.find(*pending_archive_id);
+  if (pending == nullptr || pending->state != AgentSessionState::WORKING) {
+    pending_archive_id.reset();
+    pending_archive_generation = 0U;
+  }
+}
+
 AgentArchiveOutcome AgentSessionRuntime::request_archive(AgentSessionId const& id,
                                                          AgentSessionTimestamp const now) {
   notice.reset();
@@ -418,10 +438,19 @@ AgentArchiveOutcome AgentSessionRuntime::request_archive(AgentSessionId const& i
     return AgentArchiveOutcome::NOT_FOUND;
   }
   if (session->state == AgentSessionState::WORKING) {
+    clear_pending_archive_if_not_working();
+    if (pending_archive_id.has_value() && *pending_archive_id != id) {
+      notice = "Confirm or cancel pending archive of " + pending_archive_id->value() + " first.";
+      return AgentArchiveOutcome::NEEDS_CONFIRMATION;
+    }
     pending_archive_id = id;
+    pending_archive_generation = next_archive_generation++;
     return AgentArchiveOutcome::NEEDS_CONFIRMATION;
   }
-  pending_archive_id.reset();
+  if (pending_archive_id == id) {
+    pending_archive_id.reset();
+    pending_archive_generation = 0U;
+  }
   if (registry.archive(id, AgentArchiveReason::EXPLICIT, now)) {
     navigator.invalidate();
     persist();
@@ -431,13 +460,22 @@ AgentArchiveOutcome AgentSessionRuntime::request_archive(AgentSessionId const& i
 }
 
 AgentArchiveResolution AgentSessionRuntime::resolve_archive_confirmation(
-    bool const confirmed, AgentSessionTimestamp const now) {
+    AgentArchiveConfirmationInput const& input, AgentSessionTimestamp const now) {
+  clear_pending_archive_if_not_working();
   if (!pending_archive_id.has_value()) {
     return {};
   }
+  if (input.expected_id.has_value() && *input.expected_id != *pending_archive_id) {
+    return {.archived = false, .rejected = true, .location_to_interrupt = std::nullopt};
+  }
+  if (input.expected_generation.has_value() &&
+      *input.expected_generation != pending_archive_generation) {
+    return {.archived = false, .rejected = true, .location_to_interrupt = std::nullopt};
+  }
   AgentSessionId const target_id = *pending_archive_id;
   pending_archive_id.reset();
-  if (!confirmed) {
+  pending_archive_generation = 0U;
+  if (!input.confirmed) {
     return {};
   }
   std::optional<AgentSessionLocation> interrupt_location;
@@ -450,10 +488,19 @@ AgentArchiveResolution AgentSessionRuntime::resolve_archive_confirmation(
   }
   navigator.invalidate();
   persist();
-  return {.archived = true, .location_to_interrupt = std::move(interrupt_location)};
+  return {
+      .archived = true, .rejected = false, .location_to_interrupt = std::move(interrupt_location)};
 }
 
-void AgentSessionRuntime::cancel_archive_confirmation() noexcept { pending_archive_id.reset(); }
+AgentArchiveResolution AgentSessionRuntime::resolve_archive_confirmation(
+    bool const confirmed, AgentSessionTimestamp const now) {
+  return resolve_archive_confirmation(AgentArchiveConfirmationInput{.confirmed = confirmed}, now);
+}
+
+void AgentSessionRuntime::cancel_archive_confirmation() noexcept {
+  pending_archive_id.reset();
+  pending_archive_generation = 0U;
+}
 
 std::size_t AgentSessionRuntime::archive_tray(std::string_view const tray_key,
                                               AgentSessionTimestamp const now) {

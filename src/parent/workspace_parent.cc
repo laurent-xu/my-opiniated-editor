@@ -2,8 +2,10 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -592,6 +595,186 @@ void poll_worktree_overlays(TrayManager& trays, ParentCommandDispatcher const& c
       }
     }
   }
+}
+
+void write_verified_launch_status_atomic(char const* const status_path,
+                                         std::string_view const content) noexcept {
+  if (status_path == nullptr || status_path[0] == '\0') {
+    return;
+  }
+  std::string const tmp_path = std::string(status_path) + ".tmp";
+  int const fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    return;
+  }
+  std::string_view remaining = content;
+  while (!remaining.empty()) {
+    ssize_t const written = ::write(fd, remaining.data(), remaining.size());
+    if (written < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ::close(fd);
+      static_cast<void>(::unlink(tmp_path.c_str()));
+      return;
+    }
+    remaining.remove_prefix(static_cast<std::size_t>(written));
+  }
+  ::close(fd);
+  if (::rename(tmp_path.c_str(), status_path) != 0) {
+    static_cast<void>(::unlink(tmp_path.c_str()));
+  }
+}
+
+int run_verified_launch_command(std::span<char*> const arguments) {
+  // Usage: workspace_parent --verified-launch <ticket> <claimed> <status> <dir> -- <cmd> [args...]
+  if (arguments.size() < 8U || std::string_view(arguments[6]) != "--") {
+    return 2;
+  }
+  char const* const ticket_path = arguments[2];
+  char const* const claimed_path = arguments[3];
+  char const* const status_path = arguments[4];
+  char const* const target_dir = arguments[5];
+
+  // Atomically claim the parent's launch ticket. If the parent already timed out and unlinked the
+  // ticket, abort immediately so no unregistered late-running provider can start.
+  if (::rename(ticket_path, claimed_path) != 0) {
+    return 125;
+  }
+
+  if (target_dir[0] != '\0' && ::chdir(target_dir) != 0) {
+    write_verified_launch_status_atomic(status_path,
+                                        std::string("cd_fail:") + std::strerror(errno));
+    return 126;
+  }
+
+  std::vector<std::string> owned_args;
+  owned_args.reserve(arguments.size() - 7U);
+  for (std::size_t i = 7U; i < arguments.size(); ++i) {
+    owned_args.emplace_back(arguments[i]);
+  }
+  if (owned_args.empty()) {
+    write_verified_launch_status_atomic(status_path, "exec_fail:empty command");
+    return 127;
+  }
+
+  // Unwrap attach_agent_initial_prompt's sh -c prompt-file loader so execvp targets the real
+  // provider binary directly instead of succeeding on /bin/sh.
+  if (owned_args.size() >= 6U && owned_args[0] == "sh" && owned_args[1] == "-c" &&
+      owned_args[3] == "_") {
+    std::string const prompt_file = owned_args[4];
+    std::ifstream prompt_in(prompt_file, std::ios::binary);
+    if (!prompt_in.is_open()) {
+      write_verified_launch_status_atomic(status_path, "exec_fail:prompt file missing");
+      return 127;
+    }
+    std::string prompt_contents((std::istreambuf_iterator<char>(prompt_in)),
+                                std::istreambuf_iterator<char>());
+    prompt_in.close();
+    static_cast<void>(::unlink(prompt_file.c_str()));
+    std::vector<std::string> unwrapped(std::make_move_iterator(owned_args.begin() + 5),
+                                       std::make_move_iterator(owned_args.end()));
+    unwrapped.push_back(std::move(prompt_contents));
+    owned_args = std::move(unwrapped);
+  }
+
+  // Unwrap leading "env KEY=VALUE ..." wrapper so execvp executes the actual provider binary!
+  std::size_t cmd_start = 0U;
+  if (!owned_args.empty() && owned_args[0] == "env") {
+    cmd_start = 1U;
+    while (cmd_start < owned_args.size()) {
+      std::size_t const eq = owned_args[cmd_start].find('=');
+      if (eq == std::string::npos || eq == 0U) {
+        break;
+      }
+      std::string const key = owned_args[cmd_start].substr(0U, eq);
+      std::string const val = owned_args[cmd_start].substr(eq + 1U);
+      static_cast<void>(::setenv(key.c_str(), val.c_str(), 1));
+      ++cmd_start;
+    }
+  }
+  if (cmd_start >= owned_args.size()) {
+    write_verified_launch_status_atomic(status_path, "exec_fail:missing provider binary");
+    return 127;
+  }
+
+  std::vector<char*> exec_argv;
+  exec_argv.reserve(owned_args.size() - cmd_start + 1U);
+  for (std::size_t i = cmd_start; i < owned_args.size(); ++i) {
+    exec_argv.push_back(owned_args[i].data());
+  }
+  exec_argv.push_back(nullptr);
+
+  // Use an O_CLOEXEC pipe + double-fork watcher so "ok" is written STRICTLY AFTER the kernel
+  // completes execvp() (closing the pipe write end) and zero zombies remain in the provider.
+  std::array<int, 2> raw_pipe{-1, -1};
+  if (::pipe2(raw_pipe.data(), O_CLOEXEC) != 0) {
+    write_verified_launch_status_atomic(status_path,
+                                        std::string("exec_fail:") + std::strerror(errno));
+    return 127;
+  }
+
+  pid_t const mid = ::fork();
+  if (mid < 0) {
+    int const saved = errno;
+    ::close(raw_pipe[0]);
+    ::close(raw_pipe[1]);
+    write_verified_launch_status_atomic(status_path,
+                                        std::string("exec_fail:") + std::strerror(saved));
+    return 127;
+  }
+  if (mid == 0) {
+    ::close(raw_pipe[1]);
+    pid_t const grand = ::fork();
+    if (grand != 0) {
+      ::_exit(0);
+    }
+    int const devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      static_cast<void>(::dup2(devnull, STDIN_FILENO));
+      static_cast<void>(::dup2(devnull, STDOUT_FILENO));
+      static_cast<void>(::dup2(devnull, STDERR_FILENO));
+      if (devnull > STDERR_FILENO) {
+        ::close(devnull);
+      }
+    }
+    int exec_errno = 0;
+    char* const dst = reinterpret_cast<char*>(&exec_errno);
+    std::size_t received = 0U;
+    while (received < sizeof(exec_errno)) {
+      ssize_t const n = ::read(raw_pipe[0], dst + received, sizeof(exec_errno) - received);
+      if (n > 0) {
+        received += static_cast<std::size_t>(n);
+        continue;
+      }
+      if (n == 0) {
+        break;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    ::close(raw_pipe[0]);
+    if (received == 0U) {
+      write_verified_launch_status_atomic(status_path, "ok");
+    } else {
+      write_verified_launch_status_atomic(status_path,
+                                          std::string("exec_fail:") + std::strerror(exec_errno));
+    }
+    ::_exit(0);
+  }
+
+  ::close(raw_pipe[0]);
+  int ignored_status = 0;
+  while (::waitpid(mid, &ignored_status, 0) < 0 && errno == EINTR) {
+  }
+
+  ::execvp(exec_argv[0], exec_argv.data());
+  int const exec_err = errno;
+  static_cast<void>(::write(raw_pipe[1], &exec_err, sizeof(exec_err)));
+  ::close(raw_pipe[1]);
+  return 127;
 }
 
 int run_exec_agent_command(std::span<char*> const arguments) {
@@ -1327,6 +1510,9 @@ int run_workspace_parent_command(std::span<char*> const arguments) {
   }
   if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--exec-agent") {
     return run_exec_agent_command(arguments);
+  }
+  if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--verified-launch") {
+    return run_verified_launch_command(arguments);
   }
   if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--ledger") {
     return run_ledger_cli_command(arguments);

@@ -739,7 +739,71 @@ TEST(ParentStatusTest, BoundedParentStatusEnforcesWireBudgetAndPreservesProtecte
   EXPECT_LE(tight_bounded.size(), TIGHT_BUDGET);
   EXPECT_NE(tight_bounded.find(R"("openDiscussionId":"disc-huge")"), std::string::npos);
   EXPECT_NE(tight_bounded.find(R"("pendingArchiveDiscussionGeneration":9)"), std::string::npos);
-  EXPECT_NE(tight_bounded.find(R"("pendingArchiveDiscussionTopic":)"), std::string::npos);
+  EXPECT_NE(tight_bounded.find(R"("sessionsTruncated":true)"), std::string::npos);
+
+  // R3-M3: Surviving rows NEVER have their routing trayKey corrupted/truncated in place!
+  std::string const long_valid_tray_key =
+      "worktree:/tmp/org/workspace/deeply/nested/project/directory/"
+      "worktree-branch-alpha-0123456789/"
+      "subpath/repo-root-with-very-long-name-exceeding-128-bytes-for-routing-fidelity";
+  ASSERT_GT(long_valid_tray_key.size(), 128U);
+  moe::parent::AgentQueueStatus routing_queue;
+  routing_queue.side_pane_open = true;
+  routing_queue.counts = {.agents = 1U, .working = 1U, .action = 0U, .unread = 0U};
+  routing_queue.pending_archive_session_id = "agent-1";
+  routing_queue.pending_archive_session_generation = 7U;
+  moe::parent::AgentQueueStatusItem routing_item;
+  routing_item.id = "agent-1";
+  routing_item.provider = moe::parent::AgentProvider::CODEX;
+  routing_item.state = moe::parent::AgentSessionState::WORKING;
+  routing_item.tray_key = long_valid_tray_key;
+  routing_item.tray_label = std::string(4000U, 'L');
+  routing_item.pane_id = pane_id(1);
+  routing_item.age_label = "2s";
+  routing_item.prompt_snippet = std::string(4000U, 'P');
+  routing_queue.sessions.push_back(std::move(routing_item));
+  moe::parent::ParentStatus routing_status{
+      .command_mode = false,
+      .active_tray = moe::parent::TrayId::anonymous(moe::parent::TrayNumber::one()),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .agent_queue = std::move(routing_queue),
+      .trays = {},
+      .panes = {},
+      .repositories = {},
+  };
+  std::string const routing_bounded = moe::parent::serialize_parent_status_bounded(
+      std::move(routing_status), pane_view, TIGHT_BUDGET);
+  EXPECT_LE(routing_bounded.size(), TIGHT_BUDGET);
+  EXPECT_NE(routing_bounded.find(long_valid_tray_key), std::string::npos);
+  EXPECT_NE(routing_bounded.find(R"("pendingArchiveSessionGeneration":7)"), std::string::npos);
+
+  // R3-M3: Even oversized top-level identifiers (active_tray + open_discussion_id + pending IDs)
+  // MUST obey the final unconditional size bound!
+  moe::parent::AgentQueueStatus top_huge_queue;
+  top_huge_queue.open_discussion_id = std::string(10000U, 'O');
+  top_huge_queue.pending_archive_discussion_id = std::string(10000U, 'P');
+  top_huge_queue.pending_archive_session_id = std::string(10000U, 'S');
+  moe::parent::ParentStatus top_huge_status{
+      .command_mode = false,
+      .active_tray =
+          moe::parent::TrayId::worktree(std::filesystem::path("/" + std::string(10000U, 'w'))),
+      .overlay = moe::parent::ParentOverlayKind::NONE,
+      .pane_mode = moe::parent::ParentPaneMode::NONE,
+      .pane_selected_nodes = 0,
+      .agent_queue = std::move(top_huge_queue),
+      .trays = {},
+      .panes = {},
+      .repositories = {},
+  };
+  constexpr std::size_t VERY_TIGHT = 1024U;
+  std::string const top_bounded = moe::parent::serialize_parent_status_bounded(
+      std::move(top_huge_status), pane_view, VERY_TIGHT);
+  EXPECT_LE(top_bounded.size(), VERY_TIGHT);
+  ASSERT_FALSE(top_bounded.empty());
+  EXPECT_EQ(top_bounded.front(), '{');
+  EXPECT_EQ(top_bounded.back(), '}');
 }
 
 }  // namespace

@@ -317,10 +317,27 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   EXPECT_NE(page_json->find("\"proseTotalBytes\":14"), std::string::npos);
   EXPECT_NE(page_json->find("\"prose\":\"Proposal prose\""), std::string::npos);
 
-  // Oversized discussion detail & transcript envelopes MUST stay strictly bounded <= 60 KiB
-  // and requestId must be capped.
+  // R3-M2: Oversized discussion detail with 100 KiB status_detail + 40 large points MUST stay
+  // strictly <= 60 KiB, set summaryTruncated=true, AND preserve actionable batched_user_decisions!
+  disc.status_detail = std::string(100000U, 'S');
   disc.current_brief = std::string(40000U, 'B');
   disc.approved_handoff_prompt = std::string(40000U, 'A');
+  disc.batched_user_decisions = {
+      DiscussionUserDecision{
+          .id = "u1",
+          .question = "Keep actionable choice?",
+          .options = {"Yes", "No"},
+          .recommendation = "Yes",
+          .raised_at_nudge_sequence = 0U,
+      },
+      DiscussionUserDecision{
+          .id = "u2",
+          .question = "Second actionable choice?",
+          .options = {"Alpha", "Beta"},
+          .recommendation = "Alpha",
+          .raised_at_nudge_sequence = 0U,
+      },
+  };
   for (int i = 0; i < 40; ++i) {
     disc.current_points.push_back(DiscussionDecisionPoint{
         .id = DecisionPointId("p" + std::to_string(i)),
@@ -337,24 +354,58 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
     return;
   }
   EXPECT_LE(bounded_detail->size(), static_cast<std::size_t>(60U) * 1024U);
+  EXPECT_NE(bounded_detail->find("\"summaryTruncated\":true"), std::string::npos);
+  EXPECT_NE(bounded_detail->find("\"id\":\"u1\""), std::string::npos);
+  EXPECT_NE(bounded_detail->find("\"id\":\"u2\""), std::string::npos);
+
+  // R3-M1: 20,000 '<' chars expand 6x (\u003c) in protobuf JSON + oversized aux metadata:
+  // EVERY serialized transcript page MUST stay <= 60 KiB and reassemble losslessly!
+  DiscussionTurn angle_turn;
+  angle_turn.turn_number = 2U;
+  angle_turn.burst_number = 1U;
+  angle_turn.provider = AgentProvider::CODEX;
+  angle_turn.role = DiscussionTurnRole::REVIEWER;
+  angle_turn.verdict = DiscussionTurnVerdict::PUSHBACK;
+  angle_turn.prose = std::string(20000U, '<');
+  angle_turn.brief = std::string(20000U, '>');
+  angle_turn.evidence = std::string(20000U, '&');
+  angle_turn.stderr_diagnostics = std::string(20000U, '<');
+  disc.turns.push_back(std::move(angle_turn));
 
   std::string const huge_req_id(2000U, 'q');
-  DiscussionTranscriptPage const small_page =
-      slice_discussion_transcript(disc, DiscussionTranscriptPageRequest{
-                                            .from_index = 0U,
-                                            .max_turns = 5U,
-                                            .max_bytes = static_cast<std::size_t>(48U) * 1024U,
-                                        });
-  std::optional<std::string> const bounded_page =
-      serialize_discussion_transcript_page_event(small_page, huge_req_id);
-  if (!bounded_page.has_value()) {
-    FAIL() << "expected bounded transcript page JSON";
-    return;
+  std::string reassembled_angles;
+  std::size_t cur_index = 1U;
+  std::size_t cur_offset = 0U;
+  std::size_t page_count = 0U;
+  while (page_count < 20U) {
+    DiscussionTranscriptPage const p =
+        slice_discussion_transcript(disc, DiscussionTranscriptPageRequest{
+                                              .from_index = cur_index,
+                                              .from_prose_byte_offset = cur_offset,
+                                              .max_turns = 5U,
+                                              .max_bytes = static_cast<std::size_t>(48U) * 1024U,
+                                          });
+    std::optional<std::string> const bounded_page =
+        serialize_discussion_transcript_page_event(p, huge_req_id);
+    if (!bounded_page.has_value()) {
+      FAIL() << "expected bounded transcript page JSON";
+      return;
+    }
+    EXPECT_LE(bounded_page->size(), static_cast<std::size_t>(60U) * 1024U);
+    EXPECT_EQ(bounded_page->find(huge_req_id), std::string::npos);
+    ASSERT_EQ(p.turns.size(), 1U);
+    reassembled_angles.append(p.turns[0].turn.prose);
+    ++page_count;
+    if (!p.has_more) {
+      break;
+    }
+    cur_index = p.next_index;
+    cur_offset = p.next_prose_byte_offset;
   }
-  EXPECT_LE(bounded_page->size(), static_cast<std::size_t>(60U) * 1024U);
-  EXPECT_EQ(bounded_page->find(huge_req_id), std::string::npos);
+  EXPECT_GT(page_count, 1U);
+  EXPECT_EQ(reassembled_angles, std::string(20000U, '<'));
 
-  // Correlated handoff result event (ok & error cases).
+  // Correlated handoff & nudge result events (ok & error cases).
   std::optional<std::string> const ok_handoff =
       serialize_discussion_handoff_result_event(DiscussionHandoffResultEventInput{
           .request_id = "ho-1",
@@ -384,6 +435,22 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   }
   EXPECT_NE(err_handoff->find("\"ok\":false"), std::string::npos);
   EXPECT_NE(err_handoff->find("\"error\":\"Stale revision\""), std::string::npos);
+
+  std::optional<std::string> const err_nudge =
+      serialize_discussion_nudge_result_event(DiscussionNudgeResultEventInput{
+          .request_id = "nu-1",
+          .discussion_id = "disc-9",
+          .ok = false,
+          .error = "Failed to save discussions",
+      });
+  if (!err_nudge.has_value()) {
+    FAIL() << "expected nudge error event JSON";
+    return;
+  }
+  EXPECT_NE(err_nudge->find("\"event\":\"discussionNudgeResult\""), std::string::npos);
+  EXPECT_NE(err_nudge->find("\"requestId\":\"nu-1\""), std::string::npos);
+  EXPECT_NE(err_nudge->find("\"ok\":false"), std::string::npos);
+  EXPECT_NE(err_nudge->find("\"error\":\"Failed to save discussions\""), std::string::npos);
 }
 
 }  // namespace

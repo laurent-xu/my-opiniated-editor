@@ -53,7 +53,14 @@ enum class AgentArchiveOutcome : std::uint8_t {
 
 struct AgentArchiveResolution {
   bool archived = false;
+  bool rejected = false;
   std::optional<AgentSessionLocation> location_to_interrupt;
+};
+
+struct AgentArchiveConfirmationInput {
+  bool confirmed = false;
+  std::optional<AgentSessionId> expected_id = std::nullopt;
+  std::optional<std::uint64_t> expected_generation = std::nullopt;
 };
 
 struct AgentResumePlan {
@@ -109,11 +116,18 @@ class AgentSessionRuntime {
 
   [[nodiscard]] AgentArchiveOutcome request_archive(AgentSessionId const& id,
                                                     AgentSessionTimestamp now);
+  [[nodiscard]] AgentArchiveResolution resolve_archive_confirmation(
+      AgentArchiveConfirmationInput const& input, AgentSessionTimestamp now);
   [[nodiscard]] AgentArchiveResolution resolve_archive_confirmation(bool confirmed,
                                                                     AgentSessionTimestamp now);
   void cancel_archive_confirmation() noexcept;
   [[nodiscard]] std::optional<AgentSessionId> const& pending_archive_confirmation() const noexcept {
     return pending_archive_id;
+  }
+  [[nodiscard]] std::optional<std::uint64_t> pending_archive_confirmation_generation()
+      const noexcept {
+    return pending_archive_id.has_value() ? std::optional<std::uint64_t>(pending_archive_generation)
+                                          : std::nullopt;
   }
 
   [[nodiscard]] std::size_t archive_tray(std::string_view tray_key, AgentSessionTimestamp now);
@@ -158,6 +172,7 @@ class AgentSessionRuntime {
                       AgentProviderCommands commands_value, std::uint64_t next_sequence_value);
 
   [[nodiscard]] AgentSessionId allocate_session_id();
+  void clear_pending_archive_if_not_working() noexcept;
   void persist();
 
   AgentSessionRegistryStore store;
@@ -165,8 +180,10 @@ class AgentSessionRuntime {
   AgentSessionNavigator navigator;
   AgentProviderCommands provider_commands;
   std::uint64_t next_session_sequence = 1U;
+  std::uint64_t next_archive_generation = 1U;
   bool side_pane_visible = true;
   std::optional<AgentSessionId> pending_archive_id;
+  std::uint64_t pending_archive_generation = 0U;
   std::optional<std::string> notice;
 };
 

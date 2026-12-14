@@ -510,5 +510,72 @@ TEST(AgentSessionRuntimeTest, ForwardsWorkspacePathForRepoWidePermissionInstrume
             codex_launch.command.end());
 }
 
+TEST(AgentSessionRuntimeTest, ArchiveConfirmationEnforcesTargetGenerationAndLifecycleExpiry) {
+  std::filesystem::path const temp_dir =
+      test_support::required_environment_path("TEST_TMPDIR") / "agent-runtime-archive-gen";
+  std::filesystem::create_directories(temp_dir);
+  std::filesystem::path const store_path = temp_dir / "agent_sessions.pb";
+  std::unique_ptr<AgentProviderEventChannel> const channel =
+      AgentProviderEventChannel::start("/usr/bin/workspace_parent");
+
+  AgentSessionRuntime runtime =
+      AgentSessionRuntime::load(store_path, AgentProviderCommands{}, AgentSessionTimestamp(1000));
+  AgentSessionId const s1 = require_session_id(
+      runtime
+          .prepare_launch(AgentProvider::CODEX, location("anonymous:1", 1, temp_dir), true,
+                          *channel, AgentSessionTimestamp(1100))
+          .session_id);
+  AgentSessionId const s2 = require_session_id(
+      runtime
+          .prepare_launch(AgentProvider::CODEX, location("anonymous:1", 2, temp_dir), true,
+                          *channel, AgentSessionTimestamp(1110))
+          .session_id);
+  ASSERT_TRUE(runtime.handle_program_status(
+      "anonymous:1", pane(1),
+      OscProgramStatusEvent{.state = OscProgramState::WORKING, .app = "codex"},
+      /*pane_visible=*/false, AgentSessionTimestamp(1120)));
+  ASSERT_TRUE(runtime.handle_program_status(
+      "anonymous:1", pane(2),
+      OscProgramStatusEvent{.state = OscProgramState::WORKING, .app = "codex"},
+      /*pane_visible=*/false, AgentSessionTimestamp(1130)));
+
+  EXPECT_EQ(runtime.request_archive(s1, AgentSessionTimestamp(1200)),
+            AgentArchiveOutcome::NEEDS_CONFIRMATION);
+  ASSERT_EQ(runtime.pending_archive_confirmation(), s1);
+  ASSERT_TRUE(runtime.pending_archive_confirmation_generation().has_value());
+  std::uint64_t const gen1 = runtime.pending_archive_confirmation_generation().value_or(0U);
+  EXPECT_GE(gen1, 1U);
+
+  // Competing live working agent MUST NOT overwrite s1's pending confirmation!
+  EXPECT_EQ(runtime.request_archive(s2, AgentSessionTimestamp(1210)),
+            AgentArchiveOutcome::NEEDS_CONFIRMATION);
+  EXPECT_EQ(runtime.pending_archive_confirmation(), s1);
+  EXPECT_EQ(runtime.pending_archive_confirmation_generation().value_or(0U), gen1);
+
+  // Wrong ID or stale generation MUST be rejected without clearing pending confirmation!
+  AgentArchiveResolution const bad_id = runtime.resolve_archive_confirmation(
+      AgentArchiveConfirmationInput{
+          .confirmed = true, .expected_id = s2, .expected_generation = gen1},
+      AgentSessionTimestamp(1220));
+  EXPECT_TRUE(bad_id.rejected);
+  EXPECT_FALSE(bad_id.archived);
+  EXPECT_EQ(runtime.pending_archive_confirmation(), s1);
+
+  AgentArchiveResolution const bad_gen = runtime.resolve_archive_confirmation(
+      AgentArchiveConfirmationInput{
+          .confirmed = true, .expected_id = s1, .expected_generation = gen1 + 5U},
+      AgentSessionTimestamp(1230));
+  EXPECT_TRUE(bad_gen.rejected);
+  EXPECT_FALSE(bad_gen.archived);
+  EXPECT_EQ(runtime.pending_archive_confirmation(), s1);
+
+  // Leaving WORKING automatically expires pending archive confirmation!
+  ASSERT_TRUE(runtime.handle_program_status(
+      "anonymous:1", pane(1), OscProgramStatusEvent{.state = OscProgramState::IDLE, .app = "codex"},
+      /*pane_visible=*/false, AgentSessionTimestamp(1240)));
+  EXPECT_FALSE(runtime.pending_archive_confirmation().has_value());
+  EXPECT_FALSE(runtime.pending_archive_confirmation_generation().has_value());
+}
+
 }  // namespace
 }  // namespace moe::parent

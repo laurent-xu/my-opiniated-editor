@@ -113,6 +113,17 @@ void send_discussion_handoff_result_event(std::optional<base::FileDescriptor> co
   }
 }
 
+void send_discussion_nudge_result_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                        DiscussionNudgeResultEventInput const& input) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
+  if (std::optional<std::string> const payload = serialize_discussion_nudge_result_event(input);
+      payload.has_value()) {
+    write_all(*view_descriptor, encode_pane_view_frame(PaneViewUiEvent{.payload = *payload}));
+  }
+}
+
 }  // namespace
 
 std::optional<std::filesystem::path> resolve_tray_workspace_directory(
@@ -263,8 +274,11 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     }
 
     if (workspace_resolved_ok && ledger_valid) {
-      DiscussionLocationResolution const loc_res = resolve_discussion_location(
-          {.tray_key = tray_key, .tray_label = tray_label, .workspace_path = workspace_input});
+      DiscussionLocationResolution const loc_res =
+          resolve_discussion_location({.tray_key = tray_key,
+                                       .tray_label = tray_label,
+                                       .workspace_path = workspace_input,
+                                       .shutdown_check = is_parent_shutdown_requested});
       if (!loc_res.location.has_value()) {
         manager.set_status_notice(loc_res.error.value_or("Invalid discussion workspace."));
         publish = true;
@@ -353,16 +367,34 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       }
     }
   } else if (kind == "nudge") {
+    auto emit_nudge_error = [&](std::string const& message) {
+      manager.set_status_notice(message);
+      send_discussion_nudge_result_event(channels.view, DiscussionNudgeResultEventInput{
+                                                            .request_id = action.request_id,
+                                                            .discussion_id = action.discussion_id,
+                                                            .ok = false,
+                                                            .error = message,
+                                                        });
+      publish = true;
+    };
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
-        id.has_value()) {
-      if (manager.nudge(*id, action.message, action.answered_decision_ids, now)) {
-        reload_agent_overlay_if_open(agent, services);
-        if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-          send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
-        }
-        publish = true;
-        redraw = agent.overlay != nullptr;
+        !id.has_value()) {
+      emit_nudge_error("Invalid discussion ID for nudge.");
+    } else if (manager.nudge(*id, action.message, action.answered_decision_ids, now)) {
+      reload_agent_overlay_if_open(agent, services);
+      if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
       }
+      send_discussion_nudge_result_event(channels.view, DiscussionNudgeResultEventInput{
+                                                            .request_id = action.request_id,
+                                                            .discussion_id = id->value(),
+                                                            .ok = true,
+                                                        });
+      publish = true;
+      redraw = agent.overlay != nullptr;
+    } else {
+      emit_nudge_error(
+          manager.status_notice().value_or("Unable to accept nudge for this discussion."));
     }
   } else if (kind == "pause") {
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
@@ -551,22 +583,44 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
               fail_handoff(
                   launched.error.value_or("Failed to launch implementer agent for handoff."));
             } else {
-              bool const persisted = manager.record_handoff(snapshot.id, *chosen, approved_prompt,
-                                                            *launched.session_id, now);
+              // Implementer is now running: separate discussion & ledger persistence errors so
+              // they never report a false launch failure after the provider actually started.
+              bool disc_persisted = false;
+              std::string warning_detail;
+              try {
+                disc_persisted = manager.record_handoff(snapshot.id, *chosen, approved_prompt,
+                                                        *launched.session_id, now);
+                if (!disc_persisted) {
+                  warning_detail = manager.status_notice().value_or("discussion store save failed");
+                }
+              } catch (std::exception const& error) {
+                warning_detail = std::string("discussion store error: ") + error.what();
+              }
+
+              bool ledger_persisted = true;
               if (snapshot.ledger_item_id.has_value() &&
                   is_valid_ledger_item_id(*snapshot.ledger_item_id)) {
-                static_cast<void>(services.ledger.manager.record_dispatch(
-                    LedgerDispatchRecord{
-                        .id = LedgerItemId(*snapshot.ledger_item_id),
-                        .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
-                        .provider = std::string(agent_provider_wire_name(*chosen)),
-                        .tray_key = launched.tray_key,
-                        .session_id = launched.session_id->value(),
-                        .discussion_id = snapshot.id.value(),
-                    },
-                    current_ledger_timestamp_ms()));
-                send_ledger_snapshot_event(channels.view, services.ledger.manager);
+                try {
+                  static_cast<void>(services.ledger.manager.record_dispatch(
+                      LedgerDispatchRecord{
+                          .id = LedgerItemId(*snapshot.ledger_item_id),
+                          .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
+                          .provider = std::string(agent_provider_wire_name(*chosen)),
+                          .tray_key = launched.tray_key,
+                          .session_id = launched.session_id->value(),
+                          .discussion_id = snapshot.id.value(),
+                      },
+                      current_ledger_timestamp_ms()));
+                  send_ledger_snapshot_event(channels.view, services.ledger.manager);
+                } catch (std::exception const& error) {
+                  ledger_persisted = false;
+                  if (!warning_detail.empty()) {
+                    warning_detail += "; ";
+                  }
+                  warning_detail += std::string("ledger save failed: ") + error.what();
+                }
               }
+
               if (launched.pane_id.has_value()) {
                 static_cast<void>(trays.focus_tray_pane(launched.tray_key, *launched.pane_id));
               }
@@ -581,14 +635,14 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                                                        .session_id = launched.session_id->value(),
                                                    });
               manager.set_open_discussion(std::nullopt);
-              if (persisted) {
+              if (disc_persisted && ledger_persisted) {
                 manager.set_status_notice("Handed off to " +
                                           std::string(agent_provider_display_name(*chosen)) + " (" +
                                           launched.session_id->value() + ")");
               } else {
-                manager.set_status_notice("Implementer launched (" + launched.session_id->value() +
-                                          "), but discussion handoff state failed to save: " +
-                                          manager.status_notice().value_or("store error"));
+                manager.set_status_notice(
+                    "Implementer launched (" + launched.session_id->value() +
+                    "), but metadata save reported a warning: " + warning_detail);
               }
               sources_invalidated = true;
               redraw = true;
@@ -640,8 +694,11 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
     tray_label = snap->id.label();
   }
   std::string const workspace_str = workspace_path.string();
-  DiscussionLocationResolution const loc_res = resolve_discussion_location(
-      {.tray_key = tray_key, .tray_label = tray_label, .workspace_path = workspace_str});
+  DiscussionLocationResolution const loc_res =
+      resolve_discussion_location({.tray_key = tray_key,
+                                   .tray_label = tray_label,
+                                   .workspace_path = workspace_str,
+                                   .shutdown_check = is_parent_shutdown_requested});
   if (!loc_res.location.has_value()) {
     TrayAgentSpawnResult err;
     err.ok = false;

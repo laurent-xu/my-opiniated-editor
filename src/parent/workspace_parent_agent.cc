@@ -12,6 +12,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -239,27 +240,36 @@ bool has_pty_control_chars(std::string_view const value) noexcept {
   });
 }
 
-std::vector<std::string> wrap_command_in_directory_with_status(
-    std::filesystem::path const& directory, std::filesystem::path const& status_file,
-    std::vector<std::string> command) {
+struct VerifiedLaunchPaths {
+  std::filesystem::path ticket_file;
+  std::filesystem::path claimed_file;
+  std::filesystem::path status_file;
+  std::filesystem::path directory;
+};
+
+std::vector<std::string> wrap_command_verified_launch(std::filesystem::path const& parent_exe,
+                                                      VerifiedLaunchPaths const& paths,
+                                                      std::vector<std::string> command) {
   std::vector<std::string> wrapped;
-  wrapped.reserve(command.size() + 6U);
-  wrapped.emplace_back("/bin/sh");
-  wrapped.emplace_back("-c");
-  wrapped.emplace_back(
-      R"(if cd -- "$1" 2>/dev/null; then printf 'ok' > "$2"; shift 2; exec "$@"; else printf 'fail' > "$2"; exit 1; fi)");
-  wrapped.emplace_back("moe-cd");
-  wrapped.push_back(directory.string());
-  wrapped.push_back(status_file.string());
+  wrapped.reserve(command.size() + 7U);
+  wrapped.push_back(parent_exe.string());
+  wrapped.emplace_back("--verified-launch");
+  wrapped.push_back(paths.ticket_file.string());
+  wrapped.push_back(paths.claimed_file.string());
+  wrapped.push_back(paths.status_file.string());
+  wrapped.push_back(paths.directory.string());
+  wrapped.emplace_back("--");
   wrapped.insert(wrapped.end(), std::make_move_iterator(command.begin()),
                  std::make_move_iterator(command.end()));
   return wrapped;
 }
 
-std::string wait_for_cd_status_file(TrayManager& trays, TrayId const& tray_id, PaneId const pane_id,
-                                    std::filesystem::path const& status_file,
-                                    std::optional<base::FileDescriptor> const view_descriptor) {
-  auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+std::string wait_for_launch_status_file(
+    TrayManager& trays, TrayId const& tray_id, PaneId const pane_id,
+    std::filesystem::path const& status_file,
+    std::optional<base::FileDescriptor> const view_descriptor,
+    std::chrono::milliseconds const timeout = std::chrono::milliseconds(1500)) {
+  auto const deadline = std::chrono::steady_clock::now() + timeout;
   while (std::chrono::steady_clock::now() < deadline) {
     if (is_parent_shutdown_requested()) {
       return "shutdown";
@@ -842,48 +852,92 @@ AgentLaunchResult launch_agent_in_tray(
       provider, *loc, trays.pane_is_prompt_ready(target_tray_key, target_pane),
       *agent.event_channel, now, std::move(initial_prompt), std::move(provenance));
   if (plan.session_id.has_value()) {
-    bool const use_explicit_dir =
+    bool const verify_launch =
         working_directory_override.has_value() && !working_directory_override->empty();
-    std::optional<std::filesystem::path> cd_status_file;
-    std::vector<std::string> exec_command = plan.command;
-    if (use_explicit_dir) {
-      std::optional<std::filesystem::path> const live_cwd =
-          trays.pane_working_directory(loc->tray_key, loc->pane_id);
-      if (!live_cwd.has_value() || *live_cwd != loc->workspace_path) {
-        cd_status_file = base::create_private_temp_file(
-            base::default_user_private_directory("moe-cd-status"), "cd", "");
-        exec_command = wrap_command_in_directory_with_status(loc->workspace_path, *cd_status_file,
-                                                             plan.command);
+    std::optional<VerifiedLaunchPaths> verified_paths;
+    struct LaunchRollbackGuard {
+      AgentContext& agent_ref;
+      AgentSessionId session_id;
+      std::vector<std::string> const& plan_command;
+      std::optional<VerifiedLaunchPaths> const& paths;
+      bool committed = false;
+
+      void commit() noexcept { committed = true; }
+
+      ~LaunchRollbackGuard() {
+        if (paths.has_value()) {
+          std::error_code ignored;
+          std::filesystem::remove(paths->ticket_file, ignored);
+          std::filesystem::remove(paths->claimed_file, ignored);
+          std::filesystem::remove(paths->status_file, ignored);
+          std::filesystem::remove(paths->status_file.string() + ".tmp", ignored);
+        }
+        if (!committed) {
+          cleanup_prompt_file_from_command(plan_command);
+          try {
+            agent_ref.runtime.rollback_launch(session_id);
+          } catch (std::exception const& rollback_error) {
+            std::cerr << "workspace_parent: rollback launch failed: " << rollback_error.what()
+                      << '\n';
+          }
+        }
       }
+    } rollback_guard{
+        .agent_ref = agent,
+        .session_id = *plan.session_id,
+        .plan_command = plan.command,
+        .paths = verified_paths,
+        .committed = false,
+    };
+
+    std::vector<std::string> exec_command = plan.command;
+    if (verify_launch) {
+      std::filesystem::path const ticket_file = base::create_private_temp_file(
+          base::default_user_private_directory("moe-verified-launch"), "ticket", "1");
+      verified_paths = VerifiedLaunchPaths{
+          .ticket_file = ticket_file,
+          .claimed_file = std::filesystem::path(ticket_file.string() + ".claimed"),
+          .status_file = std::filesystem::path(ticket_file.string() + ".status"),
+          .directory = loc->workspace_path,
+      };
+      exec_command =
+          wrap_command_verified_launch(services.parent_executable, *verified_paths, plan.command);
     }
     if (!trays.launch_command_in_pane(loc->tray_key, loc->pane_id, exec_command)) {
-      if (cd_status_file.has_value()) {
-        std::error_code ignored;
-        std::filesystem::remove(*cd_status_file, ignored);
-      }
-      cleanup_prompt_file_from_command(plan.command);
-      agent.runtime.rollback_launch(*plan.session_id);
       agent.runtime.set_status_notice("Pane is busy or shell prompt is not ready");
       result.error = "Pane is busy or shell prompt is not ready";
       return result;
     }
-    if (cd_status_file.has_value()) {
-      std::string const cd_status = wait_for_cd_status_file(trays, tray_snap->id, loc->pane_id,
-                                                            *cd_status_file, channels.view);
-      std::error_code ignored;
-      std::filesystem::remove(*cd_status_file, ignored);
-      if (cd_status != "ok") {
-        cleanup_prompt_file_from_command(plan.command);
-        agent.runtime.rollback_launch(*plan.session_id);
-        std::string const err = cd_status == "fail"
-                                    ? ("Handoff failed: unable to enter workspace directory " +
-                                       loc->workspace_path.string())
-                                    : "Handoff interrupted before entering workspace directory";
+    if (verified_paths.has_value()) {
+      std::string launch_status = wait_for_launch_status_file(
+          trays, tray_snap->id, loc->pane_id, verified_paths->status_file, channels.view);
+      if (launch_status.empty() || launch_status == "shutdown") {
+        // Atomically revoke the launch ticket before deciding rollback: if unlink succeeds,
+        // --verified-launch cannot win rename() and will never execute the provider. If ENOENT,
+        // it already claimed the ticket, so wait briefly for its real exec outcome.
+        if (::unlink(verified_paths->ticket_file.c_str()) != 0 && errno == ENOENT &&
+            launch_status != "shutdown") {
+          launch_status = wait_for_launch_status_file(trays, tray_snap->id, loc->pane_id,
+                                                      verified_paths->status_file, channels.view,
+                                                      std::chrono::milliseconds(500));
+        }
+      }
+      if (launch_status != "ok") {
+        std::string err;
+        if (launch_status.starts_with("cd_fail:")) {
+          err = "Handoff failed: unable to enter workspace directory " +
+                loc->workspace_path.string() + " (" + launch_status.substr(8U) + ")";
+        } else if (launch_status.starts_with("exec_fail:")) {
+          err = "Handoff failed: unable to start implementer (" + launch_status.substr(10U) + ")";
+        } else {
+          err = "Handoff interrupted before implementer started";
+        }
         agent.runtime.set_status_notice(err);
         result.error = err;
         return result;
       }
     }
+    rollback_guard.commit();
     result.launched = true;
     result.session_id = *plan.session_id;
     result.pane_id = loc->pane_id;
@@ -1355,23 +1409,42 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
     }
   } else if (kind == "confirmArchive") {
     if (agent.runtime.pending_archive_confirmation().has_value()) {
-      AgentArchiveResolution const resolved =
-          agent.runtime.resolve_archive_confirmation(action.confirmed, now);
-      if (resolved.archived) {
-        if (resolved.location_to_interrupt.has_value()) {
-          ArchivePaneTeardownResult const teardown =
-              close_or_stop_archived_session_pane(trays, agent, *resolved.location_to_interrupt);
-          if (teardown.closed_pane) {
-            sources_invalidated = true;
-            redraw = true;
-          }
+      bool target_valid = true;
+      AgentArchiveConfirmationInput confirm_input{.confirmed = action.confirmed};
+      if (!action.session_id.empty()) {
+        if (!is_valid_agent_identifier(action.session_id)) {
+          target_valid = false;
+        } else {
+          confirm_input.expected_id = AgentSessionId(action.session_id);
         }
-        services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
-        reload_agent_overlay_if_open(agent, services);
-        redraw = redraw || agent.overlay != nullptr;
-        sources_invalidated = sources_invalidated || agent.overlay != nullptr;
       }
-      publish = true;
+      if (action.confirmation_generation > 0U) {
+        confirm_input.expected_generation = action.confirmation_generation;
+      }
+      if (!target_valid) {
+        agent.runtime.set_status_notice("Archive confirmation requires matching agent target.");
+        publish = true;
+      } else {
+        AgentArchiveResolution const resolved =
+            agent.runtime.resolve_archive_confirmation(confirm_input, now);
+        if (resolved.rejected) {
+          agent.runtime.set_status_notice("Archive confirmation ignored: pending agent changed.");
+        } else if (resolved.archived) {
+          if (resolved.location_to_interrupt.has_value()) {
+            ArchivePaneTeardownResult const teardown =
+                close_or_stop_archived_session_pane(trays, agent, *resolved.location_to_interrupt);
+            if (teardown.closed_pane) {
+              sources_invalidated = true;
+              redraw = true;
+            }
+          }
+          services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+          reload_agent_overlay_if_open(agent, services);
+          redraw = redraw || agent.overlay != nullptr;
+          sources_invalidated = sources_invalidated || agent.overlay != nullptr;
+        }
+        publish = true;
+      }
     }
   } else if (kind == "visibility") {
     agent.browser_document_visible = action.visible;
