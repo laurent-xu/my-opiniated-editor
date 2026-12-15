@@ -15,13 +15,20 @@ struct AgentProviderEventRouteContext {
   std::function<std::optional<AgentSessionLocation>(std::string_view tray_key, PaneId pane_id)>
       resolve_pane_location;
   std::function<AgentSessionId()> allocate_session_id;
+  // R13-H3: When true for an unidentified launch_id (such as a pending or bound discussion
+  // handoff), colliding with an existing native provider session ID MUST fail closed without
+  // discarding the protected launch registration or mutating/relocating the existing session.
+  std::function<bool(AgentSessionId const& launch_id)> reject_provider_session_collision = nullptr;
 };
 
 struct AgentProviderEventRouteResult {
   bool state_changed = false;
   bool activity_updated = false;
-  std::optional<AgentSessionId> session_id;
-  std::optional<std::string> error;
+  std::optional<AgentSessionId> session_id = std::nullopt;
+  std::optional<std::string> error = std::nullopt;
+  bool provider_session_collision = false;
+  std::optional<AgentSessionId> colliding_launch_id = std::nullopt;
+  std::optional<AgentSessionId> existing_session_id = std::nullopt;
 };
 
 [[nodiscard]] AgentProviderEventRouteResult route_forwarded_provider_event(

@@ -408,6 +408,19 @@ void finalize_discussion_handoff_launch(
           "off.";
     }
   }
+  // R13-H3: Verify the provisional implementer registration survived provider routing and is still
+  // active on the exact target tray/pane before recording the handoff binding!
+  if (!stale_reason.has_value()) {
+    AgentSession const* const bound_session = agent.runtime.find(session_id);
+    if (bound_session == nullptr || bound_session->state == AgentSessionState::ARCHIVED ||
+        bound_session->state == AgentSessionState::CLOSED ||
+        bound_session->location.tray_key != launched_tray_key ||
+        (launched_pane_id.has_value() && bound_session->location.pane_id != *launched_pane_id)) {
+      stale_reason =
+          "Provisional implementer registration was invalidated before handoff completed; "
+          "handoff aborted.";
+    }
+  }
   if (stale_reason.has_value()) {
     if (launched_pane_id.has_value() && committed_launch.has_value()) {
       terminate_committed_verified_launch(trays, agent, launched_tray_key, *launched_pane_id,

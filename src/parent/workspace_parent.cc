@@ -1662,7 +1662,9 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     }
   };
 
-  auto reap_any_exited_children = [&]() noexcept {
+  // Returns true if the kernel reports at least one remaining live child or subreaped descendant.
+  auto reap_any_exited_children = [&]() noexcept -> bool {
+    bool has_live_children = false;
     while (true) {
       int st = 0;
       pid_t const reaped = ::waitpid(-1, &st, WNOHANG);
@@ -1673,14 +1675,34 @@ int run_verified_launch_command(std::span<char*> const arguments) {
         }
         continue;
       }
-      if (reaped < 0 && errno == EINTR) {
+      if (reaped == 0) {
+        has_live_children = true;
+        break;
+      }
+      if (errno == EINTR) {
         continue;
       }
       break;
     }
+    return has_live_children;
+  };
+
+  auto has_any_live_descendants = [&]() -> bool {
+    if (reap_any_exited_children()) {
+      return true;
+    }
+    if (!child_reaped) {
+      return true;
+    }
+    return !collect_live_descendant_processes(
+                DescendantTreeQuery{.root_pid = supervisor_pid, .direct_child = 0})
+                .empty();
   };
 
   auto terminate_descendant_tree = [&]() {
+    if (!has_any_live_descendants()) {
+      return;
+    }
     auto signal_tree = [&](int const sig) -> std::size_t {
       std::vector<DescendantProcessInfo> const descendants =
           collect_live_descendant_processes(DescendantTreeQuery{
@@ -1704,10 +1726,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     static_cast<void>(signal_tree(SIGTERM));
     auto const grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
     while (std::chrono::steady_clock::now() < grace_deadline) {
-      reap_any_exited_children();
-      if (child_reaped && collect_live_descendant_processes(
-                              DescendantTreeQuery{.root_pid = supervisor_pid, .direct_child = 0})
-                              .empty()) {
+      if (!has_any_live_descendants()) {
         return;
       }
       pollfd pfd{.fd = sigchld_pipe[0], .events = POLLIN, .revents = 0};
@@ -1717,16 +1736,13 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       }
     }
 
-    // Escalate to SIGKILL for any surviving descendants (including PGID-changing wrappers that
-    // ignored SIGTERM) and reap all subreaped children until ECHILD or bounded safety deadline.
+    // Escalate to SIGKILL for any surviving descendants (including PGID-changing wrappers or
+    // backgrounded children that ignored SIGTERM) and reap all subreaped children until ECHILD or
+    // bounded safety deadline.
     auto const kill_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     while (std::chrono::steady_clock::now() < kill_deadline) {
       std::size_t const remaining = signal_tree(SIGKILL);
-      reap_any_exited_children();
-      if (child_reaped && remaining == 0U &&
-          collect_live_descendant_processes(
-              DescendantTreeQuery{.root_pid = supervisor_pid, .direct_child = 0})
-              .empty()) {
+      if (!has_any_live_descendants() && remaining == 0U) {
         break;
       }
       pollfd pfd{.fd = sigchld_pipe[0], .events = POLLIN, .revents = 0};
@@ -1735,7 +1751,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
         static_cast<void>(drain_pipe(sigchld_pipe[0]));
       }
     }
-    reap_any_exited_children();
+    static_cast<void>(reap_any_exited_children());
   };
 
   while (!provider_confirmed && !child_reaped && !terminate_requested) {
@@ -1817,14 +1833,23 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   bool const canceled = (received >= 1U && pipe_buf[0] == EXEC_CANCELED_BYTE);
   char const* const watcher_fail_env = std::getenv("MOE_TEST_VERIFIED_LAUNCH_WATCHER_FAIL_FILE");
   bool const suppress_status = has_value(watcher_fail_env) && ::access(watcher_fail_env, F_OK) == 0;
+  bool const launch_confirmed = provider_confirmed && !terminate_requested && !canceled &&
+                                received == 1U && pipe_buf[0] == EXEC_ARMED_BYTE;
+
+  // R13-H2: On EVERY unsuccessful launch completion (clean unconfirmed exit, nonzero wrapper exit,
+  // signal exit, exec failure, cancellation, or SIGTERM), sweep and reap ALL surviving descendants
+  // (such as backgrounded children adopted by our subreaper) BEFORE publishing the failure status
+  // so no unregistered background process can survive or overlap a subsequent retry.
+  if (!launch_confirmed && !suppress_status) {
+    terminate_descendant_tree();
+  }
 
   if (canceled || suppress_status) {
     ::close(status_fd);
     static_cast<void>(::unlink(tmp_status_path.c_str()));
   } else {
     std::string payload;
-    if (provider_confirmed && !terminate_requested && received == 1U &&
-        pipe_buf[0] == EXEC_ARMED_BYTE) {
+    if (launch_confirmed) {
       payload = "ok";
     } else if (terminate_requested) {
       payload = "exec_fail:provider launch terminated";
@@ -1859,29 +1884,42 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     }
   }
 
-  // Phase B: Keep monitoring SIGTERM while waiting for the launched command to exit so timeouts,
-  // provisional archives, stale handoffs, and normal session archives cleanly terminate the entire
-  // descendant process tree (including PGID-changing wrappers such as `timeout`).
   if (terminate_requested) {
     terminate_descendant_tree();
     cleanup_signal_channels();
     return 128 + SIGTERM;
   }
-  while (!child_reaped) {
+  if (!launch_confirmed && (!suppress_status || child_reaped)) {
+    terminate_descendant_tree();
+    cleanup_signal_channels();
+    if (WIFEXITED(wstatus)) {
+      return WEXITSTATUS(wstatus);
+    }
+    if (WIFSIGNALED(wstatus)) {
+      return 128 + WTERMSIG(wstatus);
+    }
+    return 1;
+  }
+
+  // Phase B (R12-H4 + R13-H2): Keep owning the verified process tree until BOTH the direct child
+  // AND every subreaped descendant have exited, while continuing to monitor SIGTERM so confirmed
+  // wrappers that exit early while their provider continues running stay cleanly cancellable by
+  // MOE (timeouts, provisional archive, stale handoff, and session archive).
+  while (true) {
     if (drain_pipe(sigterm_pipe[0])) {
       terminate_descendant_tree();
       cleanup_signal_channels();
       return 128 + SIGTERM;
     }
-    reap_any_exited_children();
-    if (child_reaped) {
+    if (!has_any_live_descendants()) {
       break;
     }
     std::array<pollfd, 2> wait_fds{
         pollfd{.fd = sigchld_pipe[0], .events = POLLIN, .revents = 0},
         pollfd{.fd = sigterm_pipe[0], .events = POLLIN, .revents = 0},
     };
-    int const ready = ::poll(wait_fds.data(), wait_fds.size(), -1);
+    int const poll_timeout_ms = child_reaped ? 250 : -1;
+    int const ready = ::poll(wait_fds.data(), wait_fds.size(), poll_timeout_ms);
     if (ready < 0) {
       if (errno == EINTR) {
         continue;
@@ -1899,7 +1937,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
       static_cast<void>(drain_pipe(sigchld_pipe[0]));
     }
   }
-  reap_any_exited_children();
+  static_cast<void>(reap_any_exited_children());
   cleanup_signal_channels();
   if (WIFEXITED(wstatus)) {
     return WEXITSTATUS(wstatus);

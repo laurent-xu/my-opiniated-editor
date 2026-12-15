@@ -757,5 +757,87 @@ TEST(AgentProviderEventChannelTest, ForwarderEmitsVerifiedLaunchAckForValidHookO
   ::close(fifo_fd);
 }
 
+TEST(AgentProviderEventChannelTest,
+     ProviderSessionCollisionRejectedForProtectedLaunchPreservesBothSessions) {
+  AgentSessionRegistry registry;
+  AgentSessionLocation const loc_one{
+      .tray_key = "anonymous:1",
+      .tray_label = "tray 1",
+      .workspace_path = "/tmp/ws",
+      .pane_id = pane(1),
+  };
+  AgentSessionLocation const loc_two{
+      .tray_key = "anonymous:1",
+      .tray_label = "tray 1",
+      .workspace_path = "/tmp/ws",
+      .pane_id = pane(2),
+  };
+  registry.add(
+      AgentSessionRegistration{
+          .id = AgentSessionId("agent-1"),
+          .provider = AgentProvider::CODEX,
+          .provider_session_id = ProviderSessionId("conv-existing"),
+          .location = loc_one,
+      },
+      AgentSessionTimestamp(100));
+  registry.add(
+      AgentSessionRegistration{
+          .id = AgentSessionId("agent-2"),
+          .provider = AgentProvider::CODEX,
+          .provider_session_id = std::nullopt,
+          .location = loc_two,
+      },
+      AgentSessionTimestamp(200));
+
+  std::string const colliding_event =
+      R"({"launchId":"agent-2","provider":"codex","trayKey":"anonymous:1","paneId":2,)"
+      R"("payload":"{\"hook_event_name\":\"SessionStart\",\"session_id\":\"conv-existing\"}"})";
+  auto resolve_loc = [&](std::string_view const tray_key,
+                         PaneId const pane_id) -> std::optional<AgentSessionLocation> {
+    if (tray_key == "anonymous:1" && pane_id == pane(2)) {
+      return loc_two;
+    }
+    return std::nullopt;
+  };
+
+  // R13-H3: Protected discussion handoff launch MUST fail closed on provider-session collision
+  // without discarding agent-2 or relocating/mutating existing agent-1.
+  AgentProviderEventRouteResult const rejected = route_forwarded_provider_event(
+      registry, colliding_event,
+      AgentProviderEventRouteContext{
+          .received_at = AgentSessionTimestamp(300),
+          .is_pane_visible = {},
+          .resolve_pane_location = resolve_loc,
+          .allocate_session_id = {},
+          .reject_provider_session_collision =
+              [](AgentSessionId const& id) { return id == AgentSessionId("agent-2"); },
+      });
+  EXPECT_TRUE(rejected.provider_session_collision);
+  EXPECT_EQ(rejected.colliding_launch_id, AgentSessionId("agent-2"));
+  EXPECT_EQ(rejected.existing_session_id, AgentSessionId("agent-1"));
+  EXPECT_FALSE(rejected.session_id.has_value());
+  EXPECT_FALSE(rejected.state_changed);
+  ASSERT_NE(registry.find(AgentSessionId("agent-2")), nullptr);
+  EXPECT_FALSE(registry.find(AgentSessionId("agent-2"))->provider_session_id.has_value());
+  ASSERT_NE(registry.find(AgentSessionId("agent-1")), nullptr);
+  EXPECT_EQ(registry.find(AgentSessionId("agent-1"))->location.pane_id, pane(1));
+
+  // Non-protected (ordinary CLI/resume) launch retains Slice 1 deduplication & relocation.
+  AgentProviderEventRouteResult const adopted =
+      route_forwarded_provider_event(registry, colliding_event,
+                                     AgentProviderEventRouteContext{
+                                         .received_at = AgentSessionTimestamp(400),
+                                         .is_pane_visible = {},
+                                         .resolve_pane_location = resolve_loc,
+                                         .allocate_session_id = {},
+                                         .reject_provider_session_collision = {},
+                                     });
+  EXPECT_FALSE(adopted.provider_session_collision);
+  EXPECT_EQ(adopted.session_id, AgentSessionId("agent-1"));
+  EXPECT_EQ(registry.find(AgentSessionId("agent-2")), nullptr);
+  ASSERT_NE(registry.find(AgentSessionId("agent-1")), nullptr);
+  EXPECT_EQ(registry.find(AgentSessionId("agent-1"))->location.pane_id, pane(2));
+}
+
 }  // namespace
 }  // namespace moe::parent

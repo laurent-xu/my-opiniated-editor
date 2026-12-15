@@ -1861,6 +1861,12 @@ bool DiscussionManager::record_handoff(DiscussionId const& id, AgentProvider con
   return try_persist("record handoff");
 }
 
+bool DiscussionManager::has_bound_implementer_session(AgentSessionId const& session_id) const {
+  return std::ranges::any_of(discussions, [&session_id](Discussion const& discussion) {
+    return discussion.bound_implementer_session_id == session_id;
+  });
+}
+
 void DiscussionManager::set_open_discussion(std::optional<DiscussionId> id) {
   if (!id.has_value()) {
     open_id.reset();

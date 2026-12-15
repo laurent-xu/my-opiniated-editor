@@ -1325,7 +1325,12 @@ EOF
 fi
 
 printf 'PWD=%s|ARGS=%s\\n' "$(pwd)" "$*" >> "{codex_log}"
-printf '{{"session_id":"codex-ord-77","hook_event_name":"Stop","prompt":"Done"}}' | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+if [ "$(pwd)" = "{ordinary_subdir}" ]; then
+  SID="codex-ord-77"
+else
+  SID="codex-valid-${{MOE_AGENT_LAUNCH_ID:-handoff}}"
+fi
+printf '{{"session_id":"%s","hook_event_name":"Stop","prompt":"Done"}}' "$SID" | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
 """,
         )
 
@@ -6395,6 +6400,459 @@ exec "{timeout_bin}" 30 {shlex.quote(sys.executable)} "{live_child_py}" "$@"
             )
             time.sleep(0.4)
             os.kill(unrelated_pid, 0)
+            self.assertIsNone(process.poll())
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_round13_early_exit_descendant_cleanup_and_session_collision(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-r13-{port}"
+        home_dir = (tmp_dir / "fake-home").resolve()
+        project_dir = (tmp_dir / "r13-project").resolve()
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+        parent_bin = runfile_path("src/parent/workspace_parent")
+
+        # ------------------------------------------------------------------
+        # 1. R13-H2 Part A: Unconfirmed early-exiting wrappers (exit 0 AND
+        #    exit 1) that background a SIGTERM-ignoring descendant MUST kill
+        #    and reap every descendant BEFORE publishing failure status!
+        # ------------------------------------------------------------------
+        for label, exit_code, expected_status_prefix in (
+            ("early-exit0", 0, "unconfirmed_clean_exit"),
+            ("early-exit1", 1, "exec_fail:provider exited with status 1"),
+        ):
+            wrapper_pid_file = tmp_dir / f"{label}.wrapper.pid"
+            bg_pid_file = tmp_dir / f"{label}.bg.pid"
+            bg_child_sh = write_executable_script(
+                tmp_dir / f"{label}-bg.sh",
+                f"""#!/bin/sh
+trap '' TERM
+echo $$ > "{bg_pid_file}"
+sleep 30
+""",
+            )
+            wrapper_sh = write_executable_script(
+                tmp_dir / f"{label}.sh",
+                f"""#!/bin/sh
+echo $$ > "{wrapper_pid_file}"
+"{bg_child_sh}" </dev/null >/dev/null 2>&1 &
+while [ ! -s "{bg_pid_file}" ]; do
+  sleep 0.02
+done
+exit {exit_code}
+""",
+            )
+            ticket = tmp_dir / f"r13-{label}.ticket"
+            claimed = tmp_dir / f"r13-{label}.claimed"
+            committed = tmp_dir / f"r13-{label}.committed"
+            status_file = tmp_dir / f"r13-{label}.status"
+            ticket.write_text("launch\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    parent_bin,
+                    "--verified-launch",
+                    str(ticket),
+                    str(claimed),
+                    str(committed),
+                    str(status_file),
+                    str(project_dir),
+                    "--",
+                    wrapper_sh,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, exit_code)
+            status_text = wait_for_file(status_file, timeout_seconds=5.0).strip()
+            self.assertTrue(
+                status_text.startswith(expected_status_prefix),
+                f"{label}: unexpected status {status_text!r}",
+            )
+            wrapper_pid = int(wrapper_pid_file.read_text(encoding="utf-8").strip())
+            bg_pid = int(bg_pid_file.read_text(encoding="utf-8").strip())
+            self.assertNotEqual(bg_pid, wrapper_pid)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(bg_pid, 0)
+
+        # ------------------------------------------------------------------
+        # 2. R13-H2 Part B: Confirmed early-exiting wrapper lifetime contract!
+        #    If the provider confirms via a valid launch-bound hook and the
+        #    direct wrapper then exits 0 while the real provider keeps running
+        #    in the background, the subreaper supervisor stays alive owning
+        #    the descendant and cleanly terminates & reaps it on SIGTERM!
+        # ------------------------------------------------------------------
+        with LocalEventSocketServer() as ev_server:
+            conf_wrapper_pid_file = tmp_dir / "confirmed-early.wrapper.pid"
+            bg_conf_pid_file = tmp_dir / "confirmed-early.bg.pid"
+            bg_conf_ack_flag = tmp_dir / "confirmed-early.acked"
+            bg_conf_child_sh = write_executable_script(
+                tmp_dir / "confirmed-early-bg.sh",
+                f"""#!/bin/sh
+trap '' TERM
+echo $$ > "{bg_conf_pid_file}"
+printf '{{"hook_event_name":"SessionStart","session_id":"conv-r13-bg"}}' \\
+  | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+: > "{bg_conf_ack_flag}"
+sleep 30
+""",
+            )
+            confirmed_early_sh = write_executable_script(
+                tmp_dir / "confirmed-early.sh",
+                f"""#!/bin/sh
+echo $$ > "{conf_wrapper_pid_file}"
+"{bg_conf_child_sh}" </dev/null >/dev/null 2>&1 &
+while [ ! -f "{bg_conf_ack_flag}" ]; do
+  sleep 0.02
+done
+exit 0
+""",
+            )
+            ticket = tmp_dir / "r13-conf-early.ticket"
+            claimed = tmp_dir / "r13-conf-early.claimed"
+            committed = tmp_dir / "r13-conf-early.committed"
+            status_file = tmp_dir / "r13-conf-early.status"
+            ticket.write_text("launch\n", encoding="utf-8")
+            sup = subprocess.Popen(
+                [
+                    parent_bin,
+                    "--verified-launch",
+                    str(ticket),
+                    str(claimed),
+                    str(committed),
+                    str(status_file),
+                    str(project_dir),
+                    "--",
+                    confirmed_early_sh,
+                ],
+                env={
+                    **os.environ,
+                    **ev_server.env_for(parent_bin, provider="codex"),
+                },
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                self.assertEqual(
+                    wait_for_file(status_file, timeout_seconds=5.0).strip(), "ok"
+                )
+                conf_wrapper_pid = int(
+                    wait_for_file(conf_wrapper_pid_file, timeout_seconds=5.0).strip()
+                )
+                bg_conf_pid = int(
+                    wait_for_file(bg_conf_pid_file, timeout_seconds=5.0).strip()
+                )
+                self.assertNotEqual(bg_conf_pid, conf_wrapper_pid)
+                wait_for_process_exit(conf_wrapper_pid, timeout_seconds=3.0)
+                time.sleep(0.25)
+                # Direct wrapper has exited 0, yet supervisor MUST stay alive
+                # owning the confirmed background provider!
+                self.assertIsNone(sup.poll())
+                os.kill(bg_conf_pid, 0)
+                sup.send_signal(signal.SIGTERM)
+                sup.wait(timeout=5.0)
+                wait_for_process_exit(bg_conf_pid, timeout_seconds=3.0)
+            finally:
+                if sup.poll() is None:
+                    sup.kill()
+                    sup.wait(timeout=3.0)
+
+        # ------------------------------------------------------------------
+        # 3. R13-H3: Live bridge deterministic provider-session collision!
+        #    - Pre-existing agent-1 owns Codex native session conv-r13-shared.
+        #    - Handoff #1 collides immediately on SessionStart -> MUST reject
+        #      handoff, kill colliding process tree, preserve agent-1 on its
+        #      original pane, and leave disc-1 with NO broken binding.
+        #    - Handoff #2 confirms without session_id -> binds agent-2 to
+        #      disc-1 -> late UserPromptSubmit reports colliding
+        #      conv-r13-shared -> MUST NOT discard agent-2 or hijack agent-1!
+        # ------------------------------------------------------------------
+        mode_file = tmp_dir / "r13-codex-mode.txt"
+        colliding_pid_file = tmp_dir / "r13-colliding.pid"
+        late_trigger_file = tmp_dir / "r13-late-trigger.flag"
+        late_emitted_file = tmp_dir / "r13-late-emitted.flag"
+
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r13.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r13-1","status":"SUCCESS","response":"Proposal for R13.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Verify exact implementer binding under provider session collisions.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Exact binding\\",\\"recommendation\\":\\"Reject colliding session IDs safely\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Exact\\"}]}\\n```"}}'
+""",
+        )
+
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r13.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed on R13 exact binding plan.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Verified"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+
+MODE=$(cat "{mode_file}" 2>/dev/null || echo "initial")
+if [ "$MODE" = "initial" ]; then
+  printf '{{"hook_event_name":"SessionStart","session_id":"conv-r13-shared"}}' \\
+    | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  sleep 60
+  exit 0
+fi
+
+if [ "$MODE" = "collide_immediate" ]; then
+  echo $$ > "{colliding_pid_file}"
+  printf '{{"hook_event_name":"SessionStart","session_id":"conv-r13-shared"}}' \\
+    | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  sleep 60
+  exit 0
+fi
+
+if [ "$MODE" = "collide_late" ]; then
+  printf '{{"hook_event_name":"SessionStart"}}' \\
+    | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  while [ ! -f "{late_trigger_file}" ]; do
+    sleep 0.05
+  done
+  printf '{{"hook_event_name":"UserPromptSubmit","session_id":"conv-r13-shared"}}' \\
+    | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  printf 'emitted\\n' > "{late_emitted_file}"
+  sleep 60
+  exit 0
+fi
+sleep 60
+""",
+        )
+
+        mode_file.write_text("initial\n", encoding="utf-8")
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            initial_status = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(initial_status["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R13_READY")
+            )
+            client.read_pane_output_until("R13_READY", timeout_seconds=5.0)
+
+            # Launch pre-existing Codex agent-1 on pane 1 with conv-r13-shared.
+            client.send_agent_action({"action": "launch", "provider": "codex"})
+            existing_status = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion"
+                    and r.get("provider") == "codex"
+                    and r.get("resumable") is True
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "pre-existing agent-1 registered with native session id",
+                timeout_seconds=12.0,
+            )
+            existing_row = next(
+                r
+                for r in existing_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion" and r.get("provider") == "codex"
+            )
+            existing_agent_id = existing_row["id"]
+            existing_pane_id = int(existing_row["paneId"])
+
+            # Create discussion disc-1 and wait until handoff-eligible.
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "R13 session collision check",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            settled = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") == "discussion"
+                    and r.get("id") == "disc-1"
+                    and r.get("resolutionStatus") == "verified"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "disc-1 settled for R13 collision check",
+                timeout_seconds=12.0,
+            )
+            rev = int(
+                next(
+                    r
+                    for r in settled["agentQueue"]["sessions"]
+                    if r.get("id") == "disc-1"
+                )["summaryRevision"]
+            )
+
+            # Handoff #1: Colliding SessionStart (conv-r13-shared) MUST fail closed!
+            mode_file.write_text("collide_immediate\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": rev,
+                    "provider": "codex",
+                    "prompt": "R13 immediate collision handoff",
+                    "requestId": "req-r13-collide-imm",
+                }
+            )
+            ho_fail = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r13-collide-imm",
+                "R13-H3 immediate collision rejected",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(ho_fail.get("ok"), False)
+            self.assertIn("already registered", (ho_fail.get("error") or "").lower())
+            colliding_pid = int(
+                wait_for_file(colliding_pid_file, timeout_seconds=5.0).strip()
+            )
+            wait_for_process_exit(colliding_pid, timeout_seconds=5.0)
+
+            # Verify pre-existing agent-1 was NOT relocated or discarded, and disc-1
+            # recorded NO broken boundImplementerSessionId!
+            fail_statuses: list[dict] = []
+            client.send_discussion_action({"action": "open", "discussionId": "disc-1"})
+            after_fail_detail = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1",
+                "disc-1 detail after rejected collision",
+                timeout_seconds=5.0,
+                captured_statuses=fail_statuses,
+            )["discussion"]
+            self.assertFalse(after_fail_detail.get("boundImplementerSessionId"))
+            after_fail_status = next(
+                (
+                    s
+                    for s in reversed(fail_statuses)
+                    if any(
+                        r.get("kind") != "discussion"
+                        and r.get("id") == existing_agent_id
+                        for r in s.get("agentQueue", {}).get("sessions", [])
+                    )
+                ),
+                None,
+            ) or client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion" and r.get("id") == existing_agent_id
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "agent-1 preserved after collision rejection",
+                timeout_seconds=5.0,
+            )
+            preserved_row = next(
+                r
+                for r in after_fail_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion" and r.get("id") == existing_agent_id
+            )
+            self.assertEqual(int(preserved_row["paneId"]), existing_pane_id)
+
+            # Handoff #2: Confirm without session_id -> bind agent-2 -> THEN emit a
+            # late hook carrying colliding conv-r13-shared! Neither agent-2 nor
+            # agent-1 may be discarded or hijacked!
+            mode_file.write_text("collide_late\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": int(after_fail_detail["summaryRevision"]),
+                    "provider": "codex",
+                    "prompt": "R13 late collision handoff",
+                    "requestId": "req-r13-collide-late",
+                }
+            )
+            ho_ok = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r13-collide-late",
+                "R13-H3 handoff #2 succeeds with distinct session",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(ho_ok.get("ok"), True)
+            bound_agent_id = ho_ok.get("sessionId")
+            self.assertTrue(bound_agent_id)
+            self.assertNotEqual(bound_agent_id, existing_agent_id)
+
+            late_trigger_file.write_text("go\n", encoding="utf-8")
+            wait_for_file(late_emitted_file, timeout_seconds=5.0)
+            time.sleep(0.3)
+
+            # Open disc-1 to get fresh detail AND fresh parent.status: BOTH agent-1
+            # (original pane) AND bound agent-2 (still live & bound to disc-1) MUST
+            # survive intact!
+            late_statuses: list[dict] = []
+            client.send_discussion_action({"action": "open", "discussionId": "disc-1"})
+            after_late_detail = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1",
+                "disc-1 detail after late collision",
+                timeout_seconds=5.0,
+                captured_statuses=late_statuses,
+            )["discussion"]
+            self.assertEqual(
+                after_late_detail.get("boundImplementerSessionId"), bound_agent_id
+            )
+            self.assertIs(after_late_detail.get("hasLiveImplementer"), True)
+            after_late_status = next(
+                (
+                    s
+                    for s in reversed(late_statuses)
+                    if any(
+                        r.get("kind") != "discussion"
+                        and r.get("id") == existing_agent_id
+                        for r in s.get("agentQueue", {}).get("sessions", [])
+                    )
+                    and any(
+                        r.get("kind") != "discussion" and r.get("id") == bound_agent_id
+                        for r in s.get("agentQueue", {}).get("sessions", [])
+                    )
+                ),
+                None,
+            ) or client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion" and r.get("id") == existing_agent_id
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                )
+                and any(
+                    r.get("kind") != "discussion" and r.get("id") == bound_agent_id
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "both agent-1 and bound agent-2 remain live after late collision",
+                timeout_seconds=5.0,
+            )
+            a1_after = next(
+                r
+                for r in after_late_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion" and r.get("id") == existing_agent_id
+            )
+            a2_after = next(
+                r
+                for r in after_late_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion" and r.get("id") == bound_agent_id
+            )
+            self.assertEqual(int(a1_after["paneId"]), existing_pane_id)
+            self.assertNotEqual(int(a2_after["paneId"]), existing_pane_id)
             self.assertIsNone(process.poll())
         finally:
             if client is not None:

@@ -243,6 +243,7 @@ class DiscussionManager {
                                     std::string approved_prompt, AgentSessionId session_id,
                                     DiscussionTimestamp now,
                                     std::uint64_t expected_summary_revision = 0U);
+  [[nodiscard]] bool has_bound_implementer_session(AgentSessionId const& session_id) const;
 
   void set_open_discussion(std::optional<DiscussionId> id);
   [[nodiscard]] std::optional<DiscussionId> const& open_discussion_id() const noexcept {

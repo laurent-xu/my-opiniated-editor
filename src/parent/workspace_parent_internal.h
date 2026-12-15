@@ -261,6 +261,7 @@ struct PendingAgentLaunch {
   std::optional<AgentSessionId> launched_session_id = std::nullopt;
   std::optional<std::filesystem::path> owned_prompt_file = std::nullopt;
   std::optional<VerifiedLaunchPaths> verified_paths = std::nullopt;
+  std::optional<std::string> collision_error = std::nullopt;
 };
 
 struct AgentContext {

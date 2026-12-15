@@ -62,6 +62,19 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
         existing != nullptr && existing->id != target->id) {
       AgentSessionId const placeholder_id = target->id;
       AgentSessionId const existing_id = existing->id;
+      if (context.reject_provider_session_collision &&
+          context.reject_provider_session_collision(placeholder_id)) {
+        return {
+            .state_changed = false,
+            .activity_updated = false,
+            .session_id = std::nullopt,
+            .error = "provider session ID already registered to existing MOE session " +
+                     existing_id.value(),
+            .provider_session_collision = true,
+            .colliding_launch_id = placeholder_id,
+            .existing_session_id = existing_id,
+        };
+      }
       if (registry.discard_unidentified_launch(placeholder_id)) {
         state_changed = true;
       }

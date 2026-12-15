@@ -778,6 +778,12 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
   bool any_publish = false;
   bool any_redraw = false;
 
+  // R13-H3: Drain pending provider hook events before inspecting verified launch status files so
+  // provider-session collisions are coordinated with parent-owned routing before finalization.
+  if (drain_agent_provider_events(trays, agent, services)) {
+    any_publish = true;
+  }
+
   std::size_t index = 0U;
   while (index < agent.pending_launches.size()) {
     bool erased_current = false;
@@ -1020,6 +1026,40 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
       bool const committed_exists =
           std::filesystem::exists(pending.verified_paths->committed_file, commit_ec) && !commit_ec;
       if (launch_status == "ok" && committed_exists) {
+        // R13-H3: The forwarder writes & closes MOE_AGENT_EVENT_SOCKET strictly before writing the
+        // ack FIFO token that lets the supervisor publish "ok". Re-drain here so the confirming
+        // hook is guaranteed to have been routed before checking collisions or finalizing handoff.
+        if (drain_agent_provider_events(trays, agent, services)) {
+          any_publish = true;
+        }
+      }
+      if (pending.collision_error.has_value()) {
+        std::optional<CommittedLaunchIdentity> const committed_launch =
+            read_committed_launch_identity_nonblocking(pending.verified_paths->committed_file);
+        PendingAgentLaunch failed = std::move(pending);
+        erase_current();
+        cleanup_verified_launch_files(*failed.verified_paths);
+        if (committed_launch.has_value()) {
+          terminate_committed_verified_launch(trays, agent, failed.tray_key, failed.pane_id,
+                                              *committed_launch, ARCHIVE_STOP_GRACE_PERIOD);
+        }
+        rollback_unverified_launch_session(agent, *failed.launched_session_id,
+                                           failed.owned_prompt_file, /*allow_identified=*/true);
+        services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+        reload_agent_overlay_if_open(agent, services);
+        std::string const err =
+            failed.collision_error.value_or("Provider session ID collision; handoff aborted.");
+        if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+            failed.handoff.has_value()) {
+          fail_discussion_handoff_launch(trays, dispatcher, agent, services, *failed.handoff, err,
+                                         channels);
+        } else {
+          agent.runtime.set_status_notice(err);
+          any_publish = true;
+        }
+        continue;
+      }
+      if (launch_status == "ok" && committed_exists) {
         std::optional<CommittedLaunchIdentity> const committed_launch =
             read_committed_launch_identity_nonblocking(pending.verified_paths->committed_file);
         PendingAgentLaunch completed = std::move(pending);
@@ -1173,24 +1213,56 @@ bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
                                  WorkspaceServices const& services) {
   bool any_state_changed = false;
   AgentSessionTimestamp const event_now = current_agent_timestamp();
-  for (std::string const& message : agent.event_channel->read_messages()) {
-    AgentProviderEventRouteResult const routed = agent.runtime.handle_provider_event(
-        message,
-        AgentProviderEventRouteContext{
-            .received_at = event_now,
-            // Completions enter Unread on desktop until acknowledged, but clear
-            // immediately if the mobile app is actively focused on that pane.
-            .is_pane_visible =
-                [&agent](std::string_view const tray_key, PaneId const pane_id) {
-                  return is_mobile_pane_visible(agent, tray_key, pane_id);
-                },
-            .resolve_pane_location =
-                [&trays, &services](std::string_view const tray_key, PaneId const pane_id) {
-                  return resolve_pane_location(trays, services, tray_key, pane_id);
-                },
-            .allocate_session_id = {},
-        });
-    any_state_changed = routed.state_changed || any_state_changed;
+  auto reject_handoff_collision = [&agent, &services](AgentSessionId const& launch_id) {
+    if (services.discussion.manager.has_bound_implementer_session(launch_id)) {
+      return true;
+    }
+    return std::ranges::any_of(agent.pending_launches, [&launch_id](PendingAgentLaunch const& p) {
+      return p.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+             p.launched_session_id == launch_id;
+    });
+  };
+  constexpr std::size_t MAX_DRAIN_PASSES = 16U;
+  for (std::size_t pass = 0U; pass < MAX_DRAIN_PASSES; ++pass) {
+    std::vector<std::string> const messages = agent.event_channel->read_messages();
+    if (messages.empty()) {
+      break;
+    }
+    for (std::string const& message : messages) {
+      AgentProviderEventRouteResult const routed = agent.runtime.handle_provider_event(
+          message,
+          AgentProviderEventRouteContext{
+              .received_at = event_now,
+              // Completions enter Unread on desktop until acknowledged, but clear
+              // immediately if the mobile app is actively focused on that pane.
+              .is_pane_visible =
+                  [&agent](std::string_view const tray_key, PaneId const pane_id) {
+                    return is_mobile_pane_visible(agent, tray_key, pane_id);
+                  },
+              .resolve_pane_location =
+                  [&trays, &services](std::string_view const tray_key, PaneId const pane_id) {
+                    return resolve_pane_location(trays, services, tray_key, pane_id);
+                  },
+              .allocate_session_id = {},
+              .reject_provider_session_collision = reject_handoff_collision,
+          });
+      if (routed.provider_session_collision && routed.colliding_launch_id.has_value()) {
+        std::string const existing_label = routed.existing_session_id.has_value()
+                                               ? routed.existing_session_id->value()
+                                               : std::string("another session");
+        for (PendingAgentLaunch& pending : agent.pending_launches) {
+          if (pending.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
+              pending.launched_session_id == *routed.colliding_launch_id &&
+              !pending.collision_error.has_value()) {
+            pending.collision_error =
+                "Implementer reported provider session ID already registered to " + existing_label +
+                "; handoff aborted.";
+            any_state_changed = true;
+          }
+        }
+      }
+      any_state_changed = routed.state_changed || any_state_changed;
+    }
   }
   return any_state_changed;
 }
