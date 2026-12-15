@@ -425,12 +425,17 @@ void finalize_discussion_handoff_launch(
     agent.revoked_handoff_launch_ids.insert(session_id.value());
     agent.confirmed_verified_launches.erase(session_id.value());
     if (launched_pane_id.has_value()) {
-      agent.confirmed_verified_launches_by_pane.erase(
-          {std::string(launched_tray_key), *launched_pane_id});
+      if (auto const pane_it = agent.confirmed_verified_launches_by_pane.find(
+              {std::string(launched_tray_key), *launched_pane_id});
+          pane_it != agent.confirmed_verified_launches_by_pane.end() &&
+          pane_it->second.session_id == session_id.value()) {
+        agent.confirmed_verified_launches_by_pane.erase(pane_it);
+      }
     }
     if (launched_pane_id.has_value() && committed_launch.has_value()) {
-      terminate_committed_verified_launch(trays, agent, launched_tray_key, *launched_pane_id,
-                                          *committed_launch, std::chrono::milliseconds(1500));
+      static_cast<void>(terminate_committed_verified_launch(trays, agent, launched_tray_key,
+                                                            *launched_pane_id, *committed_launch,
+                                                            std::chrono::milliseconds(1500)));
     }
     try {
       agent.runtime.rollback_launch(session_id, /*allow_identified=*/true);

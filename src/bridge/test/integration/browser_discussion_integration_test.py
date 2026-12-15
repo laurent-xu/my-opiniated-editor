@@ -6987,6 +6987,320 @@ sleep 60
                 client.close()
             stop_bridge(process)
 
+    def test_round15_single_pane_reuse_archive_after_verified_handoff_exit(self):
+        """R15-H2: After a verified handoff exits normally in a single-pane tray, reusing that
+        same pane for an ordinary interactive agent MUST still terminate the ordinary agent on
+        archive (stale verified-launch identity must be retired / session-scoped), while archiving
+        an exited verified handoff MUST still never terminate an unrelated shell command."""
+        tmp_dir = Path(tempfile.mkdtemp(prefix="moe-r15-reuse-"))
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        home_dir = (tmp_dir / "home").resolve()
+        project_dir = (tmp_dir / "project").resolve()
+        home_dir.mkdir(parents=True, exist_ok=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
+
+        mode_file = tmp_dir / "r15-codex-mode.txt"
+        handoff1_pid_file = tmp_dir / "r15-handoff1.pid"
+        ordinary_pid_file = tmp_dir / "r15-ordinary.pid"
+        handoff2_pid_file = tmp_dir / "r15-handoff2.pid"
+        unrelated_pid_file = tmp_dir / "r15-unrelated.pid"
+
+        unrelated_cmd = write_executable_script(
+            tmp_dir / "unrelated-cmd.sh",
+            f"""#!/bin/sh
+echo $$ > "{unrelated_pid_file}"
+sleep 60
+""",
+        )
+
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-r15.sh",
+            """#!/bin/sh
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-r15-1","status":"SUCCESS","response":"Proposal for R15.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Verify single-pane reuse archive cleanup.\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Pane reuse\\",\\"recommendation\\":\\"Retire completed verified launch ownership cleanly\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Clean ownership\\"}]}\\n```"}}'
+""",
+        )
+
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-r15.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  cat <<'EOF' > "$out"
+Agreed on R15 pane reuse plan.
+```json
+{{"verdict":"AGREED","point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Verified"}}]}}
+```
+EOF
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+
+MODE=$(cat "{mode_file}" 2>/dev/null || echo "handoff_exit_clean")
+if [ "$MODE" = "handoff_exit_clean" ]; then
+  echo $$ > "{handoff1_pid_file}"
+  printf '{{"hook_event_name":"SessionStart","session_id":"conv-r15-ho-1"}}' \\
+    | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  printf '{{"hook_event_name":"Stop","session_id":"conv-r15-ho-1"}}' \\
+    | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  exit 0
+fi
+
+if [ "$MODE" = "ordinary_interactive" ]; then
+  echo $$ > "{ordinary_pid_file}"
+  printf '{{"hook_event_name":"SessionStart","session_id":"conv-r15-ord-1"}}' \\
+    | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  sleep 60
+  exit 0
+fi
+
+if [ "$MODE" = "handoff_exit_clean_2" ]; then
+  echo $$ > "{handoff2_pid_file}"
+  printf '{{"hook_event_name":"SessionStart","session_id":"conv-r15-ho-2"}}' \\
+    | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  printf '{{"hook_event_name":"Stop","session_id":"conv-r15-ho-2"}}' \\
+    | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  exit 0
+fi
+sleep 60
+""",
+        )
+
+        mode_file.write_text("handoff_exit_clean\n", encoding="utf-8")
+        port = free_loopback_port()
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            init_status = client.read_parent_status_until({"trayKey": "anonymous:1"})
+            pane1_id = int(init_status["paneView"]["focusedPane"])
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R15_INIT_READY")
+            )
+            client.read_pane_output_until("R15_INIT_READY", timeout_seconds=5.0)
+
+            # Create discussion disc-1 and wait for agreement.
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "R15 single-pane reuse archive check",
+                    "trayKey": "anonymous:1",
+                    "workspacePath": str(project_dir),
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            agreed_detail = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1"
+                and e.get("discussion", {}).get("handoffEligible") is True,
+                "R15 disc-1 handoffEligible",
+                timeout_seconds=12.0,
+            )["discussion"]
+
+            # 1. Verified handoff #1 runs in the single-pane tray (pane 1) and exits cleanly.
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": int(agreed_detail["summaryRevision"]),
+                    "provider": "codex",
+                    "prompt": "R15 verified handoff #1",
+                    "requestId": "req-r15-ho-1",
+                }
+            )
+            ho1 = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r15-ho-1",
+                "R15 verified handoff #1 confirmed",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(ho1.get("ok"), True)
+            ho1_session_id = ho1.get("sessionId")
+            self.assertTrue(ho1_session_id)
+            ho1_pid = int(wait_for_file(handoff1_pid_file, timeout_seconds=5.0).strip())
+            wait_for_process_exit(ho1_pid, timeout_seconds=5.0)
+
+            # Wait for pane 1 to return cleanly to the shell prompt.
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R15_SHELL_BACK_1")
+            )
+            client.read_pane_output_until("R15_SHELL_BACK_1", timeout_seconds=5.0)
+
+            # 2. Reuse that exact same single-pane tray (pane 1) for an ordinary interactive agent.
+            mode_file.write_text("ordinary_interactive\n", encoding="utf-8")
+            client.send_agent_action({"action": "launch", "provider": "codex"})
+            ord_status = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion"
+                    and r.get("id") != ho1_session_id
+                    and r.get("provider") == "codex"
+                    and r.get("resumable") is True
+                    and r.get("state") != "closed"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "ordinary interactive Codex launched in reused single pane",
+                timeout_seconds=12.0,
+            )
+            ho1_row = next(
+                (
+                    r
+                    for r in ord_status["agentQueue"]["sessions"]
+                    if r.get("kind") != "discussion" and r.get("id") == ho1_session_id
+                ),
+                None,
+            )
+            self.assertIsNotNone(ho1_row)
+            self.assertEqual(ho1_row.get("state"), "closed")
+            ord_row = next(
+                r
+                for r in ord_status["agentQueue"]["sessions"]
+                if r.get("kind") != "discussion"
+                and r.get("id") != ho1_session_id
+                and r.get("provider") == "codex"
+                and r.get("resumable") is True
+            )
+            ord_session_id = ord_row["id"]
+            self.assertEqual(int(ord_row["paneId"]), pane1_id)
+            self.assertEqual(
+                [
+                    int(p["paneId"])
+                    for p in ord_status["panes"]
+                    if p.get("trayKey") == "anonymous:1"
+                ],
+                [pane1_id],
+            )
+            ord_pid = int(wait_for_file(ordinary_pid_file, timeout_seconds=5.0).strip())
+            os.kill(ord_pid, 0)
+
+            # 3. Archive that ordinary agent -> MUST terminate ord_pid even though tray has 1 pane!
+            client.send_agent_action({"action": "archive", "sessionId": ord_session_id})
+            arch_ord_status = client.read_parent_status_where(
+                lambda s: (
+                    s.get("agentQueue", {}).get("pendingArchive", {}).get("sessionId")
+                    == ord_session_id
+                )
+                or not any(
+                    r.get("kind") != "discussion" and r.get("id") == ord_session_id
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "ordinary agent archive initiated or pending confirmation",
+                timeout_seconds=5.0,
+            )
+            pending_arch = arch_ord_status.get("agentQueue", {}).get("pendingArchive")
+            if (
+                isinstance(pending_arch, dict)
+                and pending_arch.get("sessionId") == ord_session_id
+            ):
+                client.send_agent_action(
+                    {
+                        "action": "confirmArchive",
+                        "sessionId": ord_session_id,
+                        "confirmationGeneration": int(
+                            pending_arch["confirmationGeneration"]
+                        ),
+                        "confirmed": True,
+                    }
+                )
+                client.read_parent_status_where(
+                    lambda s: not any(
+                        r.get("kind") != "discussion" and r.get("id") == ord_session_id
+                        for r in s.get("agentQueue", {}).get("sessions", [])
+                    ),
+                    "ordinary agent archived after confirmation",
+                    timeout_seconds=5.0,
+                )
+            wait_for_process_exit(ord_pid, timeout_seconds=5.0)
+
+            # 4. Flip-side guard: After verified handoff #2 exits and user starts an unrelated
+            #    shell command in the single pane, archiving exited handoff #2 MUST NOT kill it!
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R15_SHELL_BACK_2")
+            )
+            client.read_pane_output_until("R15_SHELL_BACK_2", timeout_seconds=5.0)
+            client.send_discussion_action(
+                {"action": "refreshDetail", "discussionId": "disc-1"}
+            )
+            latest_detail = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1",
+                "R15 disc-1 latest summaryRevision before handoff #2",
+                timeout_seconds=5.0,
+            )["discussion"]
+            mode_file.write_text("handoff_exit_clean_2\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": int(latest_detail["summaryRevision"]),
+                    "provider": "codex",
+                    "prompt": "R15 verified handoff #2",
+                    "allowReplaceLiveImplementer": True,
+                    "requestId": "req-r15-ho-2",
+                }
+            )
+            ho2 = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r15-ho-2",
+                "R15 verified handoff #2 confirmed",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(ho2.get("ok"), True)
+            ho2_session_id = ho2.get("sessionId")
+            self.assertTrue(ho2_session_id)
+            ho2_pid = int(wait_for_file(handoff2_pid_file, timeout_seconds=5.0).strip())
+            wait_for_process_exit(ho2_pid, timeout_seconds=5.0)
+
+            client.send_pane_input(
+                "anonymous:1", pane1_id, shell_marker_command("R15_SHELL_BACK_3")
+            )
+            client.read_pane_output_until("R15_SHELL_BACK_3", timeout_seconds=5.0)
+            client.send_pane_input(
+                "anonymous:1",
+                pane1_id,
+                f"{shlex.quote(str(unrelated_cmd))}\r".encode("utf-8"),
+            )
+            unrelated_pid = int(
+                wait_for_file(unrelated_pid_file, timeout_seconds=5.0).strip()
+            )
+            os.kill(unrelated_pid, 0)
+
+            client.send_agent_action({"action": "archive", "sessionId": ho2_session_id})
+            client.read_parent_status_where(
+                lambda s: not any(
+                    r.get("kind") != "discussion" and r.get("id") == ho2_session_id
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "exited handoff #2 archived without touching unrelated foreground command",
+                timeout_seconds=5.0,
+            )
+            time.sleep(0.2)
+            # Unrelated foreground command MUST still be alive!
+            os.kill(unrelated_pid, 0)
+            # Clean up unrelated command cleanly via Ctrl-C.
+            client.send_pane_input("anonymous:1", pane1_id, b"\x03")
+            wait_for_process_exit(unrelated_pid, timeout_seconds=5.0)
+            self.assertIsNone(process.poll())
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()

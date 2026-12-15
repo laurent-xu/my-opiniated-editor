@@ -266,6 +266,11 @@ struct PendingAgentLaunch {
   std::optional<std::string> collision_error = std::nullopt;
 };
 
+struct TrackedVerifiedLaunch {
+  std::string session_id;
+  CommittedLaunchIdentity identity;
+};
+
 struct AgentContext {
   std::unique_ptr<AgentProviderEventChannel> event_channel;
   AgentSessionRuntime runtime;
@@ -286,10 +291,11 @@ struct AgentContext {
   // R14-H3: Rolled-back/rejected discussion handoff launch IDs whose late/shutdown hooks MUST
   // NEVER fall back to native-ID lookup or relocate/mutate existing sessions.
   std::unordered_set<std::string> revoked_handoff_launch_ids;
-  // R14-H4: Active confirmed verified-launch supervisor identities tracked by session ID and pane
-  // so multi-pane archive and pane teardown cleanly trigger the supervisor's descendant cleanup.
+  // R14-H4 + R15-H2: Active confirmed verified-launch supervisor identities tracked by session ID
+  // and pane (with originating session ownership) so multi-pane archive and pane teardown cleanly
+  // trigger descendant cleanup without leaking stale identities onto reused panes.
   std::unordered_map<std::string, CommittedLaunchIdentity> confirmed_verified_launches;
-  std::map<std::pair<std::string, PaneId>, CommittedLaunchIdentity>
+  std::map<std::pair<std::string, PaneId>, TrackedVerifiedLaunch>
       confirmed_verified_launches_by_pane;
   AgentSessionTimestamp last_maintenance_at;
   std::optional<PendingTrayAgentLaunch> pending_tray_launch;
@@ -582,10 +588,13 @@ void finalize_discussion_handoff_launch(
 // Process identity and verified-launch tree termination helpers (workspace_parent.cc /
 // workspace_parent_agent.cc).
 [[nodiscard]] std::optional<ProcStatIdentity> read_proc_stat_identity(base::ProcessId pid) noexcept;
-void terminate_committed_verified_launch(TrayManager const& trays, AgentContext& agent,
-                                         std::string_view tray_key, PaneId pane_id,
-                                         CommittedLaunchIdentity const& identity,
-                                         std::chrono::milliseconds grace_period);
+[[nodiscard]] bool terminate_committed_verified_launch(TrayManager const& trays,
+                                                       AgentContext& agent,
+                                                       std::string_view tray_key, PaneId pane_id,
+                                                       CommittedLaunchIdentity const& identity,
+                                                       std::chrono::milliseconds grace_period);
+void retire_confirmed_verified_launch_for_pane(TrayManager const& trays, AgentContext& agent,
+                                               std::string_view tray_key, PaneId pane_id);
 void fail_discussion_handoff_launch(TrayManager const& trays,
                                     ParentCommandDispatcher const& dispatcher,
                                     AgentContext const& agent, WorkspaceServices& services,

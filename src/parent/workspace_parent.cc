@@ -2687,6 +2687,7 @@ int run_workspace_parent() {
           if (has_pending_verified_launch_for_pane(agent, tray_key, pane_id)) {
             continue;
           }
+          retire_confirmed_verified_launch_for_pane(*trays, agent, tray_key, pane_id);
           any_changed =
               agent.runtime.reconcile_pane_returned_to_prompt(tray_key, pane_id, reconcile_now) ||
               any_changed;
