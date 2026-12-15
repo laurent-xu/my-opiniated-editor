@@ -218,7 +218,8 @@ std::optional<std::filesystem::path> resolve_tray_workspace_directory(
 
 bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                            AgentContext& agent, WorkspaceServices& services, DiscussionId const& id,
-                           ParentChannels const channels) {
+                           ParentChannels const channels,
+                           std::optional<QuotedPromptContext> const& quoted) {
   Discussion const* existing = services.discussion.manager.find(id);
   if (existing == nullptr) {
     return false;
@@ -242,7 +243,7 @@ bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatch
 
   services.discussion.manager.set_open_discussion(id);
   ++services.user_navigation_epoch;
-  send_open_discussion_event(channels.view, id);
+  send_open_discussion_event(channels.view, id, quoted);
   send_discussion_detail_event(channels.view, *existing, services.discussion.queue, agent.runtime);
   return true;
 }

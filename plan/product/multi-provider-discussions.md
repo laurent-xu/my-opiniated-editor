@@ -611,16 +611,37 @@ alter MOE's repo-wide roadmap phases in `plan/testing/stage-test-plan.md`.
   changed-diff manual-recheck readiness, and unchanged-diff notice.
 
 ### Slice 4: Real-CLI Verification And Follow-On Ergonomics
-- Manual verification harness (opt-in, not in default `bazel test //...`)
-  checking:
-  - Live `codex` and `agy` pane permissions calling
-    `"$MOE_WORKSPACE_HELPER" --review-reply` over `MOE_WORKSPACE_SOCKET`.
+- Manual verification harness (`//tools/discussion:verify_live_cli`, tagged
+  `manual`, excluded from default `bazel test //...`) checking:
+  - Live `codex` and `agy` pane permissions calling `moe review-reply` over
+    `MOE_WORKSPACE_SOCKET`.
   - Latency comparison of one-shot replay with `path:line` refs vs. native
     session resume on real complex repos.
   - Outside-workspace read confinement and reliable provider-specific TUI input
     readiness (prerequisite for any opt-in automatic findings paste).
-- Follow-on additions once v1 feels solid: quoting editor/file-search
-  selections into discussions, Claude Code live verification, and opt-in
+- Verified empirical findings (2026-12-15, `codex-cli 0.177.3` / GPT-6.3-Astra
+  and `agy 1.5.21` / Gemini 4 Neon):
+  - **Confinement**: both `agy --sandbox` (`proceed-in-sandbox` + workspace
+    `write_file` deny) and `codex exec --sandbox read-only` block writes inside
+    the workspace, while neither blocks reading host-readable files outside the
+    workspace. Keep MOE's defense-in-depth snapshot exclusions (`.env`, keys,
+    symlinks, binary, oversized files) active before building prompts.
+  - **Latency (on this repo)**: both one-shot replay with `path:line` refs and
+    native resume produce valid fenced JSON trailers. Native resume is faster
+    (`agy`: ~20.5s vs ~60.8s one-shot; `codex`: ~13.4s vs ~17.5s one-shot).
+  - **Live IPC & delivery**: in trusted workspaces, both `codex` and `agy`
+    receive deliberate `Send to implementer` paste, edit code, and invoke
+    `moe review-reply` over `MOE_WORKSPACE_SOCKET` after a 1-click command
+    permission approval (which triggers automatic Pass 2 re-review). Using the
+    stable `moe review-reply` command prefix lets provider "always allow" rules
+    persist across MOE restarts. Unrecognized/untrusted folders pause at
+    provider trust prompts, confirming deliberate paste must stay manual until
+    explicit provider TUI readiness exists. OSC 7501 turn-completion events
+    also trigger the idempotent `Stop`-hook fallback.
+- Follow-on ergonomics delivered in Slice 4: quoting editor, file-search, pane,
+  and clipboard selections into Discussions (`Hold Esc + I` unified picker +
+  File Search `Discuss` button). Future follow-ons: Claude Code live
+  verification, opt-in native resume latency optimization, and opt-in
   auto-review on `Stop`.
 
 ## Required Validation

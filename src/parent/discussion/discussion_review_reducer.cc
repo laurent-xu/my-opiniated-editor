@@ -784,7 +784,7 @@ std::string format_review_delivery_payload(Discussion const& discussion,
     out << "\n";
   }
   out << "After addressing or rebutting these findings, report back via:\n"
-      << "\"$MOE_WORKSPACE_HELPER\" --review-reply"
+      << "moe review-reply"
       << " --checkpoint " << checkpoint.id.value() << " --pass " << checkpoint.pass_number
       << " --session-id " << checkpoint.implementer_session_id.value()
       << " --kind <fixed|rebuttal|need_user>"

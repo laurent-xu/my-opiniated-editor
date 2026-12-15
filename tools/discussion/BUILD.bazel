@@ -1,0 +1,21 @@
+py_library(
+    name = "verify_live_cli_lib",
+    srcs = ["verify_live_cli.py"],
+    deps = ["//src/bridge/test/integration:bridge_test_support"],
+)
+
+py_binary(
+    name = "verify_live_cli",
+    srcs = ["verify_live_cli.py"],
+    main = "verify_live_cli.py",
+    tags = ["manual"],
+    deps = [":verify_live_cli_lib"],
+)
+
+py_test(
+    name = "verify_live_cli_test",
+    srcs = ["verify_live_cli_test.py"],
+    size = "small",
+    tags = ["unit"],
+    deps = [":verify_live_cli_lib"],
+)

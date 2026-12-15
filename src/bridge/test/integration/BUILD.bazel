@@ -11,6 +11,7 @@ py_library(
         "websocket_client.py",
     ],
     data = ["//src/bridge:parent_ws_bridge_integration_runtime"],
+    visibility = ["//tools/discussion:__pkg__"],
 )
 
 py_test(

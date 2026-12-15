@@ -590,7 +590,8 @@ bool poll_agent_overlay(TrayManager& trays, ParentCommandDispatcher& command_dis
     } else if (selected_discussion.has_value() &&
                is_valid_discussion_identifier(*selected_discussion)) {
       static_cast<void>(open_discussion_in_ui(trays, command_dispatcher, agent, services,
-                                              DiscussionId(*selected_discussion), channels));
+                                              DiscussionId(*selected_discussion), channels,
+                                              pending_quote));
     }
     publish_parent_status(trays, command_dispatcher, agent, services, channels.status);
     redraw_active_surface(trays, agent, services, browser_pane_view);
@@ -2675,21 +2676,26 @@ int run_workspace_parent() {
                            channels, browser_pane_view);
 
     std::vector<std::pair<std::string, PaneId>> panes_returned_to_prompt;
+    std::vector<AgentSessionId> osc_completed_sessions;
     bool any_pane_agent_state_changed = false;
     for (std::size_t index = 0; index < output_sources.size(); ++index) {
       pollfd const& descriptor = descriptors[tray_descriptor_start + index];
       if ((descriptor.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-        TrayOutputDrawResult const draw_result = draw_tray_output(
+        TrayOutputDrawResult draw_result = draw_tray_output(
             *trays, agent, services, output_sources[index], parent_view_descriptor);
         if (draw_result.returned_to_prompt) {
           panes_returned_to_prompt.emplace_back(output_sources[index].tray_id.key(),
                                                 output_sources[index].pane_id);
         }
+        if (draw_result.completed_turn_session_id.has_value()) {
+          osc_completed_sessions.push_back(std::move(*draw_result.completed_turn_session_id));
+        }
         any_pane_agent_state_changed =
             any_pane_agent_state_changed || draw_result.agent_state_changed;
       }
     }
-    if (!panes_returned_to_prompt.empty() || any_pane_agent_state_changed) {
+    if (!panes_returned_to_prompt.empty() || any_pane_agent_state_changed ||
+        !osc_completed_sessions.empty()) {
       // Drain any hook events emitted right before the foreground process exited so clean
       // Stop/SessionEnd completions take precedence over unexpected-exit reconciliation.
       bool any_changed = any_pane_agent_state_changed;
@@ -2706,6 +2712,24 @@ int run_workspace_parent() {
           any_changed =
               agent.runtime.reconcile_pane_returned_to_prompt(tray_key, pane_id, reconcile_now) ||
               any_changed;
+        }
+      }
+      if (!osc_completed_sessions.empty()) {
+        DiscussionTimestamp const osc_now = current_discussion_timestamp();
+        for (AgentSessionId const& completed_id : osc_completed_sessions) {
+          if (std::optional<DiscussionId> const updated_disc =
+                  services.discussion.manager.handle_implementer_stop_hook(completed_id, osc_now);
+              updated_disc.has_value()) {
+            services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+            if (services.discussion.manager.open_discussion_id() == updated_disc) {
+              if (Discussion const* const detail = services.discussion.manager.find(*updated_disc);
+                  detail != nullptr) {
+                send_discussion_detail_event(parent_view_descriptor, *detail,
+                                             services.discussion.queue, agent.runtime);
+              }
+            }
+            any_changed = true;
+          }
         }
       }
       if (any_changed) {

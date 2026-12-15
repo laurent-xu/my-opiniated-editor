@@ -426,12 +426,12 @@ done
                 timeout_seconds=8.0,
             )
             delivered_text = wait_for_file_contains(
-                impl_stdin_log, "--review-reply", timeout_seconds=8.0
+                impl_stdin_log, "moe review-reply", timeout_seconds=8.0
             )
             self.assertIn(f"checkpoint={chk_id}", delivered_text)
             self.assertIn(f"pass={pass_num}", delivered_text)
             self.assertIn("f1@1", delivered_text)
-            self.assertIn("--review-reply", delivered_text)
+            self.assertIn("moe review-reply", delivered_text)
 
             # 4. Real workspace IPC CLI validation: wrong session/pass rejected; rebuttal + dup ignored -> Verified!
             bad_sess = run_review_reply_cli(

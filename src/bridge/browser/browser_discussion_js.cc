@@ -2072,10 +2072,60 @@ std::string browser_discussion_js() {
       maybeMarkSeen();
     }
 
+    function formatQuotedSnippet(text, language = "", sourceLabel = "") {
+      const body = String(text || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
+      if (!body) {
+        return "";
+      }
+      if (sourceLabel === "File path") {
+        return `${body}\n\n`;
+      }
+      let maxRun = 2;
+      const matches = body.match(/`+/g) || [];
+      for (const run of matches) {
+        if (run.length > maxRun) {
+          maxRun = run.length;
+        }
+      }
+      const fence = "`".repeat(maxRun + 1);
+      const header = sourceLabel && sourceLabel.includes(":") ? `${sourceLabel}\n` : "";
+      return `${header}${fence}${language || ""}\n${body}\n${fence}\n\n`;
+    }
+
+    function insertQuoteIntoComposer(quoted) {
+      if (!openId || !nudgeInput || !quoted || !quoted.text) {
+        return false;
+      }
+      const snippet = formatQuotedSnippet(quoted.text, quoted.language, quoted.sourceLabel);
+      if (!snippet) {
+        return false;
+      }
+      if (!draftActiveForCurrentTarget) {
+        restoreDraftFor(openId);
+      }
+      const existing = nudgeInput.value || "";
+      const sep = existing.length === 0 ? "" : (existing.endsWith("\n") ? "\n" : "\n\n");
+      const nextValue = `${existing}${sep}${snippet}`;
+      nudgeInput.value = nextValue;
+      draftActiveForCurrentTarget = true;
+      saveCurrentDraft();
+      if (quoted.sourceLabel) {
+        setComposerNotice(`Quoted from ${quoted.sourceLabel} into discussion composer.`);
+      }
+      if (typeof nudgeInput.focus === "function") {
+        nudgeInput.focus();
+      }
+      if (typeof nudgeInput.setSelectionRange === "function") {
+        nudgeInput.setSelectionRange(nextValue.length, nextValue.length);
+      }
+      return true;
+    }
+
     function openDiscussion(discussionId, options = {}) {
       if (!discussionId) {
         return;
       }
+      const quoted = options?.quoted && options.quoted.text ? options.quoted : null;
       const localInitiated = options?.localInitiated !== false;
       const changed = openId !== discussionId;
       if (changed) {
@@ -2088,17 +2138,19 @@ std::string browser_discussion_js() {
         pendingDecisionsRequest = null;
         resetDecisionsPagination(discussionId, 0);
         resetTranscript(discussionId);
-        if (localInitiated) {
+        if (localInitiated || quoted) {
           restoreDraftFor(discussionId);
         } else {
           deactivateCurrentDraftAndBlur();
         }
         renderComposerNoticeFor(discussionId);
-      } else if (localInitiated && !draftActiveForCurrentTarget) {
+      } else if ((localInitiated || quoted) && !draftActiveForCurrentTarget) {
         restoreDraftFor(discussionId);
       }
       renderAll();
-      if (localInitiated || changed) {
+      if (quoted) {
+        insertQuoteIntoComposer(quoted);
+      } else if (localInitiated || changed) {
         moveFocusIntoPanel();
       }
       sendDiscussionAction({ action: "refreshDetail", discussionId });
@@ -2219,13 +2271,16 @@ std::string browser_discussion_js() {
       }
     }
 
-    function openCreateDialog() {
+    function openCreateDialog(quoted = null) {
       if (!createDialog) {
         return;
       }
       const q = getAgentQueue();
+      const initialTopic = quoted && quoted.text
+        ? formatQuotedSnippet(quoted.text, quoted.language, quoted.sourceLabel)
+        : "";
       if (createTopicInput) {
-        createTopicInput.value = "";
+        createTopicInput.value = initialTopic;
       }
       if (createWorkspaceInput) {
         createWorkspaceInput.value = (q && isUsableActiveWorkspacePath(q.activeWorkspacePath))
@@ -2239,6 +2294,21 @@ std::string browser_discussion_js() {
         createDialog.showModal();
       }
       createTopicInput?.focus();
+      if (createTopicInput && initialTopic.length > 0 &&
+          typeof createTopicInput.setSelectionRange === "function") {
+        createTopicInput.setSelectionRange(initialTopic.length, initialTopic.length);
+      }
+    }
+
+    function quoteIntoDiscussion(quoted) {
+      if (!quoted || !quoted.text) {
+        return;
+      }
+      if (isOpen()) {
+        insertQuoteIntoComposer(quoted);
+      } else {
+        openCreateDialog(quoted);
+      }
     }
 
     function submitCreateDialog() {
@@ -2637,7 +2707,14 @@ std::string browser_discussion_js() {
         return;
       }
       if (detail.event === "openDiscussion" && detail.discussionId) {
-        openDiscussion(detail.discussionId, { localInitiated: false });
+        const quoted = (typeof detail.quotedText === "string" && detail.quotedText.length > 0)
+          ? {
+              text: detail.quotedText,
+              sourceLabel: typeof detail.quotedSource === "string" ? detail.quotedSource : "",
+              language: typeof detail.quotedLanguage === "string" ? detail.quotedLanguage : "",
+            }
+          : null;
+        openDiscussion(detail.discussionId, { localInitiated: false, quoted });
         return;
       }
       if (detail.event === "discussionHandoffResult") {
@@ -3482,6 +3559,7 @@ std::string browser_discussion_js() {
       openDiscussionId,
       openCreateDialog,
       openDiscussion,
+      quoteIntoDiscussion,
       closePanel,
       handleEscapeKey,
       applyAgentQueueStatus,

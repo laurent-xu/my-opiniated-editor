@@ -155,6 +155,9 @@ message BrowserDiscussionAction {
 message OpenDiscussionEvent {
   string event = 1;
   string discussion_id = 2;
+  optional string quoted_text = 3;
+  optional string quoted_source = 4;
+  optional string quoted_language = 5;
 }
 
 message DiscussionParticipantEvent {

@@ -400,6 +400,13 @@ TEST(DiscussionReviewReducerTest, StopHookFallbackChangedAndUnchangedDiff) {
                                            SnapshotFingerprint("fp-2"), DiscussionTimestamp(500)));
   EXPECT_EQ(chk->status, ReviewCheckpointStatus::READY_FOR_MANUAL_RECHECK);
   EXPECT_NE(disc.state, AgentSessionState::WORKING);
+
+  // Delivery payload uses the stable `moe review-reply` command prefix (so persistent provider
+  // allow rules survive MOE runtime restarts) without a trailing newline.
+  std::string const payload = format_review_delivery_payload(disc, *chk);
+  EXPECT_NE(payload.find("moe review-reply --checkpoint chk-1 --pass 1"), std::string::npos);
+  EXPECT_FALSE(payload.empty());
+  EXPECT_NE(payload.back(), '\n');
 }
 
 }  // namespace

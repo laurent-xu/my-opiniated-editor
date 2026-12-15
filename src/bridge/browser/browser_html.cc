@@ -53,6 +53,7 @@ std::string browser_html() {
               <button id="file-search-open-btn" type="button" tabindex="-1" title="Open in Neovim (Enter = tab, Shift+Enter = new pane)">Open</button>
               <button id="file-search-copy-one-btn" type="button" tabindex="-1" title="Copy selected path (Hold Esc + Y)">Copy Path</button>
               <button id="file-search-copy-all-btn" type="button" tabindex="-1" title="Copy all matching paths (Hold Esc + Shift + Y)">Copy All</button>
+              <button id="file-search-discuss-btn" type="button" tabindex="-1" title="Quote selected match into a discussion">Discuss</button>
             </div>
           </div>
           <div id="file-search-error" role="alert" hidden></div>

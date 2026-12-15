@@ -758,11 +758,12 @@ void send_open_ledger_dispatch_event(std::optional<base::FileDescriptor> const v
 }
 
 void send_open_discussion_event(std::optional<base::FileDescriptor> const view_descriptor,
-                                DiscussionId const& discussion_id) {
+                                DiscussionId const& discussion_id,
+                                std::optional<QuotedPromptContext> const& quoted) {
   if (!view_descriptor.has_value()) {
     return;
   }
-  send_optional_ui_event(view_descriptor, serialize_open_discussion_event(discussion_id));
+  send_optional_ui_event(view_descriptor, serialize_open_discussion_event(discussion_id, quoted));
 }
 
 void send_discussion_detail_event(std::optional<base::FileDescriptor> const view_descriptor,
@@ -1248,6 +1249,7 @@ TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
   bool const returned_to_prompt =
       after_generation > before_generation && trays.pane_is_prompt_ready(tray_key, source.pane_id);
   bool agent_state_changed = false;
+  std::optional<AgentSessionId> completed_turn_session_id;
   if (!output->empty()) {
     AgentSessionTimestamp const now = current_agent_timestamp();
     if (trays.pane_has_foreground_process(tray_key, source.pane_id)) {
@@ -1257,13 +1259,26 @@ TrayOutputDrawResult draw_tray_output(TrayManager& trays, AgentContext& agent,
     std::vector<OscProgramStatusEvent> const status_events = parser.feed(*output);
     if (!status_events.empty()) {
       for (OscProgramStatusEvent const& event : status_events) {
-        agent_state_changed = agent.runtime.handle_program_status(tray_key, source.pane_id, event,
-                                                                  /*pane_visible=*/false, now) ||
-                              agent_state_changed;
+        std::optional<AgentSessionId> active_working_id;
+        if (event.state == OscProgramState::DONE || event.state == OscProgramState::IDLE ||
+            event.state == OscProgramState::CLEAR) {
+          if (AgentSession const* const active =
+                  agent.runtime.find_active_for_pane(tray_key, source.pane_id);
+              active != nullptr && active->state == AgentSessionState::WORKING) {
+            active_working_id = active->id;
+          }
+        }
+        bool const transitioned = agent.runtime.handle_program_status(
+            tray_key, source.pane_id, event, /*pane_visible=*/false, now);
+        agent_state_changed = transitioned || agent_state_changed;
+        if (transitioned && active_working_id.has_value()) {
+          completed_turn_session_id = std::move(active_working_id);
+        }
       }
     }
   }
   TrayOutputDrawResult const draw_result{
+      .completed_turn_session_id = std::move(completed_turn_session_id),
       .returned_to_prompt = returned_to_prompt,
       .agent_state_changed = agent_state_changed,
   };

@@ -394,10 +394,29 @@ std::string discussion_option_token(std::string_view const full_option_text) {
   return base::sha256_hex(full_option_text).substr(0U, 16U);
 }
 
-std::optional<std::string> serialize_open_discussion_event(DiscussionId const& discussion_id) {
+std::optional<std::string> serialize_open_discussion_event(
+    DiscussionId const& discussion_id, std::optional<QuotedPromptContext> const& quoted) {
   discussion_wire::OpenDiscussionEvent message;
   message.set_event("openDiscussion");
   message.set_discussion_id(discussion_id.value());
+  if (quoted.has_value() && !quoted->text.empty()) {
+    constexpr std::size_t MAX_DISCUSSION_QUOTE_BYTES = static_cast<std::size_t>(16U) * 1024U;
+    std::string_view text = quoted->text;
+    if (text.size() > MAX_DISCUSSION_QUOTE_BYTES) {
+      std::size_t limit = MAX_DISCUSSION_QUOTE_BYTES;
+      while (limit > 0U && (static_cast<unsigned char>(text[limit]) & 0xC0U) == 0x80U) {
+        --limit;
+      }
+      text = text.substr(0U, limit);
+    }
+    message.set_quoted_text(std::string(text));
+    if (!quoted->source_label.empty()) {
+      message.set_quoted_source(quoted->source_label);
+    }
+    if (!quoted->language.empty()) {
+      message.set_quoted_language(quoted->language);
+    }
+  }
   return serialize_ui_proto(message);
 }
 

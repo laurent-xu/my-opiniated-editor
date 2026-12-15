@@ -300,9 +300,9 @@ std::string browser_client_js() {
       const isArchive = agentQueue?.pickerView === "archive";
       const isSendQuote = agentQueue?.pickerMode === "sendQuote";
       parts.push(
-        `${isSendQuote ? "Send Quote to Agent" : "Agents"} (${isArchive ? "Archive" : "Recent"})`,
+        `${isSendQuote ? "Send Quote to Agent or Discussion" : "Agents"} (${isArchive ? "Archive" : "Recent"})`,
         isSendQuote
-          ? "Enter send quote to session; Tab Recent/Archive; Esc cancel"
+          ? "Enter send quote to session or discussion; Tab Recent/Archive; Esc cancel"
           : (isArchive
               ? "Tab Recent; Enter resume; Esc close"
               : "Tab Archive; Hold Esc + S priority; Hold Esc + Up/Down reorder; Hold Esc + X archive; Esc close"),
@@ -1828,6 +1828,7 @@ std::string browser_client_js() {
     getActiveTray: () => ({ key: activeTrayKey, label: activeTrayLabel }),
     sendFileSearchAction,
     sendAgentAction,
+    onDiscussQuote: (quote) => discussionPanel.quoteIntoDiscussion(quote),
     fitAndSendSize,
     focusActiveTerminal,
   });

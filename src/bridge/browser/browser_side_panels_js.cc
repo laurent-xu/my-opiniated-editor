@@ -10,6 +10,7 @@ std::string browser_side_panels_js() {
     getActiveTray,
     sendFileSearchAction,
     sendAgentAction,
+    onDiscussQuote = null,
     fitAndSendSize,
     focusActiveTerminal,
   }) {
@@ -26,6 +27,7 @@ std::string browser_side_panels_js() {
     const fileSearchOpenButton = document.getElementById("file-search-open-btn");
     const fileSearchCopyOneButton = document.getElementById("file-search-copy-one-btn");
     const fileSearchCopyAllButton = document.getElementById("file-search-copy-all-btn");
+    const fileSearchDiscussButton = document.getElementById("file-search-discuss-btn");
     const fileSearchError = document.getElementById("file-search-error");
     const fileSearchNotice = document.getElementById("file-search-notice");
     const fileSearchResults = document.getElementById("file-search-results");
@@ -432,6 +434,14 @@ std::string browser_side_panels_js() {
     fileSearchCopyAllButton.addEventListener("click", () => {
       sendFileSearchAction({ action: "copyAllPaths" });
     });
+    if (fileSearchDiscussButton) {
+      fileSearchDiscussButton.addEventListener("click", () => {
+        const quote = selectedFileSearchQuoteContext();
+        if (quote && typeof onDiscussQuote === "function") {
+          onDiscussQuote(quote);
+        }
+      });
+    }
 
     fileSearchSidePane.addEventListener("keydown", (event) => {
       if (isEscapeHeld()) {

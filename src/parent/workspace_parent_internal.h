@@ -383,6 +383,7 @@ struct TrayAgentSpawnResult {
 };
 
 struct TrayOutputDrawResult {
+  std::optional<AgentSessionId> completed_turn_session_id;
   bool returned_to_prompt = false;
   bool agent_state_changed = false;
 };
@@ -428,7 +429,8 @@ void send_ledger_snapshot_event(std::optional<base::FileDescriptor> view_descrip
 void send_open_ledger_dispatch_event(std::optional<base::FileDescriptor> view_descriptor,
                                      std::string_view item_id);
 void send_open_discussion_event(std::optional<base::FileDescriptor> view_descriptor,
-                                DiscussionId const& discussion_id);
+                                DiscussionId const& discussion_id,
+                                std::optional<QuotedPromptContext> const& quoted = std::nullopt);
 void send_discussion_detail_event(std::optional<base::FileDescriptor> view_descriptor,
                                   Discussion const& discussion,
                                   UnifiedQueueCoordinator const& queue,
@@ -587,7 +589,8 @@ std::optional<std::filesystem::path> resolve_tray_workspace_directory(
     TrayManager const& trays, std::optional<std::string_view> tray_key = std::nullopt);
 bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                            AgentContext& agent, WorkspaceServices& services, DiscussionId const& id,
-                           ParentChannels channels);
+                           ParentChannels channels,
+                           std::optional<QuotedPromptContext> const& quoted = std::nullopt);
 bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
                                      AgentContext& agent, WorkspaceServices& services,
                                      ParentChannels channels, bool browser_pane_view);

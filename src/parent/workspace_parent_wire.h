@@ -182,7 +182,9 @@ std::optional<std::string> serialize_clipboard_sync_payload(ClipboardEntry const
 
 std::optional<std::string> serialize_open_ledger_dispatch_event(std::string_view item_id);
 
-std::optional<std::string> serialize_open_discussion_event(DiscussionId const& discussion_id);
+std::optional<std::string> serialize_open_discussion_event(
+    DiscussionId const& discussion_id,
+    std::optional<QuotedPromptContext> const& quoted = std::nullopt);
 
 std::string discussion_option_token(std::string_view full_option_text);
 

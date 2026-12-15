@@ -291,6 +291,37 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   }
   EXPECT_NE(open_json->find("\"event\":\"openDiscussion\""), std::string::npos);
   EXPECT_NE(open_json->find("\"discussionId\":\"disc-9\""), std::string::npos);
+  EXPECT_EQ(open_json->find("\"quotedText\""), std::string::npos);
+
+  QuotedPromptContext const quoted{
+      .text = "int add(int a, int b) { return a + b; }",
+      .source_label = "src/math.cc:12",
+      .language = "cpp",
+  };
+  std::optional<std::string> const quoted_open_json =
+      serialize_open_discussion_event(disc.id, quoted);
+  if (!quoted_open_json.has_value()) {
+    FAIL() << "expected quoted open discussion event JSON";
+    return;
+  }
+  EXPECT_NE(quoted_open_json->find("\"quotedText\":\"int add(int a, int b) { return a + b; }\""),
+            std::string::npos);
+  EXPECT_NE(quoted_open_json->find("\"quotedSource\":\"src/math.cc:12\""), std::string::npos);
+  EXPECT_NE(quoted_open_json->find("\"quotedLanguage\":\"cpp\""), std::string::npos);
+
+  // Oversized quoted payloads truncate cleanly at a UTF-8 boundary under 16 KiB.
+  std::string huge_quote;
+  for (int i = 0; i < 6000; ++i) {
+    huge_quote.append("\xC3\xA9\xC3\xA9");
+  }
+  std::optional<std::string> const capped_open_json = serialize_open_discussion_event(
+      disc.id,
+      QuotedPromptContext{.text = huge_quote, .source_label = "big.txt:1", .language = ""});
+  if (!capped_open_json.has_value()) {
+    FAIL() << "expected capped quoted open discussion event JSON";
+    return;
+  }
+  EXPECT_LT(capped_open_json->size(), static_cast<std::size_t>(18U) * 1024U);
 
   std::optional<std::string> const detail_json =
       serialize_discussion_detail_event(disc, 1U, /*has_live_implementer=*/true);

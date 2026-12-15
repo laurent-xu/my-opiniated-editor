@@ -12043,6 +12043,114 @@ async function testDesktopAndMobileSlice3CodingReviewUi() {
   }
 }
 
+async function testDesktopSlice4QuoteIntoDiscussion() {
+  const env = createBrowserEnv(BROWSER_HTML);
+  try {
+    vm.runInContext(BROWSER_DISCUSSION_JS, env.ctx);
+    vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+    await new Promise((resolve) => setImmediate(resolve));
+    const ws = env.sockets[0];
+    ws.simulateOpen();
+    ws.simulateFrame(
+      BRIDGE_PARENT_STATUS,
+      JSON.stringify({
+        type: "parent.status",
+        trayKey: "worktree:/tmp/repo",
+        trayLabel: "repo",
+        overlay: "none",
+        paneView: { focusedPane: "1" },
+        agentQueue: {
+          sidePaneOpen: true,
+          openDiscussionId: "",
+          activeWorkspacePath: "/tmp/repo",
+          sessions: [
+            {
+              kind: "discussion",
+              id: "disc-q1",
+              topic: "Quoting Target",
+              state: "idle",
+              stateLabel: "Idle",
+              summaryRevision: 2,
+            },
+          ],
+        },
+        panes: [
+          {
+            trayKey: "worktree:/tmp/repo",
+            trayLabel: "repo",
+            paneId: "1",
+            busy: false,
+            focused: true,
+            activeTray: true,
+          },
+        ],
+      }),
+    );
+
+    // 1. File Search Discuss button when NO discussion is open opens New Discussion dialog pre-seeded with quote.
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "fileSearchResults",
+        searchId: 1,
+        rootDirectory: "/tmp/repo",
+        totalMatches: 1,
+        truncated: false,
+        items: [
+          {
+            relativePath: "src/calc.py",
+            absolutePath: "/tmp/repo/src/calc.py",
+            matchCount: 1,
+            firstLine: 2,
+            firstSnippet: "return a / b",
+          },
+        ],
+      }),
+    );
+    const discussBtn = env.document.getElementById("file-search-discuss-btn");
+    assert.ok(discussBtn, "File Search panel must include #file-search-discuss-btn");
+    discussBtn.click();
+    const createDialog = env.document.getElementById("discussion-create-dialog");
+    const createTopicInput = env.document.getElementById("discussion-create-topic");
+    assert.equal(createDialog.open, true, "Discuss button with no open discussion must open create dialog");
+    assert.ok(
+      createTopicInput.value.includes("src/calc.py:2") &&
+        createTopicInput.value.includes("```python\nreturn a / b\n```"),
+      `Create dialog topic must be pre-seeded with fenced quote, got: ${createTopicInput.value}`,
+    );
+    createDialog.close();
+
+    // 2. Server openDiscussion WITH quotedText/quotedSource/quotedLanguage opens discussion & inserts quote into nudge input.
+    ws.simulateFrame(
+      BRIDGE_UI_EVENT,
+      JSON.stringify({
+        event: "openDiscussion",
+        discussionId: "disc-q1",
+        quotedText: "if b == 0:\n    raise ValueError()",
+        quotedSource: "src/calc.py:3",
+        quotedLanguage: "python",
+      }),
+    );
+    const nudgeInput = env.document.getElementById("discussion-nudge-input");
+    assert.ok(
+      nudgeInput.value.includes("src/calc.py:3") &&
+        nudgeInput.value.includes("if b == 0:\n    raise ValueError()"),
+      `openDiscussion with quotedText must insert snippet into nudge box, got: ${nudgeInput.value}`,
+    );
+    assert.equal(env.document.activeElement, nudgeInput, "Quoted openDiscussion must focus nudge composer");
+
+    // 3. Clicking File Search Discuss while a discussion IS open appends the quote into the active nudge composer.
+    discussBtn.click();
+    assert.equal(createDialog.open, false, "Discuss button with open discussion must NOT open create dialog");
+    assert.ok(
+      nudgeInput.value.includes("src/calc.py:2") && nudgeInput.value.includes("src/calc.py:3"),
+      `Discuss button with open discussion must append to existing nudge composer, got: ${nudgeInput.value}`,
+    );
+  } finally {
+    env.cleanup();
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -12065,6 +12173,7 @@ async function main() {
   await testDesktopAndMobileRound14Hardening();
   await testDesktopAndMobileRound15Hardening();
   await testDesktopAndMobileSlice3CodingReviewUi();
+  await testDesktopSlice4QuoteIntoDiscussion();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

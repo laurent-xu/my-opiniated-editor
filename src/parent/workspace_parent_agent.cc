@@ -739,12 +739,9 @@ void reload_agent_overlay_if_open(AgentContext& agent, WorkspaceServices const& 
     return;
   }
   AgentPickerView const view = agent.overlay->view();
-  std::vector<AgentSessionPickerRow> rows =
-      agent.pending_existing_session_quote.has_value()
-          ? build_agent_picker_rows(agent.runtime, view, current_agent_timestamp())
-          : services.discussion.queue.build_unified_picker_rows(
-                agent.runtime, services.discussion.manager, view,
-                current_agent_timestamp().milliseconds_since_epoch());
+  std::vector<AgentSessionPickerRow> rows = services.discussion.queue.build_unified_picker_rows(
+      agent.runtime, services.discussion.manager, view,
+      current_agent_timestamp().milliseconds_since_epoch());
   agent.overlay->reload(view, std::move(rows), keep_id, keep_discussion_id);
 }
 
@@ -1906,8 +1903,10 @@ void open_agent_picker_for_quote(TrayManager& trays, ParentCommandDispatcher& di
   agent.pending_existing_session_quote = std::move(quoted);
   agent.overlay = AgentSessionOverlay::start(
       agent.fzf_executable, AgentPickerView::RECENT,
-      build_agent_picker_rows(agent.runtime, AgentPickerView::RECENT, current_agent_timestamp()),
-      size, std::nullopt, std::string("Send Quote to Agent"));
+      services.discussion.queue.build_unified_picker_rows(
+          agent.runtime, services.discussion.manager, AgentPickerView::RECENT,
+          current_agent_timestamp().milliseconds_since_epoch()),
+      size, std::nullopt, std::string("Send Quote to Agent or Discussion"));
 }
 
 AgentLaunchResult launch_agent_in_tray(
