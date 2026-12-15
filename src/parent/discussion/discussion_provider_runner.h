@@ -25,7 +25,7 @@ namespace moe::parent {
 
 struct DiscussionProviderCommandConfig {
   AgentProviderCommands commands;
-  std::chrono::milliseconds turn_timeout = std::chrono::seconds(180);
+  std::chrono::milliseconds turn_timeout = std::chrono::seconds(360);
   std::chrono::milliseconds cancel_grace_period = std::chrono::milliseconds(200);
   std::optional<std::filesystem::path> scratch_directory = std::nullopt;
 };

@@ -104,6 +104,7 @@ TEST(DiscussionProviderCommandBuilderTest, BuildsAgyAndClaudeCommandsWithVerifie
       build_provider_turn_command(AgentProvider::ANTIGRAVITY, loc, "design it", config);
   EXPECT_FALSE(contains_arg(agy_cmd.argv, "--mode"));
   EXPECT_TRUE(contains_arg(agy_cmd.argv, "--disable-slash-commands"));
+  EXPECT_TRUE(contains_arg(agy_cmd.argv, "--sandbox"));
   EXPECT_TRUE(contains_arg(agy_cmd.argv, "--output-format"));
   EXPECT_TRUE(contains_arg(agy_cmd.argv, "stream-json"));
   EXPECT_TRUE(contains_arg(agy_cmd.argv, "--print-timeout"));
@@ -112,13 +113,29 @@ TEST(DiscussionProviderCommandBuilderTest, BuildsAgyAndClaudeCommandsWithVerifie
   ASSERT_NE(settings_it, agy_cmd.argv.end());
   ASSERT_NE(std::next(settings_it), agy_cmd.argv.end());
   std::string const& settings_json = *std::next(settings_it);
-  EXPECT_NE(settings_json.find("\"toolPermission\":\"request-review\""), std::string::npos);
+  EXPECT_NE(settings_json.find("\"toolPermission\":\"proceed-in-sandbox\""), std::string::npos);
   EXPECT_NE(settings_json.find("\"write_file(*)\""), std::string::npos);
-  EXPECT_NE(settings_json.find("\"command(*)\""), std::string::npos);
+  EXPECT_NE(settings_json.find("\"write_file(/tmp/repo)\""), std::string::npos);
+  EXPECT_EQ(settings_json.find("\"command(*)\""), std::string::npos);
   EXPECT_NE(settings_json.find("\"mcp(*)\""), std::string::npos);
   EXPECT_FALSE(contains_arg(agy_cmd.argv, "--json-schema"));
   EXPECT_EQ(agy_cmd.argv.back(), "design it");
   cleanup_built_turn_command_files(agy_cmd);
+
+  // Unusual workspace paths containing glob/delimiter characters fall back conservatively to
+  // request-review + command(*) deny because agy's literal sandbox deny parser rejects globs.
+  DiscussionLocation glob_loc = loc;
+  glob_loc.workspace_path = "/tmp/repo[1]";
+  BuiltProviderTurnCommand const glob_agy_cmd =
+      build_provider_turn_command(AgentProvider::ANTIGRAVITY, glob_loc, "design it", config);
+  EXPECT_FALSE(contains_arg(glob_agy_cmd.argv, "--sandbox"));
+  auto const glob_settings_it = std::ranges::find(glob_agy_cmd.argv, "--settings");
+  ASSERT_NE(glob_settings_it, glob_agy_cmd.argv.end());
+  ASSERT_NE(std::next(glob_settings_it), glob_agy_cmd.argv.end());
+  std::string const& glob_settings_json = *std::next(glob_settings_it);
+  EXPECT_NE(glob_settings_json.find("\"toolPermission\":\"request-review\""), std::string::npos);
+  EXPECT_NE(glob_settings_json.find("\"command(*)\""), std::string::npos);
+  cleanup_built_turn_command_files(glob_agy_cmd);
 
   // Oversized prompt spills to a private temp file and allows read_file on that exact file inside
   // the session-only --settings JSON while keeping all write/command deny rules intact.
@@ -936,6 +953,33 @@ TEST(DiscussionProviderRunnerTest,
   EXPECT_FALSE(res.payload.has_value());
   ASSERT_TRUE(res.failure.has_value());
   EXPECT_NE(require_value(res.failure).message.find("oversized JSONL"), std::string::npos);
+}
+
+TEST(DiscussionProviderRunnerTest, MissingProviderExecutableSurfacesClearPathDiagnostic) {
+  std::filesystem::path const root = unique_temp_dir("missing_executable");
+  std::filesystem::path const workspace = root / "ws";
+  std::filesystem::create_directories(workspace);
+
+  DiscussionLocation loc{
+      .tray_key = "anonymous:1",
+      .tray_label = "demo",
+      .workspace_path = workspace,
+      .is_git_repository = false,
+  };
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {"definitely-nonexistent-agy-binary-xyz"};
+  config.scratch_directory = root / "scratch";
+  config.turn_timeout = std::chrono::seconds(10);
+
+  DiscussionTurnExecutionResult const res =
+      execute_discussion_turn(AgentProvider::ANTIGRAVITY, loc, "prompt", 1U, config);
+  EXPECT_FALSE(res.payload.has_value());
+  ASSERT_TRUE(res.failure.has_value());
+  EXPECT_NE(require_value(res.failure).message.find("exit status 127"), std::string::npos);
+  EXPECT_NE(require_value(res.failure).message.find("command not found in PATH"),
+            std::string::npos);
+  EXPECT_NE(res.stderr_diagnostics.find("definitely-nonexistent-agy-binary-xyz"),
+            std::string::npos);
 }
 
 }  // namespace

@@ -143,21 +143,26 @@ results into one provider-neutral `DiscussionTurnResult`.
     approval requests immediately if user config defaults to human approval.
   - Note for future profiling: if native resume is ever tested later,
     `--sandbox read-only` must precede the `resume` subcommand.
-- **Antigravity (`agy`)** (verified live against `agy 1.5.21`):
+- **Antigravity (`agy`)** (verified live against installed `agy`):
   - Command:
-    `agy --disable-slash-commands --output-format stream-json --print-timeout <duration> --settings '<session_readonly_json>' -p <prompt>`
+    `agy --disable-slash-commands --sandbox --output-format stream-json --print-timeout <duration> --settings '<session_readonly_json>' -p <prompt>`
     where `<session_readonly_json>` is an inline session-scoped `--settings`
     policy:
-    `{"toolPermission":"request-review","permissions":{"deny":["write_file(*)","command(*)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}`.
+    `{"toolPermission":"proceed-in-sandbox","permissions":{"deny":["write_file(*)","write_file(<workspace_path>)","read_url(*)","execute_url(*)","download_url(*)","mcp(*)"]}}`.
   - Do **not** rely on bare `--mode plan` for read-only enforcement: live probes
-    on `agy 1.5.21` confirmed `--mode plan` only performs prompt-level `/plan`
-    expansion (and writes `implementation_plan.md` artifacts) while leaving
-    `write_file` and `run_command` callable. Session-scoped `--settings` with
-    wildcard `action(*)` `deny` rules (`Deny > Ask > Allow`, enforced in every
-    preset) was live-verified on `agy 1.5.21` to hard-block `write_file`,
-    `edit_file`, and `run_command` while allowing workspace `read_file` calls
-    and safely pairing with `--disable-slash-commands` (preventing leading `/`
-    user text from invoking slash commands).
+    confirmed `--mode plan` only performs prompt-level `/plan` expansion (and
+    writes `implementation_plan.md` artifacts) while leaving `write_file` and
+    `run_command` callable. Likewise, denying `command(*)` outright breaks
+    read-only directory listing and search because `agy` uses `run_command`
+    for `ls`/`rg`/`find`. Instead, combining `--sandbox`,
+    `"toolPermission":"proceed-in-sandbox"`, `"write_file(*)"`, and literal
+    `"write_file(<workspace_path>)"` was live-verified to allow fast read-only
+    commands (`ls`, `rg`, `git status`/`log`/`diff`) while mounting the
+    workspace read-only in the kernel sandbox (`Read-only file system` on
+    shell writes), hard-denying `write_file`/`edit_file`/URL/MCP tools, and
+    blocking unsandboxed commands (with conservative fallback to
+    `request-review` + `command(*)` deny if a workspace path contains
+    glob/delimiter characters unsupported by the literal sandbox deny parser).
   - Note: read-only enforcement is distinct from strict outside-workspace read
     confinement; do not claim full filesystem read isolation until separately
     verified.

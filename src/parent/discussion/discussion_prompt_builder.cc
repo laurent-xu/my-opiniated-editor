@@ -89,7 +89,9 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
       << ") of a multi-provider read-only architecture discussion.\n";
   out << "Workspace: " << discussion.location.workspace_path.string() << " ("
       << (discussion.location.is_git_repository ? "git repository" : "non-git directory") << ")\n";
-  out << "Do not edit any files.\n\n";
+  out << "Do not edit any files. Keep codebase inspection targeted to the files directly relevant "
+         "to this turn (avoid exhaustive repo-wide audits) so you finish promptly with a concise "
+         "proposal or critique and the required terminal JSON trailer.\n\n";
 
   out << "## Topic\n" << discussion.topic << "\n\n";
 

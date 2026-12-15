@@ -79,13 +79,64 @@ BoundedFileReadResult read_bounded_file_if_present(std::filesystem::path const& 
   return {.contents = std::move(contents), .error = std::nullopt};
 }
 
-std::string build_agy_readonly_settings_json(
+bool is_literal_sandbox_path(std::string_view const path) {
+  return !path.empty() && path.find_first_of("*?[]()\n\r") == std::string_view::npos;
+}
+
+void write_all_async_signal_safe(int const fd, char const* data, std::size_t length) noexcept {
+  while (length > 0U) {
+    ssize_t const written = ::write(fd, data, length);
+    if (written > 0) {
+      data += static_cast<std::size_t>(written);
+      length -= static_cast<std::size_t>(written);
+    } else if (written < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
+    }
+  }
+}
+
+struct AgyReadOnlyCommandPolicy {
+  bool enable_sandbox = false;
+  std::string settings_json;
+};
+
+AgyReadOnlyCommandPolicy build_agy_readonly_command_policy(
+    std::filesystem::path const& workspace_path,
     std::optional<std::filesystem::path> const& allow_prompt_file) {
   discussion_wire::AgySessionSettingsWire settings;
-  settings.set_tool_permission("request-review");
   discussion_wire::AgyPermissionsConfigWire* const permissions = settings.mutable_permissions();
-  permissions->add_deny("write_file(*)");
-  permissions->add_deny("command(*)");
+
+  std::string const raw_workspace = workspace_path.string();
+  std::error_code canonical_error;
+  std::filesystem::path const canonical_path =
+      std::filesystem::weakly_canonical(workspace_path, canonical_error);
+  std::string const canonical_workspace =
+      canonical_error == std::error_code{} ? canonical_path.string() : std::string{};
+  bool const can_sandbox_workspace_readonly =
+      is_literal_sandbox_path(raw_workspace) &&
+      (canonical_workspace.empty() || is_literal_sandbox_path(canonical_workspace));
+
+  bool enable_sandbox = false;
+  if (can_sandbox_workspace_readonly) {
+    // Enable agy's kernel terminal sandbox with workspace write_file(<path>) denied so read-only
+    // exploration commands (ls, rg, find, git status/log/diff) work natively while the kernel
+    // mounts the workspace read-only (EROFS) and blocks network/write_file/edit_file/MCP calls.
+    enable_sandbox = true;
+    settings.set_tool_permission("proceed-in-sandbox");
+    permissions->add_deny("write_file(*)");
+    permissions->add_deny("write_file(" + raw_workspace + ")");
+    if (!canonical_workspace.empty() && canonical_workspace != raw_workspace) {
+      permissions->add_deny("write_file(" + canonical_workspace + ")");
+    }
+  } else {
+    // Fallback for unusual workspace paths containing glob/delimiter characters that agy's
+    // literal sandbox deny parser rejects: deny all shell commands outright.
+    settings.set_tool_permission("request-review");
+    permissions->add_deny("write_file(*)");
+    permissions->add_deny("command(*)");
+  }
   permissions->add_deny("read_url(*)");
   permissions->add_deny("execute_url(*)");
   permissions->add_deny("download_url(*)");
@@ -102,7 +153,10 @@ std::string build_agy_readonly_settings_json(
     throw std::runtime_error("failed to serialize agy read-only settings JSON: " +
                              std::string(status.message()));
   }
-  return serialized;
+  return AgyReadOnlyCommandPolicy{
+      .enable_sandbox = enable_sandbox,
+      .settings_json = std::move(serialized),
+  };
 }
 
 void set_nonblocking(base::FileDescriptor const fd) {
@@ -219,10 +273,15 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
     if (outcome.exit_status.has_value()) {
       detail += " (exit status " + std::to_string(outcome.exit_status->value()) + ")";
     }
-    if (extraction.provider_error.has_value()) {
-      detail += ": " + *extraction.provider_error;
-    } else if (!extraction.stderr_diagnostics.empty()) {
+    bool const no_stdout_payload =
+        outcome.stdout_bytes.empty() &&
+        (!last_message_contents.has_value() || last_message_contents->empty());
+    bool const prefer_stderr = !extraction.stderr_diagnostics.empty() &&
+                               (no_stdout_payload || !extraction.provider_error.has_value());
+    if (prefer_stderr) {
       detail += ": " + extraction.stderr_diagnostics;
+    } else if (extraction.provider_error.has_value()) {
+      detail += ": " + *extraction.provider_error;
     }
     attempt.failure = DiscussionTurnFailureInput{
         .attempt_id = 0U,
@@ -310,13 +369,18 @@ BuiltProviderTurnCommand build_provider_turn_command(
         built.cleanup_files.push_back(*oversized_prompt_file);
       }
 
+      AgyReadOnlyCommandPolicy const policy =
+          build_agy_readonly_command_policy(location.workspace_path, oversized_prompt_file);
       built.argv.emplace_back("--disable-slash-commands");
+      if (policy.enable_sandbox) {
+        built.argv.emplace_back("--sandbox");
+      }
       built.argv.emplace_back("--output-format");
       built.argv.emplace_back("stream-json");
       built.argv.emplace_back("--print-timeout");
       built.argv.push_back(format_timeout_seconds_arg(config.turn_timeout));
       built.argv.emplace_back("--settings");
-      built.argv.push_back(build_agy_readonly_settings_json(oversized_prompt_file));
+      built.argv.push_back(policy.settings_json);
       built.argv.emplace_back("-p");
       if (oversized_prompt_file.has_value()) {
         built.argv.push_back("Read and follow the full discussion prompt stored in: " +
@@ -468,8 +532,10 @@ DiscussionSubprocess DiscussionSubprocess::start(std::vector<std::string> const&
   // Prepare exec argv and working-directory pointers BEFORE fork() so the child performs zero
   // heap allocations between fork() and execvp().
   std::vector<char*> exec_argv = build_exec_argv(argv);
+  std::size_t const exec_argv0_len = argv.front().size();
   std::string const cwd_storage = working_directory.string();
   char const* const cwd_cstr = cwd_storage.empty() ? nullptr : cwd_storage.c_str();
+  std::size_t const cwd_len = cwd_storage.size();
   int const child_stdin_fd = child_stdin_read.get().value();
   int const child_stdout_fd = child_stdout_write.get().value();
   int const child_stderr_fd = child_stderr_write.get().value();
@@ -496,10 +562,31 @@ DiscussionSubprocess DiscussionSubprocess::start(std::vector<std::string> const&
     static_cast<void>(::close(child_stderr_fd));
 
     if (cwd_cstr != nullptr && ::chdir(cwd_cstr) != 0) {
+      static constexpr std::string_view CHDIR_PREFIX = "failed to chdir to '";
+      static constexpr std::string_view CHDIR_SUFFIX = "'\n";
+      write_all_async_signal_safe(STDERR_FILENO, CHDIR_PREFIX.data(), CHDIR_PREFIX.size());
+      write_all_async_signal_safe(STDERR_FILENO, cwd_cstr, cwd_len);
+      write_all_async_signal_safe(STDERR_FILENO, CHDIR_SUFFIX.data(), CHDIR_SUFFIX.size());
       ::_exit(126);
     }
     ::execvp(exec_argv[0], exec_argv.data());
-    ::_exit(127);
+    int const exec_errno = errno;
+    static constexpr std::string_view EXEC_PREFIX = "failed to execute '";
+    static constexpr std::string_view NOT_FOUND_SUFFIX = "': command not found in PATH\n";
+    static constexpr std::string_view PERM_DENIED_SUFFIX = "': permission denied\n";
+    static constexpr std::string_view EXEC_FAILED_SUFFIX = "': execvp failed\n";
+    write_all_async_signal_safe(STDERR_FILENO, EXEC_PREFIX.data(), EXEC_PREFIX.size());
+    write_all_async_signal_safe(STDERR_FILENO, exec_argv[0], exec_argv0_len);
+    if (exec_errno == ENOENT) {
+      write_all_async_signal_safe(STDERR_FILENO, NOT_FOUND_SUFFIX.data(), NOT_FOUND_SUFFIX.size());
+    } else if (exec_errno == EACCES) {
+      write_all_async_signal_safe(STDERR_FILENO, PERM_DENIED_SUFFIX.data(),
+                                  PERM_DENIED_SUFFIX.size());
+    } else {
+      write_all_async_signal_safe(STDERR_FILENO, EXEC_FAILED_SUFFIX.data(),
+                                  EXEC_FAILED_SUFFIX.size());
+    }
+    ::_exit(exec_errno == ENOENT ? 127 : 126);
   }
 
   // Ensure the child's process group is established and transfer ownership immediately so any

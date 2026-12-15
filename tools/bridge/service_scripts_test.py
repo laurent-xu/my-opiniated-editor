@@ -370,6 +370,57 @@ class ServiceScriptsTest(unittest.TestCase):
                 ],
             )
 
+    def test_runner_appends_user_profile_bins_without_overriding_path_precedence(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            repo_root = root / "repo"
+            runner = self.prepare_runner(repo_root)
+            fake_home = root / "home"
+            user_bin = fake_home / ".local" / "bin"
+            nix_profile_bin = fake_home / ".nix-profile" / "bin"
+            existing_bin = root / "priority-bin"
+            user_bin.mkdir(parents=True)
+            nix_profile_bin.mkdir(parents=True)
+            existing_bin.mkdir(parents=True)
+
+            state_directory = (
+                repo_root / "state/my-opiniated-editor/instances/port-8765"
+            )
+            runtime = state_directory / "runtime"
+            runtime.mkdir(parents=True)
+            bridge = runtime / "parent_ws_bridge"
+            bridge.write_text(
+                "#!/usr/bin/env bash\n"
+                'printf "PATH=%s\\n" "$PATH" > "$MOE_TEST_LOG"\n',
+                encoding="utf-8",
+            )
+            bridge.chmod(0o755)
+            parent = runtime / "workspace_parent"
+            parent.touch()
+            parent.chmod(0o755)
+
+            log_path = root / "path.log"
+            env = {
+                **self.runner_environment(repo_root / "state", log_path),
+                "HOME": str(fake_home),
+                "PATH": f"{existing_bin}{os.pathsep}{os.environ['PATH']}",
+            }
+            subprocess.run(
+                [self.bash, runner, "18765", "8765"],
+                env=env,
+                check=True,
+            )
+
+            logged_path = log_path.read_text(encoding="utf-8").strip()
+            self.assertTrue(logged_path.startswith("PATH="))
+            entries = logged_path.removeprefix("PATH=").split(os.pathsep)
+            self.assertEqual(entries[0], str(existing_bin))
+            self.assertIn(str(user_bin), entries)
+            self.assertIn(str(nix_profile_bin), entries)
+            self.assertLess(
+                entries.index(str(existing_bin)), entries.index(str(user_bin))
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

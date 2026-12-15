@@ -44,6 +44,37 @@ if [[ ! -x "${runtime}/parent_ws_bridge" || ! -x "${runtime}/workspace_parent" ]
 fi
 runtime="$(cd -- "${runtime}" && pwd -P)"
 
+# Systemd user units on NixOS often run with a minimal PATH that omits user
+# and system profile bin directories where agent CLIs (agy, codex, claude)
+# live. Append standard existing bin directories without overriding earlier
+# entries in PATH.
+append_path_if_dir() {
+  local dir="$1"
+  if [[ -d "${dir}" && ":${PATH:-}:" != *":${dir}:"* ]]; then
+    PATH="${PATH:+${PATH}:}${dir}"
+  fi
+}
+
+user_name="${USER:-}"
+if [[ -z "${user_name}" ]]; then
+  user_name="$(id -un 2>/dev/null || true)"
+fi
+if [[ -n "${HOME:-}" ]]; then
+  append_path_if_dir "${HOME}/bin"
+  append_path_if_dir "${HOME}/.local/bin"
+  append_path_if_dir "${HOME}/.nix-profile/bin"
+  append_path_if_dir "${HOME}/.local/state/nix/profile/bin"
+fi
+if [[ -n "${user_name}" ]]; then
+  append_path_if_dir "/etc/profiles/per-user/${user_name}/bin"
+fi
+append_path_if_dir "/nix/var/nix/profiles/default/bin"
+append_path_if_dir "/run/current-system/sw/bin"
+append_path_if_dir "/usr/local/bin"
+append_path_if_dir "/usr/bin"
+append_path_if_dir "/bin"
+export PATH
+
 cd "${worktree}"
 
 exec "${runtime}/parent_ws_bridge" \
