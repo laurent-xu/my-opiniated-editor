@@ -7001,8 +7001,10 @@ sleep 60
 
         mode_file = tmp_dir / "r15-codex-mode.txt"
         handoff1_pid_file = tmp_dir / "r15-handoff1.pid"
+        handoff1_release_file = tmp_dir / "r15-handoff1.release"
         ordinary_pid_file = tmp_dir / "r15-ordinary.pid"
         handoff2_pid_file = tmp_dir / "r15-handoff2.pid"
+        handoff2_release_file = tmp_dir / "r15-handoff2.release"
         unrelated_pid_file = tmp_dir / "r15-unrelated.pid"
 
         unrelated_cmd = write_executable_script(
@@ -7048,6 +7050,9 @@ if [ "$MODE" = "handoff_exit_clean" ]; then
   echo $$ > "{handoff1_pid_file}"
   printf '{{"hook_event_name":"SessionStart","session_id":"conv-r15-ho-1"}}' \\
     | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  while [ ! -f "{handoff1_release_file}" ]; do
+    sleep 0.02
+  done
   printf '{{"hook_event_name":"Stop","session_id":"conv-r15-ho-1"}}' \\
     | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
   exit 0
@@ -7065,6 +7070,9 @@ if [ "$MODE" = "handoff_exit_clean_2" ]; then
   echo $$ > "{handoff2_pid_file}"
   printf '{{"hook_event_name":"SessionStart","session_id":"conv-r15-ho-2"}}' \\
     | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+  while [ ! -f "{handoff2_release_file}" ]; do
+    sleep 0.02
+  done
   printf '{{"hook_event_name":"Stop","session_id":"conv-r15-ho-2"}}' \\
     | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
   exit 0
@@ -7134,13 +7142,27 @@ sleep 60
             ho1_session_id = ho1.get("sessionId")
             self.assertTrue(ho1_session_id)
             ho1_pid = int(wait_for_file(handoff1_pid_file, timeout_seconds=5.0).strip())
+            handoff1_release_file.write_text("exit\n", encoding="utf-8")
             wait_for_process_exit(ho1_pid, timeout_seconds=5.0)
 
-            # Wait for pane 1 to return cleanly to the shell prompt.
-            client.send_pane_input(
-                "anonymous:1", pane1_id, shell_marker_command("R15_SHELL_BACK_1")
+            # Wait for authoritative parent.status confirming handoff #1 closed cleanly and
+            # pane 1 returned to an idle shell prompt (busy=False) before reusing the pane.
+            client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion"
+                    and r.get("id") == ho1_session_id
+                    and r.get("state") == "closed"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                )
+                and any(
+                    p.get("trayKey") == "anonymous:1"
+                    and int(p.get("paneId")) == pane1_id
+                    and p.get("busy") is False
+                    for p in s.get("panes", [])
+                ),
+                "handoff #1 closed and pane 1 returned to idle shell prompt",
+                timeout_seconds=8.0,
             )
-            client.read_pane_output_until("R15_SHELL_BACK_1", timeout_seconds=5.0)
 
             # 2. Reuse that exact same single-pane tray (pane 1) for an ordinary interactive agent.
             mode_file.write_text("ordinary_interactive\n", encoding="utf-8")
@@ -7202,6 +7224,7 @@ sleep 60
                 "ordinary agent archive initiated or pending confirmation",
                 timeout_seconds=5.0,
             )
+            final_arch_status = arch_ord_status
             pending_arch = arch_ord_status.get("agentQueue", {}).get("pendingArchive")
             if (
                 isinstance(pending_arch, dict)
@@ -7217,7 +7240,7 @@ sleep 60
                         "confirmed": True,
                     }
                 )
-                client.read_parent_status_where(
+                final_arch_status = client.read_parent_status_where(
                     lambda s: not any(
                         r.get("kind") != "discussion" and r.get("id") == ord_session_id
                         for r in s.get("agentQueue", {}).get("sessions", [])
@@ -7229,10 +7252,32 @@ sleep 60
 
             # 4. Flip-side guard: After verified handoff #2 exits and user starts an unrelated
             #    shell command in the single pane, archiving exited handoff #2 MUST NOT kill it!
-            client.send_pane_input(
-                "anonymous:1", pane1_id, shell_marker_command("R15_SHELL_BACK_2")
-            )
-            client.read_pane_output_until("R15_SHELL_BACK_2", timeout_seconds=5.0)
+            def pane1_is_idle(s):
+                return any(
+                    p.get("trayKey") == "anonymous:1"
+                    and int(p.get("paneId")) == pane1_id
+                    and p.get("busy") is False
+                    for p in s.get("panes", [])
+                )
+
+            if not pane1_is_idle(final_arch_status):
+                idle_deadline = time.monotonic() + 8.0
+                while time.monotonic() < idle_deadline:
+                    client.send_discussion_action(
+                        {"action": "open", "discussionId": "disc-1"}
+                    )
+                    probe_status = client.read_parent_status_where(
+                        lambda s: True,
+                        "poll parent.status for idle pane 1 after ordinary archive",
+                        timeout_seconds=2.0,
+                    )
+                    if pane1_is_idle(probe_status):
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail(
+                        "pane 1 did not return to idle shell prompt after archive"
+                    )
             client.send_discussion_action(
                 {"action": "refreshDetail", "discussionId": "disc-1"}
             )
@@ -7264,12 +7309,32 @@ sleep 60
             ho2_session_id = ho2.get("sessionId")
             self.assertTrue(ho2_session_id)
             ho2_pid = int(wait_for_file(handoff2_pid_file, timeout_seconds=5.0).strip())
+            handoff2_release_file.write_text("exit\n", encoding="utf-8")
             wait_for_process_exit(ho2_pid, timeout_seconds=5.0)
-
-            client.send_pane_input(
-                "anonymous:1", pane1_id, shell_marker_command("R15_SHELL_BACK_3")
+            after_ho2_status = client.read_parent_status_where(
+                lambda s: any(
+                    r.get("kind") != "discussion"
+                    and r.get("id") == ho2_session_id
+                    and r.get("state") == "closed"
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                )
+                and any(
+                    p.get("trayKey") == "anonymous:1"
+                    and int(p.get("paneId")) == pane1_id
+                    and p.get("busy") is False
+                    for p in s.get("panes", [])
+                ),
+                "handoff #2 closed and pane 1 returned to idle shell prompt",
+                timeout_seconds=8.0,
             )
-            client.read_pane_output_until("R15_SHELL_BACK_3", timeout_seconds=5.0)
+            self.assertEqual(
+                [
+                    int(p["paneId"])
+                    for p in after_ho2_status["panes"]
+                    if p.get("trayKey") == "anonymous:1"
+                ],
+                [pane1_id],
+            )
             client.send_pane_input(
                 "anonymous:1",
                 pane1_id,
