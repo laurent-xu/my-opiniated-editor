@@ -204,6 +204,8 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
     state_changed =
         registry.update_prompt_snippet(session_id, *parsed.prompt_snippet) || state_changed;
   }
+  bool const is_turn_finished =
+      parsed.event.has_value() && std::holds_alternative<AgentTurnCompleted>(*parsed.event);
   if (parsed.event.has_value()) {
     static_cast<void>(apply_agent_lifecycle_event(registry, *parsed.event));
   }
@@ -218,6 +220,7 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
   }
   return {.state_changed = state_changed,
           .activity_updated = activity_updated,
+          .turn_finished = is_turn_finished,
           .session_id = session_id,
           .error = std::nullopt};
 }

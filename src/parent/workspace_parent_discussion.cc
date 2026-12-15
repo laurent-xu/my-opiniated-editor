@@ -19,6 +19,8 @@
 #include "src/parent/discussion/discussion_id.h"
 #include "src/parent/discussion/discussion_manager.h"
 #include "src/parent/discussion/discussion_queue_projection.h"
+#include "src/parent/discussion/discussion_review_reducer.h"
+#include "src/parent/discussion/discussion_snapshot.h"
 #include "src/parent/ledger/ledger_types.h"
 #include "src/parent/tray/tray_id_kind.h"
 #include "src/parent/tray/tray_number.h"
@@ -454,10 +456,16 @@ void finalize_discussion_handoff_launch(
   if (extra_warning.has_value() && !extra_warning->empty()) {
     warning_detail = *extra_warning;
   }
+  std::optional<std::string> implementer_start_commit;
+  if (Discussion const* const current = manager.find(handoff.discussion_id);
+      current != nullptr && current->location.is_git_repository) {
+    implementer_start_commit = capture_git_head_commit(current->location.workspace_path);
+  }
   try {
     disc_persisted = manager.record_handoff(
         handoff.discussion_id, handoff.provider, handoff.approved_prompt, session_id,
-        current_discussion_timestamp(), handoff.approved_summary_revision);
+        current_discussion_timestamp(), handoff.approved_summary_revision,
+        std::move(implementer_start_commit));
     if (!disc_persisted) {
       if (!warning_detail.empty()) {
         warning_detail += "; ";
@@ -990,6 +998,129 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
         sources_invalidated = agent.overlay != nullptr;
       }
     }
+  } else if (kind == "reviewDiff") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      std::optional<std::string> test_output;
+      if (!base::trim_ascii_whitespace(action.test_output).empty()) {
+        test_output = action.test_output;
+      }
+      CodingReviewStartResult const started =
+          manager.start_coding_review(*id, std::move(test_output), now);
+      if (!started.checkpoint_id.has_value()) {
+        manager.set_status_notice(started.error.value_or("Unable to start coding diff review."));
+      } else {
+        queue.sync_from_sources(agent.runtime, manager);
+        reload_agent_overlay_if_open(agent, services);
+        redraw = agent.overlay != nullptr;
+      }
+      if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+      }
+      publish = true;
+    }
+  } else if (kind == "sendReviewFindings") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      Discussion const* const existing = manager.find(*id);
+      CodingReviewCheckpoint const* const checkpoint =
+          existing != nullptr ? latest_review_checkpoint(*existing) : nullptr;
+      if (existing == nullptr || checkpoint == nullptr) {
+        manager.set_status_notice("No active coding review checkpoint found to deliver.");
+        publish = true;
+      } else if ((!action.checkpoint_id.empty() &&
+                  action.checkpoint_id != checkpoint->id.value()) ||
+                 (action.pass_number != 0U && action.pass_number != checkpoint->pass_number)) {
+        manager.set_status_notice(
+            "Review checkpoint or pass changed before delivery -- inspect the latest review.");
+        send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
+        publish = true;
+      } else if (checkpoint->status != ReviewCheckpointStatus::FINDINGS_READY) {
+        manager.set_status_notice("Review findings are not ready to send for this checkpoint.");
+        send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
+        publish = true;
+      } else {
+        AgentSession const* const bound = agent.runtime.find(checkpoint->implementer_session_id);
+        bool const live_pane =
+            bound != nullptr && bound->state != AgentSessionState::ARCHIVED &&
+            bound->state != AgentSessionState::CLOSED &&
+            pane_owned_by_live_agent_session(agent, trays, bound->location.tray_key,
+                                             bound->location.pane_id, bound->id);
+        if (!live_pane) {
+          manager.set_status_notice("Bound implementer session (" +
+                                    checkpoint->implementer_session_id.value() +
+                                    ") is no longer live on its pane -- inspect pane or hand off "
+                                    "a new implementer.");
+          send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
+          publish = true;
+        } else {
+          DiscussionSnapshotCaptureResult const fresh_snap =
+              capture_discussion_snapshot(DiscussionSnapshotRequest{
+                  .workspace_path = existing->location.workspace_path,
+                  .explicit_base_commit = existing->explicit_diff_base,
+                  .implementer_start_commit = existing->implementer_start_commit,
+              });
+          if (!fresh_snap.snapshot.has_value()) {
+            manager.set_status_notice(
+                fresh_snap.error.value_or("Failed to verify workspace snapshot before delivery."));
+            send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
+            publish = true;
+          } else {
+            CheckpointId const target_checkpoint_id = checkpoint->id;
+            std::uint32_t const target_pass_number = checkpoint->pass_number;
+            AgentSessionId const bound_id = bound->id;
+            std::string const bound_tray_key = bound->location.tray_key;
+            PaneId const bound_pane_id = bound->location.pane_id;
+            SnapshotFingerprint const expected_fp = fresh_snap.snapshot->fingerprint;
+
+            CodingReviewDeliveryResult const delivered = manager.deliver_review_findings(
+                *id, target_checkpoint_id, target_pass_number, expected_fp, now);
+            if (!delivered.ok) {
+              manager.set_status_notice(delivered.error.empty()
+                                            ? "Review findings could not be delivered."
+                                            : delivered.error);
+            } else {
+              Discussion const* const updated = manager.find(*id);
+              CodingReviewCheckpoint const* const updated_chk =
+                  updated != nullptr ? latest_review_checkpoint(*updated) : nullptr;
+              if (updated != nullptr && updated_chk != nullptr) {
+                std::string const payload_text =
+                    format_review_delivery_payload(*updated, *updated_chk);
+                bool const enqueued =
+                    enqueue_pane_paste(trays, agent, services.clipboard,
+                                       PanePasteRequest{
+                                           .tray_key = bound_tray_key,
+                                           .pane_id = bound_pane_id,
+                                           .text = payload_text,
+                                           .submit_enter_after = true,
+                                           .expected_agent_session_id = bound_id,
+                                           .review_delivery_guard =
+                                               PendingReviewDeliveryGuard{
+                                                   .discussion_id = *id,
+                                                   .checkpoint_id = target_checkpoint_id,
+                                                   .pass_number = target_pass_number,
+                                                   .expected_fingerprint = expected_fp,
+                                               },
+                                       },
+                                       &services.discussion, channels.view);
+                if (!enqueued) {
+                  static_cast<void>(manager.mark_review_stale(
+                      *id, target_checkpoint_id, target_pass_number,
+                      "Unable to write review findings to implementer pane.", now));
+                }
+              }
+            }
+            queue.sync_from_sources(agent.runtime, manager);
+            reload_agent_overlay_if_open(agent, services);
+            if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+              send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+            }
+            redraw = agent.overlay != nullptr;
+            publish = true;
+          }
+        }
+      }
+    }
   } else if (kind == "handoff") {
     auto fail_handoff = [&](std::string const& message) {
       manager.set_status_notice(message);
@@ -1222,6 +1353,79 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
       .sources_invalidated = true,
       .redraw = created.redraw,
   };
+}
+
+IpcJsonResult handle_workspace_review_reply_ipc(TrayManager const& trays, AgentContext const& agent,
+                                                WorkspaceServices& services,
+                                                ReviewReplyIpcRequest const& request,
+                                                ParentChannels const channels,
+                                                bool& review_updated) {
+  static_cast<void>(trays);
+  if (!is_valid_agent_identifier(request.session_id)) {
+    return {.ok = false, .json = {}, .error = "invalid session_id"};
+  }
+  if (!is_valid_discussion_identifier(request.checkpoint_id)) {
+    return {.ok = false, .json = {}, .error = "invalid checkpoint_id"};
+  }
+  std::optional<ReviewReplyKind> kind;
+  if (request.kind == "fixed") {
+    kind = ReviewReplyKind::FIXED;
+  } else if (request.kind == "rebuttal") {
+    kind = ReviewReplyKind::REBUTTAL;
+  } else if (request.kind == "need_user") {
+    kind = ReviewReplyKind::NEED_USER;
+  } else {
+    return {.ok = false, .json = {}, .error = "invalid review_reply kind"};
+  }
+
+  std::vector<ReviewFindingStance> stances;
+  stances.reserve(request.finding_stances.size());
+  for (ReviewFindingStanceIpcEntry const& entry : request.finding_stances) {
+    if (!is_valid_discussion_identifier(entry.finding_id) || entry.resolution_revision == 0U) {
+      return {.ok = false, .json = {}, .error = "invalid finding stance identifier or revision"};
+    }
+    DiscussionPointStanceKind stance_kind = DiscussionPointStanceKind::SUPPORT;
+    if (entry.stance == "support") {
+      stance_kind = DiscussionPointStanceKind::SUPPORT;
+    } else if (entry.stance == "dissent") {
+      stance_kind = DiscussionPointStanceKind::DISSENT;
+    } else {
+      return {.ok = false, .json = {}, .error = "invalid finding stance value"};
+    }
+    stances.push_back(ReviewFindingStance{
+        .finding_id = entry.finding_id,
+        .resolution_revision = entry.resolution_revision,
+        .stance = stance_kind,
+        .rationale = entry.rationale,
+    });
+  }
+
+  ImplementerReviewReplyInput input{
+      .session_id = AgentSessionId(request.session_id),
+      .checkpoint_id = CheckpointId(request.checkpoint_id),
+      .pass_number = request.pass_number,
+      .kind = *kind,
+      .summary = request.summary,
+      .finding_stances = std::move(stances),
+      .refs = request.refs,
+      .tests_run = request.tests_run,
+  };
+  DiscussionManager::ReviewReplyDispatchResult const res =
+      services.discussion.manager.handle_implementer_review_reply(std::move(input),
+                                                                  current_discussion_timestamp());
+  if (res.updated_discussion_id.has_value()) {
+    services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+    if (services.discussion.manager.open_discussion_id() == res.updated_discussion_id) {
+      if (Discussion const* const detail =
+              services.discussion.manager.find(*res.updated_discussion_id);
+          detail != nullptr) {
+        send_discussion_detail_event(channels.view, *detail, services.discussion.queue,
+                                     agent.runtime);
+      }
+    }
+    review_updated = true;
+  }
+  return {.ok = res.ok, .json = res.text, .error = res.error};
 }
 
 }  // namespace moe::parent

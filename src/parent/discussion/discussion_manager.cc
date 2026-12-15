@@ -1606,6 +1606,65 @@ std::vector<DiscussionId> DiscussionManager::poll_completed_turns(DiscussionTime
     }
   }
 
+  // Drain completed coding review passes as well.
+  std::vector<CodingReviewWorkerCompletion> review_completions = worker->take_completed_reviews();
+  for (CodingReviewWorkerCompletion& item : review_completions) {
+    Discussion* const discussion = find_mutable(item.discussion_id);
+    if (discussion == nullptr) {
+      continue;
+    }
+    bool accepted = false;
+    if (item.snapshot_error.has_value()) {
+      accepted = apply_coding_review_pass_failure(*discussion,
+                                                  CodingReviewPassFailureInput{
+                                                      .checkpoint_id = item.checkpoint_id,
+                                                      .pass_number = item.pass_number,
+                                                      .attempt_id = item.attempt_id,
+                                                      .message = *item.snapshot_error,
+                                                      .stderr_diagnostics = *item.snapshot_error,
+                                                      .blocking_tool_denial = false,
+                                                  },
+                                                  now);
+    } else if (item.snapshot.has_value() && item.result.payload.has_value()) {
+      accepted = apply_coding_review_pass_result(
+          *discussion,
+          CodingReviewPassCommitInput{
+              .checkpoint_id = item.checkpoint_id,
+              .pass_number = item.pass_number,
+              .attempt_id = item.attempt_id,
+              .snapshot = std::move(*item.snapshot),
+              .post_review_fingerprint = std::move(item.post_review_fingerprint),
+              .payload = std::move(*item.result.payload),
+              .stderr_diagnostics = std::move(item.result.stderr_diagnostics),
+              .tool_denial_detected = item.result.tool_denial_detected,
+          },
+          now);
+    } else if (item.result.failure.has_value()) {
+      accepted = apply_coding_review_pass_failure(
+          *discussion,
+          CodingReviewPassFailureInput{
+              .checkpoint_id = item.checkpoint_id,
+              .pass_number = item.pass_number,
+              .attempt_id = item.attempt_id,
+              .message = item.result.failure->message,
+              .stderr_diagnostics = item.result.failure->stderr_diagnostics,
+              .blocking_tool_denial = item.result.failure->blocking_tool_denial,
+          },
+          now);
+    }
+    if (!accepted) {
+      continue;
+    }
+    if (pending_archive.has_value() && pending_archive->id == discussion->id &&
+        discussion->state != AgentSessionState::WORKING) {
+      pending_archive.reset();
+    }
+    if (std::ranges::find(changed, discussion->id) == changed.end()) {
+      changed.push_back(discussion->id);
+    }
+    static_cast<void>(try_persist("commit coding review pass"));
+  }
+
   // After reaping any cancelled worker threads, dispatch deferred restarts (e.g. cancel+resume).
   for (Discussion& discussion : discussions) {
     if (discussion.state == AgentSessionState::ARCHIVED) {
@@ -1670,7 +1729,9 @@ bool DiscussionManager::cancel_active_turn(DiscussionId const& id, DiscussionTim
     return false;
   }
   worker->cancel(id);
-  cancel_active_discussion_turn(*discussion, now);
+  if (!cancel_active_coding_review_pass(*discussion, now)) {
+    cancel_active_discussion_turn(*discussion, now);
+  }
   if (pending_archive.has_value() && pending_archive->id == id) {
     pending_archive.reset();
   }
@@ -1682,6 +1743,12 @@ bool DiscussionManager::retry(DiscussionId const& id, DiscussionTimestamp const 
   Discussion* const discussion = find_mutable(id);
   if (discussion == nullptr) {
     return false;
+  }
+  if (CodingReviewCheckpoint const* const latest = latest_review_checkpoint(*discussion);
+      latest != nullptr && latest->status == ReviewCheckpointStatus::FAILED &&
+      !discussion->burst_in_progress) {
+    CodingReviewStartResult const started = start_coding_review(id, std::nullopt, now);
+    return started.checkpoint_id.has_value();
   }
   if (!retry_discussion_turn(*discussion, now)) {
     return false;
@@ -1843,7 +1910,8 @@ bool DiscussionManager::reopen_archived(DiscussionId const& id, DiscussionTimest
 bool DiscussionManager::record_handoff(DiscussionId const& id, AgentProvider const provider,
                                        std::string approved_prompt, AgentSessionId session_id,
                                        DiscussionTimestamp const now,
-                                       std::uint64_t const expected_summary_revision) {
+                                       std::uint64_t const expected_summary_revision,
+                                       std::optional<std::string> implementer_start_commit) {
   Discussion* const discussion = find_mutable(id);
   if (discussion == nullptr || discussion->state == AgentSessionState::ARCHIVED) {
     return false;
@@ -1854,6 +1922,9 @@ bool DiscussionManager::record_handoff(DiscussionId const& id, AgentProvider con
   discussion->bound_implementer_provider = provider;
   discussion->approved_handoff_prompt = std::move(approved_prompt);
   discussion->bound_implementer_session_id = std::move(session_id);
+  if (implementer_start_commit.has_value() && !implementer_start_commit->empty()) {
+    discussion->implementer_start_commit = std::move(implementer_start_commit);
+  }
   discussion->last_activity_at = now;
   ++discussion->summary_revision;
   discussion->handoff_summary_revision = discussion->summary_revision;
@@ -1861,6 +1932,182 @@ bool DiscussionManager::record_handoff(DiscussionId const& id, AgentProvider con
     discussion->last_seen_summary_revision = discussion->summary_revision;
   }
   return try_persist("record handoff");
+}
+
+CodingReviewStartResult DiscussionManager::start_coding_review(
+    DiscussionId const& id, std::optional<std::string> test_output, DiscussionTimestamp const now) {
+  Discussion* const discussion = find_mutable(id);
+  if (discussion == nullptr) {
+    return {.error = "Discussion not found."};
+  }
+  if (worker->has_in_flight(id)) {
+    return {.error = "A turn or review pass is already in flight for this discussion."};
+  }
+  Discussion const rollback = *discussion;
+  CodingReviewStartResult started = start_coding_review_checkpoint(*discussion, now);
+  if (!started.checkpoint_id.has_value()) {
+    return started;
+  }
+  if (!try_persist("start coding review")) {
+    *discussion = rollback;
+    return {.error = notice.value_or("Failed to persist coding review checkpoint.")};
+  }
+  CodingReviewCheckpoint const* const latest = latest_review_checkpoint(*discussion);
+  if (latest == nullptr || !worker->start_coding_review(CodingReviewWorkerRequest{
+                               .discussion_id = discussion->id,
+                               .checkpoint_id = *started.checkpoint_id,
+                               .pass_number = started.pass_number,
+                               .attempt_id = started.attempt_id,
+                               .discussion_snapshot = *discussion,
+                               .checkpoint_snapshot = *latest,
+                               .test_output = std::move(test_output),
+                               .config = provider_config,
+                           })) {
+    *discussion = rollback;
+    static_cast<void>(try_persist("rollback failed coding review dispatch"));
+    return {.error = "Unable to start coding review worker."};
+  }
+  return started;
+}
+
+CodingReviewDeliveryResult DiscussionManager::deliver_review_findings(
+    DiscussionId const& id, CheckpointId const& checkpoint_id, std::uint32_t const pass_number,
+    SnapshotFingerprint const& current_fingerprint, DiscussionTimestamp const now) {
+  Discussion* const discussion = find_mutable(id);
+  if (discussion == nullptr) {
+    return {.ok = false, .stale = false, .error = "Discussion not found."};
+  }
+  CodingReviewDeliveryResult const res = record_review_findings_delivered(
+      *discussion, checkpoint_id, pass_number, current_fingerprint, now);
+  static_cast<void>(try_persist("deliver review findings"));
+  return res;
+}
+
+bool DiscussionManager::mark_review_stale(DiscussionId const& id, CheckpointId const& checkpoint_id,
+                                          std::uint32_t const pass_number, std::string reason,
+                                          DiscussionTimestamp const now) {
+  Discussion* const discussion = find_mutable(id);
+  if (discussion == nullptr) {
+    return false;
+  }
+  if (!mark_review_checkpoint_stale(*discussion, checkpoint_id, pass_number, std::move(reason),
+                                    now)) {
+    return false;
+  }
+  static_cast<void>(try_persist("mark review stale"));
+  return true;
+}
+
+DiscussionManager::ReviewReplyDispatchResult DiscussionManager::handle_implementer_review_reply(
+    ImplementerReviewReplyInput input, DiscussionTimestamp const now) {
+  Discussion* target = nullptr;
+  for (Discussion& discussion : discussions) {
+    if (discussion.state == AgentSessionState::ARCHIVED) {
+      continue;
+    }
+    CodingReviewCheckpoint const* const latest = latest_review_checkpoint(discussion);
+    if (latest != nullptr && latest->id == input.checkpoint_id &&
+        latest->implementer_session_id == input.session_id) {
+      target = &discussion;
+      break;
+    }
+  }
+  if (target == nullptr) {
+    // Fallback check: matching checkpoint_id with wrong session_id gives clearer mismatch error.
+    for (Discussion& discussion : discussions) {
+      if (discussion.state == AgentSessionState::ARCHIVED) {
+        continue;
+      }
+      CodingReviewCheckpoint const* const latest = latest_review_checkpoint(discussion);
+      if (latest != nullptr && latest->id == input.checkpoint_id) {
+        target = &discussion;
+        break;
+      }
+    }
+  }
+  if (target == nullptr) {
+    return {.ok = false, .text = {}, .error = "unknown or inactive review checkpoint"};
+  }
+
+  if (input.kind == ReviewReplyKind::FIXED && !input.current_snapshot_fingerprint.has_value()) {
+    DiscussionSnapshotCaptureResult const snap =
+        capture_discussion_snapshot(DiscussionSnapshotRequest{
+            .workspace_path = target->location.workspace_path,
+            .explicit_base_commit = target->explicit_diff_base,
+            .implementer_start_commit = target->implementer_start_commit,
+        });
+    if (snap.snapshot.has_value()) {
+      input.current_snapshot_fingerprint = snap.snapshot->fingerprint;
+    }
+  }
+
+  Discussion const rollback = *target;
+  ImplementerReviewReplyOutcome const outcome = apply_implementer_review_reply(*target, input, now);
+  if (outcome.status == ImplementerReviewReplyStatus::REJECTED_STALE_OR_MISMATCH) {
+    return {.ok = false, .text = {}, .error = outcome.message};
+  }
+  if (outcome.status == ImplementerReviewReplyStatus::DUPLICATE_IGNORED) {
+    return {.ok = true, .text = "duplicate_ignored", .error = {}};
+  }
+  if (!try_persist("implementer review reply")) {
+    *target = rollback;
+    return {.ok = false,
+            .text = {},
+            .error = notice.value_or("failed to persist implementer review reply")};
+  }
+  if (outcome.status == ImplementerReviewReplyStatus::ACCEPTED_DISPATCH_REVIEW) {
+    CodingReviewCheckpoint const* const latest = latest_review_checkpoint(*target);
+    if (latest != nullptr && !worker->has_in_flight(target->id)) {
+      std::optional<std::string> test_excerpt;
+      if (!input.tests_run.empty()) {
+        std::ostringstream t_out;
+        for (std::string const& t : input.tests_run) {
+          t_out << t << "\n";
+        }
+        test_excerpt = t_out.str();
+      }
+      static_cast<void>(worker->start_coding_review(CodingReviewWorkerRequest{
+          .discussion_id = target->id,
+          .checkpoint_id = latest->id,
+          .pass_number = outcome.next_pass_number,
+          .attempt_id = outcome.next_attempt_id,
+          .discussion_snapshot = *target,
+          .checkpoint_snapshot = *latest,
+          .test_output = std::move(test_excerpt),
+          .config = provider_config,
+      }));
+    }
+  }
+  return {.ok = true, .text = "accepted", .error = {}, .updated_discussion_id = target->id};
+}
+
+std::optional<DiscussionId> DiscussionManager::handle_implementer_stop_hook(
+    AgentSessionId const& session_id, DiscussionTimestamp const now) {
+  for (Discussion& discussion : discussions) {
+    if (discussion.state == AgentSessionState::ARCHIVED) {
+      continue;
+    }
+    CodingReviewCheckpoint const* const latest = latest_review_checkpoint(discussion);
+    if (latest == nullptr || latest->implementer_session_id != session_id ||
+        latest->status != ReviewCheckpointStatus::AWAITING_IMPLEMENTER) {
+      continue;
+    }
+    std::optional<SnapshotFingerprint> current_fp;
+    DiscussionSnapshotCaptureResult const snap =
+        capture_discussion_snapshot(DiscussionSnapshotRequest{
+            .workspace_path = discussion.location.workspace_path,
+            .explicit_base_commit = discussion.explicit_diff_base,
+            .implementer_start_commit = discussion.implementer_start_commit,
+        });
+    if (snap.snapshot.has_value()) {
+      current_fp = snap.snapshot->fingerprint;
+    }
+    if (moe::parent::handle_implementer_stop_hook(discussion, session_id, current_fp, now)) {
+      static_cast<void>(try_persist("implementer stop hook fallback"));
+      return discussion.id;
+    }
+  }
+  return std::nullopt;
 }
 
 bool DiscussionManager::has_bound_implementer_session(AgentSessionId const& session_id) const {

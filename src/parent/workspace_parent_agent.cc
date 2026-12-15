@@ -36,6 +36,7 @@
 #include "src/parent/agent/agent_session_overlay.h"
 #include "src/parent/agent/agent_session_picker_model.h"
 #include "src/parent/agent/agent_session_runtime.h"
+#include "src/parent/discussion/discussion_snapshot.h"
 #include "src/parent/ipc/workspace_ipc_channel.h"
 #include "src/parent/pane/pane_geometry.h"
 #include "src/parent/runtime/parent_command_dispatcher.h"
@@ -419,24 +420,58 @@ bool pane_has_pending_launch(AgentContext const& agent, std::string_view const t
   });
 }
 
-bool pane_owned_by_live_agent_session(AgentContext const& agent, TrayManager const& trays,
-                                      std::string_view const tray_key, PaneId const pane_id,
-                                      AgentSessionId const& expected_id) {
-  if (!trays.has_pane(tray_key, pane_id)) {
+void mark_review_delivery_aborted(AgentContext const& agent, DiscussionContext* const disc_ctx,
+                                  PendingReviewDeliveryGuard const& guard, std::string reason,
+                                  std::optional<base::FileDescriptor> const view_descriptor,
+                                  bool& state_changed) {
+  if (disc_ctx == nullptr) {
+    return;
+  }
+  if (disc_ctx->manager.mark_review_stale(guard.discussion_id, guard.checkpoint_id,
+                                          guard.pass_number, std::move(reason),
+                                          current_discussion_timestamp())) {
+    disc_ctx->queue.sync_from_sources(agent.runtime, disc_ctx->manager);
+    if (disc_ctx->manager.open_discussion_id() == guard.discussion_id) {
+      if (Discussion const* const updated = disc_ctx->manager.find(guard.discussion_id);
+          updated != nullptr) {
+        send_discussion_detail_event(view_descriptor, *updated, disc_ctx->queue, agent.runtime);
+      }
+    }
+    state_changed = true;
+  }
+}
+
+bool revalidate_review_delivery_guard(AgentContext const& agent, DiscussionContext* const disc_ctx,
+                                      PendingReviewDeliveryGuard const& guard,
+                                      std::optional<base::FileDescriptor> const view_descriptor,
+                                      bool& state_changed) {
+  if (disc_ctx == nullptr) {
+    return true;
+  }
+  Discussion const* const disc = disc_ctx->manager.find(guard.discussion_id);
+  if (disc == nullptr || disc->state == AgentSessionState::ARCHIVED) {
     return false;
   }
-  if (has_pending_verified_launch_for_pane(agent, tray_key, pane_id)) {
+  CodingReviewCheckpoint const* const latest = latest_review_checkpoint(*disc);
+  if (latest == nullptr || latest->id != guard.checkpoint_id ||
+      latest->pass_number != guard.pass_number ||
+      latest->status != ReviewCheckpointStatus::AWAITING_IMPLEMENTER) {
     return false;
   }
-  if (!trays.pane_has_foreground_process(tray_key, pane_id)) {
-    return false;
+  DiscussionSnapshotCaptureResult const snap =
+      capture_discussion_snapshot(DiscussionSnapshotRequest{
+          .workspace_path = disc->location.workspace_path,
+          .explicit_base_commit = disc->explicit_diff_base,
+          .implementer_start_commit = disc->implementer_start_commit,
+      });
+  if (snap.snapshot.has_value() && snap.snapshot->fingerprint == guard.expected_fingerprint) {
+    return true;
   }
-  AgentSession const* const owner = agent.runtime.find_active_for_pane(tray_key, pane_id);
-  if (owner == nullptr || owner->id != expected_id) {
-    return false;
-  }
-  return owner->state != AgentSessionState::CLOSED && owner->state != AgentSessionState::ARCHIVED &&
-         !is_interrupted_session(*owner);
+  mark_review_delivery_aborted(
+      agent, disc_ctx, guard,
+      "Workspace changed before review findings delivery completed -- run Review diff again.",
+      view_descriptor, state_changed);
+  return false;
 }
 
 void record_completed_agent_ledger_dispatch(AgentContext& agent, WorkspaceServices& services,
@@ -1115,7 +1150,7 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         // R13-H3: The forwarder writes & closes MOE_AGENT_EVENT_SOCKET strictly before writing the
         // ack FIFO token that lets the supervisor publish "ok". Re-drain here so the confirming
         // hook is guaranteed to have been routed before checking collisions or finalizing handoff.
-        if (drain_agent_provider_events(trays, agent, services)) {
+        if (drain_agent_provider_events(trays, agent, services, channels.view)) {
           any_publish = true;
         }
       }
@@ -1321,8 +1356,29 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
   return any_changed;
 }
 
+bool pane_owned_by_live_agent_session(AgentContext const& agent, TrayManager const& trays,
+                                      std::string_view const tray_key, PaneId const pane_id,
+                                      AgentSessionId const& expected_id) {
+  if (!trays.has_pane(tray_key, pane_id)) {
+    return false;
+  }
+  if (has_pending_verified_launch_for_pane(agent, tray_key, pane_id)) {
+    return false;
+  }
+  if (!trays.pane_has_foreground_process(tray_key, pane_id)) {
+    return false;
+  }
+  AgentSession const* const owner = agent.runtime.find_active_for_pane(tray_key, pane_id);
+  if (owner == nullptr || owner->id != expected_id) {
+    return false;
+  }
+  return owner->state != AgentSessionState::CLOSED && owner->state != AgentSessionState::ARCHIVED &&
+         !is_interrupted_session(*owner);
+}
+
 bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
-                                 WorkspaceServices const& services) {
+                                 WorkspaceServices& services,
+                                 std::optional<base::FileDescriptor> const view_descriptor) {
   bool any_state_changed = false;
   AgentSessionTimestamp const event_now = current_agent_timestamp();
   auto reject_handoff_collision = [&agent, &services](AgentSessionId const& launch_id) {
@@ -1376,6 +1432,22 @@ bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
             agent.revoked_handoff_launch_ids.insert(routed.colliding_launch_id->value());
             any_state_changed = true;
           }
+        }
+      }
+      if (routed.turn_finished && routed.session_id.has_value()) {
+        if (std::optional<DiscussionId> const updated_disc =
+                services.discussion.manager.handle_implementer_stop_hook(
+                    *routed.session_id, DiscussionTimestamp(event_now.milliseconds_since_epoch()));
+            updated_disc.has_value()) {
+          services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+          if (services.discussion.manager.open_discussion_id() == updated_disc) {
+            if (Discussion const* const detail = services.discussion.manager.find(*updated_disc);
+                detail != nullptr) {
+              send_discussion_detail_event(view_descriptor, *detail, services.discussion.queue,
+                                           agent.runtime);
+            }
+          }
+          any_state_changed = true;
         }
       }
       any_state_changed = routed.state_changed || any_state_changed;
@@ -1660,11 +1732,14 @@ void process_pending_kills(TrayManager const& trays, AgentContext& agent) {
   agent.pending_kills = std::move(remaining);
 }
 
-void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent) {
+bool process_pending_delayed_writes(TrayManager& trays, AgentContext& agent,
+                                    DiscussionContext* const discussion,
+                                    std::optional<base::FileDescriptor> const view_descriptor) {
   if (agent.pending_delayed_writes.empty()) {
-    return;
+    return false;
   }
   auto const now = std::chrono::steady_clock::now();
+  bool state_changed = false;
   std::vector<PendingDelayedWrite> remaining;
   remaining.reserve(agent.pending_delayed_writes.size());
   for (PendingDelayedWrite& pending : agent.pending_delayed_writes) {
@@ -1675,6 +1750,18 @@ void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent) {
     if (pending.expected_agent_session_id.has_value() &&
         !pane_owned_by_live_agent_session(agent, trays, pending.tray_key, pending.pane_id,
                                           *pending.expected_agent_session_id)) {
+      if (pending.review_delivery_guard.has_value()) {
+        mark_review_delivery_aborted(
+            agent, discussion, *pending.review_delivery_guard,
+            "Bound implementer pane exited before review findings delivery completed -- inspect "
+            "pane or recheck.",
+            view_descriptor, state_changed);
+      }
+      continue;
+    }
+    if (pending.review_delivery_guard.has_value() &&
+        !revalidate_review_delivery_guard(agent, discussion, *pending.review_delivery_guard,
+                                          view_descriptor, state_changed)) {
       continue;
     }
     if (trays.write_pane_input(pending.tray_key, pending.pane_id, pending.bytes)) {
@@ -1683,15 +1770,17 @@ void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent) {
     }
   }
   agent.pending_delayed_writes = std::move(remaining);
+  return state_changed;
 }
 
 bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
-                                 ClipboardContext& clipboard) {
+                                 ClipboardContext& clipboard, DiscussionContext* const discussion,
+                                 std::optional<base::FileDescriptor> const view_descriptor) {
   if (agent.pending_pane_pastes.empty()) {
     return false;
   }
   auto const now = std::chrono::steady_clock::now();
-  bool any_stalled = false;
+  bool any_changed = false;
   std::vector<PendingPanePaste> remaining;
   remaining.reserve(agent.pending_pane_pastes.size());
   std::vector<std::pair<std::string, PaneId>> busy_panes;
@@ -1699,6 +1788,18 @@ bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
     if (paste.expected_agent_session_id.has_value() &&
         !pane_owned_by_live_agent_session(agent, trays, paste.tray_key, paste.pane_id,
                                           *paste.expected_agent_session_id)) {
+      if (paste.review_delivery_guard.has_value()) {
+        mark_review_delivery_aborted(
+            agent, discussion, *paste.review_delivery_guard,
+            "Bound implementer pane exited before review findings delivery completed -- inspect "
+            "pane or recheck.",
+            view_descriptor, any_changed);
+      }
+      continue;
+    }
+    if (paste.review_delivery_guard.has_value() &&
+        !revalidate_review_delivery_guard(agent, discussion, *paste.review_delivery_guard,
+                                          view_descriptor, any_changed)) {
       continue;
     }
     std::pair<std::string, PaneId> const key{paste.tray_key, paste.pane_id};
@@ -1714,14 +1815,27 @@ bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
           trays.write_pane_input_nonblocking_chunk(paste.tray_key, paste.pane_id, slice);
       if (!written.has_value()) {
         // Target pane exited or errored; drop this paste without blocking.
+        if (paste.review_delivery_guard.has_value()) {
+          mark_review_delivery_aborted(
+              agent, discussion, *paste.review_delivery_guard,
+              "Target implementer pane failed during review findings delivery -- inspect pane or "
+              "recheck.",
+              view_descriptor, any_changed);
+        }
         continue;
       }
       if (*written > 0U) {
         paste.offset += *written;
         paste.last_progress_at = now;
       } else if ((now - paste.last_progress_at) >= PASTE_STALL_TIMEOUT) {
-        any_stalled = true;
+        any_changed = true;
         clipboard.manager.set_notice("Paste timed out: pane stopped reading input");
+        if (paste.review_delivery_guard.has_value()) {
+          mark_review_delivery_aborted(
+              agent, discussion, *paste.review_delivery_guard,
+              "Review findings delivery timed out while writing to implementer pane.",
+              view_descriptor, any_changed);
+        }
         continue;
       }
     }
@@ -1737,15 +1851,17 @@ bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
           .bytes = "\r",
           .send_at = now + std::chrono::milliseconds(60),
           .expected_agent_session_id = std::move(paste.expected_agent_session_id),
+          .review_delivery_guard = std::move(paste.review_delivery_guard),
       });
     }
   }
   agent.pending_pane_pastes = std::move(remaining);
-  return any_stalled;
+  return any_changed;
 }
 
 bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, ClipboardContext& clipboard,
-                        PanePasteRequest const& request) {
+                        PanePasteRequest const& request, DiscussionContext* const discussion,
+                        std::optional<base::FileDescriptor> const view_descriptor) {
   std::optional<std::string> payload =
       trays.build_pane_paste_payload(request.tray_key, request.pane_id, request.text);
   if (!payload.has_value()) {
@@ -1771,8 +1887,10 @@ bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, ClipboardContex
       .submit_enter_after = request.submit_enter_after,
       .last_progress_at = std::chrono::steady_clock::now(),
       .expected_agent_session_id = request.expected_agent_session_id,
+      .review_delivery_guard = request.review_delivery_guard,
   });
-  static_cast<void>(process_pending_pane_pastes(trays, agent, clipboard));
+  static_cast<void>(
+      process_pending_pane_pastes(trays, agent, clipboard, discussion, view_descriptor));
   return true;
 }
 

@@ -13,6 +13,7 @@
 #include "src/parent/agent/provider_event_wire.pb.h"
 #include "src/parent/clipboard/clipboard_wire.pb.h"
 #include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/discussion/discussion_review_reducer.h"
 #include "src/parent/discussion/discussion_wire.pb.h"
 #include "src/parent/ledger/ledger_wire.pb.h"
 #include "src/parent/search/file_search_wire.pb.h"
@@ -168,32 +169,35 @@ std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
     return std::nullopt;
   }
   BrowserDiscussionActionPayload action{
+      .summary_revision = proto.summary_revision(),
+      .confirmation_generation = proto.confirmation_generation(),
+      .participants = {},
+      .answered_decision_ids = {},
+      .selected_options = {},
       .action = proto.action(),
       .discussion_id = proto.discussion_id(),
       .topic = proto.topic(),
       .workspace_path = proto.workspace_path(),
       .tray_key = proto.tray_key(),
-      .participants = {},
       .message = proto.message(),
-      .answered_decision_ids = {},
-      .summary_revision = proto.summary_revision(),
-      .from_index = proto.from_index(),
-      .max_turns = proto.max_turns(),
       .provider = proto.provider(),
       .prompt = proto.prompt(),
-      .confirmed = proto.confirmed(),
       .direction = proto.direction(),
       .ledger_item_id = proto.ledger_item_id(),
-      .confirmation_generation = proto.confirmation_generation(),
-      .from_prose_byte_offset = proto.from_prose_byte_offset(),
       .request_id = proto.request_id(),
-      .allow_replace_live_implementer = proto.allow_replace_live_implementer(),
-      .selected_options = {},
-      .from_option_index = proto.from_option_index(),
-      .from_aux_continuation = proto.from_aux_continuation(),
-      .from_aux_byte_offset = proto.from_aux_byte_offset(),
       .from_field = proto.from_field(),
+      .checkpoint_id = proto.checkpoint_id(),
+      .test_output = proto.test_output(),
+      .from_index = proto.from_index(),
+      .max_turns = proto.max_turns(),
+      .from_prose_byte_offset = proto.from_prose_byte_offset(),
+      .from_option_index = proto.from_option_index(),
+      .from_aux_byte_offset = proto.from_aux_byte_offset(),
       .from_byte_offset = proto.from_byte_offset(),
+      .pass_number = proto.pass_number(),
+      .confirmed = proto.confirmed(),
+      .allow_replace_live_implementer = proto.allow_replace_live_implementer(),
+      .from_aux_continuation = proto.from_aux_continuation(),
   };
   action.participants.reserve(static_cast<std::size_t>(proto.participants_size()));
   for (std::string const& participant : proto.participants()) {
@@ -699,6 +703,90 @@ std::optional<std::string> serialize_discussion_detail_event(
     out->set_handoff_ineligible_reason(sanitize_utf8_wire_text(*handoff_ineligible, 512U));
   }
   out->set_has_live_implementer(has_live_implementer);
+  bool const can_review_diff = discussion.state != AgentSessionState::ARCHIVED &&
+                               discussion.state != AgentSessionState::WORKING &&
+                               discussion.location.is_git_repository &&
+                               discussion.bound_implementer_session_id.has_value() &&
+                               discussion.bound_implementer_provider.has_value() &&
+                               resolve_coding_reviewer_provider(discussion).has_value();
+  out->set_can_review_diff(can_review_diff);
+  if (CodingReviewCheckpoint const* const chk = latest_review_checkpoint(discussion);
+      chk != nullptr) {
+    discussion_wire::CodingReviewCheckpointEvent* const rev =
+        out->mutable_active_review_checkpoint();
+    rev->set_id(chk->id.value());
+    rev->set_pass_number(chk->pass_number);
+    rev->set_burst_turns_completed(chk->burst_turns_completed);
+    rev->set_implementer_session_id(chk->implementer_session_id.value());
+    rev->set_implementer_provider(std::string(agent_provider_wire_name(chk->implementer_provider)));
+    rev->set_implementer_provider_label(
+        std::string(agent_provider_display_name(chk->implementer_provider)));
+    rev->set_reviewer_provider(std::string(agent_provider_wire_name(chk->reviewer_provider)));
+    rev->set_reviewer_provider_label(
+        std::string(agent_provider_display_name(chk->reviewer_provider)));
+    rev->set_status(std::string(review_checkpoint_status_wire_name(chk->status)));
+    rev->set_status_label(std::string(review_checkpoint_status_label(chk->status)));
+    if (chk->snapshot_fingerprint.has_value()) {
+      rev->set_snapshot_fingerprint(chk->snapshot_fingerprint->value());
+    }
+    rev->set_base_commit(chk->base_commit);
+    rev->set_head_commit(chk->head_commit);
+    rev->set_snapshot_incomplete(chk->snapshot_incomplete);
+    for (std::string const& reason : chk->incomplete_reasons) {
+      rev->add_incomplete_reasons(sanitize_utf8_wire_text(reason, 256U));
+    }
+    if (chk->status_notice.has_value()) {
+      rev->set_status_notice(sanitize_utf8_wire_text(*chk->status_notice, 512U));
+    }
+    rev->set_reviewer_summary(sanitize_utf8_wire_text(chk->reviewer_summary, 4096U));
+    for (std::string const& ref : chk->reviewer_refs) {
+      rev->add_reviewer_refs(ref);
+    }
+    for (ReviewFindingSummary const& f : compute_review_finding_summaries(*chk)) {
+      discussion_wire::ReviewFindingSummaryEvent* const out_f = rev->add_findings();
+      out_f->set_finding_id(f.finding.finding_id);
+      out_f->set_resolution_revision(f.finding.resolution_revision);
+      out_f->set_title(sanitize_utf8_wire_text(f.finding.title, 256U));
+      out_f->set_proposed_resolution(sanitize_utf8_wire_text(f.finding.proposed_resolution, 1024U));
+      for (std::string const& ref : f.finding.refs) {
+        out_f->add_refs(ref);
+      }
+      out_f->set_consensus(std::string(discussion_consensus_wire_name(f.consensus)));
+      out_f->set_consensus_label(std::string(discussion_point_consensus_label(f.consensus)));
+      for (ReviewFindingStance const& st : f.stances) {
+        discussion_wire::ReviewFindingStanceEvent* const out_st = out_f->add_stances();
+        out_st->set_provider(std::string(agent_provider_wire_name(st.provider)));
+        out_st->set_provider_label(std::string(agent_provider_display_name(st.provider)));
+        out_st->set_stance(std::string(discussion_stance_wire_name(st.stance)));
+        out_st->set_stance_label(std::string(discussion_stance_label(st.stance)));
+        out_st->set_rationale(sanitize_utf8_wire_text(st.rationale, 512U));
+        if (st.alternative.has_value()) {
+          out_st->set_alternative(sanitize_utf8_wire_text(*st.alternative, 512U));
+        }
+        out_st->set_pass_number(st.pass_number);
+      }
+      for (AgentProvider const pending : f.pending_providers) {
+        discussion_wire::DiscussionParticipantEvent* const entry = out_f->add_pending_providers();
+        entry->set_wire(std::string(agent_provider_wire_name(pending)));
+        entry->set_label(std::string(agent_provider_display_name(pending)));
+      }
+    }
+    for (ImplementerReviewReply const& r : chk->implementer_replies) {
+      discussion_wire::ImplementerReviewReplyEvent* const out_r = rev->add_implementer_replies();
+      out_r->set_pass_number(r.pass_number);
+      out_r->set_kind(std::string(review_reply_kind_wire_name(r.kind)));
+      out_r->set_summary(sanitize_utf8_wire_text(r.summary, 1024U));
+      for (std::string const& ref : r.refs) {
+        out_r->add_refs(ref);
+      }
+      for (std::string const& test_entry : r.tests_run) {
+        out_r->add_tests_run(sanitize_utf8_wire_text(test_entry, 256U));
+      }
+    }
+    rev->set_can_send_to_implementer(chk->status == ReviewCheckpointStatus::FINDINGS_READY &&
+                                     has_live_implementer &&
+                                     discussion.state != AgentSessionState::ARCHIVED);
+  }
   if (discussion.ledger_item_id.has_value()) {
     out->set_ledger_item_id(*discussion.ledger_item_id);
   }

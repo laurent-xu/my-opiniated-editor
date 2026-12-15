@@ -179,6 +179,86 @@ message DiscussionRecord {
   string ledger_item_id = 41;
   bool settled_before_archive = 42;
   uint64 handoff_summary_revision = 43;
+  string implementer_start_commit = 44;
+  string explicit_diff_base = 45;
+  uint32 next_checkpoint_sequence = 46;
+  repeated CodingReviewCheckpointRecord review_checkpoints = 47;
+}
+
+enum ReviewCheckpointStatusProto {
+  REVIEW_CHECKPOINT_STATUS_UNSPECIFIED = 0;
+  REVIEW_CHECKPOINT_STATUS_REVIEWING = 1;
+  REVIEW_CHECKPOINT_STATUS_VERIFIED = 2;
+  REVIEW_CHECKPOINT_STATUS_FINDINGS_READY = 3;
+  REVIEW_CHECKPOINT_STATUS_AWAITING_IMPLEMENTER = 4;
+  REVIEW_CHECKPOINT_STATUS_PENDING_VERIFICATION = 5;
+  REVIEW_CHECKPOINT_STATUS_READY_FOR_MANUAL_RECHECK = 6;
+  REVIEW_CHECKPOINT_STATUS_STALE = 7;
+  REVIEW_CHECKPOINT_STATUS_NEEDS_USER_ACTION = 8;
+  REVIEW_CHECKPOINT_STATUS_FAILED = 9;
+}
+
+enum ReviewReplyKindProto {
+  REVIEW_REPLY_KIND_UNSPECIFIED = 0;
+  REVIEW_REPLY_KIND_FIXED = 1;
+  REVIEW_REPLY_KIND_REBUTTAL = 2;
+  REVIEW_REPLY_KIND_NEED_USER = 3;
+}
+
+message ReviewFindingStanceRecord {
+  string finding_id = 1;
+  uint32 resolution_revision = 2;
+  DiscussionProviderProto provider = 3;
+  DiscussionPointStanceKindProto stance = 4;
+  string rationale = 5;
+  string alternative = 6;
+  uint32 pass_number = 7;
+}
+
+message ReviewFindingRecord {
+  string finding_id = 1;
+  uint32 resolution_revision = 2;
+  string title = 3;
+  string proposed_resolution = 4;
+  repeated string refs = 5;
+}
+
+message ImplementerReviewReplyRecord {
+  uint32 pass_number = 1;
+  ReviewReplyKindProto kind = 2;
+  string summary = 3;
+  repeated ReviewFindingStanceRecord finding_stances = 4;
+  repeated string refs = 5;
+  repeated string tests_run = 6;
+  int64 created_at_ms = 7;
+}
+
+message CodingReviewCheckpointRecord {
+  string id = 1;
+  uint32 pass_number = 2;
+  uint32 burst_turns_completed = 3;
+  uint32 unchanged_pushback_streak = 4;
+  string implementer_session_id = 5;
+  DiscussionProviderProto implementer_provider = 6;
+  DiscussionProviderProto reviewer_provider = 7;
+  ReviewCheckpointStatusProto status = 8;
+  string snapshot_fingerprint = 9;
+  string base_commit = 10;
+  string head_commit = 11;
+  bool snapshot_incomplete = 12;
+  repeated string incomplete_reasons = 13;
+  string status_notice = 14;
+  string reviewer_summary = 15;
+  repeated string reviewer_refs = 16;
+  repeated ReviewFindingRecord findings = 17;
+  repeated ReviewFindingStanceRecord finding_stances = 18;
+  repeated ImplementerReviewReplyRecord implementer_replies = 19;
+  uint32 delivered_pass_number = 20;
+  uint32 last_replied_pass_number = 21;
+  bool stop_seen_for_pass = 22;
+  uint64 active_attempt_id = 23;
+  int64 created_at_ms = 24;
+  int64 updated_at_ms = 25;
 }
 
 message DiscussionStoreRecord {

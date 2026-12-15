@@ -147,6 +147,9 @@ message BrowserDiscussionAction {
   uint32 from_aux_byte_offset = 24;
   string from_field = 25;
   uint32 from_byte_offset = 26;
+  string checkpoint_id = 27;
+  uint32 pass_number = 28;
+  string test_output = 29;
 }
 
 message OpenDiscussionEvent {
@@ -217,6 +220,60 @@ message DiscussionUserNudgeEvent {
   bool addressed = 4;
 }
 
+message ReviewFindingStanceEvent {
+  string provider = 1;
+  string provider_label = 2;
+  string stance = 3;
+  string stance_label = 4;
+  string rationale = 5;
+  optional string alternative = 6;
+  uint32 pass_number = 7;
+}
+
+message ReviewFindingSummaryEvent {
+  string finding_id = 1;
+  uint32 resolution_revision = 2;
+  string title = 3;
+  string proposed_resolution = 4;
+  repeated string refs = 5;
+  string consensus = 6;
+  string consensus_label = 7;
+  repeated ReviewFindingStanceEvent stances = 8;
+  repeated DiscussionParticipantEvent pending_providers = 9;
+}
+
+message ImplementerReviewReplyEvent {
+  uint32 pass_number = 1;
+  string kind = 2;
+  string summary = 3;
+  repeated string refs = 4;
+  repeated string tests_run = 5;
+}
+
+message CodingReviewCheckpointEvent {
+  string id = 1;
+  uint32 pass_number = 2;
+  uint32 burst_turns_completed = 3;
+  string implementer_session_id = 4;
+  string implementer_provider = 5;
+  string implementer_provider_label = 6;
+  string reviewer_provider = 7;
+  string reviewer_provider_label = 8;
+  string status = 9;
+  string status_label = 10;
+  optional string snapshot_fingerprint = 11;
+  string base_commit = 12;
+  string head_commit = 13;
+  bool snapshot_incomplete = 14;
+  repeated string incomplete_reasons = 15;
+  optional string status_notice = 16;
+  string reviewer_summary = 17;
+  repeated string reviewer_refs = 18;
+  repeated ReviewFindingSummaryEvent findings = 19;
+  repeated ImplementerReviewReplyEvent implementer_replies = 20;
+  bool can_send_to_implementer = 21;
+}
+
 message DiscussionDetailPayload {
   string id = 1;
   string topic = 2;
@@ -266,6 +323,8 @@ message DiscussionDetailPayload {
   bool decisions_truncated = 46;
   bool approved_handoff_prompt_truncated = 47;
   bool handoff_prompt_preview_truncated = 48;
+  optional CodingReviewCheckpointEvent active_review_checkpoint = 49;
+  bool can_review_diff = 50;
 }
 
 message DiscussionDetailEvent {

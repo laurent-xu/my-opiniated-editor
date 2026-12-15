@@ -249,6 +249,7 @@ void process_workspace_ipc_events(TrayManager& trays, ParentCommandDispatcher& c
   bool ledger_updated = false;
   bool spawn_updated = false;
   bool repository_updated = false;
+  bool review_updated = false;
   bool ipc_error_reported = false;
   // R11-H2: Never allow a storage/IPC callback exception to unwind out of the parent event loop.
   try {
@@ -341,17 +342,22 @@ void process_workspace_ipc_events(TrayManager& trays, ParentCommandDispatcher& c
               return handle_set_repository_nickname_ipc(trays, agent, services, request,
                                                         repository_updated);
             },
+        .on_review_reply =
+            [&](ReviewReplyIpcRequest const& request) {
+              return handle_workspace_review_reply_ipc(trays, agent, services, request, channels,
+                                                       review_updated);
+            },
     });
   } catch (std::exception const& error) {
     std::cerr << "workspace_parent: workspace IPC handler error: " << error.what() << '\n';
     agent.runtime.set_status_notice(std::string("Workspace IPC error: ") + error.what());
     ipc_error_reported = true;
   }
-  if (agent_registered || spawn_updated) {
+  if (agent_registered || spawn_updated || review_updated) {
     reload_agent_overlay_if_open(agent, services);
   }
   if (clipboard_updated || agent_registered || ledger_updated || spawn_updated ||
-      repository_updated || ipc_error_reported) {
+      repository_updated || review_updated || ipc_error_reported) {
     if (clipboard_updated && clipboard.overlay != nullptr) {
       ClipboardView const view = clipboard.overlay->view();
       clipboard.overlay->reload(
@@ -360,7 +366,8 @@ void process_workspace_ipc_events(TrayManager& trays, ParentCommandDispatcher& c
           std::nullopt, clipboard_preview_command(clipboard));
       redraw_active_surface(trays, agent, services, browser_pane_view);
     } else if ((ledger_updated && services.ledger.overlay != nullptr) ||
-               ((agent_registered || spawn_updated) && agent.overlay != nullptr) ||
+               ((agent_registered || spawn_updated || review_updated) &&
+                agent.overlay != nullptr) ||
                (repository_updated &&
                 (agent.overlay != nullptr || services.ledger.overlay != nullptr ||
                  trays.active_worktree_management_overlay() != nullptr))) {
@@ -2262,11 +2269,15 @@ int run_workspace_parent() {
 
   while (stop_requested == 0) {
     process_pending_kills(*trays, agent);
-    if (process_pending_pane_pastes(*trays, agent, clipboard)) {
+    if (process_pending_pane_pastes(*trays, agent, clipboard, &services.discussion,
+                                    parent_view_descriptor)) {
       publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
     }
     reconcile_exited_trays_if_any();
-    process_pending_delayed_writes(*trays, agent);
+    if (process_pending_delayed_writes(*trays, agent, &services.discussion,
+                                       parent_view_descriptor)) {
+      publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
+    }
     static_cast<void>(poll_pending_discussion_creates(*trays, command_dispatcher, agent, services,
                                                       channels, browser_pane_view));
     static_cast<void>(poll_pending_agent_launches(*trays, command_dispatcher, agent, services,
@@ -2288,7 +2299,8 @@ int run_workspace_parent() {
       if (worktrees_changed) {
         reload_ledger_overlay_if_open(services);
       }
-      bool const any_process_changed = drain_agent_provider_events(*trays, agent, services);
+      bool const any_process_changed =
+          drain_agent_provider_events(*trays, agent, services, parent_view_descriptor);
       std::size_t const exited = agent.runtime.reconcile_exited_pane_processes(
           [&trays, &agent](std::string_view const tray_key, PaneId const pane_id) {
             if (has_pending_verified_launch_for_pane(agent, tray_key, pane_id)) {
@@ -2570,7 +2582,8 @@ int run_workspace_parent() {
         break;
       }
     }
-    if (agent_event_ready && drain_agent_provider_events(*trays, agent, services)) {
+    if (agent_event_ready &&
+        drain_agent_provider_events(*trays, agent, services, parent_view_descriptor)) {
       reload_agent_overlay_if_open(agent, services);
       publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
       if (agent.overlay != nullptr) {
@@ -2681,7 +2694,9 @@ int run_workspace_parent() {
       // Stop/SessionEnd completions take precedence over unexpected-exit reconciliation.
       bool any_changed = any_pane_agent_state_changed;
       if (!panes_returned_to_prompt.empty()) {
-        any_changed = drain_agent_provider_events(*trays, agent, services) || any_changed;
+        any_changed =
+            drain_agent_provider_events(*trays, agent, services, parent_view_descriptor) ||
+            any_changed;
         AgentSessionTimestamp const reconcile_now = current_agent_timestamp();
         for (auto const& [tray_key, pane_id] : panes_returned_to_prompt) {
           if (has_pending_verified_launch_for_pane(agent, tray_key, pane_id)) {
@@ -2771,6 +2786,9 @@ int run_workspace_parent_command(std::span<char*> const arguments) {
   }
   if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--list-trays") {
     return run_list_trays_cli_command(arguments);
+  }
+  if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--review-reply") {
+    return run_review_reply_cli_command(arguments);
   }
   if (arguments.size() >= 2 && std::string_view(arguments[1]) == "--moe") {
     return run_moe_cli_command(arguments);

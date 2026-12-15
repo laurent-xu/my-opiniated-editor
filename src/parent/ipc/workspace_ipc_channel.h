@@ -103,6 +103,28 @@ struct RepositoryNicknameIpcRequest {
   std::string nickname;
 };
 
+struct ReviewFindingStanceIpcEntry {
+  std::string finding_id;
+  std::uint32_t resolution_revision = 1U;
+  std::string stance;  // "support" | "dissent"
+  std::string rationale;
+
+  [[nodiscard]] bool operator==(ReviewFindingStanceIpcEntry const&) const = default;
+};
+
+struct ReviewReplyIpcRequest {
+  std::string session_id;
+  std::string checkpoint_id;
+  std::uint32_t pass_number = 0U;
+  std::string kind;  // "fixed" | "rebuttal" | "need_user"
+  std::string summary;
+  std::vector<ReviewFindingStanceIpcEntry> finding_stances;
+  std::vector<std::string> refs;
+  std::vector<std::string> tests_run;
+  std::string caller_tray_key;
+  std::optional<PaneId> caller_pane_id = std::nullopt;
+};
+
 struct WorkspaceIpcCallbacks {
   std::function<bool(std::string_view text, std::string_view source,
                      std::optional<EditorPaneIdentity> const& sender)>
@@ -119,6 +141,7 @@ struct WorkspaceIpcCallbacks {
   std::function<IpcJsonResult(SpawnAgentIpcRequest const& request)> on_spawn_agent;
   std::function<IpcJsonResult(RepositoryNicknameIpcRequest const& request)>
       on_set_repository_nickname;
+  std::function<IpcJsonResult(ReviewReplyIpcRequest const& request)> on_review_reply;
 };
 
 struct WorkspaceIpcPollEntry {

@@ -45,6 +45,7 @@ cc_library(
     ],
     visibility = [
         "//src/bridge:__pkg__",
+        "//src/parent/discussion:__pkg__",
         "//src/parent/worktree:__pkg__",
         "//src/parent/worktree/provision:__pkg__",
         "//src/parent/worktree/registration:__pkg__",

@@ -2097,6 +2097,22 @@ std::string mobile_js() {
       });
     }
     if (detail.state !== "archived") {
+      if (detail.boundImplementerSessionId && detail.isGitRepository) {
+        const canReview = Boolean(detail.canReviewDiff);
+        addBarBtn(
+          "Review diff",
+          () => {
+            if (detail.canReviewDiff) {
+              sendDiscussionAction({ action: "reviewDiff", discussionId: detail.id });
+            }
+          },
+          "btn-secondary btn-sm m-review-diff-btn",
+          !canReview,
+          canReview
+            ? "Capture current git diff and run reviewer pass"
+            : "Coding diff review unavailable while a turn or review pass is running",
+        );
+      }
       const canHandoff = isMobileDetailHandoffEligible(detail);
       addBarBtn(
         "Hand off",
@@ -2221,6 +2237,157 @@ std::string mobile_js() {
       briefCard.append(sub, refRow);
     }
     discussionBodyEl.append(briefCard);
+
+    // 1b. Coding Review Checkpoint (Slice 3)
+    if (detail.activeReviewCheckpoint) {
+      const chk = detail.activeReviewCheckpoint;
+      const revCard = document.createElement("div");
+      revCard.className = "m-disc-card m-disc-review-card";
+
+      const revBadges = document.createElement("div");
+      revBadges.className = "queue-card-badges";
+      const statusPill = document.createElement("span");
+      const statusCls = chk.status === "verified"
+        ? "pill pill-agreed"
+        : ((chk.status === "failed" || chk.status === "needsUserAction" || chk.status === "stale")
+            ? "pill pill-controversial"
+            : "pill pill-pending");
+      statusPill.className = statusCls;
+      statusPill.textContent = chk.statusLabel || chk.status || "Review";
+      const passPill = document.createElement("span");
+      passPill.className = "pill pill-shell";
+      passPill.textContent =
+        `${chk.id || "chk"} \u00b7 P${chk.passNumber || 1} (${chk.burstTurnsCompleted || 0}/6)`;
+      revBadges.append(statusPill, passPill);
+      revCard.append(revBadges);
+
+      const hRev = document.createElement("h3");
+      hRev.className = "m-disc-heading";
+      hRev.textContent = "Coding Review Checkpoint";
+      revCard.append(hRev);
+
+      const metaLine = document.createElement("div");
+      metaLine.className = "queue-card-sub";
+      const baseShort = String(chk.baseCommit || "").slice(0, 8);
+      const headShort = String(chk.headCommit || "").slice(0, 8);
+      const rangePart = (baseShort || headShort) ? ` \u00b7 ${baseShort || "base"}..${headShort || "HEAD"}` : "";
+      metaLine.textContent =
+        `Reviewer: ${chk.reviewerProviderLabel || chk.reviewerProvider || ""} \u00b7 Implementer: ${chk.implementerProviderLabel || chk.implementerProvider || ""} (${chk.implementerSessionId || ""})${rangePart}`;
+      revCard.append(metaLine);
+
+      if (chk.snapshotIncomplete) {
+        const warn = document.createElement("div");
+        warn.className = "m-disc-review-warn";
+        const reasons = Array.isArray(chk.incompleteReasons) && chk.incompleteReasons.length > 0
+          ? chk.incompleteReasons.join("; ")
+          : "Snapshot truncated or omitted files";
+        warn.textContent = `Incomplete snapshot (cannot mark Verified): ${reasons}`;
+        revCard.append(warn);
+      }
+      if (chk.statusNotice) {
+        const notice = document.createElement("div");
+        notice.className = chk.status === "stale" || chk.status === "failed"
+          ? "m-disc-review-warn"
+          : "m-disc-review-notice";
+        notice.textContent = chk.statusNotice;
+        revCard.append(notice);
+      }
+      if (chk.reviewerSummary) {
+        const sum = document.createElement("div");
+        sum.className = "m-disc-brief";
+        sum.textContent = chk.reviewerSummary;
+        revCard.append(sum);
+      }
+
+      const findings = Array.isArray(chk.findings) ? chk.findings : [];
+      for (const f of findings) {
+        const c = f.consensus || "pending";
+        const box = document.createElement("div");
+        box.className = `m-disc-point m-disc-review-finding consensus-${c}`;
+        const top = document.createElement("div");
+        top.className = "queue-card-badges";
+        const badge = document.createElement("span");
+        badge.className = `pill pill-${c}`;
+        badge.textContent = f.consensusLabel || c;
+        const title = document.createElement("strong");
+        title.textContent = `${f.title || f.findingId} (${f.findingId}@r${f.resolutionRevision || 1})`;
+        top.append(badge, title);
+        box.append(top);
+        if (f.proposedResolution) {
+          const prop = document.createElement("div");
+          prop.className = "queue-card-prompt";
+          prop.textContent = `Fix: ${f.proposedResolution}`;
+          box.append(prop);
+        }
+        for (const st of (Array.isArray(f.stances) ? f.stances : [])) {
+          const row = document.createElement("div");
+          row.className = "m-disc-stance";
+          const stPill = document.createElement("span");
+          stPill.className = st.stance === "dissent" ? "pill pill-controversial" : "pill pill-agreed";
+          stPill.textContent = `${st.providerLabel || st.provider}: ${st.stanceLabel || st.stance}`;
+          const rat = document.createElement("span");
+          rat.textContent = st.rationale || "";
+          row.append(stPill, rat);
+          box.append(row);
+        }
+        if (Array.isArray(f.pendingProviders) && f.pendingProviders.length > 0) {
+          const pend = document.createElement("div");
+          pend.className = "queue-card-sub";
+          pend.textContent = `Pending: ${f.pendingProviders.map((p) => p.label || p.wire).join(", ")}`;
+          box.append(pend);
+        }
+        revCard.append(box);
+      }
+
+      const replies = Array.isArray(chk.implementerReplies) ? chk.implementerReplies : [];
+      if (replies.length > 0) {
+        const repSub = document.createElement("div");
+        repSub.className = "queue-card-meta";
+        repSub.textContent = `Implementer Replies (${replies.length})`;
+        revCard.append(repSub);
+        for (const rep of replies) {
+          const line = document.createElement("div");
+          line.className = "queue-card-sub";
+          const tests = Array.isArray(rep.testsRun) && rep.testsRun.length > 0
+            ? ` \u00b7 Tests: ${rep.testsRun.join("; ")}`
+            : "";
+          line.textContent = `P${rep.passNumber || 1} [${rep.kind || "reply"}]: ${rep.summary || ""}${tests}`;
+          revCard.append(line);
+        }
+      }
+
+      const revActions = document.createElement("div");
+      revActions.className = "m-disc-options";
+      if (chk.canSendToImplementer) {
+        const sendBtn = document.createElement("button");
+        sendBtn.type = "button";
+        sendBtn.className = "btn-primary btn-sm m-review-send-btn";
+        sendBtn.textContent = "Send to implementer";
+        sendBtn.addEventListener("click", () => {
+          sendDiscussionAction({
+            action: "sendReviewFindings",
+            discussionId: detail.id,
+            checkpointId: chk.id,
+            passNumber: Number(chk.passNumber || 1),
+          });
+        });
+        revActions.append(sendBtn);
+      }
+      if (detail.canReviewDiff && chk.status !== "reviewing") {
+        const recheckBtn = document.createElement("button");
+        recheckBtn.type = "button";
+        recheckBtn.className = "btn-secondary btn-sm m-review-recheck-btn";
+        recheckBtn.textContent = "Recheck diff";
+        recheckBtn.addEventListener("click", () => {
+          sendDiscussionAction({ action: "reviewDiff", discussionId: detail.id });
+        });
+        revActions.append(recheckBtn);
+      }
+      if (revActions.children.length > 0) {
+        revCard.append(revActions);
+      }
+      discussionBodyEl.append(revCard);
+    }
 
     // 2. Decision points & stances (Red Controversial -> Neutral Pending -> Green Agreed)
     const points = Array.isArray(detail.points) ? detail.points : [];

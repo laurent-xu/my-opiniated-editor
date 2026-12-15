@@ -1607,6 +1607,164 @@ int run_list_trays_cli_command(std::span<char*> const arguments) {
   return run_trays_subcommand(args);
 }
 
+namespace {
+
+bool parse_review_stance_flag(std::string_view const raw, ReviewFindingStanceIpcEntry& out,
+                              std::string& error) {
+  // Expected format: <finding_id>@<rev>:<support|dissent>[:<rationale>]
+  std::size_t const at_pos = raw.find('@');
+  if (at_pos == std::string_view::npos || at_pos == 0U) {
+    error = "stance must use format <finding_id>@<rev>:<support|dissent>[:<rationale>]";
+    return false;
+  }
+  std::size_t const first_colon = raw.find(':', at_pos + 1U);
+  if (first_colon == std::string_view::npos || first_colon <= at_pos + 1U) {
+    error = "stance missing :<support|dissent> after @<rev>";
+    return false;
+  }
+  std::string_view const rev_view = raw.substr(at_pos + 1U, first_colon - at_pos - 1U);
+  std::uint32_t rev = 0U;
+  auto const [ptr, ec] = std::from_chars(rev_view.data(), rev_view.data() + rev_view.size(), rev);
+  if (ec != std::errc{} || ptr != rev_view.data() + rev_view.size() || rev == 0U) {
+    error = "stance resolution revision must be a positive integer";
+    return false;
+  }
+  std::size_t const second_colon = raw.find(':', first_colon + 1U);
+  std::string_view const stance_view =
+      second_colon == std::string_view::npos
+          ? raw.substr(first_colon + 1U)
+          : raw.substr(first_colon + 1U, second_colon - first_colon - 1U);
+  if (stance_view != "support" && stance_view != "dissent") {
+    error = "stance must be 'support' or 'dissent'";
+    return false;
+  }
+  out.finding_id = std::string(raw.substr(0U, at_pos));
+  out.resolution_revision = rev;
+  out.stance = std::string(stance_view);
+  out.rationale = second_colon == std::string_view::npos
+                      ? std::string{}
+                      : std::string(raw.substr(second_colon + 1U));
+  return true;
+}
+
+int run_review_reply_subcommand(std::span<std::string_view const> const args) {
+  ReviewReplyIpcRequest req;
+  if (char const* const launch_id = std::getenv("MOE_AGENT_LAUNCH_ID");
+      launch_id != nullptr && launch_id[0] != '\0') {
+    req.session_id = launch_id;
+  }
+  for (std::size_t idx = 0U; idx < args.size(); ++idx) {
+    std::string_view const flag = args[idx];
+    if (flag == "--help" || flag == "-h") {
+      std::cout << "usage: $MOE_WORKSPACE_HELPER --review-reply"
+                << " --checkpoint <id> --pass <N> --kind <fixed|rebuttal|need_user>"
+                << " --summary <text> [--session-id <id>]"
+                << " [--stance <finding_id>@<rev>:<support|dissent>:<rationale>]..."
+                << " [--ref <path:line>]... [--test <cmd>]...\n";
+      return 0;
+    }
+    auto next_val = [&](std::string_view& out_val) -> bool {
+      if (idx + 1U >= args.size()) {
+        std::cerr << "moe review-reply: missing value for " << flag << '\n';
+        return false;
+      }
+      out_val = args[++idx];
+      return true;
+    };
+    std::string_view val;
+    if (flag == "--session-id") {
+      if (!next_val(val)) {
+        return 2;
+      }
+      req.session_id = std::string(val);
+    } else if (flag == "--checkpoint") {
+      if (!next_val(val)) {
+        return 2;
+      }
+      req.checkpoint_id = std::string(val);
+    } else if (flag == "--pass") {
+      if (!next_val(val)) {
+        return 2;
+      }
+      std::uint32_t parsed = 0U;
+      auto const [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), parsed);
+      if (ec != std::errc{} || ptr != val.data() + val.size() || parsed == 0U) {
+        std::cerr << "moe review-reply: --pass must be a positive integer\n";
+        return 2;
+      }
+      req.pass_number = parsed;
+    } else if (flag == "--kind") {
+      if (!next_val(val)) {
+        return 2;
+      }
+      if (val != "fixed" && val != "rebuttal" && val != "need_user") {
+        std::cerr << "moe review-reply: --kind must be fixed, rebuttal, or need_user\n";
+        return 2;
+      }
+      req.kind = std::string(val);
+    } else if (flag == "--summary") {
+      if (!next_val(val)) {
+        return 2;
+      }
+      req.summary = std::string(val);
+    } else if (flag == "--stance") {
+      if (!next_val(val)) {
+        return 2;
+      }
+      ReviewFindingStanceIpcEntry entry;
+      std::string parse_err;
+      if (!parse_review_stance_flag(val, entry, parse_err)) {
+        std::cerr << "moe review-reply: invalid --stance: " << parse_err << '\n';
+        return 2;
+      }
+      req.finding_stances.push_back(std::move(entry));
+    } else if (flag == "--ref") {
+      if (!next_val(val)) {
+        return 2;
+      }
+      req.refs.emplace_back(val);
+    } else if (flag == "--test") {
+      if (!next_val(val)) {
+        return 2;
+      }
+      req.tests_run.emplace_back(val);
+    } else {
+      std::cerr << "moe review-reply: unknown option: " << flag << '\n';
+      return 2;
+    }
+  }
+
+  if (req.session_id.empty() || req.checkpoint_id.empty() || req.pass_number == 0U ||
+      req.kind.empty() || req.summary.empty()) {
+    std::cerr << "moe review-reply: --session-id (or MOE_AGENT_LAUNCH_ID), --checkpoint, --pass, "
+                 "--kind, and --summary are required\n";
+    return 2;
+  }
+
+  std::optional<IpcJsonResult> const ipc = send_review_reply_ipc(req);
+  if (!ipc.has_value()) {
+    std::cerr << "moe review-reply: unable to connect to MOE_WORKSPACE_SOCKET (run inside a live "
+                 "MOE workspace pane)\n";
+    return 1;
+  }
+  if (!ipc->ok) {
+    std::cerr << "moe review-reply: " << (ipc->error.empty() ? "rejected by parent" : ipc->error)
+              << '\n';
+    return 1;
+  }
+  if (!ipc->json.empty()) {
+    std::cout << ipc->json << '\n';
+  }
+  return 0;
+}
+
+}  // namespace
+
+int run_review_reply_cli_command(std::span<char*> const arguments) {
+  std::vector<std::string_view> const args = tail_views(arguments, 2U);
+  return run_review_reply_subcommand(args);
+}
+
 int run_moe_cli_command(std::span<char*> const arguments) {
   std::vector<std::string_view> const args = tail_views(arguments, 2U);
   if (args.empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
@@ -1626,6 +1784,9 @@ int run_moe_cli_command(std::span<char*> const arguments) {
   }
   if (args[0] == "repo" || args[0] == "repos") {
     return run_repo_subcommands(rest);
+  }
+  if (args[0] == "review-reply") {
+    return run_review_reply_subcommand(rest);
   }
   std::cerr << "moe: unknown subcommand: " << args[0] << '\n';
   print_moe_usage(std::cerr);

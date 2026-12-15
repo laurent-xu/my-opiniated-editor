@@ -7,11 +7,43 @@ message IpcPriorityScore {
   int32 score = 2;
 }
 
+message IpcReviewFindingStance {
+  enum Stance {
+    STANCE_UNSPECIFIED = 0;
+    STANCE_SUPPORT = 1;
+    STANCE_DISSENT = 2;
+  }
+
+  string finding_id = 1;
+  uint32 resolution_revision = 2;
+  Stance stance = 3;
+  string rationale = 4;
+}
+
+message IpcReviewReply {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_FIXED = 1;
+    KIND_REBUTTAL = 2;
+    KIND_NEED_USER = 3;
+  }
+
+  string session_id = 1;
+  string checkpoint_id = 2;
+  uint32 pass_number = 3;
+  Kind kind = 4;
+  string summary = 5;
+  repeated IpcReviewFindingStance finding_stances = 6;
+  repeated string refs = 7;
+  repeated string tests_run = 8;
+}
+
 message IpcEnvelope {
   // "clipboard_copy", "clipboard_paste", "clipboard_updated", "register_editor",
   // "get_visual_selection", "open_tab", "register_cli_agent",
   // "ledger_list", "ledger_add", "ledger_update", "ledger_delete",
-  // "list_workspace", "spawn_agent", "set_repository_nickname", "reply"
+  // "list_workspace", "spawn_agent", "set_repository_nickname",
+  // "review_reply", "reply"
   string op = 1;
   uint64 req_id = 2;
   bool ok = 3;
@@ -48,4 +80,7 @@ message IpcEnvelope {
   optional string nickname = 32;
   repeated IpcPriorityScore priority_scores = 33;
   repeated string clear_scorers = 34;
+
+  // Structured live-implementer coding review reply (op = "review_reply").
+  IpcReviewReply review_reply = 35;
 }

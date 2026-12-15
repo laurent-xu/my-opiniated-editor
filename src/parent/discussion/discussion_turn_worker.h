@@ -12,6 +12,7 @@
 #include "src/parent/discussion/discussion.h"
 #include "src/parent/discussion/discussion_provider_runner.h"
 #include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/discussion/discussion_snapshot.h"
 
 namespace moe::parent {
 
@@ -28,6 +29,28 @@ struct DiscussionTurnWorkerCompletion {
   DiscussionTurnExecutionResult result;
 };
 
+struct CodingReviewWorkerRequest {
+  DiscussionId discussion_id;
+  CheckpointId checkpoint_id;
+  std::uint32_t pass_number = 1U;
+  std::uint64_t attempt_id = 0U;
+  Discussion discussion_snapshot;
+  CodingReviewCheckpoint checkpoint_snapshot;
+  std::optional<std::string> test_output = std::nullopt;
+  DiscussionProviderCommandConfig config;
+};
+
+struct CodingReviewWorkerCompletion {
+  DiscussionId discussion_id;
+  CheckpointId checkpoint_id;
+  std::uint32_t pass_number = 1U;
+  std::uint64_t attempt_id = 0U;
+  std::optional<DiscussionSnapshot> snapshot = std::nullopt;
+  std::optional<SnapshotFingerprint> post_review_fingerprint = std::nullopt;
+  std::optional<std::string> snapshot_error = std::nullopt;
+  DiscussionTurnExecutionResult result;
+};
+
 class DiscussionTurnWorker {
  public:
   DiscussionTurnWorker();
@@ -36,6 +59,7 @@ class DiscussionTurnWorker {
   ~DiscussionTurnWorker();
 
   [[nodiscard]] bool start_turn(DiscussionTurnWorkerRequest request);
+  [[nodiscard]] bool start_coding_review(CodingReviewWorkerRequest request);
   void cancel(DiscussionId const& discussion_id);
   void cancel_all();
   void shutdown_and_join();
@@ -44,6 +68,7 @@ class DiscussionTurnWorker {
     return notify_read.get();
   }
   [[nodiscard]] std::vector<DiscussionTurnWorkerCompletion> take_completed();
+  [[nodiscard]] std::vector<CodingReviewWorkerCompletion> take_completed_reviews();
   [[nodiscard]] bool has_in_flight(DiscussionId const& discussion_id) const;
   void set_before_start_hook_for_test(std::function<void()> hook) {
     before_start_hook_for_test = std::move(hook);
@@ -66,6 +91,7 @@ class DiscussionTurnWorker {
   base::OwnedFileDescriptor notify_write;
   mutable std::mutex mutex;
   std::vector<DiscussionTurnWorkerCompletion> completed;
+  std::vector<CodingReviewWorkerCompletion> completed_reviews;
   std::vector<WorkerEntry> workers;
   std::function<void()> before_start_hook_for_test;
 };

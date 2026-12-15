@@ -964,6 +964,24 @@ std::string browser_discussion_js() {
       return "disc-res-working";
     }
 
+    function reviewCheckpointBadgeClass(status) {
+      if (status === "verified") {
+        return "disc-res-verified";
+      }
+      if (status === "failed" || status === "needsUserAction" || status === "stale") {
+        return "disc-res-controversial";
+      }
+      if (status === "reviewing") {
+        return "disc-res-working";
+      }
+      return "disc-res-pending";
+    }
+
+    function shortCommitSha(sha) {
+      const s = String(sha || "").trim();
+      return s.length > 8 ? s.slice(0, 8) : s;
+    }
+
     function renderComposerChips() {
       if (!composerChipsEl) {
         return;
@@ -1116,6 +1134,22 @@ std::string browser_discussion_js() {
         });
       }
       if (activeDetail.state !== "archived") {
+        if (activeDetail.boundImplementerSessionId && activeDetail.isGitRepository) {
+          const canReview = Boolean(activeDetail.canReviewDiff);
+          addBtn(
+            "Review diff",
+            canReview
+              ? "Capture current git diff and run reviewer pass"
+              : "Coding diff review unavailable while a turn or review pass is running",
+            () => {
+              if (activeDetail.canReviewDiff) {
+                sendDiscussionAction({ action: "reviewDiff", discussionId: activeDetail.id });
+              }
+            },
+            "disc-review-diff-btn",
+            !canReview,
+          );
+        }
         const canHandoff = isDetailHandoffEligible(activeDetail);
         const handoffTitle = canHandoff
           ? "Preview and edit prompt, then launch implementer"
@@ -1254,6 +1288,227 @@ std::string browser_discussion_js() {
         briefCard.append(sub, refRow);
       }
       bodyEl.append(briefCard);
+
+      // 1b. Coding Review Checkpoint (Slice 3)
+      if (activeDetail.activeReviewCheckpoint) {
+        const chk = activeDetail.activeReviewCheckpoint;
+        const revSection = document.createElement("section");
+        revSection.className = "disc-section disc-review-section";
+        revSection.setAttribute("aria-label", "Coding review checkpoint");
+
+        const revHead = document.createElement("div");
+        revHead.className = "disc-review-head";
+        const revTitle = document.createElement("h3");
+        revTitle.className = "disc-section-title";
+        revTitle.textContent =
+          `Coding Review Checkpoint \u00b7 ${chk.id || "chk"} \u00b7 Pass ${chk.passNumber || 1} (${chk.burstTurnsCompleted || 0}/6)`;
+        const revStatus = document.createElement("span");
+        revStatus.className = `disc-pill ${reviewCheckpointBadgeClass(chk.status)}`;
+        revStatus.textContent = chk.statusLabel || chk.status || "Review";
+        revHead.append(revTitle, revStatus);
+        revSection.append(revHead);
+
+        const revMeta = document.createElement("div");
+        revMeta.className = "disc-review-meta";
+        const reviewerPill = document.createElement("span");
+        reviewerPill.className = "disc-pill";
+        reviewerPill.textContent = `Reviewer: ${chk.reviewerProviderLabel || chk.reviewerProvider || ""}`;
+        const implPill = document.createElement("span");
+        implPill.className = "disc-pill";
+        implPill.textContent =
+          `Implementer: ${chk.implementerProviderLabel || chk.implementerProvider || ""} (${chk.implementerSessionId || ""})`;
+        revMeta.append(reviewerPill, implPill);
+        if (chk.baseCommit || chk.headCommit) {
+          const shaPill = document.createElement("span");
+          shaPill.className = "disc-pill";
+          shaPill.textContent =
+            `${shortCommitSha(chk.baseCommit || "base")}..${shortCommitSha(chk.headCommit || "HEAD")}`;
+          revMeta.append(shaPill);
+        }
+        revSection.append(revMeta);
+
+        if (chk.snapshotIncomplete) {
+          const incWarn = document.createElement("div");
+          incWarn.className = "disc-review-warning";
+          const reasons = Array.isArray(chk.incompleteReasons) && chk.incompleteReasons.length > 0
+            ? chk.incompleteReasons.join("; ")
+            : "Snapshot was truncated or omitted files";
+          incWarn.textContent = `Incomplete snapshot (cannot mark Verified): ${reasons}`;
+          revSection.append(incWarn);
+        }
+        if (chk.statusNotice) {
+          const noticeBox = document.createElement("div");
+          noticeBox.className = chk.status === "stale" || chk.status === "failed"
+            ? "disc-review-warning"
+            : "disc-review-notice";
+          noticeBox.textContent = chk.statusNotice;
+          revSection.append(noticeBox);
+        }
+
+        if (chk.reviewerSummary) {
+          const sumEl = document.createElement("div");
+          sumEl.className = "disc-brief-body";
+          sumEl.textContent = chk.reviewerSummary;
+          revSection.append(sumEl);
+        }
+        const chkRefs = Array.isArray(chk.reviewerRefs) ? chk.reviewerRefs : [];
+        if (chkRefs.length > 0) {
+          const refRow = document.createElement("div");
+          refRow.className = "disc-ref-chips";
+          for (const ref of chkRefs) {
+            const chip = document.createElement("code");
+            chip.className = "disc-ref-chip";
+            chip.textContent = ref;
+            refRow.append(chip);
+          }
+          revSection.append(refRow);
+        }
+
+        const findings = Array.isArray(chk.findings) ? chk.findings : [];
+        if (findings.length > 0) {
+          const fList = document.createElement("div");
+          fList.className = "disc-points-list";
+          for (const f of findings) {
+            const consensus = f.consensus || "pending";
+            const card = document.createElement("article");
+            card.className = `disc-point disc-review-finding disc-consensus-${consensus}`;
+
+            const top = document.createElement("div");
+            top.className = "disc-point-top";
+            const titleWrap = document.createElement("div");
+            titleWrap.className = "disc-point-title-wrap";
+            const cBadge = document.createElement("span");
+            cBadge.className = `disc-consensus-badge disc-consensus-badge-${consensus}`;
+            cBadge.textContent = f.consensusLabel || consensus;
+            const titleEl = document.createElement("span");
+            titleEl.className = "disc-point-title";
+            titleEl.textContent = f.title || f.findingId;
+            titleWrap.append(cBadge, titleEl);
+
+            const idEl = document.createElement("span");
+            idEl.className = "disc-point-id";
+            idEl.textContent = `${f.findingId}@r${f.resolutionRevision || 1}`;
+            top.append(titleWrap, idEl);
+            card.append(top);
+
+            if (f.proposedResolution) {
+              const prop = document.createElement("div");
+              prop.className = "disc-point-rec";
+              prop.textContent = `Proposed fix: ${f.proposedResolution}`;
+              card.append(prop);
+            }
+            const fRefs = Array.isArray(f.refs) ? f.refs : [];
+            if (fRefs.length > 0) {
+              const refRow = document.createElement("div");
+              refRow.className = "disc-ref-chips";
+              for (const ref of fRefs) {
+                const chip = document.createElement("code");
+                chip.className = "disc-ref-chip";
+                chip.textContent = ref;
+                refRow.append(chip);
+              }
+              card.append(refRow);
+            }
+            const fStances = Array.isArray(f.stances) ? f.stances : [];
+            if (fStances.length > 0) {
+              const stanceList = document.createElement("div");
+              stanceList.className = "disc-stances-list";
+              for (const st of fStances) {
+                const row = document.createElement("div");
+                row.className = `disc-stance-row disc-stance-${st.stance || "support"}`;
+                const prov = document.createElement("span");
+                prov.className = "disc-stance-provider";
+                prov.textContent = st.providerLabel || st.provider;
+                const badge = document.createElement("span");
+                badge.className = `disc-stance-badge disc-stance-badge-${st.stance || "support"}`;
+                badge.textContent = st.stanceLabel || st.stance;
+                const rationale = document.createElement("span");
+                rationale.className = "disc-stance-rationale";
+                rationale.textContent = st.rationale || "";
+                row.append(prov, badge, rationale);
+                if (Number.isInteger(st.passNumber) && st.passNumber > 0) {
+                  const passTag = document.createElement("span");
+                  passTag.className = "disc-mini-badge";
+                  passTag.textContent = `Pass ${st.passNumber}`;
+                  row.append(passTag);
+                }
+                stanceList.append(row);
+              }
+              card.append(stanceList);
+            }
+            const fPending = Array.isArray(f.pendingProviders) ? f.pendingProviders : [];
+            if (fPending.length > 0) {
+              const pend = document.createElement("div");
+              pend.className = "disc-pending-line";
+              pend.textContent =
+                `Pending stance from: ${fPending.map((p) => p.label || p.wire).join(", ")}`;
+              card.append(pend);
+            }
+            fList.append(card);
+          }
+          revSection.append(fList);
+        }
+
+        const replies = Array.isArray(chk.implementerReplies) ? chk.implementerReplies : [];
+        if (replies.length > 0) {
+          const sub = document.createElement("div");
+          sub.className = "disc-subhead";
+          sub.textContent = `Implementer Replies (${replies.length})`;
+          revSection.append(sub);
+          for (const rep of replies) {
+            const row = document.createElement("div");
+            row.className = "disc-nudge-item";
+            const meta = document.createElement("div");
+            meta.className = "disc-nudge-meta";
+            meta.textContent = `Pass ${rep.passNumber || 1} \u00b7 ${rep.kind || "reply"}`;
+            const msg = document.createElement("div");
+            msg.className = "disc-nudge-msg";
+            msg.textContent = rep.summary || "";
+            row.append(meta, msg);
+            if (Array.isArray(rep.testsRun) && rep.testsRun.length > 0) {
+              const tests = document.createElement("div");
+              tests.className = "disc-muted";
+              tests.textContent = `Tests: ${rep.testsRun.join("; ")}`;
+              row.append(tests);
+            }
+            revSection.append(row);
+          }
+        }
+
+        const actionRow = document.createElement("div");
+        actionRow.className = "disc-review-actions";
+        if (chk.canSendToImplementer) {
+          const sendBtn = document.createElement("button");
+          sendBtn.type = "button";
+          sendBtn.className = "disc-action-btn disc-action-primary disc-review-send-btn";
+          sendBtn.textContent = "Send to implementer";
+          sendBtn.title = "Deliver review findings to the live bound implementer pane";
+          sendBtn.addEventListener("click", () => {
+            sendDiscussionAction({
+              action: "sendReviewFindings",
+              discussionId: activeDetail.id,
+              checkpointId: chk.id,
+              passNumber: Number(chk.passNumber || 1),
+            });
+          });
+          actionRow.append(sendBtn);
+        }
+        if (activeDetail.canReviewDiff && chk.status !== "reviewing") {
+          const recheckBtn = document.createElement("button");
+          recheckBtn.type = "button";
+          recheckBtn.className = "disc-action-btn disc-review-recheck-btn";
+          recheckBtn.textContent = "Recheck diff";
+          recheckBtn.title = "Capture current git diff and run a fresh review pass";
+          recheckBtn.addEventListener("click", () => {
+            sendDiscussionAction({ action: "reviewDiff", discussionId: activeDetail.id });
+          });
+          actionRow.append(recheckBtn);
+        }
+        if (actionRow.children.length > 0) {
+          revSection.append(actionRow);
+        }
+        bodyEl.append(revSection);
+      }
 
       // 2. Decision Points & Per-Point Stances (Controversial Red -> Pending Neutral -> Agreed Green)
       const points = Array.isArray(activeDetail.points) ? activeDetail.points : [];

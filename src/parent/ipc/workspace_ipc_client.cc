@@ -377,6 +377,58 @@ std::optional<IpcJsonResult> send_set_repository_nickname_ipc(
   return send_json_rpc(req, 5);
 }
 
+std::optional<IpcJsonResult> send_review_reply_ipc(ReviewReplyIpcRequest const& request) {
+  ipc_wire::IpcEnvelope req;
+  req.set_op("review_reply");
+  req.set_req_id(1U);
+  if (!request.caller_tray_key.empty()) {
+    req.set_tray_key(request.caller_tray_key);
+  } else if (char const* const tray_key = std::getenv("MOE_TRAY_KEY"); has_env(tray_key)) {
+    req.set_tray_key(tray_key);
+  }
+  if (request.caller_pane_id.has_value()) {
+    req.set_pane_id(request.caller_pane_id->value());
+  } else if (char const* const pane_raw = std::getenv("MOE_PANE_ID"); has_env(pane_raw)) {
+    std::uint64_t parsed_pane = 0U;
+    std::string_view const pane_view(pane_raw);
+    auto const [ptr, ec] =
+        std::from_chars(pane_view.data(), pane_view.data() + pane_view.size(), parsed_pane);
+    if (ec == std::errc{} && ptr == pane_view.data() + pane_view.size() && parsed_pane > 0U) {
+      req.set_pane_id(parsed_pane);
+    }
+  }
+  ipc_wire::IpcReviewReply* const payload = req.mutable_review_reply();
+  payload->set_session_id(request.session_id);
+  payload->set_checkpoint_id(request.checkpoint_id);
+  payload->set_pass_number(request.pass_number);
+  if (request.kind == "fixed") {
+    payload->set_kind(ipc_wire::IpcReviewReply::KIND_FIXED);
+  } else if (request.kind == "rebuttal") {
+    payload->set_kind(ipc_wire::IpcReviewReply::KIND_REBUTTAL);
+  } else if (request.kind == "need_user") {
+    payload->set_kind(ipc_wire::IpcReviewReply::KIND_NEED_USER);
+  }
+  payload->set_summary(request.summary);
+  for (ReviewFindingStanceIpcEntry const& st : request.finding_stances) {
+    ipc_wire::IpcReviewFindingStance* const wire_st = payload->add_finding_stances();
+    wire_st->set_finding_id(st.finding_id);
+    wire_st->set_resolution_revision(st.resolution_revision);
+    if (st.stance == "support") {
+      wire_st->set_stance(ipc_wire::IpcReviewFindingStance::STANCE_SUPPORT);
+    } else if (st.stance == "dissent") {
+      wire_st->set_stance(ipc_wire::IpcReviewFindingStance::STANCE_DISSENT);
+    }
+    wire_st->set_rationale(st.rationale);
+  }
+  for (std::string const& ref : request.refs) {
+    payload->add_refs(ref);
+  }
+  for (std::string const& test_entry : request.tests_run) {
+    payload->add_tests_run(test_entry);
+  }
+  return send_json_rpc(req, 10);
+}
+
 int run_editor_bridge_command() {
   std::optional<base::OwnedFileDescriptor> sock = connect_workspace_socket();
   if (!sock.has_value()) {

@@ -15,6 +15,30 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "discussion_snapshot",
+    srcs = ["discussion_snapshot.cc"],
+    hdrs = ["discussion_snapshot.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":discussion_identity",
+        "//src/base:ascii_whitespace",
+        "//src/base:sha256",
+        "//src/process:command_runner",
+    ],
+)
+
+cc_test(
+    name = "discussion_snapshot_test",
+    srcs = ["discussion_snapshot_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":discussion_snapshot",
+        "//src/process:command_runner",
+        "@googletest//:gtest_main",
+    ],
+)
+
 proto_library(
     name = "discussion_wire_proto",
     srcs = ["discussion_wire.proto"],
@@ -57,6 +81,31 @@ cc_library(
     deps = [
         ":discussion_model",
         ":discussion_reducer",
+        ":discussion_snapshot",
+    ],
+)
+
+cc_library(
+    name = "discussion_review_reducer",
+    srcs = ["discussion_review_reducer.cc"],
+    hdrs = ["discussion_review_reducer.h"],
+    visibility = ["//src/parent:__pkg__"],
+    deps = [
+        ":discussion_model",
+        ":discussion_snapshot",
+        ":discussion_turn_parser",
+        "//src/base:ascii_whitespace",
+    ],
+)
+
+cc_test(
+    name = "discussion_review_reducer_test",
+    srcs = ["discussion_review_reducer_test.cc"],
+    tags = ["unit"],
+    deps = [
+        ":discussion_reducer",
+        ":discussion_review_reducer",
+        "@googletest//:gtest_main",
     ],
 )
 
@@ -167,6 +216,8 @@ cc_library(
         ":discussion_prompt_builder",
         ":discussion_provider_runner",
         ":discussion_reducer",
+        ":discussion_review_reducer",
+        ":discussion_snapshot",
         "//src/base:file_descriptor",
         "//src/base:owned_file_descriptor",
     ],
@@ -191,6 +242,8 @@ cc_library(
         ":discussion_model",
         ":discussion_provider_runner",
         ":discussion_reducer",
+        ":discussion_review_reducer",
+        ":discussion_snapshot",
         ":discussion_store",
         ":discussion_turn_worker",
         "//src/base:ascii_whitespace",

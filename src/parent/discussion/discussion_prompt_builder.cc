@@ -316,4 +316,111 @@ std::string build_discussion_repair_prompt(DiscussionRepairPromptInput const& in
   return out.str();
 }
 
+std::string build_coding_review_prompt(Discussion const& discussion,
+                                       CodingReviewCheckpoint const& checkpoint,
+                                       DiscussionSnapshot const& snapshot) {
+  std::ostringstream out;
+  out << "You are " << agent_provider_display_name(checkpoint.reviewer_provider)
+      << " acting as cross-provider Coding Reviewer on checkpoint " << checkpoint.id.value()
+      << " (pass " << checkpoint.pass_number << ", burst turn "
+      << (checkpoint.burst_turns_completed + 1U) << "/" << MAX_DISCUSSION_TURNS_PER_BURST << ").\n";
+  out << "Implementer: " << agent_provider_display_name(checkpoint.implementer_provider)
+      << " (session " << checkpoint.implementer_session_id.value() << ")\n";
+  out << "Workspace: " << discussion.location.workspace_path.string() << " (git repository)\n";
+  out << "Snapshot: base=" << snapshot.base_commit << " head=" << snapshot.head_commit
+      << " fingerprint=" << snapshot.fingerprint.value() << "\n";
+  out << "Do not edit any files. Ground your review strictly in the captured diff snapshot, "
+         "settled design brief, and implementer replies below.\n\n";
+
+  out << "## Topic\n" << discussion.topic << "\n\n";
+  if (!discussion.current_brief.empty()) {
+    out << "## Settled Design Brief\n" << discussion.current_brief << "\n\n";
+  }
+  if (discussion.approved_handoff_prompt.has_value() &&
+      !discussion.approved_handoff_prompt->empty()) {
+    out << "## User-Approved Handoff Prompt\n" << *discussion.approved_handoff_prompt << "\n\n";
+  }
+  if (!discussion.nudges.empty()) {
+    out << "## User Nudges\n";
+    for (DiscussionUserNudge const& nudge : discussion.nudges) {
+      out << "- [#" << nudge.sequence << "] " << nudge.message << "\n";
+    }
+    out << "\n";
+  }
+
+  if (snapshot.incomplete) {
+    out << "## Snapshot Incomplete Warning\n";
+    for (std::string const& reason : snapshot.incomplete_reasons) {
+      out << "- " << reason << "\n";
+    }
+    out << "\n";
+  }
+
+  out << "## Captured Workspace Snapshot\n";
+  if (!snapshot.status_summary.empty()) {
+    out << "### Git Status\n```\n" << snapshot.status_summary << "```\n";
+  }
+  if (!snapshot.base_to_head_patch.empty()) {
+    out << "### Committed Diff (base..HEAD)\n```diff\n" << snapshot.base_to_head_patch << "```\n";
+  }
+  if (!snapshot.staged_patch.empty()) {
+    out << "### Staged Diff\n```diff\n" << snapshot.staged_patch << "```\n";
+  }
+  if (!snapshot.unstaged_patch.empty()) {
+    out << "### Unstaged Diff\n```diff\n" << snapshot.unstaged_patch << "```\n";
+  }
+  if (!snapshot.untracked_files.empty()) {
+    out << "### Captured Untracked Files\n";
+    for (CapturedUntrackedFile const& file : snapshot.untracked_files) {
+      out << "#### " << file.relative_path << "\n```\n" << file.contents << "\n```\n";
+    }
+  }
+  if (!snapshot.has_changes) {
+    out << "(No workspace changes detected relative to base commit.)\n";
+  }
+  if (!snapshot.test_output.empty()) {
+    out << "### Recent Test/Build Output\n```\n" << snapshot.test_output << "\n```\n";
+  }
+  out << "\n";
+
+  if (!checkpoint.findings.empty()) {
+    out << "## Existing Review Findings\n";
+    for (ReviewFinding const& f : checkpoint.findings) {
+      out << "- (" << f.finding_id << " rev " << f.resolution_revision << ") " << f.title << ": "
+          << f.proposed_resolution << "\n";
+    }
+    out << "\n";
+  }
+  if (!checkpoint.implementer_replies.empty()) {
+    out << "## Live Implementer Replies\n";
+    for (ImplementerReviewReply const& r : checkpoint.implementer_replies) {
+      out << "- [pass " << r.pass_number << " | " << review_reply_kind_wire_name(r.kind) << "] "
+          << r.summary << "\n";
+      for (ReviewFindingStance const& st : r.finding_stances) {
+        out << "  - stance (" << st.finding_id << "@" << st.resolution_revision
+            << "): " << discussion_stance_label(st.stance) << " -- " << st.rationale << "\n";
+      }
+      for (std::string const& test_entry : r.tests_run) {
+        out << "  - test: " << test_entry << "\n";
+      }
+    }
+    out << "\n";
+  }
+
+  out << "## Review Instructions\n"
+      << "- Return `\"verdict\": \"AGREED\"` if the current snapshot cleanly satisfies the brief "
+         "and resolves all prior findings (including accepted rebuttals).\n"
+      << "- Otherwise return `\"verdict\": \"PUSHBACK\"` with non-empty `disputed_decision`, "
+         "`evidence`, and `resolution_condition`, plus concrete findings in `points` "
+         "(using unique `point_id` values `f1`, `f2`, ..., bumping `revision` on updated "
+         "recommendations), explicit reviewer `point_stances`, and `refs` (`path:line`).\n"
+      << "- Keep feedback minimal, high-signal, and concrete.\n\n";
+
+  out << "## Required Output Trailer\n"
+      << "End your reply with one terminal fenced ```json block (no text after its closing ```) "
+         "using snake_case keys:\n";
+  append_trailer_schema(out);
+  return out.str();
+}
+
 }  // namespace moe::parent

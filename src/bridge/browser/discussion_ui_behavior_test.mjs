@@ -11807,6 +11807,242 @@ async function testDesktopAndMobileRound15Hardening() {
   }
 }
 
+async function testDesktopAndMobileSlice3CodingReviewUi() {
+  for (const isMobile of [false, true]) {
+    const env = createBrowserEnv(isMobile ? MOBILE_HTML : BROWSER_HTML);
+    try {
+      if (isMobile) {
+        vm.runInContext(MOBILE_JS, env.ctx);
+      } else {
+        vm.runInContext(BROWSER_DISCUSSION_JS, env.ctx);
+        vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "worktree:/tmp/repo",
+          trayLabel: "repo",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            sidePaneOpen: true,
+            openDiscussionId: "disc-s3",
+            sessions: [
+              {
+                kind: "discussion",
+                id: "disc-s3",
+                topic: "Slice 3 Diff Review",
+                state: "idle",
+                stateLabel: "Idle",
+                summaryRevision: 5,
+              },
+            ],
+          },
+          panes: [
+            {
+              trayKey: "worktree:/tmp/repo",
+              trayLabel: "repo",
+              paneId: "1",
+              busy: false,
+              focused: true,
+              activeTray: true,
+            },
+          ],
+        }),
+      );
+      if (isMobile) {
+        selectMobileQueueItem(env, "Slice 3 Diff Review", "mobile-tab-agents");
+      }
+
+      const makeDetail = (checkpoint) => ({
+        event: "discussionDetail",
+        discussion: {
+          id: "disc-s3",
+          topic: "Slice 3 Diff Review",
+          trayKey: "worktree:/tmp/repo",
+          trayLabel: "repo",
+          workspacePath: "/tmp/repo",
+          isGitRepository: true,
+          state: "idle",
+          stateLabel: "Idle",
+          resolutionStatus: "verified",
+          resolutionLabel: "Verified",
+          summaryRevision: 5,
+          lastSeenSummaryRevision: 5,
+          turnCount: 2,
+          burstNumber: 1,
+          participants: [
+            { wire: "antigravity", label: "Agy" },
+            { wire: "codex", label: "Codex" },
+          ],
+          boundImplementerSessionId: "agent-5",
+          boundImplementerProvider: "codex",
+          boundImplementerProviderLabel: "Codex",
+          hasLiveImplementer: true,
+          currentBrief: "Ship clean parser fix.",
+          canReviewDiff: true,
+          activeReviewCheckpoint: checkpoint,
+        },
+      });
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify(
+          makeDetail({
+            id: "chk-1",
+            passNumber: 1,
+            burstTurnsCompleted: 1,
+            implementerSessionId: "agent-5",
+            implementerProvider: "codex",
+            implementerProviderLabel: "Codex",
+            reviewerProvider: "antigravity",
+            reviewerProviderLabel: "Agy",
+            status: "findingsReady",
+            statusLabel: "Findings ready",
+            baseCommit: "1111222233334444",
+            headCommit: "aaaabbbbccccdddd",
+            snapshotIncomplete: true,
+            incompleteReasons: ["skipped sensitive untracked file .env"],
+            reviewerSummary: "Found null dereference in parser.",
+            findings: [
+              {
+                findingId: "f1",
+                resolutionRevision: 1,
+                title: "Null check missing",
+                proposedResolution: "Guard pointer before access",
+                consensus: "controversial",
+                consensusLabel: "Controversial",
+                stances: [
+                  {
+                    provider: "antigravity",
+                    providerLabel: "Agy",
+                    stance: "support",
+                    stanceLabel: "Support",
+                    rationale: "Can crash on empty input",
+                    passNumber: 1,
+                  },
+                  {
+                    provider: "codex",
+                    providerLabel: "Codex",
+                    stance: "dissent",
+                    stanceLabel: "Dissent",
+                    rationale: "Caller checks",
+                    passNumber: 1,
+                  },
+                ],
+              },
+              {
+                findingId: "f2",
+                resolutionRevision: 1,
+                title: "Add unit test",
+                proposedResolution: "Cover empty input case",
+                consensus: "agreed",
+                consensusLabel: "Agreed",
+                stances: [
+                  {
+                    provider: "antigravity",
+                    providerLabel: "Agy",
+                    stance: "support",
+                    stanceLabel: "Support",
+                    rationale: "Prevents regression",
+                    passNumber: 1,
+                  },
+                ],
+              },
+            ],
+            implementerReplies: [
+              {
+                passNumber: 1,
+                kind: "rebuttal",
+                summary: "Explained caller invariant",
+                testsRun: ["bazel test //src/parser:all"],
+              },
+            ],
+            canSendToImplementer: true,
+          }),
+        ),
+      );
+
+      const barRoot = env.document.getElementById(
+        isMobile ? "mobile-discussion-bar" : "discussion-header-actions",
+      );
+      const bodyRoot = env.document.getElementById(
+        isMobile ? "mobile-discussion-body" : "discussion-body",
+      );
+      const bodyText = bodyRoot.textContent || "";
+      assert.ok(bodyText.includes("Coding Review Checkpoint"), `${isMobile ? "Mobile" : "Desktop"}: review card missing`);
+      assert.ok(bodyText.includes("Incomplete snapshot"), `${isMobile ? "Mobile" : "Desktop"}: incomplete warning missing`);
+      assert.ok(bodyText.includes("Controversial"), `${isMobile ? "Mobile" : "Desktop"}: Controversial label missing`);
+      assert.ok(bodyText.includes("Agreed"), `${isMobile ? "Mobile" : "Desktop"}: Agreed label missing`);
+      assert.ok(bodyText.includes("f1@r1"), `${isMobile ? "Mobile" : "Desktop"}: finding revision missing`);
+      assert.ok(bodyText.includes("bazel test //src/parser:all"), `${isMobile ? "Mobile" : "Desktop"}: reply test info missing`);
+
+      // Click Review diff button -> emits reviewDiff action.
+      ws.sent.length = 0;
+      const reviewBtn = barRoot.querySelectorAll("button").find(
+        (b) => b.textContent === "Review diff",
+      );
+      assert.ok(reviewBtn && !reviewBtn.disabled, `${isMobile ? "Mobile" : "Desktop"}: enabled Review diff button expected`);
+      reviewBtn.dispatchEvent(new FakeEvent("click", { bubbles: true, cancelable: true }));
+      const reviewAction = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "reviewDiff",
+      );
+      assert.ok(reviewAction, `${isMobile ? "Mobile" : "Desktop"}: Review diff must send reviewDiff action`);
+      assert.equal(reviewAction.json.discussionId, "disc-s3");
+
+      // Click deliberate Send to implementer button -> emits sendReviewFindings with exact checkpoint/pass.
+      ws.sent.length = 0;
+      const sendBtn = bodyRoot.querySelectorAll("button").find(
+        (b) => b.textContent === "Send to implementer",
+      );
+      assert.ok(sendBtn && !sendBtn.disabled, `${isMobile ? "Mobile" : "Desktop"}: Send to implementer button expected`);
+      sendBtn.dispatchEvent(new FakeEvent("click", { bubbles: true, cancelable: true }));
+      const sendAction = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "sendReviewFindings",
+      );
+      assert.ok(sendAction, `${isMobile ? "Mobile" : "Desktop"}: Send to implementer must send sendReviewFindings action`);
+      assert.equal(sendAction.json.discussionId, "disc-s3");
+      assert.equal(sendAction.json.checkpointId, "chk-1");
+      assert.equal(sendAction.json.passNumber, 1);
+
+      // When checkpoint is stale, Send to implementer must NOT render and stale notice must appear.
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify(
+          makeDetail({
+            id: "chk-1",
+            passNumber: 1,
+            burstTurnsCompleted: 1,
+            implementerSessionId: "agent-5",
+            implementerProvider: "codex",
+            implementerProviderLabel: "Codex",
+            reviewerProvider: "antigravity",
+            reviewerProviderLabel: "Agy",
+            status: "stale",
+            statusLabel: "Stale snapshot",
+            statusNotice: "Workspace changed before findings were sent -- run Review diff again.",
+            canSendToImplementer: false,
+          }),
+        ),
+      );
+      const staleSendBtn = bodyRoot.querySelectorAll("button").find(
+        (b) => b.textContent === "Send to implementer",
+      );
+      assert.equal(staleSendBtn, undefined, `${isMobile ? "Mobile" : "Desktop"}: stale checkpoint must hide Send to implementer`);
+      assert.ok(
+        (bodyRoot.textContent || "").includes("Workspace changed before findings were sent"),
+        `${isMobile ? "Mobile" : "Desktop"}: stale notice must be displayed`,
+      );
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -11828,6 +12064,7 @@ async function main() {
   await testDesktopAndMobileRound13Hardening();
   await testDesktopAndMobileRound14Hardening();
   await testDesktopAndMobileRound15Hardening();
+  await testDesktopAndMobileSlice3CodingReviewUi();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

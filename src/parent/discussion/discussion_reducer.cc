@@ -401,6 +401,7 @@ Discussion create_discussion(DiscussionCreateRequest request, DiscussionTimestam
       .last_seen_summary_revision = 0U,
       .next_attempt_id = 1U,
       .active_attempt_id = 0U,
+      .review_checkpoints = {},
       .current_brief = {},
       .current_points = {},
       .current_stances = {},
@@ -1324,8 +1325,23 @@ bool mark_discussion_seen(Discussion& discussion, std::uint64_t const seen_summa
 }
 
 bool reconcile_discussion_restart(Discussion& discussion, DiscussionTimestamp const now) {
+  bool reconciled = false;
+  for (CodingReviewCheckpoint& checkpoint : discussion.review_checkpoints) {
+    if (checkpoint.status == ReviewCheckpointStatus::REVIEWING ||
+        checkpoint.active_attempt_id != 0U) {
+      checkpoint.active_attempt_id = 0U;
+      checkpoint.status = ReviewCheckpointStatus::FAILED;
+      checkpoint.status_notice = "Interrupted by restart -- run Review diff again.";
+      checkpoint.updated_at = now;
+      reconciled = true;
+    }
+  }
   if (discussion.state != AgentSessionState::WORKING) {
-    return false;
+    if (reconciled) {
+      ++discussion.summary_revision;
+      discussion.last_activity_at = now;
+    }
+    return reconciled;
   }
   discussion.active_attempt_id = 0U;
   discussion.active_turn_provider = std::nullopt;

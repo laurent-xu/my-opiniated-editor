@@ -28,6 +28,7 @@ struct AgentProviderEventRouteContext {
 struct AgentProviderEventRouteResult {
   bool state_changed = false;
   bool activity_updated = false;
+  bool turn_finished = false;
   std::optional<AgentSessionId> session_id = std::nullopt;
   std::optional<std::string> error = std::nullopt;
   bool provider_session_collision = false;

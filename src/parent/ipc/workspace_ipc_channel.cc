@@ -399,7 +399,7 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
       }
       if (op == "ledger_list" || op == "ledger_add" || op == "ledger_update" ||
           op == "ledger_delete" || op == "list_workspace" || op == "spawn_agent" ||
-          op == "set_repository_nickname") {
+          op == "set_repository_nickname" || op == "review_reply") {
         IpcJsonResult result{.ok = false, .json = {}, .error = "Operation not supported"};
         if (op == "ledger_list" && callbacks.on_ledger_list) {
           LedgerListIpcRequest req;
@@ -499,6 +499,99 @@ void WorkspaceIpcChannel::process_readable(WorkspaceIpcCallbacks const& callback
               .nickname = msg.has_nickname() ? msg.nickname() : std::string{},
           };
           result = callbacks.on_set_repository_nickname(req);
+        } else if (op == "review_reply" && callbacks.on_review_reply) {
+          if (!msg.has_review_reply()) {
+            result =
+                IpcJsonResult{.ok = false, .json = {}, .error = "review_reply payload missing"};
+          } else {
+            ipc_wire::IpcReviewReply const& wire = msg.review_reply();
+            std::string kind_str;
+            switch (wire.kind()) {
+              case ipc_wire::IpcReviewReply::KIND_FIXED:
+                kind_str = "fixed";
+                break;
+              case ipc_wire::IpcReviewReply::KIND_REBUTTAL:
+                kind_str = "rebuttal";
+                break;
+              case ipc_wire::IpcReviewReply::KIND_NEED_USER:
+                kind_str = "need_user";
+                break;
+              default:
+                break;
+            }
+            if (wire.session_id().empty() || wire.checkpoint_id().empty() ||
+                wire.pass_number() == 0U || kind_str.empty() || wire.summary().empty()) {
+              result = IpcJsonResult{
+                  .ok = false,
+                  .json = {},
+                  .error =
+                      "review_reply requires non-empty session_id, checkpoint_id, "
+                      "pass_number >= 1, valid kind, and summary",
+              };
+            } else {
+              ReviewReplyIpcRequest req{
+                  .session_id = wire.session_id(),
+                  .checkpoint_id = wire.checkpoint_id(),
+                  .pass_number = wire.pass_number(),
+                  .kind = std::move(kind_str),
+                  .summary = wire.summary(),
+                  .finding_stances = {},
+                  .refs = {},
+                  .tests_run = {},
+                  .caller_tray_key = msg.tray_key(),
+                  .caller_pane_id = PaneId::from_value(msg.pane_id()),
+              };
+              bool stance_valid = true;
+              std::vector<std::pair<std::string, std::uint32_t>> seen_keys;
+              for (ipc_wire::IpcReviewFindingStance const& st : wire.finding_stances()) {
+                std::string stance_str;
+                if (st.stance() == ipc_wire::IpcReviewFindingStance::STANCE_SUPPORT) {
+                  stance_str = "support";
+                } else if (st.stance() == ipc_wire::IpcReviewFindingStance::STANCE_DISSENT) {
+                  stance_str = "dissent";
+                }
+                if (st.finding_id().empty() || st.resolution_revision() == 0U ||
+                    stance_str.empty()) {
+                  result = IpcJsonResult{
+                      .ok = false,
+                      .json = {},
+                      .error =
+                          "review_reply finding_stances require finding_id, "
+                          "resolution_revision >= 1, and support|dissent stance",
+                  };
+                  stance_valid = false;
+                  break;
+                }
+                std::pair<std::string, std::uint32_t> const key{st.finding_id(),
+                                                                st.resolution_revision()};
+                if (std::ranges::find(seen_keys, key) != seen_keys.end()) {
+                  result = IpcJsonResult{
+                      .ok = false,
+                      .json = {},
+                      .error = "review_reply contains duplicate (finding_id, resolution_revision)",
+                  };
+                  stance_valid = false;
+                  break;
+                }
+                seen_keys.push_back(key);
+                req.finding_stances.push_back(ReviewFindingStanceIpcEntry{
+                    .finding_id = st.finding_id(),
+                    .resolution_revision = st.resolution_revision(),
+                    .stance = std::move(stance_str),
+                    .rationale = st.rationale(),
+                });
+              }
+              if (stance_valid) {
+                for (std::string const& ref : wire.refs()) {
+                  req.refs.push_back(ref);
+                }
+                for (std::string const& test_entry : wire.tests_run()) {
+                  req.tests_run.push_back(test_entry);
+                }
+                result = callbacks.on_review_reply(req);
+              }
+            }
+          }
         }
         ipc_wire::IpcEnvelope reply;
         reply.set_op("reply");

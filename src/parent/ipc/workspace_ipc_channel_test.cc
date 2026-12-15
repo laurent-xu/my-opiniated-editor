@@ -435,6 +435,55 @@ TEST(WorkspaceIpcChannelTest, HandlesLedgerAndSpawnAgentRpcs) {
   EXPECT_EQ(captured_nick.repository_root, "/repo");
   EXPECT_EQ(captured_nick.nickname, "moe");
   EXPECT_EQ(nick_reply.text(), R"({"rootPath":"/repo","nickname":"moe"})");
+
+  ReviewReplyIpcRequest captured_review;
+  bool review_done = false;
+  callbacks.on_review_reply = [&](ReviewReplyIpcRequest const& req) {
+    captured_review = req;
+    review_done = true;
+    return IpcJsonResult{.ok = true, .json = "accepted", .error = {}};
+  };
+  ipc_wire::IpcEnvelope const review_reply = send_and_read(
+      R"({"op":"review_reply","reqId":4,"trayKey":"worktree:/repo/master","paneId":5,)"
+      R"("reviewReply":{"sessionId":"agent-9","checkpointId":"chk-1","passNumber":2,)"
+      R"("kind":"KIND_REBUTTAL","summary":"Invariant already checked",)"
+      R"("findingStances":[{"findingId":"f1","resolutionRevision":1,"stance":"STANCE_DISSENT",)"
+      R"("rationale":"Guarded by caller"}],"refs":["a.cc:12"],"testsRun":["pytest"]}})"
+      "\n",
+      review_done);
+  EXPECT_TRUE(review_reply.ok());
+  EXPECT_EQ(review_reply.text(), "accepted");
+  EXPECT_EQ(captured_review.session_id, "agent-9");
+  EXPECT_EQ(captured_review.checkpoint_id, "chk-1");
+  EXPECT_EQ(captured_review.pass_number, 2U);
+  EXPECT_EQ(captured_review.kind, "rebuttal");
+  EXPECT_EQ(captured_review.summary, "Invariant already checked");
+  ASSERT_EQ(captured_review.finding_stances.size(), 1U);
+  EXPECT_EQ(captured_review.finding_stances[0].finding_id, "f1");
+  EXPECT_EQ(captured_review.finding_stances[0].stance, "dissent");
+  EXPECT_EQ(captured_review.caller_tray_key, "worktree:/repo/master");
+  if (!captured_review.caller_pane_id.has_value()) {
+    FAIL() << "expected caller_pane_id to be populated";
+    return;
+  }
+  EXPECT_EQ(captured_review.caller_pane_id->value(), 5U);
+
+  // Duplicate (finding_id, resolution_revision) must be rejected before invoking callback.
+  bool dup_callback_called = false;
+  callbacks.on_review_reply = [&](ReviewReplyIpcRequest const&) {
+    dup_callback_called = true;
+    return IpcJsonResult{.ok = true, .json = "accepted", .error = {}};
+  };
+  ipc_wire::IpcEnvelope const dup_reply = send_and_read(
+      R"({"op":"review_reply","reqId":5,"reviewReply":{"sessionId":"agent-9",)"
+      R"("checkpointId":"chk-1","passNumber":2,"kind":"KIND_FIXED","summary":"Done",)"
+      R"("findingStances":[{"findingId":"f1","resolutionRevision":1,"stance":"STANCE_SUPPORT"},)"
+      R"({"findingId":"f1","resolutionRevision":1,"stance":"STANCE_DISSENT"}]}})"
+      "\n",
+      dup_callback_called);
+  EXPECT_FALSE(dup_reply.ok());
+  EXPECT_FALSE(dup_callback_called);
+  EXPECT_NE(dup_reply.error().find("duplicate"), std::string::npos);
 }
 
 }  // namespace

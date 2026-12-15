@@ -19,6 +19,8 @@
 #include "src/parent/agent/agent_session_runtime.h"
 #include "src/parent/discussion/discussion.h"
 #include "src/parent/discussion/discussion_provider_runner.h"
+#include "src/parent/discussion/discussion_review_reducer.h"
+#include "src/parent/discussion/discussion_snapshot.h"
 #include "src/parent/discussion/discussion_store.h"
 #include "src/parent/discussion/discussion_turn_worker.h"
 
@@ -239,11 +241,33 @@ class DiscussionManager {
     return store.conflicts_with_workspace(workspace_path);
   }
 
-  [[nodiscard]] bool record_handoff(DiscussionId const& id, AgentProvider provider,
-                                    std::string approved_prompt, AgentSessionId session_id,
-                                    DiscussionTimestamp now,
-                                    std::uint64_t expected_summary_revision = 0U);
+  [[nodiscard]] bool record_handoff(
+      DiscussionId const& id, AgentProvider provider, std::string approved_prompt,
+      AgentSessionId session_id, DiscussionTimestamp now,
+      std::uint64_t expected_summary_revision = 0U,
+      std::optional<std::string> implementer_start_commit = std::nullopt);
   [[nodiscard]] bool has_bound_implementer_session(AgentSessionId const& session_id) const;
+
+  struct ReviewReplyDispatchResult {
+    bool ok = false;
+    std::string text;
+    std::string error;
+    std::optional<DiscussionId> updated_discussion_id = std::nullopt;
+  };
+
+  [[nodiscard]] CodingReviewStartResult start_coding_review(DiscussionId const& id,
+                                                            std::optional<std::string> test_output,
+                                                            DiscussionTimestamp now);
+  [[nodiscard]] CodingReviewDeliveryResult deliver_review_findings(
+      DiscussionId const& id, CheckpointId const& checkpoint_id, std::uint32_t pass_number,
+      SnapshotFingerprint const& current_fingerprint, DiscussionTimestamp now);
+  [[nodiscard]] bool mark_review_stale(DiscussionId const& id, CheckpointId const& checkpoint_id,
+                                       std::uint32_t pass_number, std::string reason,
+                                       DiscussionTimestamp now);
+  [[nodiscard]] ReviewReplyDispatchResult handle_implementer_review_reply(
+      ImplementerReviewReplyInput input, DiscussionTimestamp now);
+  [[nodiscard]] std::optional<DiscussionId> handle_implementer_stop_hook(
+      AgentSessionId const& session_id, DiscussionTimestamp now);
 
   void set_open_discussion(std::optional<DiscussionId> id);
   [[nodiscard]] std::optional<DiscussionId> const& open_discussion_id() const noexcept {

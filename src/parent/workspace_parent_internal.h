@@ -184,12 +184,20 @@ struct PendingTrayAgentLaunch {
   std::optional<QuotedPromptContext> quoted;
 };
 
+struct PendingReviewDeliveryGuard {
+  DiscussionId discussion_id;
+  CheckpointId checkpoint_id;
+  std::uint32_t pass_number = 0U;
+  SnapshotFingerprint expected_fingerprint;
+};
+
 struct PendingDelayedWrite {
   std::string tray_key;
   PaneId pane_id;
   std::string bytes;
   std::chrono::steady_clock::time_point send_at;
   std::optional<AgentSessionId> expected_agent_session_id = std::nullopt;
+  std::optional<PendingReviewDeliveryGuard> review_delivery_guard = std::nullopt;
 };
 
 struct PendingPanePaste {
@@ -200,6 +208,7 @@ struct PendingPanePaste {
   bool submit_enter_after = false;
   std::chrono::steady_clock::time_point last_progress_at;
   std::optional<AgentSessionId> expected_agent_session_id = std::nullopt;
+  std::optional<PendingReviewDeliveryGuard> review_delivery_guard = std::nullopt;
 };
 
 struct VerifiedLaunchPaths {
@@ -330,6 +339,7 @@ struct PanePasteRequest {
   std::string_view text;
   bool submit_enter_after = false;
   std::optional<AgentSessionId> expected_agent_session_id = std::nullopt;
+  std::optional<PendingReviewDeliveryGuard> review_delivery_guard = std::nullopt;
 };
 
 struct AgentLaunchResult {
@@ -516,8 +526,13 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
                                  AgentContext& agent, WorkspaceServices& services,
                                  ParentChannels channels, bool browser_pane_view);
 void cancel_pending_agent_launches(AgentContext& agent);
-bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
-                                 WorkspaceServices const& services);
+[[nodiscard]] bool pane_owned_by_live_agent_session(AgentContext const& agent,
+                                                    TrayManager const& trays,
+                                                    std::string_view tray_key, PaneId pane_id,
+                                                    AgentSessionId const& expected_id);
+bool drain_agent_provider_events(
+    TrayManager const& trays, AgentContext& agent, WorkspaceServices& services,
+    std::optional<base::FileDescriptor> view_descriptor = std::nullopt);
 PaneSplitAxis auto_split_axis_for_pane(TrayManager const& trays, std::string_view tray_key,
                                        PaneId pane_id);
 FocusOrResumeResult focus_or_resume_session(AgentSessionId const& session_id, TrayManager& trays,
@@ -525,11 +540,16 @@ FocusOrResumeResult focus_or_resume_session(AgentSessionId const& session_id, Tr
                                             std::optional<base::FileDescriptor> view_descriptor,
                                             bool force_acknowledge_if_focused = false);
 void process_pending_kills(TrayManager const& trays, AgentContext& agent);
-void process_pending_delayed_writes(TrayManager& trays, AgentContext& agent);
-bool process_pending_pane_pastes(TrayManager& trays, AgentContext& agent,
-                                 ClipboardContext& clipboard);
+bool process_pending_delayed_writes(
+    TrayManager& trays, AgentContext& agent, DiscussionContext* discussion = nullptr,
+    std::optional<base::FileDescriptor> view_descriptor = std::nullopt);
+bool process_pending_pane_pastes(
+    TrayManager& trays, AgentContext& agent, ClipboardContext& clipboard,
+    DiscussionContext* discussion = nullptr,
+    std::optional<base::FileDescriptor> view_descriptor = std::nullopt);
 bool enqueue_pane_paste(TrayManager& trays, AgentContext& agent, ClipboardContext& clipboard,
-                        PanePasteRequest const& request);
+                        PanePasteRequest const& request, DiscussionContext* discussion = nullptr,
+                        std::optional<base::FileDescriptor> view_descriptor = std::nullopt);
 void open_agent_picker_for_quote(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                  AgentContext& agent, WorkspaceServices& services,
                                  QuotedPromptContext quoted, base::TerminalSize size);
@@ -608,6 +628,10 @@ TrayAgentSpawnResult start_ledger_discussion(
     TrayManager& trays, ParentCommandDispatcher& dispatcher, AgentContext& agent,
     WorkspaceServices& services, TrayAgentSpawnRequest const& request, std::string_view tray_key,
     std::filesystem::path const& workspace_path, ParentChannels channels);
+IpcJsonResult handle_workspace_review_reply_ipc(TrayManager const& trays, AgentContext const& agent,
+                                                WorkspaceServices& services,
+                                                ReviewReplyIpcRequest const& request,
+                                                ParentChannels channels, bool& review_updated);
 
 // Ledger actions, IPC handlers, and unified tray/agent spawning (workspace_parent_ledger.cc).
 std::string ledger_preview_command(WorkspaceServices const& services);
@@ -648,6 +672,7 @@ IpcJsonResult handle_set_repository_nickname_ipc(TrayManager& trays, AgentContex
 int run_ledger_cli_command(std::span<char*> arguments);
 int run_spawn_tray_cli_command(std::span<char*> arguments);
 int run_list_trays_cli_command(std::span<char*> arguments);
+int run_review_reply_cli_command(std::span<char*> arguments);
 int run_moe_cli_command(std::span<char*> arguments);
 
 // Process lifecycle signal check (workspace_parent.cc).

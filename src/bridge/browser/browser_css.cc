@@ -2727,6 +2727,45 @@ body {
 .disc-inline-error {
   color: #f48c95;
 }
+
+.disc-review-head {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+}
+
+.disc-review-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.disc-review-warning {
+  background: #2c171a;
+  border: 1px solid #7d363d;
+  border-radius: 4px;
+  color: #ffb4bc;
+  font-size: 12px;
+  padding: 6px 9px;
+}
+
+.disc-review-notice {
+  background: #242114;
+  border: 1px solid #6b5626;
+  border-radius: 4px;
+  color: #f5d88f;
+  font-size: 12px;
+  padding: 6px 9px;
+}
+
+.disc-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
 )CSS";
 }
 

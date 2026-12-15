@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "src/parent/discussion/discussion_prompt_builder.h"
+#include "src/parent/discussion/discussion_review_reducer.h"
 
 namespace moe::parent {
 
@@ -68,6 +69,7 @@ void DiscussionTurnWorker::shutdown_and_join() {
   workers.clear();
   std::scoped_lock const lock(mutex);
   completed.clear();
+  completed_reviews.clear();
 }
 
 bool DiscussionTurnWorker::start_turn(DiscussionTurnWorkerRequest request) {
@@ -157,6 +159,118 @@ bool DiscussionTurnWorker::start_turn(DiscussionTurnWorkerRequest request) {
   return true;
 }
 
+bool DiscussionTurnWorker::start_coding_review(CodingReviewWorkerRequest request) {
+  reap_finished_workers();
+  if (has_in_flight(request.discussion_id)) {
+    return false;
+  }
+  if (before_start_hook_for_test != nullptr) {
+    before_start_hook_for_test();
+  }
+
+  auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+  auto done_flag = std::make_shared<std::atomic<bool>>(false);
+
+  DiscussionId const entry_id = request.discussion_id;
+  std::uint64_t const entry_attempt_id = request.attempt_id;
+  workers.push_back(WorkerEntry{
+      .discussion_id = entry_id,
+      .attempt_id = entry_attempt_id,
+      .cancel_flag = cancel_flag,
+      .done = done_flag,
+      .thread = {},
+  });
+  try {
+    workers.back().thread = std::thread([this, req = std::move(request), cancel_flag, done_flag]() {
+      CodingReviewWorkerCompletion completion{
+          .discussion_id = req.discussion_id,
+          .checkpoint_id = req.checkpoint_id,
+          .pass_number = req.pass_number,
+          .attempt_id = req.attempt_id,
+          .snapshot = std::nullopt,
+          .post_review_fingerprint = std::nullopt,
+          .snapshot_error = std::nullopt,
+          .result = {},
+      };
+      try {
+        DiscussionSnapshotRequest const snap_req{
+            .workspace_path = req.discussion_snapshot.location.workspace_path,
+            .explicit_base_commit = req.discussion_snapshot.explicit_diff_base,
+            .implementer_start_commit = req.discussion_snapshot.implementer_start_commit,
+            .test_output = req.test_output,
+        };
+        DiscussionSnapshotCaptureResult snap_res = capture_discussion_snapshot(snap_req);
+        if (!snap_res.snapshot.has_value()) {
+          completion.snapshot_error =
+              snap_res.error.value_or("failed to capture workspace git snapshot");
+        } else if (!cancel_flag->load()) {
+          completion.snapshot = std::move(snap_res.snapshot);
+          std::string const prompt = build_coding_review_prompt(
+              req.discussion_snapshot, req.checkpoint_snapshot, *completion.snapshot);
+          DiscussionTurnExecutionContext context;
+          context.role = DiscussionTurnRole::REVIEWER;
+          context.semantic_validator = [](ParsedDiscussionTurnPayload const& candidate) {
+            return validate_coding_review_turn_payload(candidate);
+          };
+          completion.result = execute_discussion_turn(
+              req.checkpoint_snapshot.reviewer_provider, req.discussion_snapshot.location, prompt,
+              req.pass_number, req.config, cancel_flag.get(), context);
+          if (!cancel_flag->load() && !completion.result.canceled) {
+            // Re-capture workspace fingerprint immediately after reviewer returns so mid-review
+            // edits suppress Verified verdicts or actionable deliveries.
+            DiscussionSnapshotCaptureResult const post_res =
+                capture_discussion_snapshot(DiscussionSnapshotRequest{
+                    .workspace_path = req.discussion_snapshot.location.workspace_path,
+                    .explicit_base_commit = req.discussion_snapshot.explicit_diff_base,
+                    .implementer_start_commit = req.discussion_snapshot.implementer_start_commit,
+                });
+            if (post_res.snapshot.has_value()) {
+              completion.post_review_fingerprint = post_res.snapshot->fingerprint;
+            }
+          }
+        }
+      } catch (std::exception const& ex) {
+        completion.result.failure = DiscussionTurnFailureInput{
+            .attempt_id = req.attempt_id,
+            .message = ex.what(),
+            .stderr_diagnostics = ex.what(),
+            .blocking_tool_denial = false,
+        };
+      } catch (...) {
+        completion.result.failure = DiscussionTurnFailureInput{
+            .attempt_id = req.attempt_id,
+            .message = "unexpected error while running coding review pass",
+            .stderr_diagnostics = "unexpected non-standard exception",
+            .blocking_tool_denial = false,
+        };
+      }
+
+      if (completion.result.failure.has_value()) {
+        completion.result.failure->attempt_id = req.attempt_id;
+      } else if (!completion.snapshot_error.has_value() && !completion.result.payload.has_value() &&
+                 !completion.result.canceled && !cancel_flag->load()) {
+        completion.result.failure = DiscussionTurnFailureInput{
+            .attempt_id = req.attempt_id,
+            .message = "coding review turn exited without structured output",
+            .stderr_diagnostics = completion.result.stderr_diagnostics,
+            .blocking_tool_denial = false,
+        };
+      }
+
+      if (!cancel_flag->load() && !completion.result.canceled) {
+        std::scoped_lock const lock(mutex);
+        completed_reviews.push_back(std::move(completion));
+      }
+      done_flag->store(true);
+      notify_ready();
+    });
+  } catch (...) {
+    workers.pop_back();
+    throw;
+  }
+  return true;
+}
+
 void DiscussionTurnWorker::cancel(DiscussionId const& discussion_id) {
   for (WorkerEntry& entry : workers) {
     if (entry.discussion_id == discussion_id && entry.cancel_flag != nullptr) {
@@ -166,6 +280,9 @@ void DiscussionTurnWorker::cancel(DiscussionId const& discussion_id) {
   {
     std::scoped_lock const lock(mutex);
     std::erase_if(completed, [&discussion_id](DiscussionTurnWorkerCompletion const& item) {
+      return item.discussion_id == discussion_id;
+    });
+    std::erase_if(completed_reviews, [&discussion_id](CodingReviewWorkerCompletion const& item) {
       return item.discussion_id == discussion_id;
     });
   }
@@ -181,6 +298,7 @@ void DiscussionTurnWorker::cancel_all() {
   {
     std::scoped_lock const lock(mutex);
     completed.clear();
+    completed_reviews.clear();
   }
   reap_finished_workers();
 }
@@ -192,6 +310,17 @@ std::vector<DiscussionTurnWorkerCompletion> DiscussionTurnWorker::take_completed
   {
     std::scoped_lock const lock(mutex);
     out.swap(completed);
+  }
+  return out;
+}
+
+std::vector<CodingReviewWorkerCompletion> DiscussionTurnWorker::take_completed_reviews() {
+  drain_notifications();
+  reap_finished_workers();
+  std::vector<CodingReviewWorkerCompletion> out;
+  {
+    std::scoped_lock const lock(mutex);
+    out.swap(completed_reviews);
   }
   return out;
 }

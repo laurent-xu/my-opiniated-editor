@@ -259,6 +259,258 @@ discussion_persistence::DiscussionResolutionStatusProto to_proto(
   throw std::logic_error("unknown discussion resolution status");
 }
 
+discussion_persistence::ReviewCheckpointStatusProto to_proto(ReviewCheckpointStatus const status) {
+  switch (status) {
+    case ReviewCheckpointStatus::REVIEWING:
+      return discussion_persistence::REVIEW_CHECKPOINT_STATUS_REVIEWING;
+    case ReviewCheckpointStatus::VERIFIED:
+      return discussion_persistence::REVIEW_CHECKPOINT_STATUS_VERIFIED;
+    case ReviewCheckpointStatus::FINDINGS_READY:
+      return discussion_persistence::REVIEW_CHECKPOINT_STATUS_FINDINGS_READY;
+    case ReviewCheckpointStatus::AWAITING_IMPLEMENTER:
+      return discussion_persistence::REVIEW_CHECKPOINT_STATUS_AWAITING_IMPLEMENTER;
+    case ReviewCheckpointStatus::PENDING_VERIFICATION:
+      return discussion_persistence::REVIEW_CHECKPOINT_STATUS_PENDING_VERIFICATION;
+    case ReviewCheckpointStatus::READY_FOR_MANUAL_RECHECK:
+      return discussion_persistence::REVIEW_CHECKPOINT_STATUS_READY_FOR_MANUAL_RECHECK;
+    case ReviewCheckpointStatus::STALE:
+      return discussion_persistence::REVIEW_CHECKPOINT_STATUS_STALE;
+    case ReviewCheckpointStatus::NEEDS_USER_ACTION:
+      return discussion_persistence::REVIEW_CHECKPOINT_STATUS_NEEDS_USER_ACTION;
+    case ReviewCheckpointStatus::FAILED:
+      return discussion_persistence::REVIEW_CHECKPOINT_STATUS_FAILED;
+  }
+  throw std::logic_error("unknown review checkpoint status");
+}
+
+ReviewCheckpointStatus from_proto(
+    discussion_persistence::ReviewCheckpointStatusProto const status) {
+  switch (status) {
+    case discussion_persistence::REVIEW_CHECKPOINT_STATUS_REVIEWING:
+      return ReviewCheckpointStatus::REVIEWING;
+    case discussion_persistence::REVIEW_CHECKPOINT_STATUS_VERIFIED:
+      return ReviewCheckpointStatus::VERIFIED;
+    case discussion_persistence::REVIEW_CHECKPOINT_STATUS_FINDINGS_READY:
+      return ReviewCheckpointStatus::FINDINGS_READY;
+    case discussion_persistence::REVIEW_CHECKPOINT_STATUS_AWAITING_IMPLEMENTER:
+      return ReviewCheckpointStatus::AWAITING_IMPLEMENTER;
+    case discussion_persistence::REVIEW_CHECKPOINT_STATUS_PENDING_VERIFICATION:
+      return ReviewCheckpointStatus::PENDING_VERIFICATION;
+    case discussion_persistence::REVIEW_CHECKPOINT_STATUS_READY_FOR_MANUAL_RECHECK:
+      return ReviewCheckpointStatus::READY_FOR_MANUAL_RECHECK;
+    case discussion_persistence::REVIEW_CHECKPOINT_STATUS_STALE:
+      return ReviewCheckpointStatus::STALE;
+    case discussion_persistence::REVIEW_CHECKPOINT_STATUS_NEEDS_USER_ACTION:
+      return ReviewCheckpointStatus::NEEDS_USER_ACTION;
+    case discussion_persistence::REVIEW_CHECKPOINT_STATUS_FAILED:
+      return ReviewCheckpointStatus::FAILED;
+    default:
+      throw std::invalid_argument("invalid persisted review checkpoint status");
+  }
+}
+
+discussion_persistence::ReviewReplyKindProto to_proto(ReviewReplyKind const kind) {
+  switch (kind) {
+    case ReviewReplyKind::FIXED:
+      return discussion_persistence::REVIEW_REPLY_KIND_FIXED;
+    case ReviewReplyKind::REBUTTAL:
+      return discussion_persistence::REVIEW_REPLY_KIND_REBUTTAL;
+    case ReviewReplyKind::NEED_USER:
+      return discussion_persistence::REVIEW_REPLY_KIND_NEED_USER;
+  }
+  throw std::logic_error("unknown review reply kind");
+}
+
+ReviewReplyKind from_proto(discussion_persistence::ReviewReplyKindProto const kind) {
+  switch (kind) {
+    case discussion_persistence::REVIEW_REPLY_KIND_FIXED:
+      return ReviewReplyKind::FIXED;
+    case discussion_persistence::REVIEW_REPLY_KIND_REBUTTAL:
+      return ReviewReplyKind::REBUTTAL;
+    case discussion_persistence::REVIEW_REPLY_KIND_NEED_USER:
+      return ReviewReplyKind::NEED_USER;
+    default:
+      throw std::invalid_argument("invalid persisted review reply kind");
+  }
+}
+
+void write_finding_stance_proto(ReviewFindingStance const& stance,
+                                discussion_persistence::ReviewFindingStanceRecord* const out) {
+  out->set_finding_id(stance.finding_id);
+  out->set_resolution_revision(stance.resolution_revision);
+  out->set_provider(to_proto(stance.provider));
+  out->set_stance(to_proto(stance.stance));
+  out->set_rationale(stance.rationale);
+  if (stance.alternative.has_value()) {
+    out->set_alternative(*stance.alternative);
+  }
+  out->set_pass_number(stance.pass_number);
+}
+
+ReviewFindingStance read_finding_stance_proto(
+    discussion_persistence::ReviewFindingStanceRecord const& rec) {
+  return ReviewFindingStance{
+      .finding_id = rec.finding_id(),
+      .resolution_revision = rec.resolution_revision() == 0U ? 1U : rec.resolution_revision(),
+      .provider = from_proto(rec.provider()),
+      .stance = from_proto(rec.stance()),
+      .rationale = rec.rationale(),
+      .alternative =
+          rec.alternative().empty() ? std::nullopt : std::optional<std::string>(rec.alternative()),
+      .pass_number = rec.pass_number() == 0U ? 1U : rec.pass_number(),
+  };
+}
+
+void write_checkpoint_proto(CodingReviewCheckpoint const& chk,
+                            discussion_persistence::CodingReviewCheckpointRecord* const out) {
+  out->set_id(chk.id.value());
+  out->set_pass_number(chk.pass_number);
+  out->set_burst_turns_completed(chk.burst_turns_completed);
+  out->set_unchanged_pushback_streak(chk.unchanged_pushback_streak);
+  out->set_implementer_session_id(chk.implementer_session_id.value());
+  out->set_implementer_provider(to_proto(chk.implementer_provider));
+  out->set_reviewer_provider(to_proto(chk.reviewer_provider));
+  out->set_status(to_proto(chk.status));
+  if (chk.snapshot_fingerprint.has_value()) {
+    out->set_snapshot_fingerprint(chk.snapshot_fingerprint->value());
+  }
+  out->set_base_commit(chk.base_commit);
+  out->set_head_commit(chk.head_commit);
+  out->set_snapshot_incomplete(chk.snapshot_incomplete);
+  for (std::string const& reason : chk.incomplete_reasons) {
+    out->add_incomplete_reasons(reason);
+  }
+  if (chk.status_notice.has_value()) {
+    out->set_status_notice(*chk.status_notice);
+  }
+  out->set_reviewer_summary(chk.reviewer_summary);
+  for (std::string const& ref : chk.reviewer_refs) {
+    out->add_reviewer_refs(ref);
+  }
+  for (ReviewFinding const& f : chk.findings) {
+    discussion_persistence::ReviewFindingRecord* const out_f = out->add_findings();
+    out_f->set_finding_id(f.finding_id);
+    out_f->set_resolution_revision(f.resolution_revision);
+    out_f->set_title(f.title);
+    out_f->set_proposed_resolution(f.proposed_resolution);
+    for (std::string const& ref : f.refs) {
+      out_f->add_refs(ref);
+    }
+  }
+  for (ReviewFindingStance const& st : chk.finding_stances) {
+    write_finding_stance_proto(st, out->add_finding_stances());
+  }
+  for (ImplementerReviewReply const& reply : chk.implementer_replies) {
+    discussion_persistence::ImplementerReviewReplyRecord* const out_r =
+        out->add_implementer_replies();
+    out_r->set_pass_number(reply.pass_number);
+    out_r->set_kind(to_proto(reply.kind));
+    out_r->set_summary(reply.summary);
+    for (ReviewFindingStance const& st : reply.finding_stances) {
+      write_finding_stance_proto(st, out_r->add_finding_stances());
+    }
+    for (std::string const& ref : reply.refs) {
+      out_r->add_refs(ref);
+    }
+    for (std::string const& test_entry : reply.tests_run) {
+      out_r->add_tests_run(test_entry);
+    }
+    out_r->set_created_at_ms(reply.created_at.milliseconds_since_epoch());
+  }
+  out->set_delivered_pass_number(chk.delivered_pass_number);
+  out->set_last_replied_pass_number(chk.last_replied_pass_number);
+  out->set_stop_seen_for_pass(chk.stop_seen_for_pass);
+  out->set_active_attempt_id(chk.active_attempt_id);
+  out->set_created_at_ms(chk.created_at.milliseconds_since_epoch());
+  out->set_updated_at_ms(chk.updated_at.milliseconds_since_epoch());
+}
+
+CodingReviewCheckpoint read_checkpoint_proto(
+    discussion_persistence::CodingReviewCheckpointRecord const& rec) {
+  if (rec.id().empty() || !is_valid_discussion_identifier(rec.id())) {
+    throw std::invalid_argument("invalid persisted review checkpoint id");
+  }
+  if (rec.implementer_session_id().empty()) {
+    throw std::invalid_argument("persisted review checkpoint missing implementer_session_id");
+  }
+  CodingReviewCheckpoint chk{
+      .id = CheckpointId(rec.id()),
+      .pass_number = rec.pass_number() == 0U ? 1U : rec.pass_number(),
+      .burst_turns_completed = rec.burst_turns_completed(),
+      .unchanged_pushback_streak = rec.unchanged_pushback_streak(),
+      .implementer_session_id = AgentSessionId(rec.implementer_session_id()),
+      .implementer_provider = from_proto(rec.implementer_provider()),
+      .reviewer_provider = from_proto(rec.reviewer_provider()),
+      .status = from_proto(rec.status()),
+      .snapshot_fingerprint =
+          rec.snapshot_fingerprint().empty()
+              ? std::nullopt
+              : std::optional<SnapshotFingerprint>(SnapshotFingerprint(rec.snapshot_fingerprint())),
+      .base_commit = rec.base_commit(),
+      .head_commit = rec.head_commit(),
+      .snapshot_incomplete = rec.snapshot_incomplete(),
+      .incomplete_reasons = {},
+      .status_notice = rec.status_notice().empty()
+                           ? std::nullopt
+                           : std::optional<std::string>(rec.status_notice()),
+      .reviewer_summary = rec.reviewer_summary(),
+      .reviewer_refs = {},
+      .findings = {},
+      .finding_stances = {},
+      .implementer_replies = {},
+      .delivered_pass_number = rec.delivered_pass_number(),
+      .last_replied_pass_number = rec.last_replied_pass_number(),
+      .stop_seen_for_pass = rec.stop_seen_for_pass(),
+      .active_attempt_id = rec.active_attempt_id(),
+      .created_at = DiscussionTimestamp(rec.created_at_ms()),
+      .updated_at = DiscussionTimestamp(rec.updated_at_ms()),
+  };
+  for (std::string const& reason : rec.incomplete_reasons()) {
+    chk.incomplete_reasons.push_back(reason);
+  }
+  for (std::string const& ref : rec.reviewer_refs()) {
+    chk.reviewer_refs.push_back(ref);
+  }
+  for (discussion_persistence::ReviewFindingRecord const& f : rec.findings()) {
+    ReviewFinding finding{
+        .finding_id = f.finding_id(),
+        .resolution_revision = f.resolution_revision() == 0U ? 1U : f.resolution_revision(),
+        .title = f.title(),
+        .proposed_resolution = f.proposed_resolution(),
+        .refs = {},
+    };
+    for (std::string const& ref : f.refs()) {
+      finding.refs.push_back(ref);
+    }
+    chk.findings.push_back(std::move(finding));
+  }
+  for (discussion_persistence::ReviewFindingStanceRecord const& st : rec.finding_stances()) {
+    chk.finding_stances.push_back(read_finding_stance_proto(st));
+  }
+  for (discussion_persistence::ImplementerReviewReplyRecord const& r : rec.implementer_replies()) {
+    ImplementerReviewReply reply{
+        .pass_number = r.pass_number() == 0U ? 1U : r.pass_number(),
+        .kind = from_proto(r.kind()),
+        .summary = r.summary(),
+        .finding_stances = {},
+        .refs = {},
+        .tests_run = {},
+        .created_at = DiscussionTimestamp(r.created_at_ms()),
+    };
+    for (discussion_persistence::ReviewFindingStanceRecord const& st : r.finding_stances()) {
+      reply.finding_stances.push_back(read_finding_stance_proto(st));
+    }
+    for (std::string const& ref : r.refs()) {
+      reply.refs.push_back(ref);
+    }
+    for (std::string const& test_entry : r.tests_run()) {
+      reply.tests_run.push_back(test_entry);
+    }
+    chk.implementer_replies.push_back(std::move(reply));
+  }
+  return chk;
+}
+
 DiscussionResolutionStatus from_proto(
     discussion_persistence::DiscussionResolutionStatusProto const status) {
   switch (status) {
@@ -743,6 +995,11 @@ DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
           .bound_implementer_provider = from_optional_provider(entry.bound_implementer_provider()),
           .approved_handoff_prompt = optional_string(entry.approved_handoff_prompt()),
           .ledger_item_id = optional_string(entry.ledger_item_id()),
+          .implementer_start_commit = optional_string(entry.implementer_start_commit()),
+          .explicit_diff_base = optional_string(entry.explicit_diff_base()),
+          .next_checkpoint_sequence =
+              entry.next_checkpoint_sequence() == 0U ? 1U : entry.next_checkpoint_sequence(),
+          .review_checkpoints = {},
           .current_brief = entry.current_brief(),
           .current_points = {},
           .current_stances = {},
@@ -782,6 +1039,10 @@ DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
       }
       for (discussion_persistence::DiscussionTrailItemRecord const& tr : entry.curated_trail()) {
         discussion.curated_trail.push_back(read_trail_proto(tr));
+      }
+      for (discussion_persistence::CodingReviewCheckpointRecord const& chk :
+           entry.review_checkpoints()) {
+        discussion.review_checkpoints.push_back(read_checkpoint_proto(chk));
       }
       for (discussion_persistence::DiscussionUserNudgeRecord const& nd : entry.nudges()) {
         DiscussionUserNudge nudge{
@@ -994,6 +1255,18 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions,
     if (std::optional<std::string> const& ledger_item = discussion.ledger_item_id;
         ledger_item.has_value()) {
       entry->set_ledger_item_id(*ledger_item);
+    }
+    if (std::optional<std::string> const& start_commit = discussion.implementer_start_commit;
+        start_commit.has_value()) {
+      entry->set_implementer_start_commit(*start_commit);
+    }
+    if (std::optional<std::string> const& diff_base = discussion.explicit_diff_base;
+        diff_base.has_value()) {
+      entry->set_explicit_diff_base(*diff_base);
+    }
+    entry->set_next_checkpoint_sequence(discussion.next_checkpoint_sequence);
+    for (CodingReviewCheckpoint const& chk : discussion.review_checkpoints) {
+      write_checkpoint_proto(chk, entry->add_review_checkpoints());
     }
     entry->set_current_brief(discussion.current_brief);
     for (DiscussionDecisionPoint const& pt : discussion.current_points) {

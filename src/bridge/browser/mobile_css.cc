@@ -1347,6 +1347,24 @@ button:disabled {
 .m-disc-turn-card.highlighted {
   border-color: #f5d06f;
 }
+
+.m-disc-review-warn {
+  background: #2f171a;
+  border: 1px solid #7d363d;
+  border-radius: 8px;
+  color: #ffb8bf;
+  font-size: 12px;
+  padding: 6px 9px;
+}
+
+.m-disc-review-notice {
+  background: #2b2314;
+  border: 1px solid #7d622c;
+  border-radius: 8px;
+  color: #f6d58e;
+  font-size: 12px;
+  padding: 6px 9px;
+}
 )CSS";
 }
 

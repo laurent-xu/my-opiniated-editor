@@ -61,6 +61,102 @@ enum class DiscussionNeedsActionReason : std::uint8_t {
   BLOCKING_TOOL_DENIAL,
 };
 
+enum class ReviewCheckpointStatus : std::uint8_t {
+  REVIEWING,
+  VERIFIED,
+  FINDINGS_READY,
+  AWAITING_IMPLEMENTER,
+  PENDING_VERIFICATION,
+  READY_FOR_MANUAL_RECHECK,
+  STALE,
+  NEEDS_USER_ACTION,
+  FAILED,
+};
+
+enum class ReviewReplyKind : std::uint8_t {
+  FIXED,
+  REBUTTAL,
+  NEED_USER,
+};
+
+struct ReviewFindingStance {
+  std::string finding_id;
+  std::uint32_t resolution_revision = 1U;
+  AgentProvider provider = AgentProvider::CODEX;
+  DiscussionPointStanceKind stance = DiscussionPointStanceKind::SUPPORT;
+  std::string rationale;
+  std::optional<std::string> alternative = std::nullopt;
+  std::uint32_t pass_number = 1U;
+
+  [[nodiscard]] friend bool operator==(ReviewFindingStance const& lhs,
+                                       ReviewFindingStance const& rhs) = default;
+};
+
+struct ReviewFinding {
+  std::string finding_id;
+  std::uint32_t resolution_revision = 1U;
+  std::string title;
+  std::string proposed_resolution;
+  std::vector<std::string> refs;
+
+  [[nodiscard]] friend bool operator==(ReviewFinding const& lhs,
+                                       ReviewFinding const& rhs) = default;
+};
+
+struct ReviewFindingSummary {
+  ReviewFinding finding;
+  DiscussionPointConsensus consensus = DiscussionPointConsensus::PENDING;
+  std::vector<ReviewFindingStance> stances;
+  std::vector<AgentProvider> pending_providers;
+
+  [[nodiscard]] friend bool operator==(ReviewFindingSummary const& lhs,
+                                       ReviewFindingSummary const& rhs) = default;
+};
+
+struct ImplementerReviewReply {
+  std::uint32_t pass_number = 1U;
+  ReviewReplyKind kind = ReviewReplyKind::FIXED;
+  std::string summary;
+  std::vector<ReviewFindingStance> finding_stances;
+  std::vector<std::string> refs;
+  std::vector<std::string> tests_run;
+  DiscussionTimestamp created_at = DiscussionTimestamp(0);
+
+  [[nodiscard]] friend bool operator==(ImplementerReviewReply const& lhs,
+                                       ImplementerReviewReply const& rhs) = default;
+};
+
+struct CodingReviewCheckpoint {
+  CheckpointId id;
+  std::uint32_t pass_number = 1U;
+  std::uint32_t burst_turns_completed = 0U;
+  std::uint32_t unchanged_pushback_streak = 0U;
+  AgentSessionId implementer_session_id;
+  AgentProvider implementer_provider = AgentProvider::CODEX;
+  AgentProvider reviewer_provider = AgentProvider::ANTIGRAVITY;
+  ReviewCheckpointStatus status = ReviewCheckpointStatus::REVIEWING;
+  std::optional<SnapshotFingerprint> snapshot_fingerprint = std::nullopt;
+  std::string base_commit;
+  std::string head_commit;
+  bool snapshot_incomplete = false;
+  std::vector<std::string> incomplete_reasons;
+  std::optional<std::string> status_notice = std::nullopt;
+  std::string reviewer_summary;
+  std::vector<std::string> reviewer_refs;
+  std::vector<ReviewFinding> findings;
+  std::vector<ReviewFindingStance> finding_stances;
+  std::vector<ImplementerReviewReply> implementer_replies;
+  std::uint32_t delivered_pass_number = 0U;
+  std::uint32_t last_replied_pass_number = 0U;
+  bool stop_seen_for_pass = false;
+  std::uint64_t active_attempt_id = 0U;
+  DiscussionTimestamp created_at = DiscussionTimestamp(0);
+  DiscussionTimestamp updated_at = DiscussionTimestamp(0);
+
+  [[nodiscard]] friend bool operator==(CodingReviewCheckpoint const& lhs,
+                                       CodingReviewCheckpoint const& rhs) = default;
+};
+
 struct DiscussionLocation {
   std::string tray_key;
   std::string tray_label;
@@ -197,6 +293,10 @@ struct Discussion {
   std::optional<AgentProvider> bound_implementer_provider = std::nullopt;
   std::optional<std::string> approved_handoff_prompt = std::nullopt;
   std::optional<std::string> ledger_item_id = std::nullopt;
+  std::optional<std::string> implementer_start_commit = std::nullopt;
+  std::optional<std::string> explicit_diff_base = std::nullopt;
+  std::uint32_t next_checkpoint_sequence = 1U;
+  std::vector<CodingReviewCheckpoint> review_checkpoints;
   std::string current_brief;
   std::vector<DiscussionDecisionPoint> current_points;
   std::vector<DiscussionPointStance> current_stances;
@@ -294,6 +394,79 @@ struct Discussion {
       return "Tool denied - check permissions";
   }
   return "Action required";
+}
+
+[[nodiscard]] constexpr std::string_view review_checkpoint_status_label(
+    ReviewCheckpointStatus const status) noexcept {
+  switch (status) {
+    case ReviewCheckpointStatus::REVIEWING:
+      return "Reviewing diff";
+    case ReviewCheckpointStatus::VERIFIED:
+      return "Verified";
+    case ReviewCheckpointStatus::FINDINGS_READY:
+      return "Findings ready";
+    case ReviewCheckpointStatus::AWAITING_IMPLEMENTER:
+      return "Awaiting implementer";
+    case ReviewCheckpointStatus::PENDING_VERIFICATION:
+      return "Pending verification";
+    case ReviewCheckpointStatus::READY_FOR_MANUAL_RECHECK:
+      return "Ready for manual recheck";
+    case ReviewCheckpointStatus::STALE:
+      return "Stale snapshot";
+    case ReviewCheckpointStatus::NEEDS_USER_ACTION:
+      return "Needs action";
+    case ReviewCheckpointStatus::FAILED:
+      return "Review failed";
+  }
+  return "Unknown";
+}
+
+[[nodiscard]] constexpr std::string_view review_checkpoint_status_wire_name(
+    ReviewCheckpointStatus const status) noexcept {
+  switch (status) {
+    case ReviewCheckpointStatus::REVIEWING:
+      return "reviewing";
+    case ReviewCheckpointStatus::VERIFIED:
+      return "verified";
+    case ReviewCheckpointStatus::FINDINGS_READY:
+      return "findingsReady";
+    case ReviewCheckpointStatus::AWAITING_IMPLEMENTER:
+      return "awaitingImplementer";
+    case ReviewCheckpointStatus::PENDING_VERIFICATION:
+      return "pendingVerification";
+    case ReviewCheckpointStatus::READY_FOR_MANUAL_RECHECK:
+      return "readyForManualRecheck";
+    case ReviewCheckpointStatus::STALE:
+      return "stale";
+    case ReviewCheckpointStatus::NEEDS_USER_ACTION:
+      return "needsUserAction";
+    case ReviewCheckpointStatus::FAILED:
+      return "failed";
+  }
+  return "failed";
+}
+
+[[nodiscard]] constexpr std::string_view review_reply_kind_wire_name(
+    ReviewReplyKind const kind) noexcept {
+  switch (kind) {
+    case ReviewReplyKind::FIXED:
+      return "fixed";
+    case ReviewReplyKind::REBUTTAL:
+      return "rebuttal";
+    case ReviewReplyKind::NEED_USER:
+      return "need_user";
+  }
+  return "fixed";
+}
+
+[[nodiscard]] inline CodingReviewCheckpoint const* latest_review_checkpoint(
+    Discussion const& discussion) noexcept {
+  return discussion.review_checkpoints.empty() ? nullptr : &discussion.review_checkpoints.back();
+}
+
+[[nodiscard]] inline CodingReviewCheckpoint* latest_review_checkpoint(
+    Discussion& discussion) noexcept {
+  return discussion.review_checkpoints.empty() ? nullptr : &discussion.review_checkpoints.back();
 }
 
 }  // namespace moe::parent

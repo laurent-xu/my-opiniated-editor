@@ -1124,5 +1124,143 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
   }
 }
 
+TEST(WorkspaceParentWireTest, SerializesCodingReviewCheckpointAndParsesReviewActions) {
+  std::optional<BrowserDiscussionActionPayload> const review_action =
+      parse_browser_discussion_action(
+          R"({"action":"reviewDiff","discussionId":"disc-7","testOutput":"pytest: 3 passed"})");
+  if (!review_action.has_value()) {
+    FAIL() << "expected reviewDiff action to parse";
+    return;
+  }
+  EXPECT_EQ(review_action->action, "reviewDiff");
+  EXPECT_EQ(review_action->discussion_id, "disc-7");
+  EXPECT_EQ(review_action->test_output, "pytest: 3 passed");
+
+  std::optional<BrowserDiscussionActionPayload> const send_action = parse_browser_discussion_action(
+      R"({"action":"sendReviewFindings","discussionId":"disc-7","checkpointId":"chk-1","passNumber":2})");
+  if (!send_action.has_value()) {
+    FAIL() << "expected sendReviewFindings action to parse";
+    return;
+  }
+  EXPECT_EQ(send_action->action, "sendReviewFindings");
+  EXPECT_EQ(send_action->discussion_id, "disc-7");
+  EXPECT_EQ(send_action->checkpoint_id, "chk-1");
+  EXPECT_EQ(send_action->pass_number, 2U);
+
+  Discussion disc = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-7"),
+          .topic = "Coding review wire serialization",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "worktree:/tmp/repo",
+                  .tray_label = "repo",
+                  .workspace_path = "/tmp/repo",
+                  .is_git_repository = true,
+              },
+      },
+      DiscussionTimestamp(1000));
+  disc.state = AgentSessionState::UNREAD_FINISHED;
+  disc.burst_in_progress = false;
+  disc.bound_implementer_session_id = AgentSessionId("agent-5");
+  disc.bound_implementer_provider = AgentProvider::CODEX;
+
+  CodingReviewCheckpoint checkpoint{
+      .id = CheckpointId("chk-1"),
+      .pass_number = 1U,
+      .burst_turns_completed = 1U,
+      .implementer_session_id = AgentSessionId("agent-5"),
+      .implementer_provider = AgentProvider::CODEX,
+      .reviewer_provider = AgentProvider::ANTIGRAVITY,
+      .status = ReviewCheckpointStatus::FINDINGS_READY,
+      .snapshot_fingerprint = SnapshotFingerprint("0123456789abcdef"),
+      .base_commit = "aaaa1111",
+      .head_commit = "bbbb2222",
+      .snapshot_incomplete = true,
+      .incomplete_reasons = {"skipped sensitive untracked file .env"},
+      .reviewer_summary = "Found null deref in handler.",
+      .reviewer_refs = {},
+      .findings =
+          {
+              ReviewFinding{
+                  .finding_id = "f1",
+                  .resolution_revision = 1U,
+                  .title = "Guard null response",
+                  .proposed_resolution = "Check pointer before dereference",
+                  .refs = {"src/handler.cc:42"},
+              },
+              ReviewFinding{
+                  .finding_id = "f2",
+                  .resolution_revision = 1U,
+                  .title = "Keep helper private",
+                  .proposed_resolution = "Put helper in anonymous namespace",
+                  .refs = {"src/handler.cc:10"},
+              },
+          },
+      .finding_stances =
+          {
+              ReviewFindingStance{
+                  .finding_id = "f1",
+                  .resolution_revision = 1U,
+                  .provider = AgentProvider::ANTIGRAVITY,
+                  .stance = DiscussionPointStanceKind::SUPPORT,
+                  .rationale = "Prevents crash",
+                  .pass_number = 1U,
+              },
+              ReviewFindingStance{
+                  .finding_id = "f2",
+                  .resolution_revision = 1U,
+                  .provider = AgentProvider::ANTIGRAVITY,
+                  .stance = DiscussionPointStanceKind::SUPPORT,
+                  .rationale = "Minimizes API surface",
+                  .pass_number = 1U,
+              },
+              ReviewFindingStance{
+                  .finding_id = "f1",
+                  .resolution_revision = 1U,
+                  .provider = AgentProvider::CODEX,
+                  .stance = DiscussionPointStanceKind::DISSENT,
+                  .rationale = "Caller guarantees non-null",
+                  .pass_number = 1U,
+              },
+              ReviewFindingStance{
+                  .finding_id = "f2",
+                  .resolution_revision = 1U,
+                  .provider = AgentProvider::CODEX,
+                  .stance = DiscussionPointStanceKind::SUPPORT,
+                  .rationale = "Agreed",
+                  .pass_number = 1U,
+              },
+          },
+      .implementer_replies = {},
+  };
+  disc.review_checkpoints.push_back(std::move(checkpoint));
+
+  std::optional<std::string> const detail_json =
+      serialize_discussion_detail_event(disc, std::nullopt, /*has_live_implementer=*/true);
+  if (!detail_json.has_value()) {
+    FAIL() << "expected discussion detail JSON";
+    return;
+  }
+
+  discussion_wire::DiscussionDetailEvent detail_msg;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*detail_json, &detail_msg).ok());
+  EXPECT_TRUE(detail_msg.discussion().can_review_diff());
+  ASSERT_TRUE(detail_msg.discussion().has_active_review_checkpoint());
+  auto const& wire_chk = detail_msg.discussion().active_review_checkpoint();
+  EXPECT_EQ(wire_chk.id(), "chk-1");
+  EXPECT_EQ(wire_chk.pass_number(), 1U);
+  EXPECT_EQ(wire_chk.status(), "findingsReady");
+  EXPECT_EQ(wire_chk.status_label(), "Findings ready");
+  EXPECT_TRUE(wire_chk.snapshot_incomplete());
+  EXPECT_TRUE(wire_chk.can_send_to_implementer());
+  ASSERT_EQ(wire_chk.findings_size(), 2);
+  // Controversial findings must sort before Agreed findings.
+  EXPECT_EQ(wire_chk.findings(0).finding_id(), "f1");
+  EXPECT_EQ(wire_chk.findings(0).consensus(), "controversial");
+  EXPECT_EQ(wire_chk.findings(1).finding_id(), "f2");
+  EXPECT_EQ(wire_chk.findings(1).consensus(), "agreed");
+}
+
 }  // namespace
 }  // namespace moe::parent
