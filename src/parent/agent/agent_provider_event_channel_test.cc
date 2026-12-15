@@ -822,9 +822,46 @@ TEST(AgentProviderEventChannelTest,
   ASSERT_NE(registry.find(AgentSessionId("agent-1")), nullptr);
   EXPECT_EQ(registry.find(AgentSessionId("agent-1"))->location.pane_id, pane(1));
 
+  // R14-H3: After rolling back / discarding the colliding launch, a late or shutdown-time hook
+  // carrying that revoked launchId MUST be dropped before native-ID fallback or manual adoption
+  // can relocate or mutate agent-1.
+  ASSERT_TRUE(registry.discard_unidentified_launch(AgentSessionId("agent-2")));
+  AgentProviderEventRouteResult const revoked = route_forwarded_provider_event(
+      registry, colliding_event,
+      AgentProviderEventRouteContext{
+          .received_at = AgentSessionTimestamp(350),
+          .is_pane_visible = {},
+          .resolve_pane_location = resolve_loc,
+          .allocate_session_id = {},
+          .reject_provider_session_collision = {},
+          .is_revoked_launch =
+              [](AgentSessionId const& id) { return id == AgentSessionId("agent-2"); },
+      });
+  EXPECT_FALSE(revoked.provider_session_collision);
+  EXPECT_FALSE(revoked.session_id.has_value());
+  EXPECT_FALSE(revoked.state_changed);
+  EXPECT_FALSE(revoked.activity_updated);
+  ASSERT_TRUE(revoked.error.has_value());
+  EXPECT_NE(revoked.error.value_or("").find("revoked"), std::string::npos);
+  EXPECT_EQ(registry.find(AgentSessionId("agent-2")), nullptr);
+  ASSERT_NE(registry.find(AgentSessionId("agent-1")), nullptr);
+  EXPECT_EQ(registry.find(AgentSessionId("agent-1"))->location.pane_id, pane(1));
+  EXPECT_EQ(registry.ordered_active_sessions().size(), 1U);
+
   // Non-protected (ordinary CLI/resume) launch retains Slice 1 deduplication & relocation.
+  registry.add(
+      AgentSessionRegistration{
+          .id = AgentSessionId("agent-3"),
+          .provider = AgentProvider::CODEX,
+          .provider_session_id = std::nullopt,
+          .location = loc_two,
+      },
+      AgentSessionTimestamp(375));
+  std::string const ordinary_colliding_event =
+      R"({"launchId":"agent-3","provider":"codex","trayKey":"anonymous:1","paneId":2,)"
+      R"("payload":"{\"hook_event_name\":\"SessionStart\",\"session_id\":\"conv-existing\"}"})";
   AgentProviderEventRouteResult const adopted =
-      route_forwarded_provider_event(registry, colliding_event,
+      route_forwarded_provider_event(registry, ordinary_colliding_event,
                                      AgentProviderEventRouteContext{
                                          .received_at = AgentSessionTimestamp(400),
                                          .is_pane_visible = {},
@@ -834,7 +871,7 @@ TEST(AgentProviderEventChannelTest,
                                      });
   EXPECT_FALSE(adopted.provider_session_collision);
   EXPECT_EQ(adopted.session_id, AgentSessionId("agent-1"));
-  EXPECT_EQ(registry.find(AgentSessionId("agent-2")), nullptr);
+  EXPECT_EQ(registry.find(AgentSessionId("agent-3")), nullptr);
   ASSERT_NE(registry.find(AgentSessionId("agent-1")), nullptr);
   EXPECT_EQ(registry.find(AgentSessionId("agent-1"))->location.pane_id, pane(2));
 }

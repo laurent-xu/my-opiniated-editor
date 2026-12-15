@@ -6580,8 +6580,31 @@ exit 0
         # ------------------------------------------------------------------
         mode_file = tmp_dir / "r13-codex-mode.txt"
         colliding_pid_file = tmp_dir / "r13-colliding.pid"
+        post_rollback_hook_file = tmp_dir / "r14-post-rollback-hook.flag"
         late_trigger_file = tmp_dir / "r13-late-trigger.flag"
         late_emitted_file = tmp_dir / "r13-late-emitted.flag"
+        detached_wrapper_pid_file = tmp_dir / "r14-detached-wrapper.pid"
+        detached_child_pid_file = tmp_dir / "r14-detached-child.pid"
+        detached_ack_flag = tmp_dir / "r14-detached-ack.flag"
+
+        detached_child_py = tmp_dir / "r14_detached_child.py"
+        detached_child_py.write_text(
+            "import os, pathlib, signal, subprocess, time\n"
+            "os.setsid()\n"
+            "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            f"pathlib.Path({str(detached_child_pid_file)!r}).write_text(f'{{os.getpid()}}\\n', encoding='utf-8')\n"
+            "subprocess.run(\n"
+            "    [os.environ['MOE_AGENT_HOOK_FORWARDER'], '--forward-agent-hook-event'],\n"
+            '    input=\'{"hook_event_name":"SessionStart","session_id":"conv-r14-detached"}\',\n'
+            "    text=True,\n"
+            "    check=False,\n"
+            "    stdout=subprocess.DEVNULL,\n"
+            ")\n"
+            f"pathlib.Path({str(detached_ack_flag)!r}).write_text('acked\\n', encoding='utf-8')\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
 
         fake_agy = write_executable_script(
             tmp_dir / "fake-agy-r13.sh",
@@ -6622,10 +6645,22 @@ if [ "$MODE" = "initial" ]; then
 fi
 
 if [ "$MODE" = "collide_immediate" ]; then
+  trap 'printf "{{\\"hook_event_name\\":\\"UserPromptSubmit\\",\\"session_id\\":\\"conv-r13-shared\\"}}" | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null; printf "sent\\n" > "{post_rollback_hook_file}"; exit 0' TERM
   echo $$ > "{colliding_pid_file}"
   printf '{{"hook_event_name":"SessionStart","session_id":"conv-r13-shared"}}' \\
     | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
-  sleep 60
+  while :; do
+    sleep 0.05
+  done
+  exit 0
+fi
+
+if [ "$MODE" = "early_exit_detached_archive" ]; then
+  echo $$ > "{detached_wrapper_pid_file}"
+  {shlex.quote(sys.executable)} "{detached_child_py}" </dev/null >/dev/null 2>&1 &
+  while [ ! -f "{detached_ack_flag}" ]; do
+    sleep 0.02
+  done
   exit 0
 fi
 
@@ -6737,6 +6772,10 @@ sleep 60
                 wait_for_file(colliding_pid_file, timeout_seconds=5.0).strip()
             )
             wait_for_process_exit(colliding_pid, timeout_seconds=5.0)
+            # R14-H3: Confirm the shutdown-time post-rollback hook actually fired with
+            # the rolled-back launch ID + colliding session_id="conv-r13-shared"!
+            wait_for_file(post_rollback_hook_file, timeout_seconds=5.0)
+            time.sleep(0.25)
 
             # Verify pre-existing agent-1 was NOT relocated or discarded, and disc-1
             # recorded NO broken boundImplementerSessionId!
@@ -6860,6 +6899,88 @@ sleep 60
             )
             self.assertEqual(int(a1_after["paneId"]), existing_pane_id)
             self.assertNotEqual(int(a2_after["paneId"]), existing_pane_id)
+
+            # --------------------------------------------------------------
+            # 4. R14-H4: Real multi-pane archive of a confirmed early-exiting
+            #    wrapper whose detached (setsid) descendant ignores BOTH
+            #    SIGHUP and SIGTERM MUST cleanly kill & reap the descendant!
+            # --------------------------------------------------------------
+            mode_file.write_text("early_exit_detached_archive\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "handoff",
+                    "discussionId": "disc-1",
+                    "summaryRevision": int(after_late_detail["summaryRevision"]),
+                    "provider": "codex",
+                    "prompt": "R14 multi-pane archive detached descendant check",
+                    "allowReplaceLiveImplementer": True,
+                    "requestId": "req-r14-detached-archive",
+                }
+            )
+            ho_det = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionHandoffResult"
+                and e.get("requestId") == "req-r14-detached-archive",
+                "R14-H4 confirmed early-exiting detached wrapper handoff ok",
+                timeout_seconds=10.0,
+            )
+            self.assertIs(ho_det.get("ok"), True)
+            detached_session_id = ho_det.get("sessionId")
+            self.assertTrue(detached_session_id)
+            detached_wrapper_pid = int(
+                wait_for_file(detached_wrapper_pid_file, timeout_seconds=5.0).strip()
+            )
+            detached_child_pid = int(
+                wait_for_file(detached_child_pid_file, timeout_seconds=5.0).strip()
+            )
+            self.assertNotEqual(detached_child_pid, detached_wrapper_pid)
+            wait_for_process_exit(detached_wrapper_pid, timeout_seconds=3.0)
+            time.sleep(0.2)
+            # Confirm detached hangup+SIGTERM-resistant child is STILL alive in a
+            # multi-pane tray BEFORE archiving!
+            os.kill(detached_child_pid, 0)
+
+            # Issue real browser archive (with confirmArchive if WORKING requires confirmation).
+            client.send_agent_action(
+                {"action": "archive", "sessionId": detached_session_id}
+            )
+            arch_status = client.read_parent_status_where(
+                lambda s: (
+                    s.get("agentQueue", {}).get("pendingArchive", {}).get("sessionId")
+                    == detached_session_id
+                )
+                or not any(
+                    r.get("kind") != "discussion" and r.get("id") == detached_session_id
+                    for r in s.get("agentQueue", {}).get("sessions", [])
+                ),
+                "detached session archive initiated or pending confirmation",
+                timeout_seconds=5.0,
+            )
+            pending_arch = arch_status.get("agentQueue", {}).get("pendingArchive")
+            if (
+                isinstance(pending_arch, dict)
+                and pending_arch.get("sessionId") == detached_session_id
+            ):
+                client.send_agent_action(
+                    {
+                        "action": "confirmArchive",
+                        "sessionId": detached_session_id,
+                        "confirmationGeneration": int(
+                            pending_arch["confirmationGeneration"]
+                        ),
+                        "confirmed": True,
+                    }
+                )
+                client.read_parent_status_where(
+                    lambda s: not any(
+                        r.get("kind") != "discussion"
+                        and r.get("id") == detached_session_id
+                        for r in s.get("agentQueue", {}).get("sessions", [])
+                    ),
+                    "detached session archived after confirmation",
+                    timeout_seconds=5.0,
+                )
+            # Detached setsid + SIG_IGN(HUP, TERM) descendant MUST be dead & reaped!
+            wait_for_process_exit(detached_child_pid, timeout_seconds=5.0)
             self.assertIsNone(process.poll())
         finally:
             if client is not None:

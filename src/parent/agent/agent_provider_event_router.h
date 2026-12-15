@@ -19,6 +19,10 @@ struct AgentProviderEventRouteContext {
   // handoff), colliding with an existing native provider session ID MUST fail closed without
   // discarding the protected launch registration or mutating/relocating the existing session.
   std::function<bool(AgentSessionId const& launch_id)> reject_provider_session_collision = nullptr;
+  // R14-H3: When true for a launch_id (such as a rolled-back/rejected discussion handoff), any
+  // late or shutdown-time hook carrying that launch_id is ignored BEFORE native-ID fallback or
+  // manual adoption can relocate/mutate an existing session.
+  std::function<bool(AgentSessionId const& launch_id)> is_revoked_launch = nullptr;
 };
 
 struct AgentProviderEventRouteResult {

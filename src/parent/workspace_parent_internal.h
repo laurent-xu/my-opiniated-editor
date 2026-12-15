@@ -14,6 +14,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -281,6 +283,14 @@ struct AgentContext {
   std::vector<PendingDelayedWrite> pending_delayed_writes;
   std::vector<PendingPanePaste> pending_pane_pastes;
   std::vector<PendingAgentLaunch> pending_launches;
+  // R14-H3: Rolled-back/rejected discussion handoff launch IDs whose late/shutdown hooks MUST
+  // NEVER fall back to native-ID lookup or relocate/mutate existing sessions.
+  std::unordered_set<std::string> revoked_handoff_launch_ids;
+  // R14-H4: Active confirmed verified-launch supervisor identities tracked by session ID and pane
+  // so multi-pane archive and pane teardown cleanly trigger the supervisor's descendant cleanup.
+  std::unordered_map<std::string, CommittedLaunchIdentity> confirmed_verified_launches;
+  std::map<std::pair<std::string, PaneId>, CommittedLaunchIdentity>
+      confirmed_verified_launches_by_pane;
   AgentSessionTimestamp last_maintenance_at;
   std::optional<PendingTrayAgentLaunch> pending_tray_launch;
   std::optional<QuotedPromptContext> pending_existing_session_quote;

@@ -91,10 +91,35 @@ bool is_interrupted_session(AgentSession const& session) {
 }
 
 ArchivePaneTeardownResult close_or_stop_archived_session_pane(
-    TrayManager& trays, AgentContext& agent, AgentSessionLocation const& location) {
+    TrayManager& trays, AgentContext& agent, AgentSessionLocation const& location,
+    std::optional<AgentSessionId> const& archived_session_id = std::nullopt) {
   if (agent.runtime.find_active_for_pane(location.tray_key, location.pane_id) != nullptr) {
     return {};
   }
+  // R14-H4: Trigger confirmed verified-launch supervisor cleanup BEFORE trays.close_pane() tears
+  // down the PTY so even detached/hangup-resistant descendants of an early-exiting confirmed
+  // wrapper are terminated and reaped in multi-pane trays as well as single-pane trays.
+  std::optional<CommittedLaunchIdentity> confirmed_launch;
+  if (archived_session_id.has_value()) {
+    if (auto const it = agent.confirmed_verified_launches.find(archived_session_id->value());
+        it != agent.confirmed_verified_launches.end()) {
+      confirmed_launch = it->second;
+      agent.confirmed_verified_launches.erase(it);
+    }
+  }
+  if (auto const pane_it =
+          agent.confirmed_verified_launches_by_pane.find({location.tray_key, location.pane_id});
+      pane_it != agent.confirmed_verified_launches_by_pane.end()) {
+    if (!confirmed_launch.has_value()) {
+      confirmed_launch = pane_it->second;
+    }
+    agent.confirmed_verified_launches_by_pane.erase(pane_it);
+  }
+  if (confirmed_launch.has_value()) {
+    terminate_committed_verified_launch(trays, agent, location.tray_key, location.pane_id,
+                                        *confirmed_launch, ARCHIVE_STOP_GRACE_PERIOD);
+  }
+
   std::string const before_tray = trays.active_id().key();
   PaneId const before_pane = trays.active_focused_pane_id();
   if (trays.close_pane(location.tray_key, location.pane_id)) {
@@ -108,15 +133,17 @@ ArchivePaneTeardownResult close_or_stop_archived_session_pane(
     }
     return {.closed_pane = true};
   }
-  if (std::optional<base::ProcessId> const pgid =
-          trays.terminate_pane_foreground(location.tray_key, location.pane_id);
-      pgid.has_value()) {
-    agent.pending_kills.push_back(PendingProcessKill{
-        .tray_key = location.tray_key,
-        .pane_id = location.pane_id,
-        .process_group = *pgid,
-        .escalate_at = std::chrono::steady_clock::now() + ARCHIVE_STOP_GRACE_PERIOD,
-    });
+  if (!confirmed_launch.has_value()) {
+    if (std::optional<base::ProcessId> const pgid =
+            trays.terminate_pane_foreground(location.tray_key, location.pane_id);
+        pgid.has_value()) {
+      agent.pending_kills.push_back(PendingProcessKill{
+          .tray_key = location.tray_key,
+          .pane_id = location.pane_id,
+          .process_group = *pgid,
+          .escalate_at = std::chrono::steady_clock::now() + ARCHIVE_STOP_GRACE_PERIOD,
+      });
+    }
   }
   return {.closed_pane = false};
 }
@@ -582,6 +609,24 @@ bool reconcile_closed_or_missing_panes(
   std::erase_if(agent.pane_status_parsers, [&trays](auto const& entry) {
     return !trays.has_pane(entry.first.first, entry.first.second);
   });
+  for (auto it = agent.confirmed_verified_launches_by_pane.begin();
+       it != agent.confirmed_verified_launches_by_pane.end();) {
+    if (!trays.has_pane(it->first.first, it->first.second)) {
+      terminate_committed_verified_launch(trays, agent, it->first.first, it->first.second,
+                                          it->second, ARCHIVE_STOP_GRACE_PERIOD);
+      it = agent.confirmed_verified_launches_by_pane.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  std::erase_if(agent.confirmed_verified_launches, [&agent](auto const& entry) {
+    if (!is_valid_agent_identifier(entry.first)) {
+      return true;
+    }
+    AgentSession const* const sess = agent.runtime.find(AgentSessionId(entry.first));
+    return sess == nullptr || sess->state == AgentSessionState::ARCHIVED ||
+           sess->state == AgentSessionState::CLOSED;
+  });
   bool const any_changed = changed || reconciled_missing > 0U;
   if (any_changed) {
     services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
@@ -1039,6 +1084,9 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         PendingAgentLaunch failed = std::move(pending);
         erase_current();
         cleanup_verified_launch_files(*failed.verified_paths);
+        if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF) {
+          agent.revoked_handoff_launch_ids.insert(failed.launched_session_id->value());
+        }
         if (committed_launch.has_value()) {
           terminate_committed_verified_launch(trays, agent, failed.tray_key, failed.pane_id,
                                               *committed_launch, ARCHIVE_STOP_GRACE_PERIOD);
@@ -1065,6 +1113,12 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         PendingAgentLaunch completed = std::move(pending);
         erase_current();
         cleanup_verified_launch_files(*completed.verified_paths);
+        if (committed_launch.has_value()) {
+          agent.confirmed_verified_launches[completed.launched_session_id->value()] =
+              *committed_launch;
+          agent.confirmed_verified_launches_by_pane[{completed.tray_key, completed.pane_id}] =
+              *committed_launch;
+        }
         if (completed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF &&
             completed.handoff.has_value()) {
           finalize_discussion_handoff_launch(trays, dispatcher, agent, services, *completed.handoff,
@@ -1093,6 +1147,9 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
                 ? "Launch reported ok without Phase 2 commit marker; aborted."
                 : format_verified_launch_error(launch_status, failed.verified_paths->directory);
         cleanup_verified_launch_files(*failed.verified_paths);
+        if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF) {
+          agent.revoked_handoff_launch_ids.insert(failed.launched_session_id->value());
+        }
         rollback_unverified_launch_session(agent, *failed.launched_session_id,
                                            failed.owned_prompt_file, /*allow_identified=*/true);
         services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
@@ -1127,6 +1184,9 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
           std::string const err =
               format_verified_launch_error("", failed.verified_paths->directory);
           cleanup_verified_launch_files(*failed.verified_paths);
+          if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF) {
+            agent.revoked_handoff_launch_ids.insert(failed.launched_session_id->value());
+          }
           rollback_unverified_launch_session(agent, *failed.launched_session_id,
                                              failed.owned_prompt_file, /*allow_identified=*/true);
           services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
@@ -1160,6 +1220,9 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
       PendingAgentLaunch unconfirmed = std::move(pending);
       erase_current();
       cleanup_verified_launch_files(*unconfirmed.verified_paths);
+      if (unconfirmed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF) {
+        agent.revoked_handoff_launch_ids.insert(unconfirmed.launched_session_id->value());
+      }
       if (committed_launch.has_value()) {
         terminate_committed_verified_launch(trays, agent, unconfirmed.tray_key, unconfirmed.pane_id,
                                             *committed_launch, ARCHIVE_STOP_GRACE_PERIOD);
@@ -1189,6 +1252,9 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
           cleanup_verified_launch_files(*failed.verified_paths);
         }
         if (failed.launched_session_id.has_value()) {
+          if (failed.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF) {
+            agent.revoked_handoff_launch_ids.insert(failed.launched_session_id->value());
+          }
           rollback_unverified_launch_session(agent, *failed.launched_session_id,
                                              failed.owned_prompt_file, /*allow_identified=*/true);
         } else {
@@ -1245,6 +1311,10 @@ bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
                   },
               .allocate_session_id = {},
               .reject_provider_session_collision = reject_handoff_collision,
+              .is_revoked_launch =
+                  [&agent](AgentSessionId const& launch_id) {
+                    return agent.revoked_handoff_launch_ids.contains(launch_id.value());
+                  },
           });
       if (routed.provider_session_collision && routed.colliding_launch_id.has_value()) {
         std::string const existing_label = routed.existing_session_id.has_value()
@@ -1257,6 +1327,7 @@ bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
             pending.collision_error =
                 "Implementer reported provider session ID already registered to " + existing_label +
                 "; handoff aborted.";
+            agent.revoked_handoff_launch_ids.insert(routed.colliding_launch_id->value());
             any_state_changed = true;
           }
         }
@@ -1843,6 +1914,9 @@ bool cancel_pending_launch_on_archive(TrayManager& trays, ParentCommandDispatche
   }
   // R9-H5: Clean up ONLY the explicitly owned private prompt file created by MOE for this launch.
   cleanup_owned_prompt_file(cancelled.owned_prompt_file);
+  if (cancelled.kind == PendingAgentLaunchKind::DISCUSSION_HANDOFF) {
+    agent.revoked_handoff_launch_ids.insert(session_id.value());
+  }
   if (committed_launch.has_value()) {
     terminate_committed_verified_launch(trays, agent, cancelled.tray_key, cancelled.pane_id,
                                         *committed_launch, ARCHIVE_STOP_GRACE_PERIOD);
@@ -2308,7 +2382,7 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
             cancel_pending_launch_on_archive(trays, dispatcher, agent, services, *id, channels);
         if (!handled_pending_launch && location.has_value()) {
           ArchivePaneTeardownResult const teardown =
-              close_or_stop_archived_session_pane(trays, agent, *location);
+              close_or_stop_archived_session_pane(trays, agent, *location, id);
           if (teardown.closed_pane) {
             sources_invalidated = true;
             redraw = true;
@@ -2358,8 +2432,8 @@ bool handle_agent_browser_action(TrayManager& trays, ParentCommandDispatcher& di
           bool const handled_pending_launch = cancel_pending_launch_on_archive(
               trays, dispatcher, agent, services, AgentSessionId(action.session_id), channels);
           if (!handled_pending_launch && resolved.location_to_interrupt.has_value()) {
-            ArchivePaneTeardownResult const teardown =
-                close_or_stop_archived_session_pane(trays, agent, *resolved.location_to_interrupt);
+            ArchivePaneTeardownResult const teardown = close_or_stop_archived_session_pane(
+                trays, agent, *resolved.location_to_interrupt, AgentSessionId(action.session_id));
             if (teardown.closed_pane) {
               sources_invalidated = true;
               redraw = true;

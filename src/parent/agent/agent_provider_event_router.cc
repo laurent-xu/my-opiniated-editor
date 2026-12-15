@@ -47,7 +47,14 @@ AgentProviderEventRouteResult route_forwarded_provider_event(
   bool matched_by_launch_id = false;
   AgentSession const* target = nullptr;
   if (is_valid_agent_identifier(envelope.launch_id())) {
-    target = registry.find(AgentSessionId(envelope.launch_id()));
+    AgentSessionId const launch_id(envelope.launch_id());
+    if (context.is_revoked_launch && context.is_revoked_launch(launch_id)) {
+      return {.state_changed = false,
+              .activity_updated = false,
+              .session_id = std::nullopt,
+              .error = "ignored event from revoked launch " + launch_id.value()};
+    }
+    target = registry.find(launch_id);
     matched_by_launch_id = target != nullptr;
   }
   if (target == nullptr && extracted_provider_id.has_value()) {

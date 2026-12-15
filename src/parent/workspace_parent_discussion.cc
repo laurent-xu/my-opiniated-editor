@@ -422,6 +422,12 @@ void finalize_discussion_handoff_launch(
     }
   }
   if (stale_reason.has_value()) {
+    agent.revoked_handoff_launch_ids.insert(session_id.value());
+    agent.confirmed_verified_launches.erase(session_id.value());
+    if (launched_pane_id.has_value()) {
+      agent.confirmed_verified_launches_by_pane.erase(
+          {std::string(launched_tray_key), *launched_pane_id});
+    }
     if (launched_pane_id.has_value() && committed_launch.has_value()) {
       terminate_committed_verified_launch(trays, agent, launched_tray_key, *launched_pane_id,
                                           *committed_launch, std::chrono::milliseconds(1500));

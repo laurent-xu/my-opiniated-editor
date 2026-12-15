@@ -1301,6 +1301,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   sigemptyset(&block_set);
   sigaddset(&block_set, SIGINT);
   sigaddset(&block_set, SIGTERM);
+  sigaddset(&block_set, SIGHUP);
   sigaddset(&block_set, SIGCHLD);
   static_cast<void>(::sigprocmask(SIG_BLOCK, &block_set, &prev_set));
 
@@ -1321,10 +1322,20 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   bool sigterm_installed =
       sigchld_installed && (::sigaction(SIGTERM, &sigterm_action, &prev_sigterm_action) == 0);
 
-  if (!sigchld_installed || !sigterm_installed) {
+  // R14-H4: Also route SIGHUP (e.g., PTY teardown during multi-pane close/archive) through
+  // sigterm_pipe so the subreaper supervisor sweeps and reaps even detached/hangup-resistant
+  // descendants instead of dying silently on default SIGHUP.
+  struct sigaction prev_sighup_action{};
+  bool sighup_installed =
+      sigterm_installed && (::sigaction(SIGHUP, &sigterm_action, &prev_sighup_action) == 0);
+
+  if (!sigchld_installed || !sigterm_installed || !sighup_installed) {
     int const saved = errno;
     verified_launch_sigterm_write_fd = -1;
     verified_launch_sigchld_write_fd = -1;
+    if (sighup_installed) {
+      static_cast<void>(::sigaction(SIGHUP, &prev_sighup_action, nullptr));
+    }
     if (sigterm_installed) {
       static_cast<void>(::sigaction(SIGTERM, &prev_sigterm_action, nullptr));
     }
@@ -1352,6 +1363,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     int const saved = errno;
     verified_launch_sigterm_write_fd = -1;
     verified_launch_sigchld_write_fd = -1;
+    static_cast<void>(::sigaction(SIGHUP, &prev_sighup_action, nullptr));
     static_cast<void>(::sigaction(SIGTERM, &prev_sigterm_action, nullptr));
     static_cast<void>(::sigaction(SIGCHLD, &prev_sigchld_action, nullptr));
     static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
@@ -1372,6 +1384,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   if (child == 0) {
     verified_launch_sigterm_write_fd = -1;
     verified_launch_sigchld_write_fd = -1;
+    static_cast<void>(::sigaction(SIGHUP, &prev_sighup_action, nullptr));
     static_cast<void>(::sigaction(SIGTERM, &prev_sigterm_action, nullptr));
     static_cast<void>(::sigaction(SIGCHLD, &prev_sigchld_action, nullptr));
     ::close(status_fd);
@@ -1383,6 +1396,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     ::close(ack_fifo_fd);
     static_cast<void>(std::signal(SIGINT, SIG_DFL));
     static_cast<void>(std::signal(SIGTERM, SIG_DFL));
+    static_cast<void>(std::signal(SIGHUP, SIG_DFL));
     static_cast<void>(::sigprocmask(SIG_SETMASK, &prev_set, nullptr));
     // Ensure direct child receives SIGTERM if supervisor is ever forcefully killed (SIGKILL).
     static_cast<void>(::prctl(PR_SET_PDEATHSIG, SIGTERM, 0UL, 0UL, 0UL));
@@ -1529,6 +1543,10 @@ int run_verified_launch_command(std::span<char*> const arguments) {
   };
 
   auto cleanup_signal_channels = [&]() noexcept {
+    if (sighup_installed) {
+      static_cast<void>(::sigaction(SIGHUP, &prev_sighup_action, nullptr));
+      sighup_installed = false;
+    }
     if (sigterm_installed) {
       verified_launch_sigterm_write_fd = -1;
       static_cast<void>(::sigaction(SIGTERM, &prev_sigterm_action, nullptr));
@@ -1724,7 +1742,7 @@ int run_verified_launch_command(std::span<char*> const arguments) {
     };
 
     static_cast<void>(signal_tree(SIGTERM));
-    auto const grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
+    auto const grace_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
     while (std::chrono::steady_clock::now() < grace_deadline) {
       if (!has_any_live_descendants()) {
         return;
@@ -2105,6 +2123,9 @@ int run_workspace_parent() {
       .pending_delayed_writes = {},
       .pending_pane_pastes = {},
       .pending_launches = {},
+      .revoked_handoff_launch_ids = {},
+      .confirmed_verified_launches = {},
+      .confirmed_verified_launches_by_pane = {},
       .last_maintenance_at = start_now,
       .pending_tray_launch = std::nullopt,
       .pending_existing_session_quote = std::nullopt,
