@@ -197,7 +197,9 @@ class DiscussionManager {
 
   [[nodiscard]] DiscussionCreateOutcome create_and_start(
       std::string topic, DiscussionLocation location, std::vector<AgentProvider> participants,
-      DiscussionTimestamp now, std::optional<std::string> ledger_item_id = std::nullopt);
+      DiscussionTimestamp now, std::optional<std::string> ledger_item_id = std::nullopt,
+      DiscussionMode mode = DiscussionMode::SYNTHESIS,
+      std::optional<AgentProvider> manager_provider = std::nullopt);
 
   [[nodiscard]] std::vector<DiscussionId> poll_completed_turns(DiscussionTimestamp now);
   [[nodiscard]] std::vector<DiscussionId> poll_live_progress(DiscussionTimestamp now);

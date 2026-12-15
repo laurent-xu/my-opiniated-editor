@@ -42,6 +42,28 @@ void DiscussionTurnWorker::drain_notifications() {
   }
 }
 
+bool DiscussionTurnWorker::has_done_worker_unlocked() const {
+  return std::ranges::any_of(workers, [](WorkerEntry const& entry) {
+    return entry.done != nullptr && entry.done->load();
+  });
+}
+
+bool DiscussionTurnWorker::has_pending_work_locked() const {
+  return !completed.empty() || !completed_reviews.empty() || !progress_updates.empty() ||
+         has_done_worker_unlocked();
+}
+
+void DiscussionTurnWorker::rearm_notifications_if_pending() {
+  bool still_pending = false;
+  {
+    std::scoped_lock const lock(mutex);
+    still_pending = has_pending_work_locked();
+  }
+  if (still_pending) {
+    notify_ready();
+  }
+}
+
 void DiscussionTurnWorker::reap_finished_workers() {
   for (auto it = workers.begin(); it != workers.end();) {
     if (it->done != nullptr && it->done->load()) {
@@ -74,107 +96,161 @@ void DiscussionTurnWorker::shutdown_and_join() {
 }
 
 bool DiscussionTurnWorker::start_turn(DiscussionTurnWorkerRequest request) {
+  std::vector<DiscussionTurnWorkerRequest> batch;
+  batch.push_back(std::move(request));
+  return start_turns(std::move(batch));
+}
+
+bool DiscussionTurnWorker::start_turns(std::vector<DiscussionTurnWorkerRequest> requests) {
   reap_finished_workers();
-  if (has_in_flight(request.discussion_id)) {
+  if (requests.empty()) {
     return false;
   }
-  if (before_start_hook_for_test != nullptr) {
-    before_start_hook_for_test();
+  std::vector<std::uint64_t> batch_attempt_ids;
+  batch_attempt_ids.reserve(requests.size());
+  for (DiscussionTurnWorkerRequest const& req : requests) {
+    if (req.plan.attempt_id == 0U ||
+        std::ranges::find(batch_attempt_ids, req.plan.attempt_id) != batch_attempt_ids.end()) {
+      throw std::invalid_argument("discussion turn batch requires unique non-zero attempt_ids");
+    }
+    batch_attempt_ids.push_back(req.plan.attempt_id);
+    if (has_in_flight(req.discussion_id)) {
+      return false;
+    }
   }
 
-  auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
-  auto done_flag = std::make_shared<std::atomic<bool>>(false);
-
-  DiscussionId const entry_id = request.discussion_id;
-  std::uint64_t const entry_attempt_id = request.plan.attempt_id;
-  // R12-L1: Pre-emplace the worker slot BEFORE constructing std::thread so vector growth cannot
-  // throw after thread creation and trigger std::terminate() on a joinable local std::thread.
-  workers.push_back(WorkerEntry{
-      .discussion_id = entry_id,
-      .attempt_id = entry_attempt_id,
-      .cancel_flag = cancel_flag,
-      .done = done_flag,
-      .thread = {},
-  });
+  std::size_t const initial_worker_count = workers.size();
   try {
-    workers.back().thread = std::thread([this, req = std::move(request), cancel_flag, done_flag]() {
-      DiscussionTurnExecutionResult result;
+    for (DiscussionTurnWorkerRequest& req : requests) {
+      if (before_start_hook_for_test != nullptr) {
+        before_start_hook_for_test();
+      }
+
+      auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+      auto done_flag = std::make_shared<std::atomic<bool>>(false);
+
+      DiscussionId const entry_id = req.discussion_id;
+      std::uint64_t const entry_attempt_id = req.plan.attempt_id;
+      // R12-L1: Pre-emplace the worker slot BEFORE constructing std::thread so vector growth
+      // cannot throw after thread creation and trigger std::terminate() on a joinable std::thread.
+      workers.push_back(WorkerEntry{
+          .discussion_id = entry_id,
+          .attempt_id = entry_attempt_id,
+          .cancel_flag = cancel_flag,
+          .done = done_flag,
+          .thread = {},
+      });
       try {
-        std::string const prompt = build_discussion_turn_prompt(
-            req.discussion_snapshot, req.plan.provider, req.plan.role, req.plan.turn_number);
-        DiscussionTurnExecutionContext context;
-        context.role = req.plan.role;
-        context.current_points = req.discussion_snapshot.current_points;
-        context.semantic_validator = [&req](ParsedDiscussionTurnPayload const& candidate) {
-          return validate_turn_payload_for_dispatch(req.discussion_snapshot, req.plan.role,
-                                                    candidate);
-        };
-        context.on_progress = [this, discussion_id = req.discussion_id,
-                               attempt_id = req.plan.attempt_id,
-                               cancel_flag](DiscussionLiveProgressUpdate const& update) {
-          if (cancel_flag->load()) {
-            return;
+        workers.back().thread = std::thread([this, req = std::move(req), cancel_flag, done_flag]() {
+          DiscussionTurnExecutionResult result;
+          try {
+            std::string const prompt = build_discussion_turn_prompt(
+                req.discussion_snapshot, req.plan.provider, req.plan.role, req.plan.turn_number);
+            DiscussionTurnExecutionContext context;
+            context.role = req.plan.role;
+            context.current_points = req.discussion_snapshot.current_points;
+            context.semantic_validator = [&req](ParsedDiscussionTurnPayload const& candidate) {
+              return validate_turn_payload_for_dispatch(req.discussion_snapshot, req.plan.role,
+                                                        candidate);
+            };
+            context.on_progress = [this, discussion_id = req.discussion_id,
+                                   attempt_id = req.plan.attempt_id,
+                                   cancel_flag](DiscussionLiveProgressUpdate const& update) {
+              if (cancel_flag->load()) {
+                return;
+              }
+              {
+                std::scoped_lock const lock(mutex);
+                constexpr std::size_t MAX_QUEUED_PROGRESS = 256U;
+                if (progress_updates.size() >= MAX_QUEUED_PROGRESS) {
+                  progress_updates.erase(progress_updates.begin());
+                }
+                progress_updates.push_back(DiscussionTurnWorkerProgress{
+                    .discussion_id = discussion_id,
+                    .attempt_id = attempt_id,
+                    .update = update,
+                });
+              }
+              notify_ready();
+            };
+            result = execute_discussion_turn(req.plan.provider, req.discussion_snapshot.location,
+                                             prompt, req.plan.turn_number, req.config,
+                                             cancel_flag.get(), context);
+          } catch (std::exception const& ex) {
+            result.failure = DiscussionTurnFailureInput{
+                .attempt_id = req.plan.attempt_id,
+                .message = ex.what(),
+                .stderr_diagnostics = ex.what(),
+                .blocking_tool_denial = false,
+            };
+          } catch (...) {
+            result.failure = DiscussionTurnFailureInput{
+                .attempt_id = req.plan.attempt_id,
+                .message = "unexpected error while running discussion turn",
+                .stderr_diagnostics = "unexpected non-standard exception",
+                .blocking_tool_denial = false,
+            };
           }
+
+          if (result.failure.has_value()) {
+            result.failure->attempt_id = req.plan.attempt_id;
+          } else if (!result.payload.has_value() && !result.canceled && !cancel_flag->load()) {
+            result.failure = DiscussionTurnFailureInput{
+                .attempt_id = req.plan.attempt_id,
+                .message = req.plan.role == DiscussionTurnRole::CONTRIBUTOR
+                               ? "discussion contributor exited without output"
+                               : "discussion turn exited without structured output",
+                .stderr_diagnostics = result.stderr_diagnostics,
+                .blocking_tool_denial = false,
+            };
+          }
+
           {
             std::scoped_lock const lock(mutex);
-            constexpr std::size_t MAX_QUEUED_PROGRESS = 256U;
-            if (progress_updates.size() >= MAX_QUEUED_PROGRESS) {
-              progress_updates.erase(progress_updates.begin());
+            if (!cancel_flag->load() && !result.canceled) {
+              completed.push_back(DiscussionTurnWorkerCompletion{
+                  .discussion_id = req.discussion_id,
+                  .plan = req.plan,
+                  .result = std::move(result),
+              });
             }
-            progress_updates.push_back(DiscussionTurnWorkerProgress{
-                .discussion_id = discussion_id,
-                .attempt_id = attempt_id,
-                .update = update,
-            });
+            // Mark done inside the same mutex lock as pushing the completion so take_completed()
+            // can never observe a completion while has_in_flight() still reports the exiting
+            // thread.
+            done_flag->store(true);
           }
           notify_ready();
-        };
-        result =
-            execute_discussion_turn(req.plan.provider, req.discussion_snapshot.location, prompt,
-                                    req.plan.turn_number, req.config, cancel_flag.get(), context);
-      } catch (std::exception const& ex) {
-        result.failure = DiscussionTurnFailureInput{
-            .attempt_id = req.plan.attempt_id,
-            .message = ex.what(),
-            .stderr_diagnostics = ex.what(),
-            .blocking_tool_denial = false,
-        };
+        });
       } catch (...) {
-        result.failure = DiscussionTurnFailureInput{
-            .attempt_id = req.plan.attempt_id,
-            .message = "unexpected error while running discussion turn",
-            .stderr_diagnostics = "unexpected non-standard exception",
-            .blocking_tool_denial = false,
-        };
+        workers.pop_back();
+        throw;
       }
-
-      if (result.failure.has_value()) {
-        result.failure->attempt_id = req.plan.attempt_id;
-      } else if (!result.payload.has_value() && !result.canceled && !cancel_flag->load()) {
-        result.failure = DiscussionTurnFailureInput{
-            .attempt_id = req.plan.attempt_id,
-            .message = "discussion turn exited without structured output",
-            .stderr_diagnostics = result.stderr_diagnostics,
-            .blocking_tool_denial = false,
-        };
+    }
+  } catch (...) {
+    // Partial mid-batch launch failure: cancel every sibling already started in this batch and
+    // scrub any completions/progress they might have already enqueued, while keeping their
+    // WorkerEntry slots owned so threads are joined cleanly once done.
+    std::vector<DiscussionId> affected_ids;
+    for (std::size_t idx = initial_worker_count; idx < workers.size(); ++idx) {
+      if (workers[idx].cancel_flag != nullptr) {
+        workers[idx].cancel_flag->store(true);
       }
-
-      if (!cancel_flag->load() && !result.canceled) {
-        std::scoped_lock const lock(mutex);
-        completed.push_back(DiscussionTurnWorkerCompletion{
-            .discussion_id = req.discussion_id,
-            .plan = req.plan,
-            .result = std::move(result),
+      if (std::ranges::find(affected_ids, workers[idx].discussion_id) == affected_ids.end()) {
+        affected_ids.push_back(workers[idx].discussion_id);
+      }
+    }
+    if (!affected_ids.empty()) {
+      std::scoped_lock const lock(mutex);
+      for (DiscussionId const& affected : affected_ids) {
+        std::erase_if(completed, [&affected](DiscussionTurnWorkerCompletion const& item) {
+          return item.discussion_id == affected;
+        });
+        std::erase_if(progress_updates, [&affected](DiscussionTurnWorkerProgress const& item) {
+          return item.discussion_id == affected;
         });
       }
-      // Always mark done and wake the parent event loop, even after cancellation, so
-      // cancelled worker threads are reaped promptly and deferred restarts can proceed
-      // without ever overlapping subprocesses.
-      done_flag->store(true);
-      notify_ready();
-    });
-  } catch (...) {
-    workers.pop_back();
+    }
+    reap_finished_workers();
     throw;
   }
   return true;
@@ -298,11 +374,13 @@ bool DiscussionTurnWorker::start_coding_review(CodingReviewWorkerRequest request
         };
       }
 
-      if (!cancel_flag->load() && !completion.result.canceled) {
+      {
         std::scoped_lock const lock(mutex);
-        completed_reviews.push_back(std::move(completion));
+        if (!cancel_flag->load() && !completion.result.canceled) {
+          completed_reviews.push_back(std::move(completion));
+        }
+        done_flag->store(true);
       }
-      done_flag->store(true);
       notify_ready();
     });
   } catch (...) {
@@ -350,23 +428,25 @@ void DiscussionTurnWorker::cancel_all() {
 
 std::vector<DiscussionTurnWorkerCompletion> DiscussionTurnWorker::take_completed() {
   drain_notifications();
-  reap_finished_workers();
   std::vector<DiscussionTurnWorkerCompletion> out;
   {
     std::scoped_lock const lock(mutex);
     out.swap(completed);
   }
+  reap_finished_workers();
+  rearm_notifications_if_pending();
   return out;
 }
 
 std::vector<CodingReviewWorkerCompletion> DiscussionTurnWorker::take_completed_reviews() {
   drain_notifications();
-  reap_finished_workers();
   std::vector<CodingReviewWorkerCompletion> out;
   {
     std::scoped_lock const lock(mutex);
     out.swap(completed_reviews);
   }
+  reap_finished_workers();
+  rearm_notifications_if_pending();
   return out;
 }
 
@@ -377,6 +457,7 @@ std::vector<DiscussionTurnWorkerProgress> DiscussionTurnWorker::take_progress_up
     std::scoped_lock const lock(mutex);
     out.swap(progress_updates);
   }
+  rearm_notifications_if_pending();
   return out;
 }
 

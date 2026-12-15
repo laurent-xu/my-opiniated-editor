@@ -170,6 +170,8 @@ message BrowserDiscussionAction {
   string checkpoint_id = 27;
   uint32 pass_number = 28;
   string test_output = 29;
+  string mode = 30;
+  string manager_provider = 31;
 }
 
 message OpenDiscussionEvent {
@@ -297,6 +299,14 @@ message CodingReviewCheckpointEvent {
   bool can_send_to_implementer = 21;
 }
 
+message DiscussionActiveTurnEvent {
+  uint64 attempt_id = 1;
+  string provider = 2;
+  string provider_label = 3;
+  string role = 4;
+  optional int64 started_at_ms = 5;
+}
+
 message DiscussionDetailPayload {
   string id = 1;
   string topic = 2;
@@ -353,6 +363,11 @@ message DiscussionDetailPayload {
   optional string live_activity = 53;
   repeated string live_recent_activities = 54;
   optional int64 live_updated_at_ms = 55;
+  string mode = 56;
+  string mode_label = 57;
+  optional string manager_provider = 58;
+  optional string manager_provider_label = 59;
+  repeated DiscussionActiveTurnEvent active_turns = 60;
 }
 
 message DiscussionDetailEvent {

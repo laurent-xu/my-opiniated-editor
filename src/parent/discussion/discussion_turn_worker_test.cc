@@ -62,6 +62,7 @@ Discussion make_started_discussion(std::string const& id, std::filesystem::path 
                   .workspace_path = workspace,
                   .is_git_repository = false,
               },
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(1000));
 }
@@ -343,6 +344,161 @@ TEST(DiscussionTurnWorkerTest, StreamsLiveProgressEventsBeforeTurnCompletion) {
   ASSERT_EQ(done.size(), 1U);
   ASSERT_TRUE(done[0].result.payload.has_value());
   EXPECT_EQ(require_value(done[0].result.payload).brief, "Streamed ok");
+}
+
+TEST(DiscussionTurnWorkerTest, ParallelBatchStartRejectsOverlapAndRollsBackPartialLaunchFailure) {
+  std::filesystem::path const dir = unique_temp_dir("parallel_batch");
+  std::filesystem::path const workspace = dir / "workspace";
+  std::filesystem::create_directories(workspace);
+
+  std::filesystem::path const agy_ready = dir / "agy.ready";
+  std::filesystem::path const agy_release = dir / "agy.release";
+  std::filesystem::path const codex_ready = dir / "codex.ready";
+  std::filesystem::path const codex_release = dir / "codex.release";
+  std::filesystem::path const agy_term = dir / "agy.term";
+
+  std::filesystem::path const fake_agy = write_executable_script(
+      dir / "fake_agy.sh",
+      "#!/bin/sh\n"
+      "on_term() { : > '" +
+          agy_term.string() +
+          "'; exit 0; }\n"
+          "trap on_term TERM INT\n"
+          ": > '" +
+          agy_ready.string() +
+          ".tmp'\n"
+          "mv '" +
+          agy_ready.string() + ".tmp' '" + agy_ready.string() +
+          "'\n"
+          "while [ ! -f '" +
+          agy_release.string() +
+          "' ]; do\n"
+          "  sleep 0.02 &\n"
+          "  wait $!\n"
+          "done\n"
+          "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a1\","
+          "\"status\":\"SUCCESS\",\"response\":\"Plain prose draft from Agy\"}}'\n");
+  std::filesystem::path const fake_codex = write_executable_script(
+      dir / "fake_codex.sh",
+      "#!/bin/sh\n"
+      "out=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  if [ \"$1\" = '-o' ] && [ $# -ge 2 ]; then out=\"$2\"; shift 2; continue; fi\n"
+      "  shift\n"
+      "done\n"
+      ": > '" +
+          codex_ready.string() +
+          ".tmp'\n"
+          "mv '" +
+          codex_ready.string() + ".tmp' '" + codex_ready.string() +
+          "'\n"
+          "while [ ! -f '" +
+          codex_release.string() +
+          "' ]; do\n"
+          "  sleep 0.02 &\n"
+          "  wait $!\n"
+          "done\n"
+          "printf '%s\\n' 'Plain prose draft from Codex' > \"$out\"\n"
+          "printf '%s\\n' '{\"type\":\"turn.completed\"}'\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {fake_agy.string()};
+  config.commands.codex = {fake_codex.string()};
+  config.scratch_directory = dir / "scratch";
+  config.cancel_grace_period = std::chrono::seconds(5);
+
+  Discussion discussion = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-batch"),
+          .topic = "Parallel batch fan-out",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "scratch",
+                  .workspace_path = workspace,
+                  .is_git_repository = false,
+              },
+      },
+      DiscussionTimestamp(1000));
+  std::vector<DiscussionDispatchPlan> const plans = next_discussion_dispatches(discussion);
+  ASSERT_EQ(plans.size(), 2U);
+  mark_turns_dispatched(discussion, plans, DiscussionTimestamp(1050));
+
+  DiscussionTurnWorker worker;
+  std::vector<DiscussionTurnWorkerRequest> batch;
+  batch.reserve(plans.size());
+  for (DiscussionDispatchPlan const& plan : plans) {
+    batch.push_back(DiscussionTurnWorkerRequest{
+        .discussion_id = discussion.id,
+        .plan = plan,
+        .discussion_snapshot = discussion,
+        .config = config,
+    });
+  }
+
+  // 1. Mid-batch hook throw on worker #2 MUST roll back and cancel worker #1 cleanly.
+  int hook_calls = 0;
+  worker.set_before_start_hook_for_test([&hook_calls]() {
+    ++hook_calls;
+    if (hook_calls == 2) {
+      throw std::runtime_error("simulated partial mid-batch spawn failure");
+    }
+  });
+  EXPECT_THROW(static_cast<void>(worker.start_turns(batch)), std::runtime_error);
+  EXPECT_EQ(hook_calls, 2);
+
+  // Wait for cancelled worker #1 to finish exiting cleanly; no completion may leak out.
+  auto const rollback_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (worker.has_in_flight(discussion.id) &&
+         std::chrono::steady_clock::now() < rollback_deadline) {
+    static_cast<void>(
+        wait_for_pipe_ready(worker.notification_descriptor(), std::chrono::milliseconds(50)));
+    EXPECT_TRUE(worker.take_completed().empty());
+  }
+  EXPECT_FALSE(worker.has_in_flight(discussion.id));
+  std::error_code ignored;
+  std::filesystem::remove(agy_ready, ignored);
+  std::filesystem::remove(agy_term, ignored);
+
+  // 2. Clear hook and launch both workers truly in parallel.
+  worker.set_before_start_hook_for_test(nullptr);
+  ASSERT_TRUE(worker.start_turns(batch));
+  EXPECT_TRUE(worker.has_in_flight(discussion.id));
+
+  auto const ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while ((!std::filesystem::exists(agy_ready) || !std::filesystem::exists(codex_ready)) &&
+         std::chrono::steady_clock::now() < ready_deadline) {
+    ::poll(nullptr, 0, 10);
+  }
+  ASSERT_TRUE(std::filesystem::exists(agy_ready));
+  ASSERT_TRUE(std::filesystem::exists(codex_ready));
+
+  // Overlapping batch start for same discussion while live workers exist is rejected.
+  EXPECT_FALSE(worker.start_turns(batch));
+
+  // Release both workers; both plain-prose contributor drafts complete with distinct attempt_ids.
+  {
+    std::ofstream r1(agy_release);
+    r1 << "go\n";
+    std::ofstream r2(codex_release);
+    r2 << "go\n";
+  }
+  std::vector<DiscussionTurnWorkerCompletion> collected;
+  auto const finish_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (collected.size() < 2U && std::chrono::steady_clock::now() < finish_deadline) {
+    if (wait_for_pipe_ready(worker.notification_descriptor(), std::chrono::milliseconds(100))) {
+      for (DiscussionTurnWorkerCompletion& item : worker.take_completed()) {
+        collected.push_back(std::move(item));
+      }
+    }
+  }
+  ASSERT_EQ(collected.size(), 2U);
+  EXPECT_NE(collected[0].plan.attempt_id, collected[1].plan.attempt_id);
+  for (DiscussionTurnWorkerCompletion const& item : collected) {
+    ASSERT_TRUE(item.result.payload.has_value());
+    EXPECT_FALSE(item.result.used_repair_retry);
+  }
+  EXPECT_FALSE(worker.has_in_flight(discussion.id));
 }
 
 }  // namespace

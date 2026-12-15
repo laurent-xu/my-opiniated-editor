@@ -19,6 +19,8 @@ struct DiscussionCreateRequest {
       AgentProvider::ANTIGRAVITY,
       AgentProvider::CODEX,
   };
+  DiscussionMode mode = DiscussionMode::SYNTHESIS;
+  std::optional<AgentProvider> manager_provider = std::nullopt;
 };
 
 struct DiscussionDispatchPlan {
@@ -47,6 +49,10 @@ struct DiscussionTurnFailureInput {
   bool blocking_tool_denial = false;
 };
 
+[[nodiscard]] std::optional<std::string> validate_discussion_mode_config(
+    DiscussionMode mode, std::optional<AgentProvider> manager_provider,
+    std::vector<AgentProvider> const& participants);
+
 [[nodiscard]] Discussion create_discussion(DiscussionCreateRequest request,
                                            DiscussionTimestamp now);
 
@@ -59,12 +65,20 @@ struct DiscussionTurnFailureInput {
 
 [[nodiscard]] bool is_brief_fully_verified(Discussion const& discussion);
 
+[[nodiscard]] bool is_brief_synthesized(Discussion const& discussion);
+
 [[nodiscard]] std::optional<std::string> validate_turn_payload_for_dispatch(
     Discussion const& discussion, DiscussionTurnRole role,
     ParsedDiscussionTurnPayload const& payload);
 
+[[nodiscard]] std::vector<DiscussionDispatchPlan> next_discussion_dispatches(
+    Discussion const& discussion);
+
 [[nodiscard]] std::optional<DiscussionDispatchPlan> next_discussion_dispatch(
     Discussion const& discussion);
+
+void mark_turns_dispatched(Discussion& discussion, std::vector<DiscussionDispatchPlan> const& plans,
+                           DiscussionTimestamp now);
 
 void mark_turn_dispatched(Discussion& discussion, DiscussionDispatchPlan const& plan,
                           DiscussionTimestamp now);

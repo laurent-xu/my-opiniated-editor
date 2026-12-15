@@ -2009,6 +2009,20 @@ body {
   font-weight: 600;
 }
 
+.disc-res-synthesized {
+  background: #162e36;
+  border-color: #3a8b9c;
+  color: #93e4f5;
+  font-weight: 600;
+}
+
+.disc-pill-mode {
+  background: #19262f;
+  border-color: #3a6178;
+  color: #a6d6f2;
+  font-weight: 600;
+}
+
 .disc-res-controversial {
   background: #38191d;
   border-color: #a6404a;
@@ -2283,6 +2297,12 @@ body {
   border-left-color: #46b87b;
 }
 
+.disc-point.disc-consensus-synthesized {
+  background: #121c20;
+  border-color: #274a54;
+  border-left-color: #46b2c8;
+}
+
 .disc-point-top {
   align-items: center;
   display: flex;
@@ -2320,6 +2340,11 @@ body {
 .disc-consensus-badge-agreed {
   background: #183d29;
   color: #92eebc;
+}
+
+.disc-consensus-badge-synthesized {
+  background: #183a44;
+  color: #94e6f7;
 }
 
 .disc-point-title {
@@ -2729,11 +2754,19 @@ body {
   outline: none;
 }
 
+#discussion-create-mode,
+#discussion-create-manager,
+#discussion-create-contributors,
 #discussion-create-participants,
 #discussion-handoff-providers {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+#discussion-create-synthesis-fields[hidden],
+#discussion-create-iterative-fields[hidden] {
+  display: none;
 }
 
 .disc-dialog-hint {

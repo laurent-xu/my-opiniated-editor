@@ -19,6 +19,7 @@
 #include "src/parent/discussion/discussion_id.h"
 #include "src/parent/discussion/discussion_manager.h"
 #include "src/parent/discussion/discussion_queue_projection.h"
+#include "src/parent/discussion/discussion_reducer.h"
 #include "src/parent/discussion/discussion_review_reducer.h"
 #include "src/parent/discussion/discussion_snapshot.h"
 #include "src/parent/ledger/ledger_types.h"
@@ -38,18 +39,40 @@ std::optional<AgentProvider> parse_discussion_provider(std::string_view const ra
   return parse_agent_provider_wire_name(raw);
 }
 
-std::vector<AgentProvider> parse_participants_list(std::vector<std::string> const& raw) {
+std::optional<DiscussionMode> parse_discussion_mode(std::string_view const raw) {
+  if (raw.empty() || raw == "synthesis") {
+    return DiscussionMode::SYNTHESIS;
+  }
+  if (raw == "iterative") {
+    return DiscussionMode::ITERATIVE;
+  }
+  return std::nullopt;
+}
+
+struct ParsedParticipantsResult {
+  std::vector<AgentProvider> participants;
+  std::optional<std::string> error = std::nullopt;
+};
+
+ParsedParticipantsResult parse_participants_list(std::vector<std::string> const& raw) {
+  if (raw.empty()) {
+    return {.participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX}};
+  }
   std::vector<AgentProvider> out;
+  out.reserve(raw.size());
   for (std::string const& item : raw) {
-    if (std::optional<AgentProvider> const parsed = parse_discussion_provider(item);
-        parsed.has_value() && std::ranges::find(out, *parsed) == out.end()) {
-      out.push_back(*parsed);
+    std::optional<AgentProvider> const parsed = parse_discussion_provider(item);
+    if (!parsed.has_value()) {
+      return {.participants = {},
+              .error = "Unknown discussion participant provider: '" + item + "'."};
     }
+    if (std::ranges::find(out, *parsed) != out.end()) {
+      return {.participants = {},
+              .error = "Duplicate discussion participant provider: '" + item + "'."};
+    }
+    out.push_back(*parsed);
   }
-  if (out.empty()) {
-    return {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX};
-  }
-  return out;
+  return {.participants = std::move(out)};
 }
 
 std::optional<DiscussionId> parse_discussion_id(std::string_view const raw) {
@@ -140,12 +163,13 @@ struct DiscussionFinalizeCreateResult {
 DiscussionFinalizeCreateResult finalize_discussion_create(
     TrayManager& trays, ParentCommandDispatcher& dispatcher, AgentContext& agent,
     WorkspaceServices& services, DiscussionLocation const& location, std::string topic,
+    DiscussionMode const mode, std::optional<AgentProvider> const manager_provider,
     std::vector<AgentProvider> participants, std::optional<std::string> const& ledger_id,
     bool const open_in_ui, ParentChannels const channels) {
   DiscussionManager& manager = services.discussion.manager;
   DiscussionCreateOutcome const created =
       manager.create_and_start(std::move(topic), location, std::move(participants),
-                               current_discussion_timestamp(), ledger_id);
+                               current_discussion_timestamp(), ledger_id, mode, manager_provider);
   if (!created.id.has_value()) {
     std::string const err = created.error.value_or("Failed to start discussion.");
     manager.set_status_notice(err);
@@ -347,7 +371,8 @@ bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher
         trays.active_focused_pane_id() == finished.active_pane_at_request;
     DiscussionFinalizeCreateResult const created = finalize_discussion_create(
         trays, dispatcher, agent, services, finished.base_location, std::move(finished.topic),
-        std::move(finished.participants), finished.ledger_item_id, should_open, channels);
+        finished.mode, finished.manager_provider, std::move(finished.participants),
+        finished.ledger_item_id, should_open, channels);
     any_redraw = created.redraw || any_redraw;
     any_completed = true;
   }
@@ -656,28 +681,63 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
         manager.set_status_notice("Discussion topic must not be empty.");
         publish = true;
       } else {
-        std::vector<AgentProvider> participants = parse_participants_list(action.participants);
-        if (validated.structural_git_candidate) {
-          services.discussion.pending_creates.push_back(PendingDiscussionCreate{
-              .base_location = *validated.location,
-              .topic = action.topic,
-              .participants = std::move(participants),
-              .ledger_item_id = std::move(ledger_id),
-              .open_in_ui = true,
-              .open_discussion_at_request = manager.open_discussion_id(),
-              .active_tray_at_request = trays.active_id().key(),
-              .active_pane_at_request = trays.active_focused_pane_id(),
-              .probe = AsyncGitWorktreeProbe::start(validated.location->workspace_path, true),
-          });
-          manager.set_status_notice("Inspecting workspace...");
+        std::optional<DiscussionMode> const parsed_mode = parse_discussion_mode(action.mode);
+        if (!parsed_mode.has_value()) {
+          manager.set_status_notice("Unsupported discussion mode: '" + action.mode + "'.");
           publish = true;
         } else {
-          DiscussionFinalizeCreateResult const created = finalize_discussion_create(
-              trays, dispatcher, agent, services, *validated.location, action.topic,
-              std::move(participants), ledger_id, /*open_in_ui=*/true, channels);
-          sources_invalidated = created.sources_invalidated || sources_invalidated;
-          redraw = created.redraw || redraw;
-          publish = true;
+          std::optional<AgentProvider> parsed_manager;
+          bool manager_valid = true;
+          if (!action.manager_provider.empty()) {
+            parsed_manager = parse_discussion_provider(action.manager_provider);
+            if (!parsed_manager.has_value()) {
+              manager.set_status_notice("Unknown synthesis manager provider: '" +
+                                        action.manager_provider + "'.");
+              publish = true;
+              manager_valid = false;
+            }
+          } else if (*parsed_mode == DiscussionMode::SYNTHESIS) {
+            parsed_manager = AgentProvider::ANTIGRAVITY;
+          }
+
+          if (manager_valid) {
+            ParsedParticipantsResult parsed_participants =
+                parse_participants_list(action.participants);
+            if (parsed_participants.error.has_value()) {
+              manager.set_status_notice(*parsed_participants.error);
+              publish = true;
+            } else if (std::optional<std::string> const config_error =
+                           validate_discussion_mode_config(*parsed_mode, parsed_manager,
+                                                           parsed_participants.participants);
+                       config_error.has_value()) {
+              manager.set_status_notice(*config_error);
+              publish = true;
+            } else if (validated.structural_git_candidate) {
+              services.discussion.pending_creates.push_back(PendingDiscussionCreate{
+                  .base_location = *validated.location,
+                  .topic = action.topic,
+                  .mode = *parsed_mode,
+                  .manager_provider = parsed_manager,
+                  .participants = std::move(parsed_participants.participants),
+                  .ledger_item_id = std::move(ledger_id),
+                  .open_in_ui = true,
+                  .open_discussion_at_request = manager.open_discussion_id(),
+                  .active_tray_at_request = trays.active_id().key(),
+                  .active_pane_at_request = trays.active_focused_pane_id(),
+                  .probe = AsyncGitWorktreeProbe::start(validated.location->workspace_path, true),
+              });
+              manager.set_status_notice("Inspecting workspace...");
+              publish = true;
+            } else {
+              DiscussionFinalizeCreateResult const created = finalize_discussion_create(
+                  trays, dispatcher, agent, services, *validated.location, action.topic,
+                  *parsed_mode, parsed_manager, std::move(parsed_participants.participants),
+                  ledger_id, /*open_in_ui=*/true, channels);
+              sources_invalidated = created.sources_invalidated || sources_invalidated;
+              redraw = created.redraw || redraw;
+              publish = true;
+            }
+          }
         }
       }
     }
@@ -1196,9 +1256,11 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
             std::filesystem::is_directory(snapshot.location.workspace_path, dir_error) &&
             !dir_error;
 
+        std::vector<AgentProvider> const eligible_providers =
+            discussion_eligible_providers(snapshot);
         if (!chosen.has_value() ||
-            std::ranges::find(snapshot.participants, *chosen) == snapshot.participants.end()) {
-          fail_handoff("Select one of the discussion participants as implementer.");
+            std::ranges::find(eligible_providers, *chosen) == eligible_providers.end()) {
+          fail_handoff("Select one of the discussion providers as implementer.");
         } else if (action.prompt.find('\0') != std::string::npos) {
           fail_handoff("Handoff prompt must not contain embedded NUL bytes.");
         } else if (action.prompt.size() > MAX_EXECVE_AGENT_PROMPT_BYTES) {
@@ -1330,11 +1392,15 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
     valid_ledger_id = request.ledger_item_id;
   }
 
+  DiscussionMode const mode = DiscussionMode::SYNTHESIS;
+  std::optional<AgentProvider> const manager_provider = AgentProvider::ANTIGRAVITY;
   std::vector<AgentProvider> participants{AgentProvider::ANTIGRAVITY, AgentProvider::CODEX};
   if (validated.structural_git_candidate) {
     services.discussion.pending_creates.push_back(PendingDiscussionCreate{
         .base_location = *validated.location,
         .topic = std::move(topic),
+        .mode = mode,
+        .manager_provider = manager_provider,
         .participants = std::move(participants),
         .ledger_item_id = valid_ledger_id,
         .open_in_ui = request.focus,
@@ -1360,8 +1426,8 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
   }
 
   DiscussionFinalizeCreateResult const created = finalize_discussion_create(
-      trays, dispatcher, agent, services, *validated.location, std::move(topic),
-      std::move(participants), valid_ledger_id, request.focus, channels);
+      trays, dispatcher, agent, services, *validated.location, std::move(topic), mode,
+      manager_provider, std::move(participants), valid_ledger_id, request.focus, channels);
   if (!created.id.has_value()) {
     TrayAgentSpawnResult err;
     err.ok = false;

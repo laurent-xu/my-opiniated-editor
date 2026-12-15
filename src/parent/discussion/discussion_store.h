@@ -27,8 +27,12 @@ struct DiscussionStoreSnapshot {
 
 class DiscussionStore {
  public:
-  // Pre-release format v2 requires explicit attempt_id counters and full cross-field validation.
-  static constexpr std::uint32_t FORMAT_VERSION = 2U;
+  // Format v2 supports iterative discussions; format v3 adds synthesis mode, manager_provider, and
+  // parallel active_turns. Saves emit v2 when iterative-only so older v2 binaries stay compatible,
+  // and emit v3 whenever any synthesis data exists so older v2 binaries preserve it read-only.
+  static constexpr std::uint32_t FORMAT_VERSION_V2 = 2U;
+  static constexpr std::uint32_t FORMAT_VERSION_V3 = 3U;
+  static constexpr std::uint32_t FORMAT_VERSION = FORMAT_VERSION_V3;
 
   explicit DiscussionStore(std::filesystem::path file_path);
 

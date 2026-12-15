@@ -65,6 +65,7 @@ class DiscussionTurnWorker {
   ~DiscussionTurnWorker();
 
   [[nodiscard]] bool start_turn(DiscussionTurnWorkerRequest request);
+  [[nodiscard]] bool start_turns(std::vector<DiscussionTurnWorkerRequest> requests);
   [[nodiscard]] bool start_coding_review(CodingReviewWorkerRequest request);
   void cancel(DiscussionId const& discussion_id);
   void cancel_all();
@@ -92,6 +93,9 @@ class DiscussionTurnWorker {
 
   void notify_ready();
   void drain_notifications();
+  [[nodiscard]] bool has_done_worker_unlocked() const;
+  [[nodiscard]] bool has_pending_work_locked() const;
+  void rearm_notifications_if_pending();
   void reap_finished_workers();
 
   base::OwnedFileDescriptor notify_read;

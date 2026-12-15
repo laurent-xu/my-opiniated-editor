@@ -1034,6 +1034,15 @@ button:disabled {
   font-size: 13px;
 }
 
+.segmented-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.segmented-3 .seg-btn {
+  min-height: 38px;
+  font-size: 13px;
+}
+
 .seg-btn {
   min-height: 44px;
   border-radius: 10px;
@@ -1176,8 +1185,15 @@ button:disabled {
 .mobile-discussion-banner[hidden],
 .mobile-discussion-chips[hidden],
 #mobile-discussion-fields[hidden],
+#mobile-discussion-synthesis-fields[hidden],
+#mobile-discussion-iterative-fields[hidden],
+#mobile-discussion-contributors-error[hidden],
 #mobile-tray-field-group[hidden] {
   display: none;
+}
+
+.mobile-inline-error {
+  color: #ffb0b8;
 }
 
 .mobile-discussion-bar {
@@ -1311,6 +1327,12 @@ button:disabled {
   border-left-color: #46c27e;
 }
 
+.m-disc-point.consensus-synthesized {
+  background: #121c20;
+  border-color: #274a54;
+  border-left-color: #46b2c8;
+}
+
 .pill-controversial {
   background: #471c22;
   color: #ffb0b8;
@@ -1327,6 +1349,12 @@ button:disabled {
   background: #183d29;
   color: #92eebc;
   border-color: #357c56;
+}
+
+.pill-synthesized {
+  background: #183a44;
+  color: #94e6f7;
+  border-color: #3a8b9c;
 }
 
 .m-disc-stance {

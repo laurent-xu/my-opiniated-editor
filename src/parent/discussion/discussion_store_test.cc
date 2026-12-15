@@ -86,6 +86,7 @@ TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
                   .workspace_path = dir / "external_project",
                   .is_git_repository = false,
               },
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(1000));
   std::optional<DiscussionDispatchPlan> const maybe_p1 = next_discussion_dispatch(working);
@@ -165,6 +166,7 @@ TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
                   .workspace_path = "/tmp/repo",
                   .is_git_repository = true,
               },
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(2000));
   DiscussionDispatchPlan const fp1 = require_value(next_discussion_dispatch(finished));
@@ -264,6 +266,7 @@ TEST(DiscussionStoreTest, RoundTripsDiscussionsAndReconcilesRestart) {
                   .workspace_path = "/tmp/repo",
                   .is_git_repository = true,
               },
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(3000));
   std::optional<DiscussionDispatchPlan> const maybe_fp = next_discussion_dispatch(failed);
@@ -845,6 +848,259 @@ TEST(DiscussionStoreTest, UnifiedPriorityOrderRoundTripsAndIgnoresMalformedEntri
   ASSERT_EQ(snapshot.unified_priority_order.size(), 2U);
   EXPECT_EQ(snapshot.unified_priority_order[0], "disc:disc-1");
   EXPECT_EQ(snapshot.unified_priority_order[1], "agent:agent-2");
+}
+
+TEST(DiscussionStoreTest, DowngradeSafeV2AndV3PersistenceAndSynthesisValidation) {
+  std::filesystem::path const dir = unique_temp_dir("v2_v3_synthesis");
+  std::filesystem::path const store_file = dir / "discussions.pb";
+  std::filesystem::path const workspace = dir / "workspace";
+  std::filesystem::create_directories(workspace);
+  DiscussionStore const store(store_file);
+
+  auto read_raw_record = [&]() {
+    std::ifstream in(store_file, std::ios::binary);
+    std::string const bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    discussion_persistence::DiscussionStoreRecord rec;
+    EXPECT_TRUE(rec.ParseFromString(bytes));
+    return rec;
+  };
+  auto write_raw_record = [&](discussion_persistence::DiscussionStoreRecord const& rec) {
+    std::string bytes;
+    ASSERT_TRUE(rec.SerializeToString(&bytes));
+    std::ofstream out(store_file, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+  };
+
+  // 1. Iterative-only store MUST write format v2 and omit v3-only fields.
+  Discussion iterative = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-iter"),
+          .topic = "Iterative downgrade-safe test",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "ws",
+                  .workspace_path = workspace,
+                  .is_git_repository = false,
+              },
+          .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+          .mode = DiscussionMode::ITERATIVE,
+      },
+      DiscussionTimestamp(1000));
+  DiscussionDispatchPlan const iter_plan = require_value(next_discussion_dispatch(iterative));
+  mark_turn_dispatched(iterative, iter_plan, DiscussionTimestamp(1050));
+  store.save({iterative});
+
+  discussion_persistence::DiscussionStoreRecord const raw_v2 = read_raw_record();
+  EXPECT_EQ(raw_v2.format_version(), DiscussionStore::FORMAT_VERSION_V2);
+  ASSERT_EQ(raw_v2.discussions_size(), 1);
+  EXPECT_EQ(raw_v2.discussions(0).mode(), discussion_persistence::DISCUSSION_MODE_UNSPECIFIED);
+  EXPECT_EQ(raw_v2.discussions(0).manager_provider(),
+            discussion_persistence::DISCUSSION_PROVIDER_UNSPECIFIED);
+  EXPECT_EQ(raw_v2.discussions(0).active_turns_size(), 0);
+  EXPECT_EQ(raw_v2.discussions(0).active_attempt_id(), iter_plan.attempt_id);
+
+  // Loading raw v2 decodes as ITERATIVE with active_turns reconstructed from scalar fields.
+  std::vector<Discussion> const loaded_v2 = store.load();
+  ASSERT_EQ(loaded_v2.size(), 1U);
+  EXPECT_EQ(loaded_v2[0].mode, DiscussionMode::ITERATIVE);
+  EXPECT_FALSE(loaded_v2[0].manager_provider.has_value());
+  ASSERT_EQ(loaded_v2[0].active_turns.size(), 1U);
+  EXPECT_EQ(loaded_v2[0].active_turns[0].attempt_id, iter_plan.attempt_id);
+  EXPECT_EQ(loaded_v2[0], iterative);
+
+  // 2. V2 file containing ANY v3-only field/enum MUST be rejected as corrupt.
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v2;
+    bad.mutable_discussions(0)->set_mode(discussion_persistence::DISCUSSION_MODE_SYNTHESIS);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v2;
+    bad.mutable_discussions(0)->set_manager_provider(
+        discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v2;
+    auto* const active = bad.mutable_discussions(0)->add_active_turns();
+    active->set_attempt_id(1U);
+    active->set_provider(discussion_persistence::DISCUSSION_PROVIDER_ANTIGRAVITY);
+    active->set_role(discussion_persistence::DISCUSSION_TURN_ROLE_PROPOSER);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v2;
+    bad.mutable_discussions(0)->set_resolution_status(
+        discussion_persistence::DISCUSSION_RESOLUTION_STATUS_SYNTHESIZED);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v2;
+    bad.mutable_discussions(0)->set_active_turn_role(
+        discussion_persistence::DISCUSSION_TURN_ROLE_CONTRIBUTOR);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v2;
+    bad.mutable_discussions(0)->set_active_turn_role(
+        discussion_persistence::DISCUSSION_TURN_ROLE_SYNTHESIZER);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+
+  // 3. Saving a store with a SYNTHESIS discussion writes format v3, round-trips parallel
+  // active_turns (mirroring index 0 to legacy scalar fields), and round-trips SYNTHESIZED state.
+  Discussion synth_working = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-synth-work"),
+          .topic = "Parallel fan-out persistence",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "ws",
+                  .workspace_path = workspace,
+                  .is_git_repository = false,
+              },
+          .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+          .mode = DiscussionMode::SYNTHESIS,
+          .manager_provider = AgentProvider::CODEX,
+      },
+      DiscussionTimestamp(2000));
+  std::vector<DiscussionDispatchPlan> const fanout = next_discussion_dispatches(synth_working);
+  ASSERT_EQ(fanout.size(), 2U);
+  mark_turns_dispatched(synth_working, fanout, DiscussionTimestamp(2050));
+
+  Discussion synth_done = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-synth-done"),
+          .topic = "Synthesized brief persistence",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "ws",
+                  .workspace_path = workspace,
+                  .is_git_repository = false,
+              },
+      },
+      DiscussionTimestamp(3000));
+  std::vector<DiscussionDispatchPlan> const d_fanout = next_discussion_dispatches(synth_done);
+  ASSERT_EQ(d_fanout.size(), 2U);
+  mark_turns_dispatched(synth_done, d_fanout, DiscussionTimestamp(3010));
+  for (std::size_t idx = 0U; idx < d_fanout.size(); ++idx) {
+    ParsedDiscussionTurnPayload contrib;
+    contrib.verdict = DiscussionTurnVerdict::PROPOSAL;
+    contrib.prose = "Independent contributor draft " + std::to_string(idx + 1U);
+    ASSERT_TRUE(apply_discussion_turn(synth_done,
+                                      DiscussionTurnCommitInput{
+                                          .attempt_id = d_fanout[idx].attempt_id,
+                                          .provider = d_fanout[idx].provider,
+                                          .role = d_fanout[idx].role,
+                                          .payload = std::move(contrib),
+                                          .stderr_diagnostics = {},
+                                          .tool_denial_detected = false,
+                                          .dispatched_nudge_sequence = 0U,
+                                      },
+                                      DiscussionTimestamp(3020 + static_cast<std::int64_t>(idx))));
+  }
+  std::vector<DiscussionDispatchPlan> const synth_plan = next_discussion_dispatches(synth_done);
+  ASSERT_EQ(synth_plan.size(), 1U);
+  ASSERT_EQ(synth_plan[0].role, DiscussionTurnRole::SYNTHESIZER);
+  mark_turns_dispatched(synth_done, synth_plan, DiscussionTimestamp(3050));
+  ParsedDiscussionTurnPayload synth_payload;
+  synth_payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+  synth_payload.prose = "Synthesized both independent drafts.";
+  synth_payload.brief = "Unified synthesis brief";
+  synth_payload.points = {
+      DiscussionDecisionPoint{
+          .id = DecisionPointId("p1"),
+          .revision = 1U,
+          .title = "Architecture",
+          .recommendation = "Parallel fan-out + single manager synthesis",
+          .raised_by = AgentProvider::ANTIGRAVITY,
+      },
+  };
+  synth_payload.point_stances = {
+      DiscussionPointStance{
+          .point_id = DecisionPointId("p1"),
+          .revision = 1U,
+          .provider = AgentProvider::ANTIGRAVITY,
+          .stance = DiscussionPointStanceKind::SUPPORT,
+          .rationale = "Combines both drafts cleanly",
+      },
+  };
+  ASSERT_TRUE(apply_discussion_turn(synth_done,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = synth_plan[0].attempt_id,
+                                        .provider = synth_plan[0].provider,
+                                        .role = synth_plan[0].role,
+                                        .payload = std::move(synth_payload),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(3100)));
+  ASSERT_EQ(synth_done.resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+
+  store.save({iterative, synth_working, synth_done});
+  discussion_persistence::DiscussionStoreRecord const raw_v3 = read_raw_record();
+  EXPECT_EQ(raw_v3.format_version(), DiscussionStore::FORMAT_VERSION_V3);
+  ASSERT_EQ(raw_v3.discussions_size(), 3);
+  EXPECT_EQ(raw_v3.discussions(1).mode(), discussion_persistence::DISCUSSION_MODE_SYNTHESIS);
+  EXPECT_EQ(raw_v3.discussions(1).manager_provider(),
+            discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  ASSERT_EQ(raw_v3.discussions(1).active_turns_size(), 2);
+  EXPECT_EQ(raw_v3.discussions(1).active_attempt_id(), fanout[0].attempt_id);
+  EXPECT_EQ(raw_v3.discussions(2).resolution_status(),
+            discussion_persistence::DISCUSSION_RESOLUTION_STATUS_SYNTHESIZED);
+
+  std::vector<Discussion> const loaded_v3 = store.load();
+  ASSERT_EQ(loaded_v3.size(), 3U);
+  EXPECT_EQ(loaded_v3[0], iterative);
+  EXPECT_EQ(loaded_v3[1], synth_working);
+  EXPECT_EQ(loaded_v3[2], synth_done);
+
+  // 4. Reject invalid synthesis records on load (VERIFIED on synthesis, forged SYNTHESIZED without
+  // required Burst-1 drafts, missing manager, only-manager contributor, mismatched scalar mirror).
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v3;
+    bad.mutable_discussions(2)->set_resolution_status(
+        discussion_persistence::DISCUSSION_RESOLUTION_STATUS_VERIFIED);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v3;
+    bad.mutable_discussions(2)->mutable_turns()->DeleteSubrange(0, 1);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v3;
+    bad.mutable_discussions(1)->set_manager_provider(
+        discussion_persistence::DISCUSSION_PROVIDER_UNSPECIFIED);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v3;
+    bad.mutable_discussions(1)->clear_participants();
+    bad.mutable_discussions(1)->add_participants(discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v3;
+    bad.mutable_discussions(1)->set_active_attempt_id(999U);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
 }
 
 }  // namespace

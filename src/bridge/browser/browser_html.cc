@@ -339,7 +339,7 @@ std::string browser_html() {
               <button type="button" class="ledger-mode-pill" data-mode="discussion">Multi-Agent Discussion</button>
             </div>
           </header>
-          <div id="ledger-dispatch-discussion-note" hidden>Starts an Agy + Codex multi-provider discussion in the selected tray workspace (Git or Non-Git).</div>
+          <div id="ledger-dispatch-discussion-note" hidden>Starts a Synthesis discussion (Agy manager; Agy + Codex contributors) in the selected tray workspace (Git or Non-Git).</div>
           <div class="ledger-dispatch-section" id="ledger-dispatch-provider-section">
             <span class="ledger-dispatch-label">Provider</span>
             <div id="ledger-dispatch-providers" role="radiogroup" aria-label="Agent provider">
@@ -391,6 +391,22 @@ std::string browser_html() {
             <span id="discussion-create-workspace-hint" class="disc-dialog-hint"></span>
           </div>
           <div class="disc-dialog-field">
+            <span class="disc-dialog-label">Mode</span>
+            <div id="discussion-create-mode" role="radiogroup" aria-label="Discussion mode"></div>
+            <span id="discussion-create-mode-hint" class="disc-dialog-hint"></span>
+          </div>
+          <div id="discussion-create-synthesis-fields" class="disc-dialog-field">
+            <div class="disc-dialog-field">
+              <span class="disc-dialog-label">Manager (Synthesizer)</span>
+              <div id="discussion-create-manager" role="radiogroup" aria-label="Synthesis manager provider"></div>
+            </div>
+            <div class="disc-dialog-field">
+              <span class="disc-dialog-label">Contributors (Parallel Initial Drafts)</span>
+              <div id="discussion-create-contributors" role="group" aria-label="Synthesis contributor providers"></div>
+              <span id="discussion-create-contributors-error" class="disc-dialog-hint disc-inline-error" role="status" aria-live="polite" hidden></span>
+            </div>
+          </div>
+          <div id="discussion-create-iterative-fields" class="disc-dialog-field" hidden>
             <span class="disc-dialog-label">Participants</span>
             <div id="discussion-create-participants" role="radiogroup" aria-label="Discussion participants"></div>
           </div>
@@ -413,7 +429,7 @@ std::string browser_html() {
             <button id="discussion-handoff-refresh" type="button" class="disc-action-btn">Refresh Preview</button>
           </div>
           <div class="disc-dialog-field">
-            <span class="disc-dialog-label">Implementer (Discussion Participant)</span>
+            <span class="disc-dialog-label">Implementer (Discussion Provider)</span>
             <div id="discussion-handoff-providers" role="radiogroup" aria-label="Implementer provider"></div>
           </div>
           <label id="discussion-handoff-replace-wrap" class="disc-checkbox-row" hidden>

@@ -38,6 +38,18 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "workspace_parent_discussion_test",
+    srcs = ["workspace_parent_discussion_test.cc"],
+    tags = ["integration"],
+    deps = [
+        ":parent_lib",
+        "//src/parent/discussion:discussion_model",
+        "//src/parent/discussion:discussion_reducer",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_binary(
     name = "dump_discussion_wire_pagination",
     testonly = True,
@@ -59,11 +71,13 @@ cc_library(
         "workspace_parent_clipboard_search.cc",
         "workspace_parent_commands.cc",
         "workspace_parent_discussion.cc",
-        "workspace_parent_internal.h",
         "workspace_parent_ledger.cc",
         "workspace_parent_surface.cc",
     ],
-    hdrs = ["workspace_parent.h"],
+    hdrs = [
+        "workspace_parent.h",
+        "workspace_parent_internal.h",
+    ],
     deps = [
         ":workspace_parent_wire",
         "//src/base:ascii_whitespace",
@@ -93,6 +107,7 @@ cc_library(
         "//src/parent/discussion:discussion_manager",
         "//src/parent/discussion:discussion_model",
         "//src/parent/discussion:discussion_queue_projection",
+        "//src/parent/discussion:discussion_reducer",
         "//src/parent/discussion:discussion_review_reducer",
         "//src/parent/discussion:discussion_snapshot",
         "//src/parent/discussion:discussion_store",
@@ -168,6 +183,7 @@ test_suite(
 test_suite(
     name = "workspace_parent_test",
     tests = [
+        ":workspace_parent_discussion_test",
         ":workspace_parent_wire_test",
         "//src/parent/shell:shell_configuration_test",
     ],

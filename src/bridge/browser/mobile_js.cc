@@ -137,6 +137,12 @@ std::string mobile_js() {
   const discussionFieldsEl = document.getElementById("mobile-discussion-fields");
   const discussionWorkspaceInput = document.getElementById("mobile-discussion-workspace");
   const discussionWorkspaceHintEl = document.getElementById("mobile-discussion-workspace-hint");
+  const discussionModeEl = document.getElementById("mobile-discussion-mode");
+  const discussionSynthesisFieldsEl = document.getElementById("mobile-discussion-synthesis-fields");
+  const discussionManagerEl = document.getElementById("mobile-discussion-manager");
+  const discussionContributorsEl = document.getElementById("mobile-discussion-contributors");
+  const discussionContributorsErrorEl = document.getElementById("mobile-discussion-contributors-error");
+  const discussionIterativeFieldsEl = document.getElementById("mobile-discussion-iterative-fields");
   const discussionParticipantsEl = document.getElementById("mobile-discussion-participants");
   const trayFieldGroupEl = document.getElementById("mobile-tray-field-group");
   const trayModePickerEl = document.getElementById("mobile-tray-mode-picker");
@@ -722,6 +728,10 @@ std::string mobile_js() {
   function isIncompleteQueueStatus(status) {
     return Boolean(status?.statusTruncated || !status?.agentQueue || status.agentQueue.sessionsTruncated);
   }
+  const MOBILE_PROVIDER_ORDER = ["antigravity", "codex", "claude"];
+  let selectedDiscussionMode = "synthesis";
+  let selectedDiscussionManager = "antigravity";
+  let selectedDiscussionContributors = new Set(["antigravity", "codex"]);
   let selectedDiscussionParticipants = "antigravity,codex";
   let mobileHandoffProvider = "";
   let mobileHandoffTarget = null;
@@ -1709,6 +1719,7 @@ std::string mobile_js() {
       return detail.handoffEligible;
     }
     const settled = detail.resolutionStatus === "verified" ||
+      detail.resolutionStatus === "synthesized" ||
       detail.resolutionStatus === "recommendationWithDissent";
     return detail.state !== "archived" && detail.state !== "working" &&
       !detail.burstInProgress && settled && Boolean((detail.currentBrief || "").trim());
@@ -1958,9 +1969,23 @@ std::string mobile_js() {
 
   function bindMobileHandoffTargetFromDetail(detail, preferFreshPreview = false) {
     pendingMobileHandoffPromptLoad = null;
-    const participants = Array.isArray(detail.participants)
-      ? detail.participants.map((p) => ({ wire: p.wire, label: p.label || p.wire }))
-      : [];
+    const participants = [];
+    const seenProviders = new Set();
+    if (detail.managerProvider) {
+      seenProviders.add(detail.managerProvider);
+      participants.push({
+        wire: detail.managerProvider,
+        label: detail.managerProviderLabel || detail.managerProvider,
+      });
+    }
+    if (Array.isArray(detail.participants)) {
+      for (const p of detail.participants) {
+        if (p && p.wire && !seenProviders.has(p.wire)) {
+          seenProviders.add(p.wire);
+          participants.push({ wire: p.wire, label: p.label || p.wire });
+        }
+      }
+    }
     const sameHandoffRev = Number(detail.handoffSummaryRevision || 0) > 0 &&
       Number(detail.handoffSummaryRevision || 0) === Number(detail.summaryRevision || 0) &&
       (Boolean(detail.approvedHandoffPrompt) || Boolean(detail.approvedHandoffPromptTruncated));
@@ -1988,7 +2013,10 @@ std::string mobile_js() {
     mobileHandoffProvider = detail.boundImplementerProvider &&
         participants.some((p) => p.wire === detail.boundImplementerProvider)
       ? detail.boundImplementerProvider
-      : (participants.length > 0 ? participants[participants.length - 1].wire : "");
+      : ((detail.mode === "synthesis" && detail.managerProvider &&
+          participants.some((p) => p.wire === detail.managerProvider))
+          ? detail.managerProvider
+          : (participants.length > 0 ? participants[participants.length - 1].wire : ""));
     if (handoffReplaceCheckbox) {
       handoffReplaceCheckbox.checked = false;
     }
@@ -2071,14 +2099,44 @@ std::string mobile_js() {
       return minutes <= 0 ? `${seconds}s` : `${minutes}m ${String(seconds).padStart(2, "0")}s`;
     };
 
+    const earliestMobileStartMs = (obj) => {
+      let best = Number(obj?.activeTurnStartedAtMs || 0);
+      if (!Number.isFinite(best) || best < 0) {
+        best = 0;
+      }
+      if (Array.isArray(obj?.activeTurns)) {
+        for (const t of obj.activeTurns) {
+          const v = Number(t?.startedAtMs || 0);
+          if (Number.isFinite(v) && v > 0 && (best === 0 || v < best)) {
+            best = v;
+          }
+        }
+      }
+      return best;
+    };
+
     const bannerParts = [];
     let bannerCls = "mobile-discussion-banner";
     const isWorking = detailObj.state === "working";
+    const activeStartMs = earliestMobileStartMs(detailObj);
     if (isWorking) {
-      const provLabel = detailObj.activeTurnProviderLabel ||
-        detailObj.activeTurnProvider || "Agent";
-      const parts = [`Running: ${provLabel} (${detailObj.activeTurnRole || "turn"})`];
-      const elapsed = formatMobileElapsed(detailObj.activeTurnStartedAtMs);
+      const activeTurns = Array.isArray(detailObj.activeTurns) ? detailObj.activeTurns : [];
+      const parts = [];
+      if (activeTurns.length > 1) {
+        const labels = activeTurns.map((t) => {
+          const name = t.providerLabel || t.provider || "Agent";
+          return t.role ? `${name} (${t.role})` : name;
+        });
+        parts.push(`Running in parallel: ${labels.join(", ")}`);
+      } else {
+        const single = activeTurns.length === 1 ? activeTurns[0] : null;
+        const provLabel = (single && (single.providerLabel || single.provider)) ||
+          detailObj.activeTurnProviderLabel ||
+          detailObj.activeTurnProvider || "Agent";
+        const roleLabel = (single && single.role) || detailObj.activeTurnRole || "turn";
+        parts.push(`Running: ${provLabel} (${roleLabel})`);
+      }
+      const elapsed = formatMobileElapsed(activeStartMs);
       if (elapsed) {
         parts.push(elapsed);
       }
@@ -2116,7 +2174,7 @@ std::string mobile_js() {
 
     const shouldTick = Boolean(
       selectedDiscussionId && detailObj.id === selectedDiscussionId &&
-      isWorking && Number(detailObj.activeTurnStartedAtMs || 0) > 0,
+      isWorking && activeStartMs > 0,
     );
     if (!shouldTick) {
       stopMobileDiscussionElapsedTimer();
@@ -2278,13 +2336,25 @@ std::string mobile_js() {
     const resPill = document.createElement("span");
     const resClass = detail.resolutionStatus === "verified"
       ? "pill pill-agreed"
-      : ((detail.resolutionStatus === "recommendationWithDissent" ||
-          detail.resolutionStatus === "operationalFailure")
-          ? "pill pill-controversial"
-          : "pill pill-pending");
+      : (detail.resolutionStatus === "synthesized"
+          ? "pill pill-synthesized"
+          : ((detail.resolutionStatus === "recommendationWithDissent" ||
+              detail.resolutionStatus === "operationalFailure")
+              ? "pill pill-controversial"
+              : "pill pill-pending"));
     resPill.className = resClass;
     resPill.textContent = detail.resolutionLabel || detail.resolutionStatus || "Active";
     metaBadges.append(resPill);
+    if (detail.mode === "synthesis") {
+      const modePill = document.createElement("span");
+      modePill.className = "pill pill-synthesized";
+      const mgr = detail.managerProviderLabel || detail.managerProvider || "Manager";
+      const contribs = Array.isArray(detail.participants)
+        ? detail.participants.map((p) => p.label || p.wire).join(" + ")
+        : "";
+      modePill.textContent = contribs ? `Synth \u00b7 ${mgr} \u2190 ${contribs}` : `Synth \u00b7 ${mgr}`;
+      metaBadges.append(modePill);
+    }
     const wsPill = document.createElement("span");
     wsPill.className = "pill pill-shell";
     wsPill.textContent = `${detail.isGitRepository ? "Git" : "Non-Git"} \u00b7 T${detail.turnCount || 0}`;
@@ -3826,8 +3896,12 @@ std::string mobile_js() {
     }
     initialPromptInput.value = item.dispatchPrompt || item.title || "";
     syncNewLedgerBanner();
+    selectedDiscussionMode = "synthesis";
+    selectedDiscussionManager = "antigravity";
+    selectedDiscussionContributors = new Set(["antigravity", "codex"]);
     renderTrayList();
     syncNewTrayModeUi();
+    syncNewSheetLabels();
     reportVisibility();
   }
 
@@ -4277,17 +4351,24 @@ std::string mobile_js() {
         const parts = Array.isArray(session.participantLabels) && session.participantLabels.length > 0
           ? session.participantLabels.join(" + ")
           : "Discuss";
-        kindPill.textContent = `Discuss \u00b7 ${parts}`;
+        if (session.mode === "synthesis" && (session.managerProviderLabel || session.managerProvider)) {
+          const mgrLabel = session.managerProviderLabel || session.managerProvider;
+          kindPill.textContent = `Synth \u00b7 ${mgrLabel} \u2190 ${parts}`;
+        } else {
+          kindPill.textContent = `Discuss \u00b7 ${parts}`;
+        }
         badges.append(kindPill);
 
         if (session.resolutionLabel) {
           const resPill = document.createElement("span");
           const tone = session.resolutionStatus === "verified"
             ? "pill-agreed"
-            : ((session.resolutionStatus === "recommendationWithDissent" ||
-                session.resolutionStatus === "operationalFailure")
-                ? "pill-controversial"
-                : "pill-pending");
+            : (session.resolutionStatus === "synthesized"
+                ? "pill-synthesized"
+                : ((session.resolutionStatus === "recommendationWithDissent" ||
+                    session.resolutionStatus === "operationalFailure")
+                    ? "pill-controversial"
+                    : "pill-pending"));
           resPill.className = `pill ${tone}`;
           resPill.textContent = session.resolutionLabel;
           badges.append(resPill);
@@ -7530,8 +7611,12 @@ std::string mobile_js() {
         ? candidatePath
         : "";
     }
+    selectedDiscussionMode = "synthesis";
+    selectedDiscussionManager = "antigravity";
+    selectedDiscussionContributors = new Set(["antigravity", "codex"]);
     renderTrayList();
     syncNewTrayModeUi();
+    syncNewSheetLabels();
     reportVisibility();
   }
 
@@ -7719,7 +7804,7 @@ std::string mobile_js() {
         return;
       }
       if (!mobileHandoffTarget.participants.some((p) => p.wire === mobileHandoffProvider)) {
-        showNotice("Select one of the discussion participants as implementer.");
+        showNotice("Select one of the discussion providers as implementer.");
         return;
       }
       const rawTextareaValue = handoffPromptInput ? handoffPromptInput.value : "";
@@ -7862,6 +7947,54 @@ std::string mobile_js() {
     });
   }
 
+  function mobileOrderedContributors() {
+    return MOBILE_PROVIDER_ORDER.filter((wire) => selectedDiscussionContributors.has(wire));
+  }
+
+  function validateMobileSynthesisSelection() {
+    const contributors = mobileOrderedContributors();
+    if (contributors.length === 0) {
+      return "Select at least one contributor.";
+    }
+    if (!contributors.some((wire) => wire !== selectedDiscussionManager)) {
+      return "Select at least one contributor distinct from the Manager.";
+    }
+    return "";
+  }
+
+  function syncMobileDiscussionConfigUi() {
+    const isSynthesis = selectedDiscussionMode === "synthesis";
+    if (discussionModeEl) {
+      for (const seg of discussionModeEl.querySelectorAll("button[data-disc-mode]")) {
+        seg.classList.toggle("active", seg.dataset.discMode === selectedDiscussionMode);
+      }
+    }
+    if (discussionSynthesisFieldsEl) {
+      discussionSynthesisFieldsEl.hidden = !isSynthesis;
+    }
+    if (discussionIterativeFieldsEl) {
+      discussionIterativeFieldsEl.hidden = isSynthesis;
+    }
+    if (discussionManagerEl) {
+      for (const seg of discussionManagerEl.querySelectorAll("button[data-disc-manager]")) {
+        seg.classList.toggle("active", seg.dataset.discManager === selectedDiscussionManager);
+      }
+    }
+    if (discussionContributorsEl) {
+      for (const seg of discussionContributorsEl.querySelectorAll("button[data-disc-contributor]")) {
+        const active = selectedDiscussionContributors.has(seg.dataset.discContributor);
+        seg.classList.toggle("active", active);
+        seg.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+    }
+    const err = isSynthesis ? validateMobileSynthesisSelection() : "";
+    if (discussionContributorsErrorEl) {
+      discussionContributorsErrorEl.textContent = err;
+      discussionContributorsErrorEl.hidden = !err;
+    }
+    return err;
+  }
+
   function syncNewSheetLabels() {
     const isDiscussion = selectedProvider === "discussion";
     const isShell = selectedProvider === "zsh";
@@ -7875,6 +8008,7 @@ std::string mobile_js() {
     if (trayFieldGroupEl) {
       trayFieldGroupEl.hidden = isDiscussion && !hasLinkedLedger;
     }
+    const synthesisErr = syncMobileDiscussionConfigUi();
     if (isDiscussion && discussionWorkspaceHintEl && discussionWorkspaceInput) {
       const q = latestStatus?.agentQueue;
       const rawVal = discussionWorkspaceInput.value || "";
@@ -7896,9 +8030,13 @@ std::string mobile_js() {
     }
     if (isDiscussion) {
       initialPromptLabelEl.textContent = "Discussion topic";
-      initialPromptInput.placeholder = "What should Agy + Codex debate and design?";
+      initialPromptInput.placeholder = selectedDiscussionMode === "synthesis"
+        ? "What should contributors draft and the Manager synthesize?"
+        : "What should the providers debate and design?";
       launchBtn.textContent = "Start Discussion";
-      launchBtn.disabled = hasLinkedLedger && isNewTray && (repositoriesList().length === 0 || running);
+      launchBtn.disabled = hasLinkedLedger
+        ? (isNewTray && (repositoriesList().length === 0 || running))
+        : Boolean(synthesisErr);
       return;
     }
     initialPromptLabelEl.textContent = isShell
@@ -7916,6 +8054,38 @@ std::string mobile_js() {
     }
   }
 
+  if (discussionModeEl) {
+    for (const seg of discussionModeEl.querySelectorAll("button[data-disc-mode]")) {
+      seg.addEventListener("click", () => {
+        selectedDiscussionMode = seg.dataset.discMode || "synthesis";
+        syncNewSheetLabels();
+      });
+    }
+  }
+  if (discussionManagerEl) {
+    for (const seg of discussionManagerEl.querySelectorAll("button[data-disc-manager]")) {
+      seg.addEventListener("click", () => {
+        selectedDiscussionManager = seg.dataset.discManager || "antigravity";
+        syncNewSheetLabels();
+      });
+    }
+  }
+  if (discussionContributorsEl) {
+    for (const seg of discussionContributorsEl.querySelectorAll("button[data-disc-contributor]")) {
+      seg.addEventListener("click", () => {
+        const wire = seg.dataset.discContributor;
+        if (!wire) {
+          return;
+        }
+        if (selectedDiscussionContributors.has(wire)) {
+          selectedDiscussionContributors.delete(wire);
+        } else {
+          selectedDiscussionContributors.add(wire);
+        }
+        syncNewSheetLabels();
+      });
+    }
+  }
   if (discussionParticipantsEl) {
     for (const seg of discussionParticipantsEl.querySelectorAll("button[data-participants]")) {
       seg.addEventListener("click", () => {
@@ -8002,12 +8172,30 @@ std::string mobile_js() {
       } else {
         const rawWorkspacePath = discussionWorkspaceInput?.value || "";
         const workspacePath = rawWorkspacePath.trim().length === 0 ? "" : rawWorkspacePath;
-        sendDiscussionAction({
-          action: "create",
-          topic: initialPrompt,
-          workspacePath,
-          participants: selectedDiscussionParticipants.split(",").filter(Boolean),
-        });
+        if (selectedDiscussionMode === "synthesis") {
+          const synthesisErr = validateMobileSynthesisSelection();
+          if (synthesisErr) {
+            syncNewSheetLabels();
+            showNotice(synthesisErr);
+            return;
+          }
+          sendDiscussionAction({
+            action: "create",
+            topic: initialPrompt,
+            workspacePath,
+            mode: "synthesis",
+            managerProvider: selectedDiscussionManager,
+            participants: mobileOrderedContributors(),
+          });
+        } else {
+          sendDiscussionAction({
+            action: "create",
+            topic: initialPrompt,
+            workspacePath,
+            mode: "iterative",
+            participants: selectedDiscussionParticipants.split(",").filter(Boolean),
+          });
+        }
       }
       initialPromptInput.value = "";
       newSheet.hidden = true;

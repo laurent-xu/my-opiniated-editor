@@ -28,6 +28,7 @@ Discussion make_test_discussion(std::vector<AgentProvider> participants = {
                   .is_git_repository = true,
               },
           .participants = std::move(participants),
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(1000));
 }
@@ -1245,7 +1246,8 @@ TEST(DiscussionReducerTest, ActiveAttemptIdBlocksStaleResultsAfterArchiveCancelA
                                      },
                                      DiscussionTimestamp(300)));
   EXPECT_TRUE(retried.turns.empty());
-  EXPECT_EQ(retried.active_attempt_id, second.attempt_id);
+  ASSERT_EQ(retried.active_turns.size(), 1U);
+  EXPECT_EQ(retried.active_turns[0].attempt_id, second.attempt_id);
 
   // P8: Relative workspace_path is rejected on creation.
   EXPECT_THROW(static_cast<void>(create_discussion(
@@ -1720,6 +1722,400 @@ TEST(DiscussionReducerTest, ReopenArchivedDiscussionReturnsToSeenIdleWithoutAuto
   EXPECT_FALSE(discussion.burst_in_progress);
   EXPECT_FALSE(next_discussion_dispatch(discussion).has_value());
   EXPECT_FALSE(reopen_archived_discussion(discussion, DiscussionTimestamp(700)));
+}
+
+TEST(DiscussionReducerTest, SynthesisModeDefaultsValidationHappyPathAndFollowUpBurst) {
+  DiscussionLocation const loc{
+      .tray_key = "worktree:/tmp/demo",
+      .tray_label = "demo",
+      .workspace_path = "/tmp/demo",
+      .is_git_repository = true,
+  };
+
+  // Default creation produces SYNTHESIS mode with Agy manager and Agy + Codex contributors.
+  Discussion synth = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-synth-default"),
+          .topic = "Design cache invalidation",
+          .location = loc,
+      },
+      DiscussionTimestamp(1000));
+  EXPECT_EQ(synth.mode, DiscussionMode::SYNTHESIS);
+  EXPECT_EQ(synth.manager_provider, std::optional<AgentProvider>(AgentProvider::ANTIGRAVITY));
+  EXPECT_EQ(synth.participants,
+            (std::vector<AgentProvider>{AgentProvider::ANTIGRAVITY, AgentProvider::CODEX}));
+  EXPECT_FALSE(is_brief_fully_verified(synth));
+  EXPECT_FALSE(is_brief_synthesized(synth));
+
+  // Alternative manager Codex with [Agy, Codex] and with [Agy, Claude] are both valid.
+  Discussion codex_mgr = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-synth-codex"),
+          .topic = "Codex as synthesis manager",
+          .location = loc,
+          .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CLAUDE_CODE},
+          .mode = DiscussionMode::SYNTHESIS,
+          .manager_provider = AgentProvider::CODEX,
+      },
+      DiscussionTimestamp(1000));
+  EXPECT_EQ(codex_mgr.manager_provider, std::optional<AgentProvider>(AgentProvider::CODEX));
+  EXPECT_EQ(discussion_eligible_providers(codex_mgr),
+            (std::vector<AgentProvider>{AgentProvider::CODEX, AgentProvider::ANTIGRAVITY,
+                                        AgentProvider::CLAUDE_CODE}));
+
+  // Invalid configurations rejected upfront.
+  EXPECT_THROW(static_cast<void>(create_discussion(
+                   DiscussionCreateRequest{
+                       .id = DiscussionId("bad-only-mgr"),
+                       .topic = "Invalid single same contributor",
+                       .location = loc,
+                       .participants = {AgentProvider::ANTIGRAVITY},
+                       .mode = DiscussionMode::SYNTHESIS,
+                       .manager_provider = AgentProvider::ANTIGRAVITY,
+                   },
+                   DiscussionTimestamp(1000))),
+               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(create_discussion(
+                   DiscussionCreateRequest{
+                       .id = DiscussionId("bad-dup"),
+                       .topic = "Duplicate contributors",
+                       .location = loc,
+                       .participants = {AgentProvider::CODEX, AgentProvider::CODEX},
+                       .mode = DiscussionMode::SYNTHESIS,
+                       .manager_provider = AgentProvider::ANTIGRAVITY,
+                   },
+                   DiscussionTimestamp(1000))),
+               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(create_discussion(
+                   DiscussionCreateRequest{
+                       .id = DiscussionId("bad-iter-mgr"),
+                       .topic = "Iterative with manager",
+                       .location = loc,
+                       .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                       .mode = DiscussionMode::ITERATIVE,
+                       .manager_provider = AgentProvider::ANTIGRAVITY,
+                   },
+                   DiscussionTimestamp(1000))),
+               std::invalid_argument);
+
+  // Burst 1 fans out 2 parallel CONTRIBUTOR plans with unique monotonic attempt IDs.
+  std::vector<DiscussionDispatchPlan> const fanout = next_discussion_dispatches(synth);
+  ASSERT_EQ(fanout.size(), 2U);
+  EXPECT_EQ(fanout[0].provider, AgentProvider::ANTIGRAVITY);
+  EXPECT_EQ(fanout[0].role, DiscussionTurnRole::CONTRIBUTOR);
+  EXPECT_EQ(fanout[0].attempt_id, 1U);
+  EXPECT_EQ(fanout[1].provider, AgentProvider::CODEX);
+  EXPECT_EQ(fanout[1].role, DiscussionTurnRole::CONTRIBUTOR);
+  EXPECT_EQ(fanout[1].attempt_id, 2U);
+
+  mark_turns_dispatched(synth, fanout, DiscussionTimestamp(1100));
+  EXPECT_EQ(synth.active_turns.size(), 2U);
+  // While active_turns is non-empty, next_discussion_dispatches MUST return empty.
+  EXPECT_TRUE(next_discussion_dispatches(synth).empty());
+
+  // Commit contributors in reverse order (Codex first, then Agy); plain prose requires no trailer.
+  ParsedDiscussionTurnPayload codex_draft;
+  codex_draft.verdict = DiscussionTurnVerdict::PROPOSAL;
+  codex_draft.prose = "Codex independent draft: use versioned keys.";
+  ASSERT_TRUE(apply_discussion_turn(synth,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = fanout[1].attempt_id,
+                                        .provider = fanout[1].provider,
+                                        .role = fanout[1].role,
+                                        .payload = std::move(codex_draft),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(1150)));
+  EXPECT_EQ(synth.active_turns.size(), 1U);
+  EXPECT_TRUE(next_discussion_dispatches(synth).empty());
+
+  // Stale attempt ID rejected cleanly.
+  ParsedDiscussionTurnPayload stale_draft;
+  stale_draft.verdict = DiscussionTurnVerdict::PROPOSAL;
+  stale_draft.prose = "Stale duplicate";
+  EXPECT_FALSE(apply_discussion_turn(synth,
+                                     DiscussionTurnCommitInput{
+                                         .attempt_id = fanout[1].attempt_id,
+                                         .provider = fanout[1].provider,
+                                         .role = fanout[1].role,
+                                         .payload = std::move(stale_draft),
+                                         .stderr_diagnostics = {},
+                                         .tool_denial_detected = false,
+                                         .dispatched_nudge_sequence = 0U,
+                                     },
+                                     DiscussionTimestamp(1160)));
+
+  ParsedDiscussionTurnPayload agy_draft;
+  agy_draft.verdict = DiscussionTurnVerdict::PROPOSAL;
+  agy_draft.prose = "Agy independent draft: add TTL fallback.";
+  ASSERT_TRUE(apply_discussion_turn(synth,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = fanout[0].attempt_id,
+                                        .provider = fanout[0].provider,
+                                        .role = fanout[0].role,
+                                        .payload = std::move(agy_draft),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(1200)));
+  EXPECT_TRUE(synth.active_turns.empty());
+  EXPECT_EQ(synth.turns.size(), 2U);
+
+  // Now Burst 1 dispatches exactly one manager SYNTHESIZER turn.
+  std::vector<DiscussionDispatchPlan> const synth_plans = next_discussion_dispatches(synth);
+  ASSERT_EQ(synth_plans.size(), 1U);
+  EXPECT_EQ(synth_plans[0].provider, AgentProvider::ANTIGRAVITY);
+  EXPECT_EQ(synth_plans[0].role, DiscussionTurnRole::SYNTHESIZER);
+  EXPECT_EQ(synth_plans[0].burst_number, 1U);
+  EXPECT_EQ(synth_plans[0].attempt_id, 3U);
+  mark_turns_dispatched(synth, synth_plans, DiscussionTimestamp(1250));
+
+  ParsedDiscussionTurnPayload synth_payload;
+  synth_payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+  synth_payload.prose = "Combined versioned keys with TTL fallback.";
+  synth_payload.brief = "Use versioned cache keys with bounded TTL fallback.";
+  synth_payload.points = {make_point("p1", 1U, "Invalidation", "Versioned keys + TTL")};
+  synth_payload.point_stances = {make_stance("p1", 1U, AgentProvider::ANTIGRAVITY,
+                                             DiscussionPointStanceKind::SUPPORT,
+                                             "Covers both drafts cleanly")};
+  ASSERT_TRUE(apply_discussion_turn(synth,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = synth_plans[0].attempt_id,
+                                        .provider = synth_plans[0].provider,
+                                        .role = synth_plans[0].role,
+                                        .payload = std::move(synth_payload),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(1300)));
+  EXPECT_EQ(synth.state, AgentSessionState::UNREAD_FINISHED);
+  EXPECT_EQ(synth.resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+  EXPECT_FALSE(synth.burst_in_progress);
+  EXPECT_TRUE(is_brief_synthesized(synth));
+  EXPECT_FALSE(is_brief_fully_verified(synth));
+  std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(synth);
+  ASSERT_EQ(summaries.size(), 1U);
+  EXPECT_EQ(summaries[0].consensus, DiscussionPointConsensus::SYNTHESIZED);
+  EXPECT_TRUE(summaries[0].pending_providers.empty());
+
+  // Archive and reopen of a settled SYNTHESIZED discussion preserves SYNTHESIZED status.
+  archive_discussion(synth, DiscussionTimestamp(1400));
+  EXPECT_TRUE(synth.settled_before_archive);
+  ASSERT_TRUE(reopen_archived_discussion(synth, DiscussionTimestamp(1450)));
+  EXPECT_EQ(synth.resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+  EXPECT_EQ(synth.state, AgentSessionState::SEEN_IDLE);
+
+  // Burst 2+: follow-up user nudge increments burst_number and dispatches ONLY manager SYNTHESIZER.
+  append_discussion_nudge(synth, "Keep TTL under 60s.", DiscussionTimestamp(1500));
+  EXPECT_EQ(synth.burst_number, 2U);
+  EXPECT_TRUE(synth.burst_in_progress);
+  EXPECT_EQ(synth.state, AgentSessionState::WORKING);
+  EXPECT_EQ(synth.resolution_status, DiscussionResolutionStatus::IN_PROGRESS);
+  EXPECT_FALSE(is_brief_synthesized(synth));
+
+  std::vector<DiscussionDispatchPlan> const b2_plans = next_discussion_dispatches(synth);
+  ASSERT_EQ(b2_plans.size(), 1U);
+  EXPECT_EQ(b2_plans[0].provider, AgentProvider::ANTIGRAVITY);
+  EXPECT_EQ(b2_plans[0].role, DiscussionTurnRole::SYNTHESIZER);
+  EXPECT_EQ(b2_plans[0].burst_number, 2U);
+  EXPECT_EQ(b2_plans[0].max_nudge_sequence, 1U);
+  mark_turns_dispatched(synth, b2_plans, DiscussionTimestamp(1550));
+
+  ParsedDiscussionTurnPayload b2_payload;
+  b2_payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+  b2_payload.prose = "Updated TTL to 60s.";
+  b2_payload.brief = "Use versioned cache keys with 60s TTL fallback.";
+  b2_payload.points = {make_point("p1", 2U, "Invalidation", "Versioned keys + 60s TTL")};
+  b2_payload.point_stances = {make_stance("p1", 2U, AgentProvider::ANTIGRAVITY,
+                                          DiscussionPointStanceKind::SUPPORT,
+                                          "Incorporates 60s user requirement")};
+  ASSERT_TRUE(apply_discussion_turn(synth,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = b2_plans[0].attempt_id,
+                                        .provider = b2_plans[0].provider,
+                                        .role = b2_plans[0].role,
+                                        .payload = std::move(b2_payload),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = b2_plans[0].max_nudge_sequence,
+                                    },
+                                    DiscussionTimestamp(1600)));
+  EXPECT_EQ(synth.resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+  EXPECT_TRUE(is_brief_synthesized(synth));
+  EXPECT_TRUE(synth.nudges[0].addressed);
+}
+
+TEST(DiscussionReducerTest, SynthesisUnfinishedBurst1ArchiveReopenNudgeAndCancelRecovery) {
+  DiscussionLocation const loc{
+      .tray_key = "worktree:/tmp/demo",
+      .tray_label = "demo",
+      .workspace_path = "/tmp/demo",
+      .is_git_repository = true,
+  };
+
+  // Scenario A (p5 regression): archive after 1 contributor commits -> reopen -> user nudge ->
+  // runs ONLY the missing contributor without rerunning committed one -> Burst-1 synthesizer
+  // receives both drafts + accumulated nudge -> settles cleanly to SYNTHESIZED!
+  Discussion disc = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-p5-archive"),
+          .topic = "Unfinished Burst-1 archive/reopen/nudge",
+          .location = loc,
+      },
+      DiscussionTimestamp(1000));
+  std::vector<DiscussionDispatchPlan> const initial = next_discussion_dispatches(disc);
+  ASSERT_EQ(initial.size(), 2U);
+  mark_turns_dispatched(disc, initial, DiscussionTimestamp(1010));
+
+  // Commit ONLY Agy contributor draft; Codex is still in flight.
+  ParsedDiscussionTurnPayload agy_draft;
+  agy_draft.verdict = DiscussionTurnVerdict::PROPOSAL;
+  agy_draft.prose = "Agy initial draft committed before archive.";
+  ASSERT_TRUE(apply_discussion_turn(disc,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = initial[0].attempt_id,
+                                        .provider = initial[0].provider,
+                                        .role = initial[0].role,
+                                        .payload = std::move(agy_draft),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(1020)));
+  ASSERT_EQ(disc.turns.size(), 1U);
+
+  archive_discussion(disc, DiscussionTimestamp(1100));
+  EXPECT_FALSE(disc.settled_before_archive);
+  EXPECT_TRUE(disc.active_turns.empty());
+
+  ASSERT_TRUE(reopen_archived_discussion(disc, DiscussionTimestamp(1200)));
+  EXPECT_EQ(disc.state, AgentSessionState::SEEN_IDLE);
+  EXPECT_EQ(disc.resolution_status, DiscussionResolutionStatus::UNVERIFIED_PENDING);
+  EXPECT_EQ(disc.burst_number, 1U);
+
+  // User sends a steering nudge while Burst 1 is still unfinished.
+  append_discussion_nudge(disc, "Prioritize low latency.", DiscussionTimestamp(1300));
+  EXPECT_EQ(disc.burst_number, 1U);
+  EXPECT_TRUE(disc.burst_in_progress);
+  EXPECT_EQ(disc.state, AgentSessionState::WORKING);
+  EXPECT_EQ(disc.resolution_status, DiscussionResolutionStatus::IN_PROGRESS);
+  ASSERT_EQ(disc.nudges.size(), 1U);
+  EXPECT_FALSE(disc.nudges[0].addressed);
+
+  // Dispatch MUST run ONLY missing contributor Codex (NEVER rerun committed Agy!).
+  std::vector<DiscussionDispatchPlan> const missing = next_discussion_dispatches(disc);
+  ASSERT_EQ(missing.size(), 1U);
+  EXPECT_EQ(missing[0].provider, AgentProvider::CODEX);
+  EXPECT_EQ(missing[0].role, DiscussionTurnRole::CONTRIBUTOR);
+  EXPECT_EQ(missing[0].burst_number, 1U);
+  EXPECT_EQ(missing[0].max_nudge_sequence, 0U);
+
+  // Independent contributor prompt MUST NOT contain the user nudge or sibling draft.
+  std::string const codex_prompt = build_discussion_turn_prompt(
+      disc, missing[0].provider, missing[0].role, missing[0].turn_number);
+  EXPECT_EQ(codex_prompt.find("Prioritize low latency."), std::string::npos);
+  EXPECT_EQ(codex_prompt.find("Agy initial draft committed before archive."), std::string::npos);
+
+  mark_turns_dispatched(disc, missing, DiscussionTimestamp(1310));
+  ParsedDiscussionTurnPayload codex_draft;
+  codex_draft.verdict = DiscussionTurnVerdict::PROPOSAL;
+  codex_draft.prose = "Codex initial draft after reopen.";
+  ASSERT_TRUE(apply_discussion_turn(disc,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = missing[0].attempt_id,
+                                        .provider = missing[0].provider,
+                                        .role = missing[0].role,
+                                        .payload = std::move(codex_draft),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = missing[0].max_nudge_sequence,
+                                    },
+                                    DiscussionTimestamp(1320)));
+  // Contributor commit MUST NEVER mark user nudges addressed!
+  EXPECT_FALSE(disc.nudges[0].addressed);
+  EXPECT_EQ(disc.turns.size(), 2U);
+
+  // Next dispatch is the Burst-1 manager SYNTHESIZER with both drafts + accumulated nudge!
+  std::vector<DiscussionDispatchPlan> const synth_plans = next_discussion_dispatches(disc);
+  ASSERT_EQ(synth_plans.size(), 1U);
+  EXPECT_EQ(synth_plans[0].provider, AgentProvider::ANTIGRAVITY);
+  EXPECT_EQ(synth_plans[0].role, DiscussionTurnRole::SYNTHESIZER);
+  EXPECT_EQ(synth_plans[0].burst_number, 1U);
+  EXPECT_EQ(synth_plans[0].max_nudge_sequence, 1U);
+
+  std::string const synth_prompt = build_discussion_turn_prompt(
+      disc, synth_plans[0].provider, synth_plans[0].role, synth_plans[0].turn_number);
+  EXPECT_NE(synth_prompt.find("Agy initial draft committed before archive."), std::string::npos);
+  EXPECT_NE(synth_prompt.find("Codex initial draft after reopen."), std::string::npos);
+  EXPECT_NE(synth_prompt.find("Prioritize low latency."), std::string::npos);
+
+  mark_turns_dispatched(disc, synth_plans, DiscussionTimestamp(1330));
+  ParsedDiscussionTurnPayload synth_payload;
+  synth_payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+  synth_payload.prose = "Synthesized both drafts with low-latency focus.";
+  synth_payload.brief = "Low-latency synthesized design.";
+  synth_payload.points = {make_point("p1", 1U, "Latency", "Keep hot path lock-free")};
+  synth_payload.point_stances = {make_stance("p1", 1U, AgentProvider::ANTIGRAVITY,
+                                             DiscussionPointStanceKind::SUPPORT,
+                                             "Addresses user steering and both drafts")};
+  ASSERT_TRUE(
+      apply_discussion_turn(disc,
+                            DiscussionTurnCommitInput{
+                                .attempt_id = synth_plans[0].attempt_id,
+                                .provider = synth_plans[0].provider,
+                                .role = synth_plans[0].role,
+                                .payload = std::move(synth_payload),
+                                .stderr_diagnostics = {},
+                                .tool_denial_detected = false,
+                                .dispatched_nudge_sequence = synth_plans[0].max_nudge_sequence,
+                            },
+                            DiscussionTimestamp(1350)));
+  EXPECT_TRUE(disc.nudges[0].addressed);
+  EXPECT_TRUE(is_brief_synthesized(disc));
+  EXPECT_EQ(disc.resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+  EXPECT_EQ(disc.state, AgentSessionState::UNREAD_FINISHED);
+
+  // Scenario B: cancel mid-Burst-1 -> nudge while paused -> resume keeps burst_number == 1 and
+  // runs only missing contributor before synthesizer.
+  Discussion cancelled = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-p5-cancel"),
+          .topic = "Unfinished Burst-1 cancel/nudge/resume",
+          .location = loc,
+      },
+      DiscussionTimestamp(2000));
+  std::vector<DiscussionDispatchPlan> const c_init = next_discussion_dispatches(cancelled);
+  ASSERT_EQ(c_init.size(), 2U);
+  mark_turns_dispatched(cancelled, c_init, DiscussionTimestamp(2010));
+  ParsedDiscussionTurnPayload c_agy;
+  c_agy.verdict = DiscussionTurnVerdict::PROPOSAL;
+  c_agy.prose = "Agy draft before cancel.";
+  ASSERT_TRUE(apply_discussion_turn(cancelled,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = c_init[0].attempt_id,
+                                        .provider = c_init[0].provider,
+                                        .role = c_init[0].role,
+                                        .payload = std::move(c_agy),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(2020)));
+  cancel_active_discussion_turn(cancelled, DiscussionTimestamp(2030));
+  EXPECT_TRUE(cancelled.paused);
+  EXPECT_EQ(cancelled.resolution_status, DiscussionResolutionStatus::UNVERIFIED_PENDING);
+  append_discussion_nudge(cancelled, "Keep memory bounded.", DiscussionTimestamp(2040));
+  EXPECT_EQ(cancelled.burst_number, 1U);
+  resume_discussion(cancelled, DiscussionTimestamp(2050));
+  EXPECT_EQ(cancelled.burst_number, 1U);
+  std::vector<DiscussionDispatchPlan> const c_next = next_discussion_dispatches(cancelled);
+  ASSERT_EQ(c_next.size(), 1U);
+  EXPECT_EQ(c_next[0].provider, AgentProvider::CODEX);
+  EXPECT_EQ(c_next[0].role, DiscussionTurnRole::CONTRIBUTOR);
 }
 
 }  // namespace

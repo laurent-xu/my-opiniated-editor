@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "google/protobuf/json/json.h"
+#include "src/base/ascii_whitespace.h"
 #include "src/base/file_descriptor.h"
 #include "src/base/owned_file_descriptor.h"
 #include "src/base/private_temp_file.h"
@@ -981,6 +982,34 @@ DiscussionTurnExecutionResult execute_discussion_turn(
     };
   }
 
+  // Independent CONTRIBUTOR turns emit plain prose without a JSON trailer and skip repair retries,
+  // while retaining subprocess, provider-error, tool-denial, and non-empty response checks.
+  if (context.role == DiscussionTurnRole::CONTRIBUTOR) {
+    std::string trimmed = base::trim_ascii_whitespace(*first.response_text);
+    if (trimmed.empty()) {
+      return DiscussionTurnExecutionResult{
+          .failure =
+              DiscussionTurnFailureInput{
+                  .attempt_id = 0U,
+                  .message = std::string(agent_provider_display_name(provider)) +
+                             " contributor returned an empty response",
+                  .stderr_diagnostics = first.stderr_diagnostics,
+                  .blocking_tool_denial = first.tool_denial_detected,
+              },
+          .stderr_diagnostics = std::move(first.stderr_diagnostics),
+          .tool_denial_detected = first.tool_denial_detected,
+      };
+    }
+    ParsedDiscussionTurnPayload payload;
+    payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+    payload.prose = std::move(trimmed);
+    return DiscussionTurnExecutionResult{
+        .payload = std::move(payload),
+        .stderr_diagnostics = std::move(first.stderr_diagnostics),
+        .tool_denial_detected = first.tool_denial_detected,
+    };
+  }
+
   auto parse_and_validate =
       [&](std::string_view const response_text) -> ParsedDiscussionTurnResult {
     ParsedDiscussionTurnResult result =
@@ -1107,68 +1136,80 @@ void run_discussion_until_idle(Discussion& discussion,
                                std::function<DiscussionTimestamp()> const& clock,
                                std::atomic<bool> const* const cancel_flag) {
   while (true) {
-    std::optional<DiscussionDispatchPlan> const plan = next_discussion_dispatch(discussion);
-    if (!plan.has_value()) {
+    std::vector<DiscussionDispatchPlan> const plans = next_discussion_dispatches(discussion);
+    if (plans.empty()) {
       break;
     }
     DiscussionTimestamp const dispatch_time = clock();
-    mark_turn_dispatched(discussion, *plan, dispatch_time);
-    DiscussionTurnExecutionResult result;
-    try {
-      std::string const prompt =
-          build_discussion_turn_prompt(discussion, plan->provider, plan->role, plan->turn_number);
-      DiscussionTurnExecutionContext context{
-          .role = plan->role,
-          .current_points = discussion.current_points,
-          .semantic_validator =
-              [&](ParsedDiscussionTurnPayload const& payload) {
-                return validate_turn_payload_for_dispatch(discussion, plan->role, payload);
-              },
-      };
-      result = execute_discussion_turn(plan->provider, discussion.location, prompt,
-                                       plan->turn_number, config, cancel_flag, context);
-    } catch (std::exception const& err) {
-      static_cast<void>(apply_discussion_turn_failure(
-          discussion,
-          DiscussionTurnFailureInput{
-              .attempt_id = plan->attempt_id,
-              .message = std::string("turn setup failed: ") + err.what(),
-              .stderr_diagnostics = {},
-              .blocking_tool_denial = false,
-          },
-          clock()));
-      break;
-    }
-    DiscussionTimestamp const finish_time = clock();
+    mark_turns_dispatched(discussion, plans, dispatch_time);
+    Discussion const dispatch_snapshot = discussion;
 
-    if (result.canceled) {
-      cancel_active_discussion_turn(discussion, finish_time);
-      break;
-    }
-    if (result.failure.has_value() || !result.payload.has_value()) {
-      DiscussionTurnFailureInput failure = result.failure.value_or(DiscussionTurnFailureInput{
-          .attempt_id = plan->attempt_id,
-          .message = "turn produced no payload",
-          .stderr_diagnostics = result.stderr_diagnostics,
-          .blocking_tool_denial = result.tool_denial_detected,
-      });
-      failure.attempt_id = plan->attempt_id;
-      static_cast<void>(apply_discussion_turn_failure(discussion, failure, finish_time));
-      break;
-    }
+    bool canceled = false;
+    bool failed = false;
+    for (DiscussionDispatchPlan const& plan : plans) {
+      DiscussionTurnExecutionResult result;
+      try {
+        std::string const prompt = build_discussion_turn_prompt(dispatch_snapshot, plan.provider,
+                                                                plan.role, plan.turn_number);
+        DiscussionTurnExecutionContext context{
+            .role = plan.role,
+            .current_points = dispatch_snapshot.current_points,
+            .semantic_validator =
+                [&](ParsedDiscussionTurnPayload const& payload) {
+                  return validate_turn_payload_for_dispatch(dispatch_snapshot, plan.role, payload);
+                },
+        };
+        result = execute_discussion_turn(plan.provider, dispatch_snapshot.location, prompt,
+                                         plan.turn_number, config, cancel_flag, context);
+      } catch (std::exception const& err) {
+        static_cast<void>(apply_discussion_turn_failure(
+            discussion,
+            DiscussionTurnFailureInput{
+                .attempt_id = plan.attempt_id,
+                .message = std::string("turn setup failed: ") + err.what(),
+                .stderr_diagnostics = {},
+                .blocking_tool_denial = false,
+            },
+            clock()));
+        failed = true;
+        break;
+      }
+      DiscussionTimestamp const finish_time = clock();
 
-    static_cast<void>(
-        apply_discussion_turn(discussion,
-                              DiscussionTurnCommitInput{
-                                  .attempt_id = plan->attempt_id,
-                                  .provider = plan->provider,
-                                  .role = plan->role,
-                                  .payload = std::move(*result.payload),
-                                  .stderr_diagnostics = std::move(result.stderr_diagnostics),
-                                  .tool_denial_detected = result.tool_denial_detected,
-                                  .dispatched_nudge_sequence = plan->max_nudge_sequence,
-                              },
-                              finish_time));
+      if (result.canceled) {
+        cancel_active_discussion_turn(discussion, finish_time);
+        canceled = true;
+        break;
+      }
+      if (result.failure.has_value() || !result.payload.has_value()) {
+        DiscussionTurnFailureInput failure = result.failure.value_or(DiscussionTurnFailureInput{
+            .attempt_id = plan.attempt_id,
+            .message = "turn produced no payload",
+            .stderr_diagnostics = result.stderr_diagnostics,
+            .blocking_tool_denial = result.tool_denial_detected,
+        });
+        failure.attempt_id = plan.attempt_id;
+        static_cast<void>(apply_discussion_turn_failure(discussion, failure, finish_time));
+        failed = true;
+        break;
+      }
+
+      static_cast<void>(
+          apply_discussion_turn(discussion,
+                                DiscussionTurnCommitInput{
+                                    .attempt_id = plan.attempt_id,
+                                    .provider = plan.provider,
+                                    .role = plan.role,
+                                    .payload = std::move(*result.payload),
+                                    .stderr_diagnostics = std::move(result.stderr_diagnostics),
+                                    .tool_denial_detected = result.tool_denial_detected,
+                                    .dispatched_nudge_sequence = plan.max_nudge_sequence,
+                                },
+                                finish_time));
+    }
+    if (canceled || failed) {
+      break;
+    }
   }
 }
 

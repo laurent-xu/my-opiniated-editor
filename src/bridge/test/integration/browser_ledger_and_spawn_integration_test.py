@@ -223,10 +223,12 @@ sleep 30
                 lambda s: any(
                     session.get("kind") == "discussion"
                     and session.get("ledgerItemId") == "ldg-2"
-                    and session.get("resolutionStatus") == "verified"
+                    and session.get("mode") == "synthesis"
+                    and session.get("managerProvider") == "antigravity"
+                    and session.get("resolutionStatus") == "synthesized"
                     for session in s.get("agentQueue", {}).get("sessions", [])
                 ),
-                "discussion dispatch seam runs fake providers and converges to verified",
+                "discussion dispatch seam runs fake providers and settles to synthesized",
                 timeout_seconds=12.0,
             )
             self.assertEqual(seam_status["ledger"]["counts"]["open"], 1)
@@ -1095,10 +1097,11 @@ exit 0
                 lambda s: any(
                     r.get("kind") == "discussion"
                     and r.get("id") == "disc-1"
-                    and r.get("resolutionStatus") == "verified"
+                    and r.get("mode") == "synthesis"
+                    and r.get("resolutionStatus") == "synthesized"
                     for r in s.get("agentQueue", {}).get("sessions", [])
                 ),
-                "disc-1 created and converged from ldg-1",
+                "disc-1 created and synthesized from ldg-1",
                 timeout_seconds=12.0,
             )
 

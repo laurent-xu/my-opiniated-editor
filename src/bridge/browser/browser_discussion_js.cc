@@ -30,6 +30,13 @@ std::string browser_discussion_js() {
     const createTopicInput = document.getElementById("discussion-create-topic");
     const createWorkspaceInput = document.getElementById("discussion-create-workspace");
     const createWorkspaceHint = document.getElementById("discussion-create-workspace-hint");
+    const createModeEl = document.getElementById("discussion-create-mode");
+    const createModeHintEl = document.getElementById("discussion-create-mode-hint");
+    const createSynthesisFieldsEl = document.getElementById("discussion-create-synthesis-fields");
+    const createManagerEl = document.getElementById("discussion-create-manager");
+    const createContributorsEl = document.getElementById("discussion-create-contributors");
+    const createContributorsErrorEl = document.getElementById("discussion-create-contributors-error");
+    const createIterativeFieldsEl = document.getElementById("discussion-create-iterative-fields");
     const createParticipantsEl = document.getElementById("discussion-create-participants");
     const createCancelBtn = document.getElementById("discussion-create-cancel");
     const createSubmitBtn = document.getElementById("discussion-create-submit");
@@ -49,6 +56,25 @@ std::string browser_discussion_js() {
     const handoffCancelBtn = document.getElementById("discussion-handoff-cancel");
     const handoffSubmitBtn = document.getElementById("discussion-handoff-submit");
 
+    const DISCUSSION_MODES = [
+      {
+        wire: "synthesis",
+        label: "Synthesis (Default)",
+        hint: "Contributors answer the initial prompt in parallel, then the Manager synthesizes one brief without back-and-forth.",
+      },
+      {
+        wire: "iterative",
+        label: "Back-and-forth",
+        hint: "Two providers critique and revise each other across turns until they verify agreement.",
+      },
+    ];
+
+    const PROVIDER_CHOICES = [
+      { wire: "antigravity", label: "Agy" },
+      { wire: "codex", label: "Codex" },
+      { wire: "claude", label: "Claude" },
+    ];
+
     const PARTICIPANT_PRESETS = [
       { key: "antigravity,codex", label: "Agy + Codex", list: ["antigravity", "codex"] },
       { key: "codex,antigravity", label: "Codex + Agy", list: ["codex", "antigravity"] },
@@ -60,6 +86,9 @@ std::string browser_discussion_js() {
     const defaultNudgeSendLabel = nudgeSendBtn ? nudgeSendBtn.textContent : "Send";
     let openId = null;
     let activeDetail = null;
+    let selectedMode = "synthesis";
+    let selectedManagerProvider = "antigravity";
+    let selectedContributors = new Set(["antigravity", "codex"]);
     let selectedParticipantKey = PARTICIPANT_PRESETS[0].key;
     let handoffSelectedProvider = "";
     let handoffTarget = null;
@@ -133,9 +162,28 @@ std::string browser_discussion_js() {
       }
     }
 
+    function earliestActiveTurnStartMs(detail) {
+      if (!detail) {
+        return 0;
+      }
+      let best = Number(detail.activeTurnStartedAtMs || 0);
+      if (!Number.isFinite(best) || best < 0) {
+        best = 0;
+      }
+      if (Array.isArray(detail.activeTurns)) {
+        for (const t of detail.activeTurns) {
+          const v = Number(t?.startedAtMs || 0);
+          if (Number.isFinite(v) && v > 0 && (best === 0 || v < best)) {
+            best = v;
+          }
+        }
+      }
+      return best;
+    }
+
     function syncLiveElapsedTimer() {
       const shouldRun = isOpen() && activeDetail && activeDetail.id === openId &&
-        activeDetail.state === "working" && Number(activeDetail.activeTurnStartedAtMs || 0) > 0;
+        activeDetail.state === "working" && earliestActiveTurnStartMs(activeDetail) > 0;
       if (!shouldRun) {
         stopLiveElapsedTimer();
         return;
@@ -714,6 +762,7 @@ std::string browser_discussion_js() {
         return detail.handoffEligible;
       }
       const settled = detail.resolutionStatus === "verified" ||
+        detail.resolutionStatus === "synthesized" ||
         detail.resolutionStatus === "recommendationWithDissent";
       return detail.state !== "archived" && detail.state !== "working" &&
         !detail.burstInProgress && settled && Boolean((detail.currentBrief || "").trim());
@@ -996,6 +1045,9 @@ std::string browser_discussion_js() {
       if (status === "verified") {
         return "disc-res-verified";
       }
+      if (status === "synthesized") {
+        return "disc-res-synthesized";
+      }
       if (status === "recommendationWithDissent" || status === "operationalFailure") {
         return "disc-res-controversial";
       }
@@ -1100,7 +1152,16 @@ std::string browser_discussion_js() {
       const participants = Array.isArray(activeDetail.participants)
         ? activeDetail.participants.map((p) => p.label || p.wire).join(" + ")
         : "";
-      if (participants) {
+      if (activeDetail.mode === "synthesis") {
+        headerMetaEl.append(makePill(activeDetail.modeLabel || "Synthesis", "disc-pill-mode"));
+        const managerLabel = activeDetail.managerProviderLabel || activeDetail.managerProvider;
+        if (managerLabel) {
+          headerMetaEl.append(makePill(`Manager: ${managerLabel}`));
+        }
+        if (participants) {
+          headerMetaEl.append(makePill(`Contributors: ${participants}`));
+        }
+      } else if (participants) {
         headerMetaEl.append(makePill(participants));
       }
       headerMetaEl.append(
@@ -1225,12 +1286,25 @@ std::string browser_discussion_js() {
       let tone = "info";
       const isWorking = activeDetail.state === "working";
       if (isWorking) {
-        const provLabel = activeDetail.activeTurnProviderLabel ||
-          activeDetail.activeTurnProvider || "Agent";
-        const role = activeDetail.activeTurnRole ? ` (${activeDetail.activeTurnRole})` : "";
-        const elapsed = formatElapsedDuration(activeDetail.activeTurnStartedAtMs);
+        const activeTurns = Array.isArray(activeDetail.activeTurns) ? activeDetail.activeTurns : [];
+        const elapsed = formatElapsedDuration(earliestActiveTurnStartMs(activeDetail));
         const stepCount = Number(activeDetail.liveStepCount || 0);
-        const parts = [`Running turn: ${provLabel}${role}`];
+        const parts = [];
+        if (activeTurns.length > 1) {
+          const labels = activeTurns.map((turn) => {
+            const name = turn.providerLabel || turn.provider || "Agent";
+            return turn.role ? `${name} (${turn.role})` : name;
+          });
+          parts.push(`Running in parallel: ${labels.join(", ")}`);
+        } else {
+          const single = activeTurns.length === 1 ? activeTurns[0] : null;
+          const provLabel = (single && (single.providerLabel || single.provider)) ||
+            activeDetail.activeTurnProviderLabel ||
+            activeDetail.activeTurnProvider || "Agent";
+          const roleVal = (single && single.role) || activeDetail.activeTurnRole || "";
+          const role = roleVal ? ` (${roleVal})` : "";
+          parts.push(`Running turn: ${provLabel}${role}`);
+        }
         if (elapsed) {
           parts.push(elapsed);
         }
@@ -2312,6 +2386,121 @@ std::string browser_discussion_js() {
       syncNudgeSubmitState();
     }
 
+    function orderedSelectedContributors() {
+      return PROVIDER_CHOICES
+        .filter((choice) => selectedContributors.has(choice.wire))
+        .map((choice) => choice.wire);
+    }
+
+    function validateSynthesisSelection() {
+      const contributors = orderedSelectedContributors();
+      if (contributors.length === 0) {
+        return "Select at least one contributor.";
+      }
+      if (!contributors.some((wire) => wire !== selectedManagerProvider)) {
+        return "Select at least one contributor distinct from the Manager.";
+      }
+      return "";
+    }
+
+    function syncCreateValidationUi() {
+      const synthesisError = selectedMode === "synthesis" ? validateSynthesisSelection() : "";
+      if (createContributorsErrorEl) {
+        createContributorsErrorEl.textContent = synthesisError;
+        createContributorsErrorEl.hidden = !synthesisError;
+      }
+      if (createSubmitBtn) {
+        createSubmitBtn.disabled = Boolean(synthesisError);
+      }
+    }
+
+    function renderSynthesisControls() {
+      if (createManagerEl) {
+        createManagerEl.replaceChildren();
+        for (const choice of PROVIDER_CHOICES) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "disc-preset-pill";
+          btn.dataset.manager = choice.wire;
+          const active = choice.wire === selectedManagerProvider;
+          btn.setAttribute("role", "radio");
+          btn.setAttribute("aria-checked", active ? "true" : "false");
+          if (active) {
+            btn.classList.add("active");
+          }
+          btn.textContent = choice.label;
+          btn.addEventListener("click", () => {
+            selectedManagerProvider = choice.wire;
+            renderSynthesisControls();
+          });
+          createManagerEl.append(btn);
+        }
+      }
+      if (createContributorsEl) {
+        createContributorsEl.replaceChildren();
+        for (const choice of PROVIDER_CHOICES) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "disc-preset-pill";
+          btn.dataset.contributor = choice.wire;
+          const active = selectedContributors.has(choice.wire);
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+          if (active) {
+            btn.classList.add("active");
+          }
+          btn.textContent = choice.label;
+          btn.addEventListener("click", () => {
+            if (selectedContributors.has(choice.wire)) {
+              selectedContributors.delete(choice.wire);
+            } else {
+              selectedContributors.add(choice.wire);
+            }
+            renderSynthesisControls();
+          });
+          createContributorsEl.append(btn);
+        }
+      }
+      syncCreateValidationUi();
+    }
+
+    function renderCreateModeControls() {
+      if (createModeEl) {
+        createModeEl.replaceChildren();
+        for (const modeChoice of DISCUSSION_MODES) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "disc-preset-pill";
+          btn.dataset.mode = modeChoice.wire;
+          const active = modeChoice.wire === selectedMode;
+          btn.setAttribute("role", "radio");
+          btn.setAttribute("aria-checked", active ? "true" : "false");
+          if (active) {
+            btn.classList.add("active");
+          }
+          btn.textContent = modeChoice.label;
+          btn.addEventListener("click", () => {
+            selectedMode = modeChoice.wire;
+            renderCreateModeControls();
+          });
+          createModeEl.append(btn);
+        }
+      }
+      if (createModeHintEl) {
+        const current = DISCUSSION_MODES.find((m) => m.wire === selectedMode) || DISCUSSION_MODES[0];
+        createModeHintEl.textContent = current.hint;
+      }
+      const isSynthesis = selectedMode === "synthesis";
+      if (createSynthesisFieldsEl) {
+        createSynthesisFieldsEl.hidden = !isSynthesis;
+      }
+      if (createIterativeFieldsEl) {
+        createIterativeFieldsEl.hidden = isSynthesis;
+      }
+      renderSynthesisControls();
+      renderParticipantButtons();
+      syncCreateValidationUi();
+    }
+
     function renderParticipantButtons() {
       if (!createParticipantsEl) {
         return;
@@ -2321,7 +2510,11 @@ std::string browser_discussion_js() {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "disc-preset-pill";
-        if (preset.key === selectedParticipantKey) {
+        btn.dataset.participants = preset.key;
+        const active = preset.key === selectedParticipantKey;
+        btn.setAttribute("role", "radio");
+        btn.setAttribute("aria-checked", active ? "true" : "false");
+        if (active) {
           btn.classList.add("active");
         }
         btn.textContent = preset.label;
@@ -2377,8 +2570,11 @@ std::string browser_discussion_js() {
           ? q.activeWorkspacePath
           : "";
       }
+      selectedMode = "synthesis";
+      selectedManagerProvider = "antigravity";
+      selectedContributors = new Set(["antigravity", "codex"]);
       selectedParticipantKey = PARTICIPANT_PRESETS[0].key;
-      renderParticipantButtons();
+      renderCreateModeControls();
       updateCreateWorkspaceHint();
       if (!createDialog.open) {
         createDialog.showModal();
@@ -2412,14 +2608,31 @@ std::string browser_discussion_js() {
         createTopicInput?.focus();
         return;
       }
-      const preset = PARTICIPANT_PRESETS.find((p) => p.key === selectedParticipantKey) ||
-        PARTICIPANT_PRESETS[0];
-      sendDiscussionAction({
-        action: "create",
-        topic,
-        workspacePath,
-        participants: preset.list,
-      });
+      if (selectedMode === "synthesis") {
+        const synthesisError = validateSynthesisSelection();
+        if (synthesisError) {
+          syncCreateValidationUi();
+          return;
+        }
+        sendDiscussionAction({
+          action: "create",
+          topic,
+          workspacePath,
+          mode: "synthesis",
+          managerProvider: selectedManagerProvider,
+          participants: orderedSelectedContributors(),
+        });
+      } else {
+        const preset = PARTICIPANT_PRESETS.find((p) => p.key === selectedParticipantKey) ||
+          PARTICIPANT_PRESETS[0];
+        sendDiscussionAction({
+          action: "create",
+          topic,
+          workspacePath,
+          mode: "iterative",
+          participants: preset.list,
+        });
+      }
       createDialog.close();
     }
 
@@ -2525,9 +2738,23 @@ std::string browser_discussion_js() {
 
     function bindHandoffTargetFromDetail(detail, preferFreshPreview = false) {
       pendingHandoffPromptLoad = null;
-      const participants = Array.isArray(detail.participants)
-        ? detail.participants.map((p) => ({ wire: p.wire, label: p.label || p.wire }))
-        : [];
+      const participants = [];
+      const seenProviders = new Set();
+      if (detail.managerProvider) {
+        seenProviders.add(detail.managerProvider);
+        participants.push({
+          wire: detail.managerProvider,
+          label: detail.managerProviderLabel || detail.managerProvider,
+        });
+      }
+      if (Array.isArray(detail.participants)) {
+        for (const p of detail.participants) {
+          if (p && p.wire && !seenProviders.has(p.wire)) {
+            seenProviders.add(p.wire);
+            participants.push({ wire: p.wire, label: p.label || p.wire });
+          }
+        }
+      }
       const sameHandoffRev = Number(detail.handoffSummaryRevision || 0) > 0 &&
         Number(detail.handoffSummaryRevision || 0) === Number(detail.summaryRevision || 0) &&
         (Boolean(detail.approvedHandoffPrompt) || Boolean(detail.approvedHandoffPromptTruncated));
@@ -2555,7 +2782,10 @@ std::string browser_discussion_js() {
       const defaultProvider = detail.boundImplementerProvider &&
           participants.some((p) => p.wire === detail.boundImplementerProvider)
         ? detail.boundImplementerProvider
-        : (participants.length > 0 ? participants[participants.length - 1].wire : "");
+        : ((detail.mode === "synthesis" && detail.managerProvider &&
+            participants.some((p) => p.wire === detail.managerProvider))
+            ? detail.managerProvider
+            : (participants.length > 0 ? participants[participants.length - 1].wire : ""));
       handoffSelectedProvider = defaultProvider;
       if (handoffReplaceCheckbox) {
         handoffReplaceCheckbox.checked = false;
@@ -2628,7 +2858,7 @@ std::string browser_discussion_js() {
         return;
       }
       if (!handoffTarget.participants.some((p) => p.wire === handoffSelectedProvider)) {
-        setHandoffError("Select one of the discussion participants as implementer.");
+        setHandoffError("Select one of the discussion providers as implementer.");
         return;
       }
       const rawTextareaValue = handoffPromptInput ? handoffPromptInput.value : "";

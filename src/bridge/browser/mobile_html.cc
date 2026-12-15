@@ -245,12 +245,34 @@ std::string mobile_html() {
             <label class="field-label" for="mobile-discussion-workspace">Workspace Directory</label>
             <input id="mobile-discussion-workspace" type="text" class="text-input" placeholder="/absolute/path/to/project" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
             <p id="mobile-discussion-workspace-hint" class="sheet-sub"></p>
-            <label class="field-label">Participants</label>
-            <div id="mobile-discussion-participants" class="segmented segmented-2" role="radiogroup" aria-label="Discussion participants">
-              <button type="button" class="seg-btn active" data-participants="antigravity,codex">Agy + Codex</button>
-              <button type="button" class="seg-btn" data-participants="codex,antigravity">Codex + Agy</button>
-              <button type="button" class="seg-btn" data-participants="antigravity,claude">Agy + Claude</button>
-              <button type="button" class="seg-btn" data-participants="codex,claude">Codex + Claude</button>
+            <label class="field-label">Mode</label>
+            <div id="mobile-discussion-mode" class="segmented segmented-2" role="radiogroup" aria-label="Discussion mode">
+              <button type="button" class="seg-btn active" data-disc-mode="synthesis">Synthesis</button>
+              <button type="button" class="seg-btn" data-disc-mode="iterative">Back-and-forth</button>
+            </div>
+            <div id="mobile-discussion-synthesis-fields" class="field-sub-group">
+              <label class="field-label">Manager (Synthesizer)</label>
+              <div id="mobile-discussion-manager" class="segmented segmented-3" role="radiogroup" aria-label="Synthesis manager provider">
+                <button type="button" class="seg-btn active" data-disc-manager="antigravity">Agy</button>
+                <button type="button" class="seg-btn" data-disc-manager="codex">Codex</button>
+                <button type="button" class="seg-btn" data-disc-manager="claude">Claude</button>
+              </div>
+              <label class="field-label">Contributors</label>
+              <div id="mobile-discussion-contributors" class="segmented segmented-3" role="group" aria-label="Synthesis contributor providers">
+                <button type="button" class="seg-btn active" data-disc-contributor="antigravity" aria-pressed="true">Agy</button>
+                <button type="button" class="seg-btn active" data-disc-contributor="codex" aria-pressed="true">Codex</button>
+                <button type="button" class="seg-btn" data-disc-contributor="claude" aria-pressed="false">Claude</button>
+              </div>
+              <p id="mobile-discussion-contributors-error" class="sheet-sub mobile-inline-error" hidden></p>
+            </div>
+            <div id="mobile-discussion-iterative-fields" class="field-sub-group" hidden>
+              <label class="field-label">Participants</label>
+              <div id="mobile-discussion-participants" class="segmented segmented-2" role="radiogroup" aria-label="Discussion participants">
+                <button type="button" class="seg-btn active" data-participants="antigravity,codex">Agy + Codex</button>
+                <button type="button" class="seg-btn" data-participants="codex,antigravity">Codex + Agy</button>
+                <button type="button" class="seg-btn" data-participants="antigravity,claude">Agy + Claude</button>
+                <button type="button" class="seg-btn" data-participants="codex,claude">Codex + Claude</button>
+              </div>
             </div>
           </div>
           <div id="mobile-tray-field-group" class="field-group">

@@ -257,6 +257,7 @@ TEST(WorkspaceParentWireTest, SerializesDiscussionDetailAndTranscriptSanitizingR
                   .workspace_path = "/tmp/notes",
                   .is_git_repository = false,
               },
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(1000));
   disc.current_brief = "Keep state outside project.";
@@ -1189,6 +1190,7 @@ TEST(WorkspaceParentWireTest, SerializesCodingReviewCheckpointAndParsesReviewAct
                   .workspace_path = "/tmp/repo",
                   .is_git_repository = true,
               },
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(1000));
   disc.state = AgentSessionState::UNREAD_FINISHED;
@@ -1305,12 +1307,18 @@ TEST(WorkspaceParentWireTest, SerializesLiveProgressInDetailAndProgressEvents) {
                   .workspace_path = "/tmp/repo",
                   .is_git_repository = true,
               },
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(1700000000000));
   disc.state = AgentSessionState::WORKING;
-  disc.active_turn_provider = AgentProvider::ANTIGRAVITY;
-  disc.active_turn_role = DiscussionTurnRole::PROPOSER;
-  disc.active_turn_started_at = DiscussionTimestamp(1700000000000);
+  disc.active_turns = {
+      DiscussionActiveTurn{
+          .attempt_id = 1U,
+          .provider = AgentProvider::ANTIGRAVITY,
+          .role = DiscussionTurnRole::PROPOSER,
+          .started_at = DiscussionTimestamp(1700000000000),
+      },
+  };
 
   DiscussionLiveProgress const progress{
       .attempt_id = 1U,
@@ -1347,6 +1355,80 @@ TEST(WorkspaceParentWireTest, SerializesLiveProgressInDetailAndProgressEvents) {
   EXPECT_EQ(prog_msg.live_step_count(), 2U);
   EXPECT_EQ(prog_msg.live_activity(), "run_command: rg -n discussion");
   ASSERT_EQ(prog_msg.live_recent_activities_size(), 2);
+}
+
+TEST(WorkspaceParentWireTest, ParsesSynthesisCreateActionAndSerializesSynthesisDetail) {
+  std::optional<BrowserDiscussionActionPayload> const create_action = parse_browser_discussion_action(
+      R"({"action":"create","topic":"Fast synthesis","workspacePath":"/tmp/repo",)"
+      R"("mode":"synthesis","managerProvider":"codex","participants":["antigravity","claude"]})");
+  if (!create_action.has_value()) {
+    FAIL() << "expected create action to parse";
+    return;
+  }
+  EXPECT_EQ(create_action->action, "create");
+  EXPECT_EQ(create_action->mode, "synthesis");
+  EXPECT_EQ(create_action->manager_provider, "codex");
+  EXPECT_EQ(create_action->participants, (std::vector<std::string>{"antigravity", "claude"}));
+
+  Discussion disc = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-synth-wire"),
+          .topic = "Synthesis wire fields",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "worktree:/tmp/repo",
+                  .tray_label = "repo",
+                  .workspace_path = "/tmp/repo",
+                  .is_git_repository = true,
+              },
+          .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CLAUDE_CODE},
+          .mode = DiscussionMode::SYNTHESIS,
+          .manager_provider = AgentProvider::CODEX,
+      },
+      DiscussionTimestamp(1700000000000));
+  std::vector<DiscussionDispatchPlan> const fanout = next_discussion_dispatches(disc);
+  ASSERT_EQ(fanout.size(), 2U);
+  mark_turns_dispatched(disc, fanout, DiscussionTimestamp(1700000001000));
+
+  std::optional<std::string> const working_json =
+      serialize_discussion_detail_event(disc, std::nullopt, false);
+  if (!working_json.has_value()) {
+    FAIL() << "expected working detail JSON";
+    return;
+  }
+  discussion_wire::DiscussionDetailEvent working_msg;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*working_json, &working_msg).ok());
+  EXPECT_EQ(working_msg.discussion().mode(), "synthesis");
+  EXPECT_EQ(working_msg.discussion().mode_label(), "Synthesis");
+  EXPECT_EQ(working_msg.discussion().manager_provider(), "codex");
+  EXPECT_EQ(working_msg.discussion().manager_provider_label(), "Codex");
+  ASSERT_EQ(working_msg.discussion().active_turns_size(), 2);
+  EXPECT_EQ(working_msg.discussion().active_turns(0).provider(), "antigravity");
+  EXPECT_EQ(working_msg.discussion().active_turns(0).role(), "contributor");
+  EXPECT_EQ(working_msg.discussion().active_turns(1).provider(), "claude");
+  EXPECT_EQ(working_msg.discussion().active_turns(1).role(), "contributor");
+  // Legacy scalar fields mirror active_turns[0].
+  EXPECT_EQ(working_msg.discussion().active_turn_provider(), "antigravity");
+  EXPECT_EQ(working_msg.discussion().active_turn_role(), "contributor");
+  EXPECT_EQ(working_msg.discussion().active_turn_started_at_ms(), 1700000001000);
+
+  // Synthesized settled status exposes handoffEligible == true.
+  disc.state = AgentSessionState::UNREAD_FINISHED;
+  disc.burst_in_progress = false;
+  disc.active_turns.clear();
+  disc.resolution_status = DiscussionResolutionStatus::SYNTHESIZED;
+  disc.current_brief = "Synthesized executive brief.";
+  std::optional<std::string> const settled_json =
+      serialize_discussion_detail_event(disc, std::nullopt, false);
+  if (!settled_json.has_value()) {
+    FAIL() << "expected settled detail JSON";
+    return;
+  }
+  discussion_wire::DiscussionDetailEvent settled_msg;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*settled_json, &settled_msg).ok());
+  EXPECT_EQ(settled_msg.discussion().resolution_status(), "synthesized");
+  EXPECT_EQ(settled_msg.discussion().resolution_label(), "Synthesized");
+  EXPECT_TRUE(settled_msg.discussion().handoff_eligible());
 }
 
 }  // namespace

@@ -504,7 +504,12 @@ std::string browser_client_js() {
               session.participantLabels.length > 0
             ? session.participantLabels.join(" + ")
             : "Discuss";
-          kindBadge.textContent = `Discuss \u00b7 ${participantsText}`;
+          if (session.mode === "synthesis" && (session.managerProviderLabel || session.managerProvider)) {
+            const mgrLabel = session.managerProviderLabel || session.managerProvider;
+            kindBadge.textContent = `Synth \u00b7 ${mgrLabel} \u2190 ${participantsText}`;
+          } else {
+            kindBadge.textContent = `Discuss \u00b7 ${participantsText}`;
+          }
           badges.append(kindBadge);
 
           const age = document.createElement("span");
@@ -519,14 +524,16 @@ std::string browser_client_js() {
             const resBadge = document.createElement("span");
             const resTone = session.resolutionStatus === "verified"
               ? "disc-res-verified"
-              : ((session.resolutionStatus === "recommendationWithDissent" ||
-                  session.resolutionStatus === "operationalFailure")
-                  ? "disc-res-controversial"
-                  : ((session.resolutionStatus === "unverifiedPending" ||
-                      session.resolutionStatus === "needsUserDecision" ||
-                      session.resolutionStatus === "interrupted")
-                      ? "disc-res-pending"
-                      : "disc-res-working"));
+              : (session.resolutionStatus === "synthesized"
+                  ? "disc-res-synthesized"
+                  : ((session.resolutionStatus === "recommendationWithDissent" ||
+                      session.resolutionStatus === "operationalFailure")
+                      ? "disc-res-controversial"
+                      : ((session.resolutionStatus === "unverifiedPending" ||
+                          session.resolutionStatus === "needsUserDecision" ||
+                          session.resolutionStatus === "interrupted")
+                          ? "disc-res-pending"
+                          : "disc-res-working")));
             resBadge.className = `disc-pill ${resTone}`;
             resBadge.textContent = session.resolutionLabel;
             resRow.append(resBadge);

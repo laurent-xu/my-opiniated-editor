@@ -188,6 +188,8 @@ std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
       .from_field = proto.from_field(),
       .checkpoint_id = proto.checkpoint_id(),
       .test_output = proto.test_output(),
+      .mode = proto.mode(),
+      .manager_provider = proto.manager_provider(),
       .from_index = proto.from_index(),
       .max_turns = proto.max_turns(),
       .from_prose_byte_offset = proto.from_prose_byte_offset(),
@@ -448,6 +450,8 @@ std::string_view discussion_consensus_wire_name(DiscussionPointConsensus const c
       return "pending";
     case DiscussionPointConsensus::AGREED:
       return "agreed";
+    case DiscussionPointConsensus::SYNTHESIZED:
+      return "synthesized";
   }
   return "pending";
 }
@@ -463,7 +467,17 @@ std::string_view discussion_stance_wire_name(DiscussionPointStanceKind const sta
 }
 
 std::string_view discussion_role_wire_name(DiscussionTurnRole const role) noexcept {
-  return role == DiscussionTurnRole::PROPOSER ? "proposer" : "reviewer";
+  switch (role) {
+    case DiscussionTurnRole::PROPOSER:
+      return "proposer";
+    case DiscussionTurnRole::REVIEWER:
+      return "reviewer";
+    case DiscussionTurnRole::CONTRIBUTOR:
+      return "contributor";
+    case DiscussionTurnRole::SYNTHESIZER:
+      return "synthesizer";
+  }
+  return "proposer";
 }
 
 std::string_view discussion_verdict_wire_name(DiscussionTurnVerdict const verdict) noexcept {
@@ -675,23 +689,36 @@ std::optional<std::string> serialize_discussion_detail_event(
   if (priority_rank.has_value()) {
     out->set_priority_rank(static_cast<std::uint32_t>(*priority_rank));
   }
+  out->set_mode(std::string(discussion_mode_wire_name(discussion.mode)));
+  out->set_mode_label(std::string(discussion_mode_label(discussion.mode)));
+  if (discussion.manager_provider.has_value()) {
+    out->set_manager_provider(std::string(agent_provider_wire_name(*discussion.manager_provider)));
+    out->set_manager_provider_label(
+        std::string(agent_provider_display_name(*discussion.manager_provider)));
+  }
   for (AgentProvider const participant : discussion.participants) {
     discussion_wire::DiscussionParticipantEvent* const entry = out->add_participants();
     entry->set_wire(std::string(agent_provider_wire_name(participant)));
     entry->set_label(std::string(agent_provider_display_name(participant)));
   }
-  if (discussion.active_turn_provider.has_value()) {
-    out->set_active_turn_provider(
-        std::string(agent_provider_wire_name(*discussion.active_turn_provider)));
-    out->set_active_turn_provider_label(
-        std::string(agent_provider_display_name(*discussion.active_turn_provider)));
-  }
-  if (discussion.active_turn_role.has_value()) {
-    out->set_active_turn_role(std::string(discussion_role_wire_name(*discussion.active_turn_role)));
-  }
-  if (discussion.active_turn_started_at.has_value()) {
-    out->set_active_turn_started_at_ms(
-        discussion.active_turn_started_at->milliseconds_since_epoch());
+  if (!discussion.active_turns.empty()) {
+    DiscussionActiveTurn const& primary = discussion.active_turns.front();
+    out->set_active_turn_provider(std::string(agent_provider_wire_name(primary.provider)));
+    out->set_active_turn_provider_label(std::string(agent_provider_display_name(primary.provider)));
+    out->set_active_turn_role(std::string(discussion_role_wire_name(primary.role)));
+    if (primary.started_at.has_value()) {
+      out->set_active_turn_started_at_ms(primary.started_at->milliseconds_since_epoch());
+    }
+    for (DiscussionActiveTurn const& active : discussion.active_turns) {
+      discussion_wire::DiscussionActiveTurnEvent* const out_active = out->add_active_turns();
+      out_active->set_attempt_id(active.attempt_id);
+      out_active->set_provider(std::string(agent_provider_wire_name(active.provider)));
+      out_active->set_provider_label(std::string(agent_provider_display_name(active.provider)));
+      out_active->set_role(std::string(discussion_role_wire_name(active.role)));
+      if (active.started_at.has_value()) {
+        out_active->set_started_at_ms(active.started_at->milliseconds_since_epoch());
+      }
+    }
   }
   if (live_progress.has_value()) {
     out->set_live_step_count(live_progress->step_count);
@@ -1091,6 +1118,9 @@ std::optional<std::string> serialize_discussion_detail_event(
   out->clear_active_turn_provider_label();
   out->clear_active_turn_role();
   out->clear_active_turn_started_at_ms();
+  out->clear_active_turns();
+  out->clear_manager_provider();
+  out->clear_manager_provider_label();
   out->clear_live_step_count();
   out->clear_live_activity();
   out->clear_live_recent_activities();
@@ -1119,9 +1149,9 @@ std::optional<std::string> serialize_discussion_progress_event(
   discussion_wire::DiscussionProgressEvent message;
   message.set_event("discussionProgress");
   message.set_discussion_id(discussion.id.value());
-  if (discussion.active_turn_started_at.has_value()) {
+  if (!discussion.active_turns.empty() && discussion.active_turns.front().started_at.has_value()) {
     message.set_active_turn_started_at_ms(
-        discussion.active_turn_started_at->milliseconds_since_epoch());
+        discussion.active_turns.front().started_at->milliseconds_since_epoch());
   }
   message.set_live_step_count(progress.step_count);
   message.set_live_activity(sanitize_utf8_wire_text(progress.current_activity, 256U));

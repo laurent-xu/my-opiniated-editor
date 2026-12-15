@@ -218,7 +218,7 @@ TEST(DiscussionManagerTest, RunsMultiRoundAsyncConvergenceAndPersistsHandoffAndR
 
   DiscussionCreateOutcome const created = manager.create_and_start(
       "Design external note sync", loc, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-      DiscussionTimestamp(1100), "ledger-7");
+      DiscussionTimestamp(1100), "ledger-7", DiscussionMode::ITERATIVE);
   DiscussionId const id = require_value(created.id);
   ASSERT_EQ(id.value(), "disc-1");
 
@@ -351,7 +351,7 @@ TEST(DiscussionManagerTest, WorkingDiscussionRequiresArchiveConfirmation) {
   DiscussionId const id = require_value(
       manager
           .create_and_start("Slow topic", loc, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                            DiscussionTimestamp(1100))
+                            DiscussionTimestamp(1100), std::nullopt, DiscussionMode::ITERATIVE)
           .id);
 
   EXPECT_EQ(manager.request_archive(id, DiscussionTimestamp(1200)),
@@ -506,12 +506,12 @@ TEST(DiscussionManagerTest, CancelThenImmediateResumeWaitsForSubprocessExitWitho
       require_value(resolve_discussion_location(
                         {.tray_key = "anonymous:1", .tray_label = "ws", .workspace_path = ws_str})
                         .location);
-  DiscussionId const id =
-      require_value(manager
-                        .create_and_start("Cancel/resume test", loc,
-                                          {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                                          DiscussionTimestamp(1100))
-                        .id);
+  DiscussionId const id = require_value(
+      manager
+          .create_and_start("Cancel/resume test", loc,
+                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                            DiscussionTimestamp(1100), std::nullopt, DiscussionMode::ITERATIVE)
+          .id);
 
   // Wait until first provider installed trap, incremented counter, and published ready_file.
   auto const ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -579,12 +579,12 @@ TEST(DiscussionManagerTest, IdleExpiryArchivesStaleIdleDiscussionsOnly) {
   DiscussionId const id_idle = require_value(
       manager
           .create_and_start("Idle one", loc, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                            DiscussionTimestamp(1100))
+                            DiscussionTimestamp(1100), std::nullopt, DiscussionMode::ITERATIVE)
           .id);
   DiscussionId const id_unread = require_value(
       manager
           .create_and_start("Unread one", loc, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                            DiscussionTimestamp(1150))
+                            DiscussionTimestamp(1150), std::nullopt, DiscussionMode::ITERATIVE)
           .id);
   pump_until_settled(manager, id_idle);
   pump_until_settled(manager, id_unread);
@@ -652,17 +652,17 @@ TEST(DiscussionManagerTest, WorkerStartAndDispatchPersistenceFailuresLeaveRetrya
       require_value(resolve_discussion_location(
                         {.tray_key = "anonymous:1", .tray_label = "ws", .workspace_path = ws_str})
                         .location);
-  DiscussionId const id =
-      require_value(manager
-                        .create_and_start("Worker fail test", loc,
-                                          {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                                          DiscussionTimestamp(1100))
-                        .id);
+  DiscussionId const id = require_value(
+      manager
+          .create_and_start("Worker fail test", loc,
+                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                            DiscussionTimestamp(1100), std::nullopt, DiscussionMode::ITERATIVE)
+          .id);
   Discussion const* const failed = manager.find(id);
   ASSERT_NE(failed, nullptr);
   EXPECT_EQ(failed->state, AgentSessionState::NEEDS_ACTION);
   EXPECT_EQ(failed->resolution_status, DiscussionResolutionStatus::OPERATIONAL_FAILURE);
-  EXPECT_EQ(failed->active_attempt_id, 0U);
+  EXPECT_TRUE(failed->active_turns.empty());
   EXPECT_FALSE(failed->burst_in_progress);
   EXPECT_FALSE(manager.has_in_flight_worker(id));
 
@@ -696,12 +696,12 @@ TEST(DiscussionManagerTest, WorkerStartAndDispatchPersistenceFailuresLeaveRetrya
   // with active_attempt_id == 0 and no phantom WORKING state.
   std::filesystem::remove(store_file);
   should_throw = true;
-  DiscussionId const id2 =
-      require_value(manager
-                        .create_and_start("Dispatch persist fail test", loc,
-                                          {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                                          DiscussionTimestamp(1400))
-                        .id);
+  DiscussionId const id2 = require_value(
+      manager
+          .create_and_start("Dispatch persist fail test", loc,
+                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                            DiscussionTimestamp(1400), std::nullopt, DiscussionMode::ITERATIVE)
+          .id);
   ASSERT_EQ(manager.find(id2)->state, AgentSessionState::NEEDS_ACTION);
   should_throw = false;
   std::filesystem::remove(store_file);
@@ -710,7 +710,7 @@ TEST(DiscussionManagerTest, WorkerStartAndDispatchPersistenceFailuresLeaveRetrya
   ASSERT_NE(manager.find(id2), nullptr);
   EXPECT_EQ(manager.find(id2)->state, AgentSessionState::NEEDS_ACTION);
   EXPECT_EQ(manager.find(id2)->resolution_status, DiscussionResolutionStatus::OPERATIONAL_FAILURE);
-  EXPECT_EQ(manager.find(id2)->active_attempt_id, 0U);
+  EXPECT_TRUE(manager.find(id2)->active_turns.empty());
   EXPECT_FALSE(manager.find(id2)->burst_in_progress);
   EXPECT_FALSE(manager.has_in_flight_worker(id2));
   std::filesystem::remove(store_file);
@@ -792,18 +792,18 @@ TEST(DiscussionManagerTest, EnforcesEmptyNudgePausedDissentReopenAndPendingArchi
       require_value(resolve_discussion_location(
                         {.tray_key = "anonymous:1", .tray_label = "ws", .workspace_path = ws_str})
                         .location);
-  DiscussionId const id1 =
-      require_value(manager
-                        .create_and_start("First working", loc,
-                                          {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                                          DiscussionTimestamp(1100))
-                        .id);
-  DiscussionId const id2 =
-      require_value(manager
-                        .create_and_start("Second working", loc,
-                                          {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                                          DiscussionTimestamp(1110))
-                        .id);
+  DiscussionId const id1 = require_value(
+      manager
+          .create_and_start("First working", loc,
+                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                            DiscussionTimestamp(1100), std::nullopt, DiscussionMode::ITERATIVE)
+          .id);
+  DiscussionId const id2 = require_value(
+      manager
+          .create_and_start("Second working", loc,
+                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                            DiscussionTimestamp(1110), std::nullopt, DiscussionMode::ITERATIVE)
+          .id);
 
   // Empty nudge with answered_decision_ids MUST be rejected (cannot silently close decisions).
   EXPECT_FALSE(manager.nudge(id1, "   ", {"u1"}, DiscussionTimestamp(1120)));
@@ -835,6 +835,7 @@ TEST(DiscussionManagerTest, EnforcesEmptyNudgePausedDissentReopenAndPendingArchi
           .id = DiscussionId("disc-dissent"),
           .topic = "Dissent test",
           .location = loc,
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(2000));
   dissent.state = AgentSessionState::SEEN_IDLE;
@@ -859,6 +860,7 @@ TEST(DiscussionManagerTest, EnforcesEmptyNudgePausedDissentReopenAndPendingArchi
           .id = DiscussionId("disc-two-turn-unfinished"),
           .topic = "Two-turn unfinished disagreement",
           .location = loc,
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(3000));
   DiscussionDispatchPlan const p1_plan =
@@ -942,6 +944,7 @@ TEST(DiscussionManagerTest, EnforcesEmptyNudgePausedDissentReopenAndPendingArchi
           .topic = "Capped mixed-stance dissent",
           .location = loc,
           .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(3300));
   for (std::uint32_t turn = 1U; turn <= 6U; ++turn) {
@@ -1369,6 +1372,541 @@ TEST(DiscussionManagerTest, ValidateDiscussionWorkspacePreservesTrailingWhitespa
           .workspace_path = "   \t  ",
       });
   EXPECT_FALSE(whitespace_only.location.has_value());
+}
+
+TEST(DiscussionManagerTest, SynthesisEndToEndBothCompletionOrdersAndFollowUpBurst) {
+  // Helper builds fake Agy and fake Codex scripts that distinguish CONTRIBUTOR (plain prose) from
+  // SYNTHESIZER (structured JSON trailer) by inspecting the prompt text, record call counts, and
+  // wait on optional release files so completion order is 100% deterministic.
+  auto run_order_scenario = [](std::string const& name, bool const agy_first,
+                               AgentProvider const manager_provider) {
+    std::filesystem::path const dir = unique_temp_dir(name);
+    std::filesystem::path const workspace = dir / "ws";
+    std::filesystem::create_directories(workspace);
+    std::filesystem::path const store_file = dir / "discussions.pb";
+    std::filesystem::path const agy_ready = dir / "agy.ready";
+    std::filesystem::path const codex_ready = dir / "codex.ready";
+    std::filesystem::path const agy_release = dir / "agy.release";
+    std::filesystem::path const codex_release = dir / "codex.release";
+    std::filesystem::path const agy_contrib_count = dir / "agy_contrib.count";
+    std::filesystem::path const codex_contrib_count = dir / "codex_contrib.count";
+    std::filesystem::path const synth_count = dir / "synth.count";
+    std::filesystem::path const synth_last_prompt = dir / "synth_last_prompt.txt";
+
+    std::filesystem::path const fake_agy = write_executable_script(
+        dir / "fake_agy.sh",
+        "#!/bin/sh\n"
+        "prompt=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = '-p' ] && [ $# -ge 2 ]; then prompt=\"$2\"; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
+        "if printf '%s' \"$prompt\" | grep -q 'acting as Synthesis Manager'; then\n"
+        "  printf '%s' \"$prompt\" > '" +
+            synth_last_prompt.string() +
+            "'\n"
+            "  n=0\n"
+            "  if [ -f '" +
+            synth_count.string() + "' ]; then n=$(cat '" + synth_count.string() +
+            "'); fi\n"
+            "  n=$((n + 1))\n"
+            "  printf '%s' \"$n\" > '" +
+            synth_count.string() +
+            "'\n"
+            "  printf '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a-s-%s\","
+            "\"status\":\"SUCCESS\",\"response\":\"Synthesis pass %s\\\\n```json\\\\n"
+            "{\\\\\"verdict\\\\\":\\\\\"PROPOSAL\\\\\",\\\\\"brief\\\\\":\\\\\"Agy synthesized "
+            "brief v%s\\\\\","
+            "\\\\\"points\\\\\":[{\\\\\"point_id\\\\\":\\\\\"p1\\\\\",\\\\\"revision\\\\\":%s,"
+            "\\\\\"title\\\\\":\\\\\"Architecture\\\\\",\\\\\"recommendation\\\\\":\\\\\"Unified "
+            "v%s\\\\\"}],"
+            "\\\\\"point_stances\\\\\":[{\\\\\"point_id\\\\\":\\\\\"p1\\\\\",\\\\\"revision\\\\\":"
+            "%s,"
+            "\\\\\"stance\\\\\":\\\\\"support\\\\\",\\\\\"rationale\\\\\":\\\\\"Merged both "
+            "drafts\\\\\"}]}"
+            "\\\\n```\"}}\\n' \"$n\" \"$n\" \"$n\" \"$n\" \"$n\" \"$n\"\n"
+            "  exit 0\n"
+            "fi\n"
+            ": > '" +
+            agy_ready.string() +
+            ".tmp'\n"
+            "mv '" +
+            agy_ready.string() + ".tmp' '" + agy_ready.string() +
+            "'\n"
+            "while [ ! -f '" +
+            agy_release.string() +
+            "' ]; do sleep 0.01; done\n"
+            "c=0\n"
+            "if [ -f '" +
+            agy_contrib_count.string() + "' ]; then c=$(cat '" + agy_contrib_count.string() +
+            "'); fi\n"
+            "c=$((c + 1))\n"
+            "printf '%s' \"$c\" > '" +
+            agy_contrib_count.string() +
+            "'\n"
+            "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a-c\","
+            "\"status\":\"SUCCESS\",\"response\":\"Agy plain prose draft without json.\"}}'\n");
+
+    std::filesystem::path const fake_codex = write_executable_script(
+        dir / "fake_codex.sh",
+        "#!/bin/sh\n"
+        "out=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  if [ \"$1\" = '-o' ] && [ $# -ge 2 ]; then out=\"$2\"; shift 2; continue; fi\n"
+        "  shift\n"
+        "done\n"
+        "prompt=$(cat)\n"
+        "if printf '%s' \"$prompt\" | grep -q 'acting as Synthesis Manager'; then\n"
+        "  printf '%s' \"$prompt\" > '" +
+            synth_last_prompt.string() +
+            "'\n"
+            "  n=0\n"
+            "  if [ -f '" +
+            synth_count.string() + "' ]; then n=$(cat '" + synth_count.string() +
+            "'); fi\n"
+            "  n=$((n + 1))\n"
+            "  printf '%s' \"$n\" > '" +
+            synth_count.string() +
+            "'\n"
+            "  cat <<EOF > \"$out\"\n"
+            "Codex synthesis pass $n\n"
+            "\\`\\`\\`json\n"
+            "{\"verdict\":\"PROPOSAL\",\"brief\":\"Codex synthesized brief v$n\","
+            "\"points\":[{\"point_id\":\"p1\",\"revision\":$n,\"title\":\"Architecture\","
+            "\"recommendation\":\"Unified v$n\"}],"
+            "\"point_stances\":[{\"point_id\":\"p1\",\"revision\":$n,\"stance\":\"support\","
+            "\"rationale\":\"Merged both drafts\"}]}\n"
+            "\\`\\`\\`\n"
+            "EOF\n"
+            "  printf '%s\\n' '{\"type\":\"turn.completed\"}'\n"
+            "  exit 0\n"
+            "fi\n"
+            ": > '" +
+            codex_ready.string() +
+            ".tmp'\n"
+            "mv '" +
+            codex_ready.string() + ".tmp' '" + codex_ready.string() +
+            "'\n"
+            "while [ ! -f '" +
+            codex_release.string() +
+            "' ]; do sleep 0.01; done\n"
+            "c=0\n"
+            "if [ -f '" +
+            codex_contrib_count.string() + "' ]; then c=$(cat '" + codex_contrib_count.string() +
+            "'); fi\n"
+            "c=$((c + 1))\n"
+            "printf '%s' \"$c\" > '" +
+            codex_contrib_count.string() +
+            "'\n"
+            "printf '%s\\n' 'Codex plain prose draft without json.' > \"$out\"\n"
+            "printf '%s\\n' '{\"type\":\"turn.completed\"}'\n");
+
+    DiscussionProviderCommandConfig config;
+    config.commands.antigravity = {fake_agy.string()};
+    config.commands.codex = {fake_codex.string()};
+    config.scratch_directory = dir / "scratch";
+
+    DiscussionManager manager =
+        DiscussionManager::load_or_recover(store_file, config, DiscussionTimestamp(1000));
+    std::string const ws_str = workspace.string();
+    DiscussionLocation const loc =
+        require_value(resolve_discussion_location(
+                          {.tray_key = "anonymous:1", .tray_label = "ws", .workspace_path = ws_str})
+                          .location);
+
+    DiscussionCreateOutcome const created = manager.create_and_start(
+        "Parallel synthesis design", loc, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+        DiscussionTimestamp(1100), std::nullopt, DiscussionMode::SYNTHESIS, manager_provider);
+    DiscussionId const id = require_value(created.id);
+
+    // Both parallel contributors must start concurrently!
+    auto const ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((!std::filesystem::exists(agy_ready) || !std::filesystem::exists(codex_ready)) &&
+           std::chrono::steady_clock::now() < ready_deadline) {
+      ::poll(nullptr, 0, 10);
+    }
+    ASSERT_TRUE(std::filesystem::exists(agy_ready));
+    ASSERT_TRUE(std::filesystem::exists(codex_ready));
+    ASSERT_EQ(manager.find(id)->active_turns.size(), 2U);
+
+    // Release first contributor and poll until 1 turn commits; synthesizer MUST NOT dispatch yet.
+    auto touch = [](std::filesystem::path const& path) {
+      std::ofstream out(path);
+      out << "go\n";
+    };
+    touch(agy_first ? agy_release : codex_release);
+    auto const step1_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::int64_t ts = 1200;
+    while (manager.find(id)->turns.empty() && std::chrono::steady_clock::now() < step1_deadline) {
+      pollfd pfd{.fd = manager.notification_descriptor().value(), .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN) != 0) {
+        static_cast<void>(manager.poll_completed_turns(DiscussionTimestamp(ts)));
+        ts += 50;
+      }
+    }
+    ASSERT_EQ(manager.find(id)->turns.size(), 1U);
+    EXPECT_EQ(manager.find(id)->turns[0].provider,
+              agy_first ? AgentProvider::ANTIGRAVITY : AgentProvider::CODEX);
+    EXPECT_EQ(manager.find(id)->active_turns.size(), 1U);
+    EXPECT_FALSE(std::filesystem::exists(synth_count));
+
+    // Release second contributor -> Burst-1 synthesizer dispatches exactly once -> SYNTHESIZED.
+    touch(agy_first ? codex_release : agy_release);
+    pump_until_settled(manager, id, std::chrono::seconds(5));
+
+    Discussion const* const settled = manager.find(id);
+    ASSERT_NE(settled, nullptr);
+    EXPECT_EQ(settled->state, AgentSessionState::UNREAD_FINISHED);
+    EXPECT_EQ(settled->resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+    EXPECT_FALSE(discussion_handoff_ineligible_reason(*settled).has_value());
+    ASSERT_EQ(settled->turns.size(), 3U);
+    EXPECT_EQ(settled->turns[2].role, DiscussionTurnRole::SYNTHESIZER);
+    EXPECT_EQ(settled->turns[2].provider, manager_provider);
+
+    auto read_count = [](std::filesystem::path const& p) {
+      std::ifstream in(p);
+      std::string s;
+      std::getline(in, s);
+      return s;
+    };
+    EXPECT_EQ(read_count(agy_contrib_count), "1");
+    EXPECT_EQ(read_count(codex_contrib_count), "1");
+    EXPECT_EQ(read_count(synth_count), "1");
+    {
+      std::ifstream prompt_in(synth_last_prompt);
+      std::string const prompt_text((std::istreambuf_iterator<char>(prompt_in)),
+                                    std::istreambuf_iterator<char>());
+      EXPECT_NE(prompt_text.find("Agy plain prose draft without json."), std::string::npos);
+      EXPECT_NE(prompt_text.find("Codex plain prose draft without json."), std::string::npos);
+    }
+
+    // Burst 2 follow-up nudge runs ONLY the manager synthesizer (contributors MUST NOT rerun!).
+    ASSERT_TRUE(manager.nudge(id, "Add timeout budget details.", {}, DiscussionTimestamp(4000)));
+    pump_until_settled(manager, id, std::chrono::seconds(5));
+    Discussion const* const after_b2 = manager.find(id);
+    ASSERT_NE(after_b2, nullptr);
+    EXPECT_EQ(after_b2->burst_number, 2U);
+    EXPECT_EQ(after_b2->resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+    ASSERT_EQ(after_b2->turns.size(), 4U);
+    EXPECT_EQ(after_b2->turns[3].role, DiscussionTurnRole::SYNTHESIZER);
+    EXPECT_EQ(after_b2->turns[3].provider, manager_provider);
+    EXPECT_EQ(read_count(agy_contrib_count), "1");
+    EXPECT_EQ(read_count(codex_contrib_count), "1");
+    EXPECT_EQ(read_count(synth_count), "2");
+  };
+
+  run_order_scenario("synth_agy_first_agy_mgr", /*agy_first=*/true, AgentProvider::ANTIGRAVITY);
+  run_order_scenario("synth_codex_first_codex_mgr", /*agy_first=*/false, AgentProvider::CODEX);
+}
+
+TEST(DiscussionManagerTest,
+     SynthesisMixedBatchFailurePartialLaunchRestartAndArchiveReopenNudgeRecovery) {
+  std::filesystem::path const dir = unique_temp_dir("synth_recovery_suite");
+  std::filesystem::path const workspace = dir / "ws";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::path const store_file = dir / "state" / "discussions.pb";
+
+  std::filesystem::path const agy_contrib_count = dir / "agy_c.count";
+  std::filesystem::path const agy_done = dir / "agy.done";
+  std::filesystem::path const codex_contrib_count = dir / "codex_c.count";
+  std::filesystem::path const synth_prompt_log = dir / "synth_prompt.txt";
+  std::filesystem::path const codex_mode_file = dir / "codex.mode";
+  std::filesystem::path const codex_ready = dir / "codex.ready";
+
+  // Agy always succeeds (plain prose for contributor, structured JSON for synthesizer).
+  std::filesystem::path const fake_agy = write_executable_script(
+      dir / "fake_agy.sh",
+      "#!/bin/sh\n"
+      "prompt=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  if [ \"$1\" = '-p' ] && [ $# -ge 2 ]; then prompt=\"$2\"; shift 2; continue; fi\n"
+      "  shift\n"
+      "done\n"
+      "if printf '%s' \"$prompt\" | grep -q 'acting as Synthesis Manager'; then\n"
+      "  printf '%s' \"$prompt\" > '" +
+          synth_prompt_log.string() +
+          "'\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a-s\","
+          "\"status\":\"SUCCESS\",\"response\":\"Merged drafts\\n```json\\n"
+          "{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":\\\"Recovered synthesis brief\\\","
+          "\\\"points\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+          "\\\"title\\\":\\\"Recovery\\\",\\\"recommendation\\\":\\\"Preserve drafts\\\"}],"
+          "\\\"point_stances\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+          "\\\"stance\\\":\\\"support\\\",\\\"rationale\\\":\\\"Clean\\\"}]}\\n```\"}}'\n"
+          "  exit 0\n"
+          "fi\n"
+          "c=0\n"
+          "if [ -f '" +
+          agy_contrib_count.string() + "' ]; then c=$(cat '" + agy_contrib_count.string() +
+          "'); fi\n"
+          "c=$((c + 1))\n"
+          "printf '%s' \"$c\" > '" +
+          agy_contrib_count.string() +
+          "'\n"
+          "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a-c\","
+          "\"status\":\"SUCCESS\",\"response\":\"Agy committed draft preserved.\"}}'\n"
+          ": > '" +
+          agy_done.string() +
+          ".tmp'\n"
+          "mv '" +
+          agy_done.string() + ".tmp' '" + agy_done.string() + "'\n");
+
+  // Codex behavior is controlled by codex.mode: "fail", "hang", or "ok".
+  std::filesystem::path const fake_codex = write_executable_script(
+      dir / "fake_codex.sh",
+      "#!/bin/sh\n"
+      "out=''\n"
+      "while [ $# -gt 0 ]; do\n"
+      "  if [ \"$1\" = '-o' ] && [ $# -ge 2 ]; then out=\"$2\"; shift 2; continue; fi\n"
+      "  shift\n"
+      "done\n"
+      "cat >/dev/null\n"
+      "mode=$(cat '" +
+          codex_mode_file.string() +
+          "' 2>/dev/null || echo ok)\n"
+          "if [ \"$mode\" = 'fail' ]; then\n"
+          "  while [ ! -f '" +
+          agy_done.string() +
+          "' ]; do sleep 0.01; done\n"
+          "  sleep 0.05\n"
+          "  echo 'simulated codex outage' >&2\n"
+          "  exit 1\n"
+          "fi\n"
+          "if [ \"$mode\" = 'hang' ]; then\n"
+          "  trap 'exit 0' TERM INT\n"
+          "  : > '" +
+          codex_ready.string() +
+          ".tmp'\n"
+          "  mv '" +
+          codex_ready.string() + ".tmp' '" + codex_ready.string() +
+          "'\n"
+          "  sleep 10 &\n"
+          "  wait $!\n"
+          "  exit 0\n"
+          "fi\n"
+          "c=0\n"
+          "if [ -f '" +
+          codex_contrib_count.string() + "' ]; then c=$(cat '" + codex_contrib_count.string() +
+          "'); fi\n"
+          "c=$((c + 1))\n"
+          "printf '%s' \"$c\" > '" +
+          codex_contrib_count.string() +
+          "'\n"
+          "printf '%s\\n' 'Codex recovered draft.' > \"$out\"\n"
+          "printf '%s\\n' '{\"type\":\"turn.completed\"}'\n");
+
+  auto set_codex_mode = [&](std::string const& m) {
+    std::ofstream out(codex_mode_file, std::ios::trunc);
+    out << m;
+  };
+  auto read_count = [](std::filesystem::path const& p) {
+    std::ifstream in(p);
+    std::string s;
+    std::getline(in, s);
+    return s;
+  };
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {fake_agy.string()};
+  config.commands.codex = {fake_codex.string()};
+  config.scratch_directory = dir / "scratch";
+  config.cancel_grace_period = std::chrono::seconds(5);
+
+  std::string const ws_str = workspace.string();
+  DiscussionLocation const loc =
+      require_value(resolve_discussion_location(
+                        {.tray_key = "anonymous:1", .tray_label = "ws", .workspace_path = ws_str})
+                        .location);
+
+  // 1. Partial mid-batch worker launch failure rolls back cleanly, then mixed success+failure
+  // preserves Agy's committed draft, and retry runs ONLY missing Codex before synthesis!
+  {
+    set_codex_mode("fail");
+    DiscussionManager manager =
+        DiscussionManager::load_or_recover(store_file, config, DiscussionTimestamp(1000));
+    int hook_calls = 0;
+    manager.set_worker_start_hook_for_test([&hook_calls]() {
+      ++hook_calls;
+      if (hook_calls == 2) {
+        throw std::runtime_error("mid-batch thread spawn failure");
+      }
+    });
+    DiscussionId const id =
+        require_value(manager
+                          .create_and_start("Mixed batch & partial launch", loc,
+                                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                                            DiscussionTimestamp(1100))
+                          .id);
+    EXPECT_EQ(manager.find(id)->state, AgentSessionState::NEEDS_ACTION);
+    EXPECT_EQ(manager.find(id)->resolution_status, DiscussionResolutionStatus::OPERATIONAL_FAILURE);
+    EXPECT_TRUE(manager.find(id)->active_turns.empty());
+
+    // Wait briefly if rolled-back worker #1 is exiting, then clear hook and retry.
+    auto const drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (manager.has_in_flight_worker(id) && std::chrono::steady_clock::now() < drain_deadline) {
+      ::poll(nullptr, 0, 10);
+    }
+    manager.set_worker_start_hook_for_test(nullptr);
+    std::error_code ignored;
+    std::filesystem::remove(agy_contrib_count, ignored);
+    std::filesystem::remove(agy_done, ignored);
+    std::filesystem::remove(codex_contrib_count, ignored);
+
+    // Retry with Agy succeeding and Codex failing -> Agy's draft commits & is preserved!
+    ASSERT_TRUE(manager.retry(id, DiscussionTimestamp(1200)));
+    pump_until_settled(manager, id, std::chrono::seconds(5));
+    Discussion const* const after_fail = manager.find(id);
+    ASSERT_NE(after_fail, nullptr);
+    EXPECT_EQ(after_fail->state, AgentSessionState::NEEDS_ACTION);
+    EXPECT_EQ(after_fail->resolution_status, DiscussionResolutionStatus::OPERATIONAL_FAILURE);
+    ASSERT_EQ(after_fail->turns.size(), 1U);
+    EXPECT_EQ(after_fail->turns[0].provider, AgentProvider::ANTIGRAVITY);
+    EXPECT_EQ(after_fail->turns[0].role, DiscussionTurnRole::CONTRIBUTOR);
+    EXPECT_EQ(read_count(agy_contrib_count), "1");
+
+    // Fix Codex and retry -> runs ONLY missing Codex (Agy contributor count stays 1!), then
+    // dispatches manager Agy synthesizer -> SYNTHESIZED.
+    set_codex_mode("ok");
+    ASSERT_TRUE(manager.retry(id, DiscussionTimestamp(1300)));
+    pump_until_settled(manager, id, std::chrono::seconds(5));
+    Discussion const* const settled = manager.find(id);
+    ASSERT_NE(settled, nullptr);
+    EXPECT_EQ(settled->state, AgentSessionState::UNREAD_FINISHED);
+    EXPECT_EQ(settled->resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+    EXPECT_EQ(settled->turns.size(), 3U);
+    EXPECT_EQ(read_count(agy_contrib_count), "1");
+    EXPECT_EQ(read_count(codex_contrib_count), "1");
+  }
+
+  // 2. End-to-end p5 regression: archive after 1 contributor commits -> reopen -> user nudge ->
+  // runs ONLY missing contributor (never rerunning committed Agy!) -> Burst-1 synthesizer sees
+  // both drafts + user nudge -> settles cleanly to SYNTHESIZED!
+  {
+    std::filesystem::path const p5_store = dir / "state" / "p5_discussions.pb";
+    std::error_code ignored;
+    std::filesystem::remove(agy_contrib_count, ignored);
+    std::filesystem::remove(agy_done, ignored);
+    std::filesystem::remove(codex_contrib_count, ignored);
+    std::filesystem::remove(codex_ready, ignored);
+    std::filesystem::remove(synth_prompt_log, ignored);
+    set_codex_mode("hang");
+
+    DiscussionManager manager =
+        DiscussionManager::load_or_recover(p5_store, config, DiscussionTimestamp(2000));
+    DiscussionId const id =
+        require_value(manager
+                          .create_and_start("Archive mid-Burst-1 recovery", loc,
+                                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                                            DiscussionTimestamp(2100))
+                          .id);
+
+    // Wait for Agy draft to commit while Codex is still hanging.
+    auto const wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::int64_t ts = 2200;
+    while ((manager.find(id)->turns.empty() || !std::filesystem::exists(codex_ready)) &&
+           std::chrono::steady_clock::now() < wait_deadline) {
+      pollfd pfd{.fd = manager.notification_descriptor().value(), .events = POLLIN, .revents = 0};
+      if (::poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN) != 0) {
+        static_cast<void>(manager.poll_completed_turns(DiscussionTimestamp(ts)));
+        ts += 50;
+      }
+    }
+    ASSERT_EQ(manager.find(id)->turns.size(), 1U);
+    EXPECT_EQ(manager.find(id)->turns[0].provider, AgentProvider::ANTIGRAVITY);
+    EXPECT_EQ(read_count(agy_contrib_count), "1");
+
+    // Archive mid-Burst-1 (requires confirmation while Codex is running).
+    EXPECT_EQ(manager.request_archive(id, DiscussionTimestamp(2300)),
+              AgentArchiveOutcome::NEEDS_CONFIRMATION);
+    ASSERT_TRUE(manager.resolve_archive_confirmation(true, DiscussionTimestamp(2350)));
+    EXPECT_EQ(manager.find(id)->state, AgentSessionState::ARCHIVED);
+
+    // Wait for cancelled Codex worker to exit cleanly before reopening and nudging.
+    auto const exit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (manager.has_in_flight_worker(id) && std::chrono::steady_clock::now() < exit_deadline) {
+      static_cast<void>(manager.poll_completed_turns(DiscussionTimestamp(2380)));
+      ::poll(nullptr, 0, 10);
+    }
+
+    // Reopen, let Codex succeed now, and send user nudge!
+    ASSERT_TRUE(manager.reopen_archived(id, DiscussionTimestamp(2400)));
+    set_codex_mode("ok");
+    ASSERT_TRUE(
+        manager.nudge(id, "Ensure zero data loss on restart.", {}, DiscussionTimestamp(2500)));
+    pump_until_settled(manager, id, std::chrono::seconds(5));
+
+    Discussion const* const settled = manager.find(id);
+    ASSERT_NE(settled, nullptr);
+    EXPECT_EQ(settled->state, AgentSessionState::UNREAD_FINISHED);
+    EXPECT_EQ(settled->resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+    EXPECT_EQ(settled->burst_number, 1U);
+    EXPECT_EQ(settled->turns.size(), 3U);
+    // Agy contributor was NEVER rerun!
+    EXPECT_EQ(read_count(agy_contrib_count), "1");
+    EXPECT_EQ(read_count(codex_contrib_count), "1");
+    {
+      std::ifstream prompt_in(synth_prompt_log);
+      std::string const prompt_text((std::istreambuf_iterator<char>(prompt_in)),
+                                    std::istreambuf_iterator<char>());
+      EXPECT_NE(prompt_text.find("Agy committed draft preserved."), std::string::npos);
+      EXPECT_NE(prompt_text.find("Codex recovered draft."), std::string::npos);
+      EXPECT_NE(prompt_text.find("Ensure zero data loss on restart."), std::string::npos);
+    }
+  }
+
+  // 3. Restart recovery mid-Burst-1 after 1 contributor committed preserves committed draft on
+  // reload and runs ONLY the missing contributor upon retry.
+  {
+    std::filesystem::path const r_store = dir / "state" / "restart_discussions.pb";
+    std::error_code ignored;
+    std::filesystem::remove(agy_contrib_count, ignored);
+    std::filesystem::remove(agy_done, ignored);
+    std::filesystem::remove(codex_contrib_count, ignored);
+    std::filesystem::remove(codex_ready, ignored);
+    set_codex_mode("hang");
+
+    DiscussionId id("unset");
+    {
+      DiscussionManager manager =
+          DiscussionManager::load_or_recover(r_store, config, DiscussionTimestamp(3000));
+      id = require_value(manager
+                             .create_and_start("Restart mid-Burst-1", loc,
+                                               {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                                               DiscussionTimestamp(3100))
+                             .id);
+      auto const wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      std::int64_t ts = 3200;
+      while ((manager.find(id)->turns.empty() || !std::filesystem::exists(codex_ready)) &&
+             std::chrono::steady_clock::now() < wait_deadline) {
+        pollfd pfd{.fd = manager.notification_descriptor().value(), .events = POLLIN, .revents = 0};
+        if (::poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN) != 0) {
+          static_cast<void>(manager.poll_completed_turns(DiscussionTimestamp(ts)));
+          ts += 50;
+        }
+      }
+      ASSERT_EQ(manager.find(id)->turns.size(), 1U);
+      // Drop manager without cancelling/settling to simulate abrupt process restart.
+    }
+
+    set_codex_mode("ok");
+    DiscussionManager reloaded =
+        DiscussionManager::load_or_recover(r_store, config, DiscussionTimestamp(4000));
+    Discussion const* const interrupted = reloaded.find(id);
+    ASSERT_NE(interrupted, nullptr);
+    EXPECT_EQ(interrupted->state, AgentSessionState::NEEDS_ACTION);
+    EXPECT_EQ(interrupted->resolution_status, DiscussionResolutionStatus::INTERRUPTED);
+    EXPECT_EQ(interrupted->turns.size(), 1U);
+    EXPECT_TRUE(interrupted->active_turns.empty());
+
+    ASSERT_TRUE(reloaded.retry(id, DiscussionTimestamp(4100)));
+    pump_until_settled(reloaded, id, std::chrono::seconds(5));
+    Discussion const* const settled = reloaded.find(id);
+    ASSERT_NE(settled, nullptr);
+    EXPECT_EQ(settled->resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+    EXPECT_EQ(settled->turns.size(), 3U);
+    EXPECT_EQ(read_count(agy_contrib_count), "1");
+    EXPECT_EQ(read_count(codex_contrib_count), "1");
+  }
 }
 
 }  // namespace

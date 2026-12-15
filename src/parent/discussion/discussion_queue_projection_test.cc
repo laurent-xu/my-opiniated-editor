@@ -142,7 +142,7 @@ TEST(DiscussionQueueProjectionTest, ProjectsOrderingCountsPriorityQuickJumpAndPi
   DiscussionId const d_unread = require_value(
       discussions
           .create_and_start("Architecture", loc, {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                            DiscussionTimestamp(1200))
+                            DiscussionTimestamp(1200), std::nullopt, DiscussionMode::ITERATIVE)
           .id);
   pump_until_settled(discussions, d_unread);
   ASSERT_EQ(discussions.find(d_unread)->state, AgentSessionState::UNREAD_FINISHED);
@@ -479,12 +479,12 @@ TEST(DiscussionQueueProjectionTest, MixedDiscussionAndAgentPriorityOrderSurvives
                                                       .workspace_path = workspace_str,
                                                   })
                           .location);
-    disc_id =
-        require_value(discussions
-                          .create_and_start("Priority Persistence", loc,
-                                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                                            DiscussionTimestamp(1100))
-                          .id);
+    disc_id = require_value(
+        discussions
+            .create_and_start("Priority Persistence", loc,
+                              {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                              DiscussionTimestamp(1100), std::nullopt, DiscussionMode::ITERATIVE)
+            .id);
     pump_until_settled(discussions, disc_id);
 
     UnifiedQueueCoordinator queue;
@@ -624,12 +624,12 @@ TEST(DiscussionQueueProjectionTest, MalformedPersistedPriorityEntriesPreserveSta
                                                       .workspace_path = workspace_str,
                                                   })
                           .location);
-    disc_id =
-        require_value(discussions
-                          .create_and_start("Malformed priority metadata", loc,
-                                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                                            DiscussionTimestamp(1100))
-                          .id);
+    disc_id = require_value(
+        discussions
+            .create_and_start("Malformed priority metadata", loc,
+                              {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                              DiscussionTimestamp(1100), std::nullopt, DiscussionMode::ITERATIVE)
+            .id);
     pump_until_settled(discussions, disc_id);
 
     // Persist a version-2 store containing malformed control-character agent/disc priority entries
@@ -795,12 +795,12 @@ TEST(DiscussionQueueProjectionTest,
                                                       .workspace_path = workspace_str,
                                                   })
                           .location);
-    disc_id =
-        require_value(discussions
-                          .create_and_start("Stale snapshot precedence", loc,
-                                            {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
-                                            DiscussionTimestamp(1100))
-                          .id);
+    disc_id = require_value(
+        discussions
+            .create_and_start("Stale snapshot precedence", loc,
+                              {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                              DiscussionTimestamp(1100), std::nullopt, DiscussionMode::ITERATIVE)
+            .id);
     pump_until_settled(discussions, disc_id);
 
     UnifiedQueueCoordinator queue;

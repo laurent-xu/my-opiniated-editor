@@ -125,6 +125,8 @@ struct BrowserDiscussionActionPayload {
   std::string from_field;
   std::string checkpoint_id;
   std::string test_output;
+  std::string mode;
+  std::string manager_provider;
   std::uint32_t from_index = 0U;
   std::uint32_t max_turns = 0U;
   std::uint32_t from_prose_byte_offset = 0U;

@@ -33,6 +33,9 @@ struct WorktreeOverlayControls {
 
 struct DiscussionQueueStatusSummary {
   std::string topic;
+  std::string mode;
+  std::optional<std::string> manager_provider = std::nullopt;
+  std::optional<std::string> manager_provider_label = std::nullopt;
   std::string resolution_status;
   std::string resolution_label;
   std::optional<std::string> reason = std::nullopt;

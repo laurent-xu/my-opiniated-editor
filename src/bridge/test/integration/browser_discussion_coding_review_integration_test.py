@@ -143,6 +143,7 @@ class BrowserDiscussionCodingReviewIntegrationTest(unittest.TestCase):
         client.send_discussion_action(
             {
                 "action": "create",
+                "mode": "iterative",
                 "topic": "Implement safe parser guard",
                 "workspacePath": str(repo_dir),
                 "participants": ["antigravity", "codex"],

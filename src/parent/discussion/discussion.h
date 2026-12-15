@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -16,6 +17,11 @@ namespace moe::parent {
 inline constexpr std::uint32_t MAX_DISCUSSION_TURNS_PER_BURST = 6U;
 inline constexpr std::size_t MAX_DISCUSSION_TRAIL_ITEMS = 5U;
 
+enum class DiscussionMode : std::uint8_t {
+  SYNTHESIS,
+  ITERATIVE,
+};
+
 enum class DiscussionTurnVerdict : std::uint8_t {
   PROPOSAL,
   AGREED,
@@ -25,6 +31,8 @@ enum class DiscussionTurnVerdict : std::uint8_t {
 enum class DiscussionTurnRole : std::uint8_t {
   PROPOSER,
   REVIEWER,
+  CONTRIBUTOR,
+  SYNTHESIZER,
 };
 
 enum class DiscussionHardBlockKind : std::uint8_t {
@@ -41,11 +49,13 @@ enum class DiscussionPointConsensus : std::uint8_t {
   CONTROVERSIAL,
   PENDING,
   AGREED,
+  SYNTHESIZED,
 };
 
 enum class DiscussionResolutionStatus : std::uint8_t {
   IN_PROGRESS,
   VERIFIED,
+  SYNTHESIZED,
   RECOMMENDATION_WITH_DISSENT,
   UNVERIFIED_PENDING,
   NEEDS_USER_DECISION,
@@ -276,10 +286,22 @@ struct DiscussionLiveProgress {
                                        DiscussionLiveProgress const& rhs) = default;
 };
 
+struct DiscussionActiveTurn {
+  std::uint64_t attempt_id = 0U;
+  AgentProvider provider = AgentProvider::ANTIGRAVITY;
+  DiscussionTurnRole role = DiscussionTurnRole::PROPOSER;
+  std::optional<DiscussionTimestamp> started_at = std::nullopt;
+
+  [[nodiscard]] friend bool operator==(DiscussionActiveTurn const& lhs,
+                                       DiscussionActiveTurn const& rhs) = default;
+};
+
 struct Discussion {
   DiscussionId id;
   std::string topic;
   DiscussionLocation location;
+  DiscussionMode mode = DiscussionMode::SYNTHESIS;
+  std::optional<AgentProvider> manager_provider = std::nullopt;
   std::vector<AgentProvider> participants;
   AgentSessionState state = AgentSessionState::WORKING;
   DiscussionResolutionStatus resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
@@ -296,10 +318,7 @@ struct Discussion {
   std::uint64_t last_seen_summary_revision = 0U;
   std::uint64_t handoff_summary_revision = 0U;
   std::uint64_t next_attempt_id = 1U;
-  std::uint64_t active_attempt_id = 0U;
-  std::optional<AgentProvider> active_turn_provider = std::nullopt;
-  std::optional<DiscussionTurnRole> active_turn_role = std::nullopt;
-  std::optional<DiscussionTimestamp> active_turn_started_at = std::nullopt;
+  std::vector<DiscussionActiveTurn> active_turns;
   std::optional<AgentSessionId> bound_implementer_session_id = std::nullopt;
   std::optional<AgentProvider> bound_implementer_provider = std::nullopt;
   std::optional<std::string> approved_handoff_prompt = std::nullopt;
@@ -324,6 +343,27 @@ struct Discussion {
   [[nodiscard]] friend bool operator==(Discussion const& lhs, Discussion const& rhs) = default;
 };
 
+[[nodiscard]] constexpr std::string_view discussion_mode_label(DiscussionMode const mode) noexcept {
+  switch (mode) {
+    case DiscussionMode::SYNTHESIS:
+      return "Synthesis";
+    case DiscussionMode::ITERATIVE:
+      return "Back-and-forth";
+  }
+  return "Unknown";
+}
+
+[[nodiscard]] constexpr std::string_view discussion_mode_wire_name(
+    DiscussionMode const mode) noexcept {
+  switch (mode) {
+    case DiscussionMode::SYNTHESIS:
+      return "synthesis";
+    case DiscussionMode::ITERATIVE:
+      return "iterative";
+  }
+  return "synthesis";
+}
+
 [[nodiscard]] constexpr std::string_view discussion_point_consensus_label(
     DiscussionPointConsensus const consensus) noexcept {
   switch (consensus) {
@@ -333,6 +373,8 @@ struct Discussion {
       return "Pending";
     case DiscussionPointConsensus::AGREED:
       return "Agreed";
+    case DiscussionPointConsensus::SYNTHESIZED:
+      return "Synthesized";
   }
   return "Unknown";
 }
@@ -355,6 +397,8 @@ struct Discussion {
       return "Working";
     case DiscussionResolutionStatus::VERIFIED:
       return "Verified";
+    case DiscussionResolutionStatus::SYNTHESIZED:
+      return "Synthesized";
     case DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT:
       return "Recommendation with dissent";
     case DiscussionResolutionStatus::UNVERIFIED_PENDING:
@@ -376,6 +420,8 @@ struct Discussion {
       return "inProgress";
     case DiscussionResolutionStatus::VERIFIED:
       return "verified";
+    case DiscussionResolutionStatus::SYNTHESIZED:
+      return "synthesized";
     case DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT:
       return "recommendationWithDissent";
     case DiscussionResolutionStatus::UNVERIFIED_PENDING:
@@ -468,6 +514,20 @@ struct Discussion {
       return "need_user";
   }
   return "fixed";
+}
+
+[[nodiscard]] inline std::vector<AgentProvider> discussion_eligible_providers(
+    Discussion const& discussion) {
+  std::vector<AgentProvider> providers;
+  if (discussion.mode == DiscussionMode::SYNTHESIS && discussion.manager_provider.has_value()) {
+    providers.push_back(*discussion.manager_provider);
+  }
+  for (AgentProvider const participant : discussion.participants) {
+    if (std::ranges::find(providers, participant) == providers.end()) {
+      providers.push_back(participant);
+    }
+  }
+  return providers;
 }
 
 [[nodiscard]] inline CodingReviewCheckpoint const* latest_review_checkpoint(

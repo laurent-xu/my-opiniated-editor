@@ -1284,12 +1284,15 @@ std::optional<std::string> discussion_handoff_ineligible_reason(Discussion const
   }
   switch (discussion.resolution_status) {
     case DiscussionResolutionStatus::VERIFIED:
+    case DiscussionResolutionStatus::SYNTHESIZED:
     case DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT:
       break;
     case DiscussionResolutionStatus::IN_PROGRESS:
       return "Wait for the discussion to settle before handing off.";
     case DiscussionResolutionStatus::UNVERIFIED_PENDING:
-      return "Wait for peer verification before handing off.";
+      return discussion.mode == DiscussionMode::SYNTHESIS
+                 ? "Wait for synthesis to finish before handing off."
+                 : "Wait for peer verification before handing off.";
     case DiscussionResolutionStatus::NEEDS_USER_DECISION:
       return "Answer the pending user decision(s) and settle before handing off.";
     case DiscussionResolutionStatus::OPERATIONAL_FAILURE:
@@ -1474,11 +1477,18 @@ std::optional<DiscussionLiveProgress> DiscussionManager::live_progress(
     DiscussionId const& id) const {
   Discussion const* const discussion = find(id);
   if (discussion == nullptr || discussion->state != AgentSessionState::WORKING ||
-      discussion->active_attempt_id == 0U) {
+      discussion->active_turns.empty()) {
     return std::nullopt;
   }
   auto const it = live_progress_by_id.find(id.value());
-  if (it == live_progress_by_id.end() || it->second.attempt_id != discussion->active_attempt_id) {
+  if (it == live_progress_by_id.end()) {
+    return std::nullopt;
+  }
+  bool const matches_active =
+      std::ranges::any_of(discussion->active_turns, [&](DiscussionActiveTurn const& active) {
+        return active.attempt_id == it->second.attempt_id;
+      });
+  if (!matches_active) {
     return std::nullopt;
   }
   return it->second;
@@ -1488,20 +1498,27 @@ bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTi
   if (worker->has_in_flight(discussion.id)) {
     return false;
   }
-  std::optional<DiscussionDispatchPlan> const plan = next_discussion_dispatch(discussion);
-  if (!plan.has_value()) {
+  std::vector<DiscussionDispatchPlan> plans = next_discussion_dispatches(discussion);
+  if (plans.empty()) {
     return false;
   }
   Discussion const rollback_copy = discussion;
-  mark_turn_dispatched(discussion, *plan, now);
-  std::uint64_t const dispatched_attempt_id = discussion.active_attempt_id;
-  Discussion snapshot = discussion;
+  mark_turns_dispatched(discussion, plans, now);
+  if (discussion.active_turns.size() != plans.size()) {
+    discussion = rollback_copy;
+    return false;
+  }
+  for (std::size_t idx = 0U; idx < plans.size(); ++idx) {
+    plans[idx].attempt_id = discussion.active_turns[idx].attempt_id;
+  }
+  std::uint64_t const primary_attempt_id = discussion.active_turns.front().attempt_id;
+  Discussion const snapshot = discussion;
   if (!try_persist("dispatch turn")) {
     std::string const persist_error =
         notice.value_or("Failed to persist discussion turn dispatch.");
     static_cast<void>(apply_discussion_turn_failure(discussion,
                                                     DiscussionTurnFailureInput{
-                                                        .attempt_id = dispatched_attempt_id,
+                                                        .attempt_id = primary_attempt_id,
                                                         .message = persist_error,
                                                         .stderr_diagnostics = persist_error,
                                                         .blocking_tool_denial = false,
@@ -1512,23 +1529,29 @@ bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTi
     }
     return false;
   }
+  std::vector<DiscussionTurnWorkerRequest> worker_requests;
+  worker_requests.reserve(plans.size());
+  for (DiscussionDispatchPlan const& plan : plans) {
+    worker_requests.push_back(DiscussionTurnWorkerRequest{
+        .discussion_id = discussion.id,
+        .plan = plan,
+        .discussion_snapshot = snapshot,
+        .config = provider_config,
+    });
+  }
   try {
-    if (!worker->start_turn(DiscussionTurnWorkerRequest{
-            .discussion_id = discussion.id,
-            .plan = *plan,
-            .discussion_snapshot = std::move(snapshot),
-            .config = provider_config,
-        })) {
+    if (!worker->start_turns(std::move(worker_requests))) {
       discussion = rollback_copy;
       static_cast<void>(try_persist("rollback deferred dispatch"));
       return false;
     }
   } catch (std::exception const& error) {
+    worker->cancel(discussion.id);
     std::string const start_error =
         std::string("Failed to start discussion turn worker: ") + error.what();
     static_cast<void>(apply_discussion_turn_failure(discussion,
                                                     DiscussionTurnFailureInput{
-                                                        .attempt_id = dispatched_attempt_id,
+                                                        .attempt_id = primary_attempt_id,
                                                         .message = start_error,
                                                         .stderr_diagnostics = error.what(),
                                                         .blocking_tool_denial = false,
@@ -1541,13 +1564,22 @@ bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTi
     static_cast<void>(try_persist("worker start failure"));
     return false;
   }
-  seed_live_progress(discussion.id, dispatched_attempt_id, "Starting turn...", now);
+  std::string initial_activity = "Starting turn...";
+  if (plans.size() > 1U) {
+    initial_activity = "Running " + std::to_string(plans.size()) + " contributors in parallel...";
+  } else if (plans.front().role == DiscussionTurnRole::SYNTHESIZER) {
+    initial_activity = "Synthesizing contributor drafts...";
+  } else if (plans.front().role == DiscussionTurnRole::CONTRIBUTOR) {
+    initial_activity = "Running contributor draft...";
+  }
+  seed_live_progress(discussion.id, primary_attempt_id, std::move(initial_activity), now);
   return true;
 }
 
 DiscussionCreateOutcome DiscussionManager::create_and_start(
     std::string topic, DiscussionLocation location, std::vector<AgentProvider> participants,
-    DiscussionTimestamp const now, std::optional<std::string> ledger_item_id) {
+    DiscussionTimestamp const now, std::optional<std::string> ledger_item_id,
+    DiscussionMode const mode, std::optional<AgentProvider> manager_provider) {
   notice.reset();
   std::string trimmed_topic = base::trim_ascii_whitespace(std::move(topic));
   if (trimmed_topic.empty()) {
@@ -1565,8 +1597,13 @@ DiscussionCreateOutcome DiscussionManager::create_and_start(
   if (participants.empty()) {
     participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX};
   }
-  if (participants.size() != 2U || participants[0] == participants[1]) {
-    return {.error = "Discussion requires two distinct participants."};
+  if (mode == DiscussionMode::SYNTHESIS && !manager_provider.has_value()) {
+    manager_provider = AgentProvider::ANTIGRAVITY;
+  }
+  if (std::optional<std::string> const config_error =
+          validate_discussion_mode_config(mode, manager_provider, participants);
+      config_error.has_value()) {
+    return {.error = config_error};
   }
 
   std::uint64_t const previous_sequence = next_sequence;
@@ -1577,6 +1614,8 @@ DiscussionCreateOutcome DiscussionManager::create_and_start(
           .topic = std::move(trimmed_topic),
           .location = std::move(location),
           .participants = std::move(participants),
+          .mode = mode,
+          .manager_provider = manager_provider,
       },
       now);
   if (ledger_item_id.has_value() && !ledger_item_id->empty()) {
@@ -1596,34 +1635,88 @@ DiscussionCreateOutcome DiscussionManager::create_and_start(
 std::vector<DiscussionId> DiscussionManager::poll_completed_turns(DiscussionTimestamp const now) {
   std::vector<DiscussionTurnWorkerCompletion> completions = worker->take_completed();
   std::vector<DiscussionId> changed;
+
+  // Group completions per discussion so same-batch parallel fan-out results reduce
+  // deterministically (successes before failures ordered by attempt_id ascending), preserve
+  // committed drafts on failure, cancel remaining siblings, persist once, and dispatch the next
+  // step (e.g. manager SYNTHESIZER) at most once.
+  struct CompletionBatch {
+    DiscussionId discussion_id;
+    std::vector<DiscussionTurnWorkerCompletion*> items;
+  };
+  std::vector<CompletionBatch> batches;
   for (DiscussionTurnWorkerCompletion& item : completions) {
-    Discussion* const discussion = find_mutable(item.discussion_id);
+    auto batch_it = std::ranges::find_if(batches, [&](CompletionBatch const& batch) {
+      return batch.discussion_id == item.discussion_id;
+    });
+    if (batch_it == batches.end()) {
+      batches.push_back(CompletionBatch{.discussion_id = item.discussion_id, .items = {&item}});
+    } else {
+      batch_it->items.push_back(&item);
+    }
+  }
+
+  for (CompletionBatch& batch : batches) {
+    Discussion* const discussion = find_mutable(batch.discussion_id);
     if (discussion == nullptr) {
       continue;
     }
-    bool accepted = false;
-    if (item.result.payload.has_value()) {
-      accepted =
-          apply_discussion_turn(*discussion,
-                                DiscussionTurnCommitInput{
-                                    .attempt_id = item.plan.attempt_id,
-                                    .provider = item.plan.provider,
-                                    .role = item.plan.role,
-                                    .payload = std::move(*item.result.payload),
-                                    .stderr_diagnostics = std::move(item.result.stderr_diagnostics),
-                                    .tool_denial_detected = item.result.tool_denial_detected,
-                                    .dispatched_nudge_sequence = item.plan.max_nudge_sequence,
-                                },
-                                now);
-    } else if (item.result.failure.has_value()) {
-      item.result.failure->attempt_id = item.plan.attempt_id;
-      accepted = apply_discussion_turn_failure(*discussion, *item.result.failure, now);
+    std::ranges::stable_sort(batch.items, [](DiscussionTurnWorkerCompletion const* lhs,
+                                             DiscussionTurnWorkerCompletion const* rhs) {
+      bool const lhs_ok = lhs->result.payload.has_value();
+      bool const rhs_ok = rhs->result.payload.has_value();
+      if (lhs_ok != rhs_ok) {
+        return lhs_ok;
+      }
+      return lhs->plan.attempt_id < rhs->plan.attempt_id;
+    });
+
+    bool any_accepted = false;
+    for (DiscussionTurnWorkerCompletion* const item_ptr : batch.items) {
+      DiscussionTurnWorkerCompletion& item = *item_ptr;
+      bool accepted = false;
+      if (item.result.payload.has_value()) {
+        accepted = apply_discussion_turn(
+            *discussion,
+            DiscussionTurnCommitInput{
+                .attempt_id = item.plan.attempt_id,
+                .provider = item.plan.provider,
+                .role = item.plan.role,
+                .payload = std::move(*item.result.payload),
+                .stderr_diagnostics = std::move(item.result.stderr_diagnostics),
+                .tool_denial_detected = item.result.tool_denial_detected,
+                .dispatched_nudge_sequence = item.plan.max_nudge_sequence,
+            },
+            now);
+      } else if (item.result.failure.has_value()) {
+        item.result.failure->attempt_id = item.plan.attempt_id;
+        accepted = apply_discussion_turn_failure(*discussion, *item.result.failure, now);
+      }
+      if (accepted) {
+        any_accepted = true;
+      }
     }
 
-    if (!accepted) {
+    if (!any_accepted) {
       continue;
     }
-    clear_live_progress(discussion->id);
+    if (discussion->active_turns.empty()) {
+      if (discussion->state != AgentSessionState::WORKING) {
+        worker->cancel(discussion->id);
+      }
+      clear_live_progress(discussion->id);
+    } else {
+      auto const prog_it = live_progress_by_id.find(discussion->id.value());
+      bool const prog_still_active =
+          prog_it != live_progress_by_id.end() &&
+          std::ranges::any_of(discussion->active_turns, [&](DiscussionActiveTurn const& active) {
+            return active.attempt_id == prog_it->second.attempt_id;
+          });
+      if (!prog_still_active) {
+        seed_live_progress(discussion->id, discussion->active_turns.front().attempt_id,
+                           "Waiting for remaining contributor...", now);
+      }
+    }
     if (pending_archive.has_value() && pending_archive->id == discussion->id &&
         discussion->state != AgentSessionState::WORKING) {
       pending_archive.reset();
@@ -1633,10 +1726,9 @@ std::vector<DiscussionId> DiscussionManager::poll_completed_turns(DiscussionTime
       changed.push_back(discussion->id);
     }
 
-    // Dispatch next turn in the burst if still active, otherwise persist settled boundary.
-    if (!maybe_dispatch_next(*discussion, now)) {
-      static_cast<void>(try_persist("commit turn"));
-    }
+    // Persist the reduced state once before dispatching the next step (e.g. manager SYNTHESIZER).
+    static_cast<void>(try_persist("commit turn"));
+    static_cast<void>(maybe_dispatch_next(*discussion, now));
   }
 
   // Drain completed coding review passes as well.
@@ -1720,14 +1812,27 @@ std::vector<DiscussionId> DiscussionManager::poll_live_progress(DiscussionTimest
   for (DiscussionTurnWorkerProgress& item : updates) {
     Discussion const* const discussion = find(item.discussion_id);
     if (discussion == nullptr || discussion->state != AgentSessionState::WORKING ||
-        discussion->active_attempt_id == 0U || discussion->active_attempt_id != item.attempt_id) {
+        discussion->active_turns.empty()) {
+      continue;
+    }
+    auto const active_it = std::ranges::find_if(
+        discussion->active_turns,
+        [&](DiscussionActiveTurn const& active) { return active.attempt_id == item.attempt_id; });
+    if (active_it == discussion->active_turns.end()) {
       continue;
     }
     if (item.update.summary.empty()) {
       continue;
     }
+    std::string summary = discussion->active_turns.size() > 1U
+                              ? std::string(agent_provider_display_name(active_it->provider)) +
+                                    ": " + item.update.summary
+                              : item.update.summary;
     DiscussionLiveProgress& entry = live_progress_by_id[discussion->id.value()];
-    if (entry.attempt_id != item.attempt_id) {
+    bool const entry_in_current_batch = std::ranges::any_of(
+        discussion->active_turns,
+        [&](DiscussionActiveTurn const& active) { return active.attempt_id == entry.attempt_id; });
+    if (!entry_in_current_batch) {
       entry = DiscussionLiveProgress{
           .attempt_id = item.attempt_id,
           .current_activity = {},
@@ -1735,14 +1840,16 @@ std::vector<DiscussionId> DiscussionManager::poll_live_progress(DiscussionTimest
           .updated_at = now,
           .step_count = 0U,
       };
+    } else {
+      entry.attempt_id = item.attempt_id;
     }
     if (item.update.counts_as_step) {
       ++entry.step_count;
     }
-    entry.current_activity = item.update.summary;
+    entry.current_activity = summary;
     entry.updated_at = now;
-    if (entry.recent_activities.empty() || entry.recent_activities.back() != item.update.summary) {
-      entry.recent_activities.push_back(std::move(item.update.summary));
+    if (entry.recent_activities.empty() || entry.recent_activities.back() != summary) {
+      entry.recent_activities.push_back(std::move(summary));
       if (entry.recent_activities.size() > MAX_RECENT_ACTIVITIES) {
         entry.recent_activities.erase(entry.recent_activities.begin());
       }

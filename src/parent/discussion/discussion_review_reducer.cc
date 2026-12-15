@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "src/base/ascii_whitespace.h"
+#include "src/parent/discussion/discussion_reducer.h"
 
 namespace moe::parent {
 namespace {
@@ -28,6 +29,7 @@ int consensus_rank(DiscussionPointConsensus const consensus) noexcept {
     case DiscussionPointConsensus::PENDING:
       return 1;
     case DiscussionPointConsensus::AGREED:
+    case DiscussionPointConsensus::SYNTHESIZED:
       return 2;
   }
   return 3;
@@ -93,6 +95,10 @@ std::optional<AgentProvider> resolve_coding_reviewer_provider(
     return std::nullopt;
   }
   AgentProvider const implementer = *discussion.bound_implementer_provider;
+  if (discussion.mode == DiscussionMode::SYNTHESIS && discussion.manager_provider.has_value() &&
+      *discussion.manager_provider != implementer) {
+    return discussion.manager_provider;
+  }
   for (AgentProvider const participant : discussion.participants) {
     if (participant != implementer) {
       return participant;
@@ -172,7 +178,7 @@ CodingReviewStartResult start_coding_review_checkpoint(Discussion& discussion,
   if (!reviewer.has_value()) {
     return {.error = "Unable to determine cross-provider reviewer for this discussion."};
   }
-  if (discussion.state == AgentSessionState::WORKING || discussion.active_attempt_id != 0U) {
+  if (discussion.state == AgentSessionState::WORKING || !discussion.active_turns.empty()) {
     return {.error = "Wait for the active discussion or review turn to finish first."};
   }
   if (CodingReviewCheckpoint const* const existing = latest_review_checkpoint(discussion);
@@ -218,9 +224,12 @@ CodingReviewStartResult start_coding_review_checkpoint(Discussion& discussion,
   discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
   discussion.needs_action_reason = std::nullopt;
   discussion.status_detail = "Reviewing diff (" + checkpoint_id.value() + ", pass 1)";
-  discussion.active_turn_provider = reviewer;
-  discussion.active_turn_role = DiscussionTurnRole::REVIEWER;
-  discussion.active_turn_started_at = now;
+  discussion.active_turns = {DiscussionActiveTurn{
+      .attempt_id = attempt_id,
+      .provider = *reviewer,
+      .role = DiscussionTurnRole::REVIEWER,
+      .started_at = now,
+  }};
   ++discussion.summary_revision;
   discussion.state_entered_at = now;
   discussion.last_activity_at = now;
@@ -269,9 +278,7 @@ bool apply_coding_review_pass_result(Discussion& discussion,
   checkpoint->burst_turns_completed += 1U;
   checkpoint->updated_at = now;
 
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+  discussion.active_turns.clear();
   discussion.last_activity_at = now;
   discussion.state_entered_at = now;
 
@@ -392,7 +399,13 @@ bool apply_coding_review_pass_result(Discussion& discussion,
       checkpoint->status = ReviewCheckpointStatus::VERIFIED;
       checkpoint->status_notice = std::nullopt;
       discussion.state = AgentSessionState::UNREAD_FINISHED;
-      discussion.resolution_status = DiscussionResolutionStatus::VERIFIED;
+      if (discussion.mode == DiscussionMode::SYNTHESIS) {
+        discussion.resolution_status = is_brief_synthesized(discussion)
+                                           ? DiscussionResolutionStatus::SYNTHESIZED
+                                           : DiscussionResolutionStatus::UNVERIFIED_PENDING;
+      } else {
+        discussion.resolution_status = DiscussionResolutionStatus::VERIFIED;
+      }
       discussion.needs_action_reason = std::nullopt;
       discussion.status_detail = "Diff verified (" + checkpoint->id.value() + ")";
     }
@@ -488,9 +501,7 @@ bool apply_coding_review_pass_failure(Discussion& discussion,
   checkpoint->status_notice = input.message;
   checkpoint->updated_at = now;
 
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+  discussion.active_turns.clear();
   discussion.state = AgentSessionState::NEEDS_ACTION;
   discussion.resolution_status = DiscussionResolutionStatus::OPERATIONAL_FAILURE;
   discussion.needs_action_reason = input.blocking_tool_denial
@@ -515,9 +526,7 @@ bool cancel_active_coding_review_pass(Discussion& discussion, DiscussionTimestam
   checkpoint->status_notice = "Review pass canceled.";
   checkpoint->updated_at = now;
 
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+  discussion.active_turns.clear();
   discussion.state = AgentSessionState::UNREAD_FINISHED;
   discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
   discussion.needs_action_reason = std::nullopt;
@@ -708,9 +717,12 @@ ImplementerReviewReplyOutcome apply_implementer_review_reply(
   discussion.needs_action_reason = std::nullopt;
   discussion.status_detail = "Re-reviewing diff (" + checkpoint->id.value() + ", pass " +
                              std::to_string(checkpoint->pass_number) + ")";
-  discussion.active_turn_provider = checkpoint->reviewer_provider;
-  discussion.active_turn_role = DiscussionTurnRole::REVIEWER;
-  discussion.active_turn_started_at = now;
+  discussion.active_turns = {DiscussionActiveTurn{
+      .attempt_id = attempt_id,
+      .provider = checkpoint->reviewer_provider,
+      .role = DiscussionTurnRole::REVIEWER,
+      .started_at = now,
+  }};
   ++discussion.summary_revision;
 
   return ImplementerReviewReplyOutcome{

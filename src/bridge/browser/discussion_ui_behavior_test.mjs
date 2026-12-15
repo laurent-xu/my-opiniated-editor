@@ -12292,6 +12292,387 @@ async function testDesktopAndMobileLiveTurnProgressBanner() {
   }
 }
 
+async function testDesktopAndMobileSynthesisModeUi() {
+  // 1. Desktop create dialog: defaults, manager/contributor validation, Codex manager, Back-and-forth,
+  //    parallel activeTurns banner, SYNTHESIZED status badge, and manager-union handoff choices.
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(BROWSER_DISCUSSION_JS, env.ctx);
+      vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          agentQueue: {
+            sidePaneOpen: true,
+            activeWorkspacePath: "/tmp/synth-repo",
+            activeWorkspaceIsGit: true,
+            sessions: [],
+          },
+          panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+        }),
+      );
+
+      const createBtn = env.document.getElementById("agent-launch-discussion");
+      const createDialog = env.document.getElementById("discussion-create-dialog");
+      const topicInput = env.document.getElementById("discussion-create-topic");
+      const submitBtn = env.document.getElementById("discussion-create-submit");
+      const modeEl = env.document.getElementById("discussion-create-mode");
+      const managerEl = env.document.getElementById("discussion-create-manager");
+      const contributorsEl = env.document.getElementById("discussion-create-contributors");
+      const errorEl = env.document.getElementById("discussion-create-contributors-error");
+      const synthFieldsEl = env.document.getElementById("discussion-create-synthesis-fields");
+      const iterFieldsEl = env.document.getElementById("discussion-create-iterative-fields");
+
+      // Default submit sends Synthesis with Agy manager and [Agy, Codex] contributors.
+      createBtn.click();
+      assert.equal(createDialog.open, true);
+      assert.equal(synthFieldsEl.hidden, false);
+      assert.equal(iterFieldsEl.hidden, true);
+      assert.equal(submitBtn.disabled, false);
+      topicInput.value = "Default synthesis test";
+      ws.sent.length = 0;
+      submitBtn.click();
+      const defaultCreate = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create",
+      );
+      assert.ok(defaultCreate, "Desktop default synthesis create must be sent");
+      assert.equal(defaultCreate.json.mode, "synthesis");
+      assert.equal(defaultCreate.json.managerProvider, "antigravity");
+      assert.deepEqual(defaultCreate.json.participants, ["antigravity", "codex"]);
+
+      // Reopen: switch Manager to Codex, toggle Agy off -> only Codex left -> blocked with error!
+      createBtn.click();
+      managerEl.querySelector('button[data-manager="codex"]').click();
+      contributorsEl.querySelector('button[data-contributor="antigravity"]').click();
+      assert.equal(submitBtn.disabled, true, "Only-manager contributor must disable submit");
+      assert.equal(errorEl.hidden, false, "Inline validation error must be visible");
+      topicInput.value = "Blocked invalid synthesis";
+      ws.sent.length = 0;
+      submitBtn.click();
+      assert.equal(
+        env.decodedFrames(ws).filter((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create").length,
+        0,
+        "Invalid synthesis selection must not send create action",
+      );
+
+      // Toggle Agy and Claude on, Codex off -> valid [antigravity, claude] with manager codex!
+      contributorsEl.querySelector('button[data-contributor="antigravity"]').click();
+      contributorsEl.querySelector('button[data-contributor="claude"]').click();
+      contributorsEl.querySelector('button[data-contributor="codex"]').click();
+      assert.equal(submitBtn.disabled, false);
+      assert.equal(errorEl.hidden, true);
+      topicInput.value = "Codex manager with Agy+Claude";
+      ws.sent.length = 0;
+      submitBtn.click();
+      const codexCreate = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create",
+      );
+      assert.ok(codexCreate);
+      assert.equal(codexCreate.json.mode, "synthesis");
+      assert.equal(codexCreate.json.managerProvider, "codex");
+      assert.deepEqual(codexCreate.json.participants, ["antigravity", "claude"]);
+
+      // Reopen: switch to Back-and-forth mode -> sends mode="iterative" without managerProvider.
+      createBtn.click();
+      modeEl.querySelector('button[data-mode="iterative"]').click();
+      assert.equal(synthFieldsEl.hidden, true);
+      assert.equal(iterFieldsEl.hidden, false);
+      findButtonByText(
+        env.document.getElementById("discussion-create-participants"),
+        "Codex + Claude",
+      ).click();
+      topicInput.value = "Iterative mode create";
+      ws.sent.length = 0;
+      submitBtn.click();
+      const iterCreate = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create",
+      );
+      assert.ok(iterCreate);
+      assert.equal(iterCreate.json.mode, "iterative");
+      assert.equal(iterCreate.json.managerProvider, undefined);
+      assert.deepEqual(iterCreate.json.participants, ["codex", "claude"]);
+
+      // Parallel activeTurns banner + SYNTHESIZED detail + manager-union handoff dialog.
+      const startedAt = Date.now() - 20000;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "openDiscussion", discussionId: "disc-synth-1" }),
+      );
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: {
+            id: "disc-synth-1",
+            topic: "Parallel fan-out banner",
+            mode: "synthesis",
+            modeLabel: "Synthesis",
+            managerProvider: "codex",
+            managerProviderLabel: "Codex",
+            state: "working",
+            stateLabel: "Working",
+            resolutionStatus: "inProgress",
+            resolutionLabel: "In progress",
+            burstNumber: 1,
+            burstInProgress: true,
+            summaryRevision: 1,
+            turnCount: 0,
+            workspacePath: "/tmp/synth-repo",
+            isGitRepository: true,
+            participants: [
+              { wire: "antigravity", label: "Agy" },
+              { wire: "claude", label: "Claude" },
+            ],
+            activeTurns: [
+              { attemptId: "1", provider: "antigravity", providerLabel: "Agy", role: "contributor", startedAtMs: String(startedAt) },
+              { attemptId: "2", provider: "claude", providerLabel: "Claude", role: "contributor", startedAtMs: String(startedAt) },
+            ],
+            activeTurnProvider: "antigravity",
+            activeTurnProviderLabel: "Agy",
+            activeTurnRole: "contributor",
+            activeTurnStartedAtMs: String(startedAt),
+            points: [],
+            decisions: [],
+            nudges: [],
+          },
+        }),
+      );
+      const banner = env.document.getElementById("discussion-status-banner");
+      assert.ok(
+        banner.textContent.includes("Running in parallel: Agy (contributor), Claude (contributor)"),
+        `Desktop banner must list parallel active turns; got: ${banner.textContent}`,
+      );
+
+      // Settle to SYNTHESIZED and verify badge, handoff eligibility, and union implementer choices.
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: {
+            id: "disc-synth-1",
+            topic: "Parallel fan-out banner",
+            mode: "synthesis",
+            modeLabel: "Synthesis",
+            managerProvider: "codex",
+            managerProviderLabel: "Codex",
+            state: "unread",
+            stateLabel: "Finished",
+            resolutionStatus: "synthesized",
+            resolutionLabel: "Synthesized",
+            burstNumber: 1,
+            burstInProgress: false,
+            summaryRevision: 4,
+            turnCount: 3,
+            workspacePath: "/tmp/synth-repo",
+            isGitRepository: true,
+            currentBrief: "Synthesized brief ready for handoff.",
+            handoffPromptPreview: "Implement synthesized brief.",
+            participants: [
+              { wire: "antigravity", label: "Agy" },
+              { wire: "claude", label: "Claude" },
+            ],
+            points: [
+              {
+                pointId: "p1",
+                revision: 1,
+                title: "Design",
+                recommendation: "Ship synthesis",
+                consensus: "synthesized",
+                consensusLabel: "Synthesized",
+                stances: [{ provider: "codex", providerLabel: "Codex", stance: "support", stanceLabel: "Support", rationale: "Clean" }],
+              },
+            ],
+            decisions: [],
+            nudges: [],
+          },
+        }),
+      );
+      const headerMeta = env.document.getElementById("discussion-header-meta");
+      assert.ok(headerMeta.querySelector(".disc-res-synthesized"), "Header must render disc-res-synthesized badge");
+      assert.ok(headerMeta.textContent.includes("Manager: Codex"), "Header must show Manager pill");
+      const handoffBtn = findButtonByText(env.document.getElementById("discussion-header-actions"), "Hand off");
+      assert.ok(handoffBtn && !handoffBtn.disabled, "SYNTHESIZED discussion must be handoff-eligible");
+      handoffBtn.click();
+      const handoffProviders = env.document.getElementById("discussion-handoff-providers");
+      const handoffLabels = Array.from(handoffProviders.querySelectorAll("button")).map((b) => b.textContent);
+      assert.deepEqual(
+        handoffLabels,
+        ["Codex", "Agy", "Claude"],
+        "Handoff choices must include unique union {managerProvider} U participants",
+      );
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // 2. Mobile create sheet, parallel activeTurns banner, SYNTHESIZED status, and manager-union handoff.
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          agentQueue: {
+            sidePaneOpen: true,
+            activeWorkspacePath: "/tmp/mobile-synth",
+            activeWorkspaceIsGit: true,
+            sessions: [],
+          },
+          panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+        }),
+      );
+
+      env.document.getElementById("mobile-new-btn").click();
+      env.document.getElementById("mobile-provider-picker").querySelector('button[data-provider="discussion"]').click();
+      const launchBtn = env.document.getElementById("mobile-launch-btn");
+      const promptInput = env.document.getElementById("mobile-initial-prompt");
+      const managerEl = env.document.getElementById("mobile-discussion-manager");
+      const contributorsEl = env.document.getElementById("mobile-discussion-contributors");
+      const modeEl = env.document.getElementById("mobile-discussion-mode");
+
+      // Select Codex manager, toggle Agy off -> disabled; enable Claude, disable Codex -> sends custom synthesis.
+      managerEl.querySelector('button[data-disc-manager="codex"]').click();
+      contributorsEl.querySelector('button[data-disc-contributor="antigravity"]').click();
+      assert.equal(launchBtn.disabled, true, "Mobile must block only-manager contributor");
+      contributorsEl.querySelector('button[data-disc-contributor="claude"]').click();
+      contributorsEl.querySelector('button[data-disc-contributor="codex"]').click();
+      assert.equal(launchBtn.disabled, false);
+      promptInput.value = "Mobile codex synthesis";
+      ws.sent.length = 0;
+      launchBtn.click();
+      const mobSynth = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create",
+      );
+      assert.ok(mobSynth);
+      assert.equal(mobSynth.json.mode, "synthesis");
+      assert.equal(mobSynth.json.managerProvider, "codex");
+      assert.deepEqual(mobSynth.json.participants, ["claude"]);
+
+      // Reopen mobile new sheet: defaults reset to synthesis, switch to iterative -> sends mode="iterative".
+      env.document.getElementById("mobile-new-btn").click();
+      modeEl.querySelector('button[data-disc-mode="iterative"]').click();
+      promptInput.value = "Mobile iterative";
+      ws.sent.length = 0;
+      launchBtn.click();
+      const mobIter = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create",
+      );
+      assert.ok(mobIter);
+      assert.equal(mobIter.json.mode, "iterative");
+      assert.equal(mobIter.json.managerProvider, undefined);
+
+      // Mobile parallel activeTurns banner + SYNTHESIZED detail + manager-union handoff.
+      const startedAt = Date.now() - 15000;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "openDiscussion", discussionId: "disc-msynth" }),
+      );
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: {
+            id: "disc-msynth",
+            topic: "Mobile parallel synthesis",
+            mode: "synthesis",
+            modeLabel: "Synthesis",
+            managerProvider: "codex",
+            managerProviderLabel: "Codex",
+            state: "working",
+            stateLabel: "Working",
+            resolutionStatus: "inProgress",
+            resolutionLabel: "In progress",
+            burstNumber: 1,
+            burstInProgress: true,
+            summaryRevision: 1,
+            turnCount: 0,
+            workspacePath: "/tmp/mobile-synth",
+            isGitRepository: true,
+            participants: [
+              { wire: "antigravity", label: "Agy" },
+              { wire: "claude", label: "Claude" },
+            ],
+            activeTurns: [
+              { attemptId: "1", provider: "antigravity", providerLabel: "Agy", role: "contributor", startedAtMs: String(startedAt) },
+              { attemptId: "2", provider: "claude", providerLabel: "Claude", role: "contributor", startedAtMs: String(startedAt) },
+            ],
+            activeTurnStartedAtMs: String(startedAt),
+            points: [],
+            decisions: [],
+            nudges: [],
+          },
+        }),
+      );
+      const mobBanner = env.document.getElementById("mobile-discussion-banner");
+      assert.ok(
+        mobBanner.textContent.includes("Running in parallel: Agy (contributor), Claude (contributor)"),
+        `Mobile banner must show parallel active turns; got: ${mobBanner.textContent}`,
+      );
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: {
+            id: "disc-msynth",
+            topic: "Mobile parallel synthesis",
+            mode: "synthesis",
+            modeLabel: "Synthesis",
+            managerProvider: "codex",
+            managerProviderLabel: "Codex",
+            state: "unread",
+            stateLabel: "Finished",
+            resolutionStatus: "synthesized",
+            resolutionLabel: "Synthesized",
+            burstNumber: 1,
+            burstInProgress: false,
+            summaryRevision: 3,
+            turnCount: 3,
+            workspacePath: "/tmp/mobile-synth",
+            isGitRepository: true,
+            currentBrief: "Mobile synthesized brief.",
+            handoffPromptPreview: "Implement mobile brief.",
+            participants: [
+              { wire: "antigravity", label: "Agy" },
+              { wire: "claude", label: "Claude" },
+            ],
+            points: [],
+            decisions: [],
+            nudges: [],
+          },
+        }),
+      );
+      const mobBody = env.document.getElementById("mobile-discussion-body");
+      assert.ok(mobBody.querySelector(".pill-synthesized"), "Mobile detail must render pill-synthesized");
+      const mobHandoffBtn = findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off");
+      assert.ok(mobHandoffBtn && !mobHandoffBtn.disabled, "Mobile SYNTHESIZED must enable Hand off");
+      mobHandoffBtn.click();
+      const mobProviders = Array.from(
+        env.document.getElementById("mobile-handoff-providers").querySelectorAll("button"),
+      ).map((b) => b.textContent);
+      assert.deepEqual(mobProviders, ["Codex", "Agy", "Claude"]);
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -12316,6 +12697,7 @@ async function main() {
   await testDesktopAndMobileSlice3CodingReviewUi();
   await testDesktopSlice4QuoteIntoDiscussion();
   await testDesktopAndMobileLiveTurnProgressBanner();
+  await testDesktopAndMobileSynthesisModeUi();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

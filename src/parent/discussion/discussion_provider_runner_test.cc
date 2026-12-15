@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "src/parent/discussion/discussion_prompt_builder.h"
 #include "src/parent/discussion/discussion_reducer.h"
 #include "src/parent/discussion/discussion_store.h"
 
@@ -280,6 +281,7 @@ TEST(DiscussionProviderRunnerTest, RunsFakeMultiRoundConvergenceInNonGitExternal
                   .workspace_path = workspace,
                   .is_git_repository = false,
               },
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(1000));
 
@@ -521,6 +523,7 @@ TEST(DiscussionProviderRunnerTest, SetupFailureMapsToRetryableOperationalFailure
                   .is_git_repository = false,
               },
           .participants = {AgentProvider::CODEX, AgentProvider::ANTIGRAVITY},
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(1000));
 
@@ -532,7 +535,7 @@ TEST(DiscussionProviderRunnerTest, SetupFailureMapsToRetryableOperationalFailure
 
   EXPECT_EQ(discussion.state, AgentSessionState::NEEDS_ACTION);
   EXPECT_EQ(discussion.needs_action_reason, DiscussionNeedsActionReason::OPERATIONAL_FAILURE);
-  EXPECT_FALSE(discussion.active_turn_provider.has_value());
+  EXPECT_TRUE(discussion.active_turns.empty());
   EXPECT_TRUE(retry_discussion_turn(discussion, DiscussionTimestamp(3000)));
 }
 
@@ -606,6 +609,7 @@ TEST(DiscussionProviderRunnerTest, RoutesConflictingReviewerBriefRewriteThroughR
                   .workspace_path = workspace,
                   .is_git_repository = false,
               },
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(1000));
 
@@ -980,6 +984,143 @@ TEST(DiscussionProviderRunnerTest, MissingProviderExecutableSurfacesClearPathDia
             std::string::npos);
   EXPECT_NE(res.stderr_diagnostics.find("definitely-nonexistent-agy-binary-xyz"),
             std::string::npos);
+}
+
+TEST(DiscussionProviderRunnerTest,
+     SynthesisContributorSkipsTrailerAndSynthesizerUsesRepairAndDrafts) {
+  std::filesystem::path const root = unique_temp_dir("synthesis_runner");
+  std::filesystem::path const workspace = root / "ws";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::path const agy_count_file = root / "agy.count";
+  std::filesystem::path const synth_count_file = root / "synth.count";
+
+  DiscussionLocation const loc{
+      .tray_key = "anonymous:1",
+      .tray_label = "demo",
+      .workspace_path = workspace,
+      .is_git_repository = false,
+  };
+
+  // 1. Plain-prose CONTRIBUTOR returns plain text with NO JSON trailer and runs ZERO repair retry.
+  std::filesystem::path const plain_agy = write_executable_script(
+      root / "plain_agy.sh",
+      "count=0\n"
+      "if [ -f '" +
+          agy_count_file.string() + "' ]; then count=$(cat '" + agy_count_file.string() +
+          "'); fi\n"
+          "count=$((count + 1))\n"
+          "printf '%s' \"$count\" > '" +
+          agy_count_file.string() +
+          "'\n"
+          "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"Independent prose answer without any JSON block.\"}}'\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {plain_agy.string()};
+  config.scratch_directory = root / "scratch";
+  config.turn_timeout = std::chrono::seconds(10);
+
+  DiscussionTurnExecutionContext contrib_ctx;
+  contrib_ctx.role = DiscussionTurnRole::CONTRIBUTOR;
+  DiscussionTurnExecutionResult const contrib_ok = execute_discussion_turn(
+      AgentProvider::ANTIGRAVITY, loc, "initial topic", 1U, config, nullptr, contrib_ctx);
+  EXPECT_FALSE(contrib_ok.failure.has_value());
+  EXPECT_FALSE(contrib_ok.used_repair_retry);
+  ASSERT_TRUE(contrib_ok.payload.has_value());
+  EXPECT_EQ(require_value(contrib_ok.payload).prose,
+            "Independent prose answer without any JSON block.");
+  {
+    std::ifstream in(agy_count_file);
+    std::string calls;
+    std::getline(in, calls);
+    EXPECT_EQ(calls, "1");
+  }
+
+  // 2. Empty/whitespace-only CONTRIBUTOR output still fails cleanly without repair retry.
+  std::filesystem::path const empty_agy = write_executable_script(
+      root / "empty_agy.sh",
+      "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+      "\"response\":\"   \\n\\t  \"}}'\n");
+  config.commands.antigravity = {empty_agy.string()};
+  DiscussionTurnExecutionResult const contrib_empty = execute_discussion_turn(
+      AgentProvider::ANTIGRAVITY, loc, "initial topic", 1U, config, nullptr, contrib_ctx);
+  EXPECT_FALSE(contrib_empty.payload.has_value());
+  EXPECT_FALSE(contrib_empty.used_repair_retry);
+  ASSERT_TRUE(contrib_empty.failure.has_value());
+
+  // 3. SYNTHESIZER runs repair retry on missing trailer and accepts repaired Proposer-shaped JSON.
+  std::filesystem::path const repair_synth = write_executable_script(
+      root / "repair_synth.sh",
+      "count=0\n"
+      "if [ -f '" +
+          synth_count_file.string() + "' ]; then count=$(cat '" + synth_count_file.string() +
+          "'); fi\n"
+          "count=$((count + 1))\n"
+          "printf '%s' \"$count\" > '" +
+          synth_count_file.string() +
+          "'\n"
+          "if [ \"$count\" -eq 1 ]; then\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"Synthesized narrative missing trailer\"}}'\n"
+          "else\n"
+          "  printf '%s\\n' '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\","
+          "\"response\":\"```json\\n{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":"
+          "\\\"Synthesized repaired brief\\\",\\\"points\\\":[{\\\"point_id\\\":\\\"p1\\\","
+          "\\\"revision\\\":1,\\\"title\\\":\\\"Design\\\",\\\"recommendation\\\":\\\"Ship\\\"}],"
+          "\\\"point_stances\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+          "\\\"stance\\\":\\\"support\\\",\\\"rationale\\\":\\\"Solid\\\"}]}\\n```\"}}'\n"
+          "fi\n");
+  config.commands.antigravity = {repair_synth.string()};
+
+  Discussion synth_disc = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-synth-runner"),
+          .topic = "Synthesize two drafts",
+          .location = loc,
+      },
+      DiscussionTimestamp(1000));
+  std::vector<DiscussionDispatchPlan> const fanout = next_discussion_dispatches(synth_disc);
+  ASSERT_EQ(fanout.size(), 2U);
+  mark_turns_dispatched(synth_disc, fanout, DiscussionTimestamp(1010));
+  for (std::size_t idx = 0U; idx < fanout.size(); ++idx) {
+    ParsedDiscussionTurnPayload draft;
+    draft.verdict = DiscussionTurnVerdict::PROPOSAL;
+    draft.prose = "Contributor draft #" + std::to_string(idx + 1U);
+    ASSERT_TRUE(apply_discussion_turn(synth_disc,
+                                      DiscussionTurnCommitInput{
+                                          .attempt_id = fanout[idx].attempt_id,
+                                          .provider = fanout[idx].provider,
+                                          .role = fanout[idx].role,
+                                          .payload = std::move(draft),
+                                          .stderr_diagnostics = {},
+                                          .tool_denial_detected = false,
+                                          .dispatched_nudge_sequence = 0U,
+                                      },
+                                      DiscussionTimestamp(1020 + static_cast<std::int64_t>(idx))));
+  }
+  std::vector<DiscussionDispatchPlan> const synth_plans = next_discussion_dispatches(synth_disc);
+  ASSERT_EQ(synth_plans.size(), 1U);
+  mark_turns_dispatched(synth_disc, synth_plans, DiscussionTimestamp(1050));
+
+  std::string const synth_prompt = build_discussion_turn_prompt(
+      synth_disc, synth_plans[0].provider, synth_plans[0].role, synth_plans[0].turn_number);
+  EXPECT_NE(synth_prompt.find("Contributor draft #1"), std::string::npos);
+  EXPECT_NE(synth_prompt.find("Contributor draft #2"), std::string::npos);
+
+  DiscussionTurnExecutionContext synth_ctx;
+  synth_ctx.role = DiscussionTurnRole::SYNTHESIZER;
+  synth_ctx.current_points = synth_disc.current_points;
+  synth_ctx.semantic_validator = [&](ParsedDiscussionTurnPayload const& candidate) {
+    return validate_turn_payload_for_dispatch(synth_disc, synth_plans[0].role, candidate);
+  };
+  DiscussionTurnExecutionResult const synth_res =
+      execute_discussion_turn(synth_plans[0].provider, loc, synth_prompt,
+                              synth_plans[0].turn_number, config, nullptr, synth_ctx);
+  EXPECT_TRUE(synth_res.used_repair_retry);
+  EXPECT_FALSE(synth_res.failure.has_value());
+  ASSERT_TRUE(synth_res.payload.has_value());
+  EXPECT_EQ(require_value(synth_res.payload).brief, "Synthesized repaired brief");
+  EXPECT_EQ(require_value(synth_res.payload).prose, "Synthesized narrative missing trailer");
 }
 
 }  // namespace

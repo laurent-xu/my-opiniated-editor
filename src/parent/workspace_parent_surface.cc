@@ -278,6 +278,12 @@ AgentQueueStatus build_agent_queue_status(TrayManager const& trays, AgentContext
       Discussion const* const disc = row.discussion;
       DiscussionQueueStatusSummary summary;
       summary.topic = truncate_utf8_preview(disc->topic, MAX_QUEUE_TOPIC_PREVIEW_BYTES);
+      summary.mode = std::string(discussion_mode_wire_name(disc->mode));
+      if (disc->manager_provider.has_value()) {
+        summary.manager_provider = std::string(agent_provider_wire_name(*disc->manager_provider));
+        summary.manager_provider_label =
+            std::string(agent_provider_display_name(*disc->manager_provider));
+      }
       summary.resolution_status =
           std::string(discussion_resolution_wire_name(disc->resolution_status));
       summary.resolution_label =

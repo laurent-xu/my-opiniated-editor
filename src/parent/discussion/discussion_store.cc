@@ -163,12 +163,38 @@ DiscussionTurnVerdict from_proto(discussion_persistence::DiscussionTurnVerdictPr
   }
 }
 
+discussion_persistence::DiscussionModeProto to_proto(DiscussionMode const mode) {
+  switch (mode) {
+    case DiscussionMode::ITERATIVE:
+      return discussion_persistence::DISCUSSION_MODE_ITERATIVE;
+    case DiscussionMode::SYNTHESIS:
+      return discussion_persistence::DISCUSSION_MODE_SYNTHESIS;
+  }
+  throw std::logic_error("unknown discussion mode");
+}
+
+DiscussionMode from_proto(discussion_persistence::DiscussionModeProto const mode) {
+  switch (mode) {
+    case discussion_persistence::DISCUSSION_MODE_UNSPECIFIED:
+    case discussion_persistence::DISCUSSION_MODE_ITERATIVE:
+      return DiscussionMode::ITERATIVE;
+    case discussion_persistence::DISCUSSION_MODE_SYNTHESIS:
+      return DiscussionMode::SYNTHESIS;
+    default:
+      throw std::invalid_argument("invalid persisted discussion mode");
+  }
+}
+
 discussion_persistence::DiscussionTurnRoleProto to_proto(DiscussionTurnRole const role) {
   switch (role) {
     case DiscussionTurnRole::PROPOSER:
       return discussion_persistence::DISCUSSION_TURN_ROLE_PROPOSER;
     case DiscussionTurnRole::REVIEWER:
       return discussion_persistence::DISCUSSION_TURN_ROLE_REVIEWER;
+    case DiscussionTurnRole::CONTRIBUTOR:
+      return discussion_persistence::DISCUSSION_TURN_ROLE_CONTRIBUTOR;
+    case DiscussionTurnRole::SYNTHESIZER:
+      return discussion_persistence::DISCUSSION_TURN_ROLE_SYNTHESIZER;
   }
   throw std::logic_error("unknown discussion turn role");
 }
@@ -179,6 +205,10 @@ DiscussionTurnRole from_proto(discussion_persistence::DiscussionTurnRoleProto co
       return DiscussionTurnRole::PROPOSER;
     case discussion_persistence::DISCUSSION_TURN_ROLE_REVIEWER:
       return DiscussionTurnRole::REVIEWER;
+    case discussion_persistence::DISCUSSION_TURN_ROLE_CONTRIBUTOR:
+      return DiscussionTurnRole::CONTRIBUTOR;
+    case discussion_persistence::DISCUSSION_TURN_ROLE_SYNTHESIZER:
+      return DiscussionTurnRole::SYNTHESIZER;
     default:
       throw std::invalid_argument("invalid persisted discussion role");
   }
@@ -245,6 +275,8 @@ discussion_persistence::DiscussionResolutionStatusProto to_proto(
       return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_IN_PROGRESS;
     case DiscussionResolutionStatus::VERIFIED:
       return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_VERIFIED;
+    case DiscussionResolutionStatus::SYNTHESIZED:
+      return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_SYNTHESIZED;
     case DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT:
       return discussion_persistence::DISCUSSION_RESOLUTION_STATUS_RECOMMENDATION_WITH_DISSENT;
     case DiscussionResolutionStatus::UNVERIFIED_PENDING:
@@ -518,6 +550,8 @@ DiscussionResolutionStatus from_proto(
       return DiscussionResolutionStatus::IN_PROGRESS;
     case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_VERIFIED:
       return DiscussionResolutionStatus::VERIFIED;
+    case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_SYNTHESIZED:
+      return DiscussionResolutionStatus::SYNTHESIZED;
     case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_RECOMMENDATION_WITH_DISSENT:
       return DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
     case discussion_persistence::DISCUSSION_RESOLUTION_STATUS_UNVERIFIED_PENDING:
@@ -784,6 +818,55 @@ std::optional<std::string> optional_string(std::string const& value) {
   return value.empty() ? std::nullopt : std::optional<std::string>(value);
 }
 
+bool discussion_requires_v3_format(Discussion const& discussion) noexcept {
+  if (discussion.mode != DiscussionMode::ITERATIVE || discussion.manager_provider.has_value() ||
+      discussion.resolution_status == DiscussionResolutionStatus::SYNTHESIZED ||
+      discussion.active_turns.size() > 1U) {
+    return true;
+  }
+  for (DiscussionActiveTurn const& active : discussion.active_turns) {
+    if (active.role == DiscussionTurnRole::CONTRIBUTOR ||
+        active.role == DiscussionTurnRole::SYNTHESIZER) {
+      return true;
+    }
+  }
+  return std::ranges::any_of(discussion.turns, [](DiscussionTurn const& turn) {
+    return turn.role == DiscussionTurnRole::CONTRIBUTOR ||
+           turn.role == DiscussionTurnRole::SYNTHESIZER;
+  });
+}
+
+void validate_v2_record_restrictions(discussion_persistence::DiscussionRecord const& entry) {
+  if (entry.mode() != discussion_persistence::DISCUSSION_MODE_UNSPECIFIED) {
+    throw std::invalid_argument("format v2 discussion record must not contain v3 mode field");
+  }
+  if (entry.manager_provider() != discussion_persistence::DISCUSSION_PROVIDER_UNSPECIFIED) {
+    throw std::invalid_argument(
+        "format v2 discussion record must not contain v3 manager_provider field");
+  }
+  if (entry.active_turns_size() > 0) {
+    throw std::invalid_argument(
+        "format v2 discussion record must not contain v3 active_turns field");
+  }
+  if (entry.resolution_status() ==
+      discussion_persistence::DISCUSSION_RESOLUTION_STATUS_SYNTHESIZED) {
+    throw std::invalid_argument(
+        "format v2 discussion record must not contain v3 SYNTHESIZED status");
+  }
+  if (entry.active_turn_role() == discussion_persistence::DISCUSSION_TURN_ROLE_CONTRIBUTOR ||
+      entry.active_turn_role() == discussion_persistence::DISCUSSION_TURN_ROLE_SYNTHESIZER) {
+    throw std::invalid_argument(
+        "format v2 discussion record must not contain v3 synthesis active turn role");
+  }
+  for (discussion_persistence::DiscussionTurnRecord const& tr : entry.turns()) {
+    if (tr.role() == discussion_persistence::DISCUSSION_TURN_ROLE_CONTRIBUTOR ||
+        tr.role() == discussion_persistence::DISCUSSION_TURN_ROLE_SYNTHESIZER) {
+      throw std::invalid_argument(
+          "format v2 discussion record must not contain v3 synthesis turn role");
+    }
+  }
+}
+
 void validate_loaded_discussion(Discussion const& discussion,
                                 std::set<std::string>& seen_discussion_ids) {
   if (!seen_discussion_ids.insert(discussion.id.value()).second) {
@@ -796,28 +879,48 @@ void validate_loaded_discussion(Discussion const& discussion,
       !discussion.location.workspace_path.is_absolute()) {
     throw std::invalid_argument("persisted discussion workspace path must be absolute");
   }
-  if (discussion.participants.size() != 2U ||
-      discussion.participants[0] == discussion.participants[1]) {
-    throw std::invalid_argument("persisted discussion must have exactly two distinct participants");
+  if (std::optional<std::string> const config_error = validate_discussion_mode_config(
+          discussion.mode, discussion.manager_provider, discussion.participants);
+      config_error.has_value()) {
+    throw std::invalid_argument("persisted discussion invalid mode configuration: " +
+                                *config_error);
   }
   if (discussion.burst_number == 0U) {
     throw std::invalid_argument("persisted discussion burst_number must be >= 1");
   }
-  if (discussion.burst_turns_completed > MAX_DISCUSSION_TURNS_PER_BURST) {
+  std::uint32_t const max_burst_turns =
+      discussion.mode == DiscussionMode::SYNTHESIS
+          ? std::max<std::uint32_t>(MAX_DISCUSSION_TURNS_PER_BURST,
+                                    static_cast<std::uint32_t>(discussion.participants.size() + 1U))
+          : MAX_DISCUSSION_TURNS_PER_BURST;
+  if (discussion.burst_turns_completed > max_burst_turns) {
     throw std::invalid_argument("persisted discussion burst_turns_completed exceeds ceiling");
   }
-  if (discussion.next_attempt_id == 0U ||
-      (discussion.active_attempt_id != 0U &&
-       discussion.active_attempt_id >= discussion.next_attempt_id)) {
+  if (discussion.next_attempt_id == 0U) {
     throw std::invalid_argument("persisted discussion has invalid attempt_id counters");
   }
-  bool const has_active_attempt = discussion.active_attempt_id != 0U;
-  bool const has_active_provider = discussion.active_turn_provider.has_value();
-  bool const has_active_role = discussion.active_turn_role.has_value();
-  if (has_active_attempt != has_active_provider || has_active_attempt != has_active_role) {
-    throw std::invalid_argument("persisted discussion has inconsistent active-attempt metadata");
+  if (discussion.mode == DiscussionMode::ITERATIVE && discussion.active_turns.size() > 1U) {
+    throw std::invalid_argument("persisted iterative discussion must not have parallel turns");
   }
-  if (has_active_attempt && discussion.state != AgentSessionState::WORKING) {
+  std::set<std::uint64_t> seen_active_attempt_ids;
+  for (DiscussionActiveTurn const& active : discussion.active_turns) {
+    if (active.attempt_id == 0U || active.attempt_id >= discussion.next_attempt_id) {
+      throw std::invalid_argument("persisted discussion has invalid attempt_id counters");
+    }
+    if (!seen_active_attempt_ids.insert(active.attempt_id).second) {
+      throw std::invalid_argument("persisted discussion has duplicate active attempt_id");
+    }
+    if (discussion.mode == DiscussionMode::ITERATIVE &&
+        (active.role == DiscussionTurnRole::CONTRIBUTOR ||
+         active.role == DiscussionTurnRole::SYNTHESIZER)) {
+      throw std::invalid_argument("persisted iterative discussion has synthesis active turn role");
+    }
+    if (discussion.mode == DiscussionMode::SYNTHESIS &&
+        active.role == DiscussionTurnRole::PROPOSER) {
+      throw std::invalid_argument("persisted synthesis discussion has PROPOSER active turn role");
+    }
+  }
+  if (!discussion.active_turns.empty() && discussion.state != AgentSessionState::WORKING) {
     throw std::invalid_argument("persisted discussion has active attempt while not WORKING");
   }
   std::set<std::string> seen_point_ids;
@@ -831,14 +934,29 @@ void validate_loaded_discussion(Discussion const& discussion,
     }
   }
   for (std::size_t idx = 0U; idx < discussion.turns.size(); ++idx) {
-    if (discussion.turns[idx].turn_number != static_cast<std::uint32_t>(idx + 1U)) {
+    DiscussionTurn const& turn = discussion.turns[idx];
+    if (turn.turn_number != static_cast<std::uint32_t>(idx + 1U)) {
       throw std::invalid_argument("persisted discussion has non-sequential turn numbers");
+    }
+    if (discussion.mode == DiscussionMode::ITERATIVE &&
+        (turn.role == DiscussionTurnRole::CONTRIBUTOR ||
+         turn.role == DiscussionTurnRole::SYNTHESIZER)) {
+      throw std::invalid_argument("persisted iterative discussion has synthesis turn role");
+    }
+    if (discussion.mode == DiscussionMode::SYNTHESIS &&
+        (turn.role == DiscussionTurnRole::PROPOSER || turn.role == DiscussionTurnRole::REVIEWER)) {
+      throw std::invalid_argument("persisted synthesis discussion has iterative turn role");
     }
   }
   if (discussion.resolution_status == DiscussionResolutionStatus::VERIFIED &&
       !is_brief_fully_verified(discussion)) {
     throw std::invalid_argument(
         "persisted discussion claims VERIFIED without meeting verification invariants");
+  }
+  if (discussion.resolution_status == DiscussionResolutionStatus::SYNTHESIZED &&
+      !is_brief_synthesized(discussion)) {
+    throw std::invalid_argument(
+        "persisted discussion claims SYNTHESIZED without meeting synthesis invariants");
   }
 }
 
@@ -902,10 +1020,12 @@ DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
   if (!record.ParseFromString(bytes)) {
     throw DiscussionStoreCorruptError("failed to parse discussion store protobuf");
   }
-  if (record.format_version() != FORMAT_VERSION) {
+  if (record.format_version() != FORMAT_VERSION_V2 &&
+      record.format_version() != FORMAT_VERSION_V3) {
     throw DiscussionStoreUnsupportedFormatError("unsupported discussion store format version: " +
                                                 std::to_string(record.format_version()));
   }
+  bool const is_v2_format = record.format_version() == FORMAT_VERSION_V2;
 
   DiscussionStoreSnapshot snapshot;
   std::vector<Discussion>& discussions = snapshot.discussions;
@@ -917,6 +1037,10 @@ DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
   }
   try {
     for (discussion_persistence::DiscussionRecord const& entry : record.discussions()) {
+      if (is_v2_format) {
+        validate_v2_record_restrictions(entry);
+      }
+
       // Pass 1 (R7-H4): Reserve all already-valid point IDs and user decision IDs within this
       // discussion before normalizing any historical invalid IDs so migrated outputs can never
       // collide with or alias existing valid identifiers.
@@ -955,6 +1079,58 @@ DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
         }
       }
 
+      DiscussionMode const decoded_mode =
+          is_v2_format ? DiscussionMode::ITERATIVE : from_proto(entry.mode());
+      std::optional<AgentProvider> const decoded_manager =
+          is_v2_format ? std::nullopt : from_optional_provider(entry.manager_provider());
+
+      bool const has_scalar_attempt = entry.active_attempt_id() != 0U;
+      std::optional<AgentProvider> const scalar_provider =
+          from_optional_provider(entry.active_turn_provider());
+      std::optional<DiscussionTurnRole> const scalar_role =
+          from_optional_role(entry.active_turn_role());
+      if (has_scalar_attempt != scalar_provider.has_value() ||
+          has_scalar_attempt != scalar_role.has_value()) {
+        throw std::invalid_argument(
+            "persisted discussion has inconsistent active-attempt metadata");
+      }
+      std::optional<DiscussionTimestamp> const scalar_started_at =
+          entry.has_active_turn_started_at()
+              ? std::optional<DiscussionTimestamp>(
+                    DiscussionTimestamp(entry.active_turn_started_at_ms()))
+              : std::nullopt;
+
+      std::vector<DiscussionActiveTurn> decoded_active_turns;
+      if (!is_v2_format && entry.active_turns_size() > 0) {
+        decoded_active_turns.reserve(static_cast<std::size_t>(entry.active_turns_size()));
+        for (discussion_persistence::DiscussionActiveTurnRecord const& active_rec :
+             entry.active_turns()) {
+          decoded_active_turns.push_back(DiscussionActiveTurn{
+              .attempt_id = active_rec.attempt_id(),
+              .provider = from_proto(active_rec.provider()),
+              .role = from_proto(active_rec.role()),
+              .started_at = active_rec.has_started_at()
+                                ? std::optional<DiscussionTimestamp>(
+                                      DiscussionTimestamp(active_rec.started_at_ms()))
+                                : std::nullopt,
+          });
+        }
+        if (has_scalar_attempt &&
+            (entry.active_attempt_id() != decoded_active_turns[0].attempt_id ||
+             *scalar_provider != decoded_active_turns[0].provider ||
+             *scalar_role != decoded_active_turns[0].role)) {
+          throw std::invalid_argument(
+              "persisted discussion scalar active-attempt fields do not match active_turns[0]");
+        }
+      } else if (has_scalar_attempt) {
+        decoded_active_turns.push_back(DiscussionActiveTurn{
+            .attempt_id = entry.active_attempt_id(),
+            .provider = *scalar_provider,
+            .role = *scalar_role,
+            .started_at = scalar_started_at,
+        });
+      }
+
       Discussion discussion{
           .id = DiscussionId(discussion_id_mapper.normalize(entry.id(), "discussion id")),
           .topic = entry.topic(),
@@ -965,6 +1141,8 @@ DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
                   .workspace_path = std::filesystem::path(entry.workspace_path()),
                   .is_git_repository = entry.is_git_repository(),
               },
+          .mode = decoded_mode,
+          .manager_provider = decoded_manager,
           .participants = {},
           .state = from_proto(entry.state()),
           .resolution_status = from_proto(entry.resolution_status()),
@@ -981,13 +1159,7 @@ DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
           .last_seen_summary_revision = entry.last_seen_summary_revision(),
           .handoff_summary_revision = entry.handoff_summary_revision(),
           .next_attempt_id = entry.next_attempt_id(),
-          .active_attempt_id = entry.active_attempt_id(),
-          .active_turn_provider = from_optional_provider(entry.active_turn_provider()),
-          .active_turn_role = from_optional_role(entry.active_turn_role()),
-          .active_turn_started_at = entry.has_active_turn_started_at()
-                                        ? std::optional<DiscussionTimestamp>(DiscussionTimestamp(
-                                              entry.active_turn_started_at_ms()))
-                                        : std::nullopt,
+          .active_turns = std::move(decoded_active_turns),
           .bound_implementer_session_id = entry.bound_implementer_session_id().empty()
                                               ? std::nullopt
                                               : std::optional<AgentSessionId>(AgentSessionId(
@@ -1190,8 +1362,9 @@ bool DiscussionStore::conflicts_with_workspace(std::filesystem::path const& work
 
 void DiscussionStore::save(std::vector<Discussion> const& discussions,
                            std::vector<std::string> const& unified_priority_order) const {
+  bool const write_v3 = std::ranges::any_of(discussions, discussion_requires_v3_format);
   discussion_persistence::DiscussionStoreRecord record;
-  record.set_format_version(FORMAT_VERSION);
+  record.set_format_version(write_v3 ? FORMAT_VERSION_V3 : FORMAT_VERSION_V2);
   for (std::string const& entry : unified_priority_order) {
     if (!entry.empty()) {
       record.add_unified_priority_order(entry);
@@ -1206,6 +1379,12 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions,
     entry->set_tray_label(discussion.location.tray_label);
     entry->set_workspace_path(discussion.location.workspace_path.string());
     entry->set_is_git_repository(discussion.location.is_git_repository);
+    if (write_v3) {
+      entry->set_mode(to_proto(discussion.mode));
+      if (discussion.manager_provider.has_value()) {
+        entry->set_manager_provider(to_proto(*discussion.manager_provider));
+      }
+    }
     for (AgentProvider const provider : discussion.participants) {
       entry->add_participants(to_proto(provider));
     }
@@ -1226,19 +1405,30 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions,
     entry->set_last_seen_summary_revision(discussion.last_seen_summary_revision);
     entry->set_handoff_summary_revision(discussion.handoff_summary_revision);
     entry->set_next_attempt_id(discussion.next_attempt_id);
-    entry->set_active_attempt_id(discussion.active_attempt_id);
-    if (std::optional<AgentProvider> const provider = discussion.active_turn_provider;
-        provider.has_value()) {
-      entry->set_active_turn_provider(to_proto(provider.value()));
-    }
-    if (std::optional<DiscussionTurnRole> const role = discussion.active_turn_role;
-        role.has_value()) {
-      entry->set_active_turn_role(to_proto(role.value()));
-    }
-    if (std::optional<DiscussionTimestamp> const started_at = discussion.active_turn_started_at;
-        started_at.has_value()) {
-      entry->set_has_active_turn_started_at(true);
-      entry->set_active_turn_started_at_ms(started_at.value().milliseconds_since_epoch());
+    if (!discussion.active_turns.empty()) {
+      DiscussionActiveTurn const& primary = discussion.active_turns.front();
+      entry->set_active_attempt_id(primary.attempt_id);
+      entry->set_active_turn_provider(to_proto(primary.provider));
+      entry->set_active_turn_role(to_proto(primary.role));
+      if (primary.started_at.has_value()) {
+        entry->set_has_active_turn_started_at(true);
+        entry->set_active_turn_started_at_ms(primary.started_at->milliseconds_since_epoch());
+      }
+      if (write_v3) {
+        for (DiscussionActiveTurn const& active : discussion.active_turns) {
+          discussion_persistence::DiscussionActiveTurnRecord* const out_active =
+              entry->add_active_turns();
+          out_active->set_attempt_id(active.attempt_id);
+          out_active->set_provider(to_proto(active.provider));
+          out_active->set_role(to_proto(active.role));
+          if (active.started_at.has_value()) {
+            out_active->set_has_started_at(true);
+            out_active->set_started_at_ms(active.started_at->milliseconds_since_epoch());
+          }
+        }
+      }
+    } else {
+      entry->set_active_attempt_id(0U);
     }
     if (std::optional<AgentSessionId> const& implementer = discussion.bound_implementer_session_id;
         implementer.has_value()) {

@@ -67,6 +67,7 @@ std::optional<ScenarioSpec> build_scenario(std::string_view const name) {
                   .is_git_repository = true,
               },
           .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+          .mode = moe::parent::DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(1000));
   disc.state = AgentSessionState::NEEDS_ACTION;

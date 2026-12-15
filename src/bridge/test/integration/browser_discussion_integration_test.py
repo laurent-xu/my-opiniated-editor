@@ -350,6 +350,7 @@ exec sleep 30
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Design external non-Git service",
                     "participants": ["antigravity", "codex"],
                 }
@@ -867,6 +868,7 @@ wait "$child_pid"
             client1.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Should fail safely without terminating parent",
                     "workspacePath": str(overlapping_dir),
                     "participants": ["antigravity", "codex"],
@@ -890,6 +892,7 @@ wait "$child_pid"
             client1.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Quoted workspace safety test",
                     "workspacePath": str(quoted_project),
                     "participants": ["antigravity", "codex"],
@@ -928,6 +931,7 @@ wait "$child_pid"
             client2.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Second live working discussion",
                     "workspacePath": str(quoted_project),
                     "participants": ["antigravity", "codex"],
@@ -1123,6 +1127,7 @@ printf '{{"session_id":"codex-resume-42","hook_event_name":"Stop","prompt":"Done
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Resume workspace fidelity check",
                     "workspacePath": str(external_project),
                     "participants": ["antigravity", "codex"],
@@ -1218,6 +1223,7 @@ printf '{{"session_id":"codex-resume-42","hook_event_name":"Stop","prompt":"Done
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Tray 2 discussion to archive on clearTray",
                     "trayKey": "anonymous:2",
                     "workspacePath": str(tray2_project),
@@ -1353,6 +1359,7 @@ printf '{{"session_id":"%s","hook_event_name":"Stop","prompt":"Done"}}' "$SID" |
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Unknown tray rejection test",
                     "trayKey": "worktree:/nonexistent/" + ("x" * 256),
                     "workspacePath": str(valid_dir),
@@ -1435,6 +1442,7 @@ printf '{{"session_id":"%s","hook_event_name":"Stop","prompt":"Done"}}' "$SID" |
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Vanishing directory handoff guard",
                     "workspacePath": str(vanishing_dir),
                     "participants": ["antigravity", "codex"],
@@ -1509,6 +1517,7 @@ printf '{{"session_id":"%s","hook_event_name":"Stop","prompt":"Done"}}' "$SID" |
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Valid correlated handoff",
                     "workspacePath": str(valid_dir),
                     "participants": ["antigravity", "codex"],
@@ -1613,6 +1622,7 @@ wait "$child_pid"
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Shutdown during provider + prompt wait",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -1868,6 +1878,7 @@ exit 0
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Post-preflight exec failure test",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -2137,6 +2148,7 @@ exec sleep 30
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Round 4 option identity and handoff",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -2561,6 +2573,7 @@ exec sleep 30
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Non-blocking git probe test",
                     "workspacePath": str(git_project),
                     "participants": ["antigravity", "codex"],
@@ -2777,6 +2790,7 @@ exec sleep 30
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Round 5 watcher failure check",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -3018,6 +3032,7 @@ exec sleep 30
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "R5 async handoff invalidation",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -3114,6 +3129,7 @@ exec sleep 30
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Must cancel on clearTray during Git probe",
                     "trayKey": "anonymous:2",
                     "workspacePath": str(git_project),
@@ -3376,6 +3392,7 @@ exec sleep 30
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Round 6 end-to-end checks",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -3646,6 +3663,7 @@ exec sleep 30
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Must cancel on natural exit during Git probe",
                     "trayKey": "anonymous:2",
                     "workspacePath": str(git_project),
@@ -3886,6 +3904,7 @@ exec sleep 30
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Round 7 live bridge checks",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -4344,6 +4363,7 @@ for line in sys.stdin:
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Round 8 real git repository discussion",
                     "workspacePath": str(real_git_repo),
                     "participants": ["antigravity", "codex"],
@@ -4961,6 +4981,7 @@ exec sleep 30
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Round 9 live hardening",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -5426,6 +5447,7 @@ exit 0
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Round 10 live durability and exact ctrl prompt",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -6249,6 +6271,7 @@ exec "{timeout_bin}" 30 {shlex.quote(sys.executable)} "{live_child_py}" "$@"
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "Round 12 timeout cleanup and uninstrumented fail-closed",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -6725,6 +6748,7 @@ sleep 60
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "R13 session collision check",
                     "workspacePath": str(project_dir),
                     "participants": ["antigravity", "codex"],
@@ -7107,6 +7131,7 @@ sleep 60
             client.send_discussion_action(
                 {
                     "action": "create",
+                    "mode": "iterative",
                     "topic": "R15 single-pane reuse archive check",
                     "trayKey": "anonymous:1",
                     "workspacePath": str(project_dir),
@@ -7361,6 +7386,153 @@ sleep 60
             client.send_pane_input("anonymous:1", pane1_id, b"\x03")
             wait_for_process_exit(unrelated_pid, timeout_seconds=5.0)
             self.assertIsNone(process.poll())
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
+    def test_synthesis_default_and_codex_manager_over_websocket(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"discussion-synth-e2e-{port}"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        non_git_project = tmp_dir / "non-git-project"
+        non_git_project.mkdir()
+        git_project = tmp_dir / "git-project"
+        (git_project / ".git" / "objects").mkdir(parents=True)
+        (git_project / ".git" / "refs").mkdir(parents=True)
+        (git_project / ".git" / "HEAD").write_text(
+            "ref: refs/heads/main\n", encoding="utf-8"
+        )
+
+        fake_git = write_executable_script(
+            tmp_dir / "fake-git-synth.sh",
+            "#!/bin/sh\nprintf 'true\\n'\n",
+        )
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy-synth.sh",
+            """#!/bin/sh
+prompt=''
+while [ $# -gt 0 ]; do
+  if [ "$1" = '-p' ] && [ $# -ge 2 ]; then prompt="$2"; shift 2; continue; fi
+  shift
+done
+if printf '%s' "$prompt" | grep -q 'acting as Synthesis Manager'; then
+  printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-s","status":"SUCCESS","response":"Agy synthesized both drafts.\\n```json\\n{\\"verdict\\":\\"PROPOSAL\\",\\"brief\\":\\"Agy synthesized brief\\",\\"points\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"title\\":\\"Approach\\",\\"recommendation\\":\\"Parallel fan-out\\"}],\\"point_stances\\":[{\\"point_id\\":\\"p1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Fast and complete\\"}]}\\n```"}}'
+  exit 0
+fi
+printf '%s\\n' '{"event":"result","result":{"conversation_id":"agy-c","status":"SUCCESS","response":"Agy plain prose contributor draft."}}'
+""",
+        )
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex-synth.sh",
+            """#!/bin/sh
+out=''
+while [ $# -gt 0 ]; do
+  if [ "$1" = '-o' ] && [ $# -ge 2 ]; then out="$2"; shift 2; continue; fi
+  shift
+done
+prompt=$(cat)
+if printf '%s' "$prompt" | grep -q 'acting as Synthesis Manager'; then
+  cat <<'EOF' > "$out"
+Codex synthesized both drafts.
+```json
+{"verdict":"PROPOSAL","brief":"Codex synthesized brief","points":[{"point_id":"p1","revision":1,"title":"Approach","recommendation":"Codex manager synthesis"}],"point_stances":[{"point_id":"p1","revision":1,"stance":"support","rationale":"Clean synthesis"}]}
+```
+EOF
+  printf '%s\\n' '{"type":"turn.completed"}'
+  exit 0
+fi
+printf '%s\\n' 'Codex plain prose contributor draft.' > "$out"
+printf '%s\\n' '{"type":"turn.completed"}'
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=tmp_dir,
+            extra_environment={
+                "HOME": str(tmp_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+                "MOE_DISCUSSION_GIT_EXECUTABLE": fake_git,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            # 1. Invalid synthesis config rejected upfront without creating a discussion.
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Invalid manager-only synthesis",
+                    "workspacePath": str(git_project),
+                    "mode": "synthesis",
+                    "managerProvider": "codex",
+                    "participants": ["codex"],
+                }
+            )
+            rejected = client.read_parent_status_where(
+                lambda s: "distinct from the manager"
+                in (s.get("agentQueue", {}).get("notice") or "").lower(),
+                "invalid synthesis config rejected upfront",
+                timeout_seconds=8.0,
+            )
+            self.assertEqual(
+                [
+                    r
+                    for r in rejected.get("agentQueue", {}).get("sessions", [])
+                    if r.get("kind") == "discussion"
+                ],
+                [],
+            )
+
+            # 2. Omitted mode defaults to Synthesis (manager=Agy, contributors=[Agy, Codex]).
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Default synthesis over WebSocket",
+                    "workspacePath": str(non_git_project),
+                }
+            )
+            default_detail = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1"
+                and e.get("discussion", {}).get("resolutionStatus") == "synthesized",
+                "disc-1 defaults to synthesis and settles to synthesized",
+                timeout_seconds=12.0,
+            )["discussion"]
+            self.assertEqual(default_detail["mode"], "synthesis")
+            self.assertEqual(default_detail["managerProvider"], "antigravity")
+            self.assertEqual(default_detail["turnCount"], 3)
+            self.assertTrue(default_detail["handoffEligible"])
+            self.assertEqual(default_detail["currentBrief"], "Agy synthesized brief")
+
+            # 3. Explicit Codex manager over Git workspace survives async Git probe cleanly.
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "topic": "Codex manager async git synthesis",
+                    "workspacePath": str(git_project),
+                    "mode": "synthesis",
+                    "managerProvider": "codex",
+                    "participants": ["antigravity", "codex"],
+                }
+            )
+            codex_detail = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-2"
+                and e.get("discussion", {}).get("resolutionStatus") == "synthesized",
+                "disc-2 preserves Codex manager across async Git probe and settles",
+                timeout_seconds=12.0,
+            )["discussion"]
+            self.assertEqual(codex_detail["mode"], "synthesis")
+            self.assertEqual(codex_detail["managerProvider"], "codex")
+            self.assertTrue(codex_detail["isGitRepository"])
+            self.assertEqual(codex_detail["turnCount"], 3)
+            self.assertEqual(codex_detail["currentBrief"], "Codex synthesized brief")
         finally:
             if client is not None:
                 client.close()

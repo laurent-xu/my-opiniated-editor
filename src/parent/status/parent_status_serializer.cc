@@ -396,6 +396,18 @@ void append_agent_queue(std::string& output, AgentQueueStatus const& queue) {
       append_json_string(output, item.age_label);
       output.append(R"(,"topic":)");
       append_json_string(output, disc.topic);
+      if (!disc.mode.empty()) {
+        output.append(R"(,"mode":)");
+        append_json_string(output, disc.mode);
+      }
+      if (disc.manager_provider.has_value()) {
+        output.append(R"(,"managerProvider":)");
+        append_json_string(output, *disc.manager_provider);
+      }
+      if (disc.manager_provider_label.has_value()) {
+        output.append(R"(,"managerProviderLabel":)");
+        append_json_string(output, *disc.manager_provider_label);
+      }
       output.append(R"(,"resolutionStatus":)");
       append_json_string(output, disc.resolution_status);
       output.append(R"(,"resolutionLabel":)");
@@ -916,6 +928,8 @@ std::string serialize_parent_status_bounded(ParentStatus status, ParentPaneView 
         item.discussion->reason.reset();
         item.discussion->participants.clear();
         item.discussion->participant_labels.clear();
+        item.discussion->manager_provider.reset();
+        item.discussion->manager_provider_label.reset();
       }
     }
     serialized = serialize_parent_status(status, pane_view);

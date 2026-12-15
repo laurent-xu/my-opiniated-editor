@@ -22,24 +22,82 @@ namespace {
 
 constexpr std::size_t MAX_FAILURE_DIAGNOSTICS_BYTES = std::size_t{64U} * 1024U;
 
-std::vector<AgentProvider> normalize_participants(std::vector<AgentProvider> const& participants) {
-  if (participants.empty()) {
-    return {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX};
-  }
-  std::vector<AgentProvider> unique;
-  for (AgentProvider const provider : participants) {
-    if (std::ranges::find(unique, provider) == unique.end()) {
-      unique.push_back(provider);
-    }
-  }
-  if (unique.size() != 2U) {
-    throw std::invalid_argument("v1 discussion requires exactly two distinct providers");
-  }
-  return unique;
-}
-
 std::string trim_sv(std::string_view const raw) {
   return base::trim_ascii_whitespace(std::string(raw));
+}
+
+bool has_duplicate_providers(std::vector<AgentProvider> const& providers) noexcept {
+  for (std::size_t i = 0U; i < providers.size(); ++i) {
+    for (std::size_t j = i + 1U; j < providers.size(); ++j) {
+      if (providers[i] == providers[j]) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::vector<AgentProvider> stance_evaluator_providers(Discussion const& discussion) {
+  if (discussion.mode == DiscussionMode::SYNTHESIS) {
+    if (discussion.manager_provider.has_value()) {
+      return {*discussion.manager_provider};
+    }
+    return {};
+  }
+  return discussion.participants;
+}
+
+bool has_committed_synthesizer_turn(Discussion const& discussion) noexcept {
+  if (discussion.mode != DiscussionMode::SYNTHESIS || !discussion.manager_provider.has_value()) {
+    return false;
+  }
+  return std::ranges::any_of(discussion.turns, [&](DiscussionTurn const& turn) {
+    return turn.role == DiscussionTurnRole::SYNTHESIZER &&
+           turn.provider == *discussion.manager_provider;
+  });
+}
+
+bool has_burst1_contributor_draft(Discussion const& discussion,
+                                  AgentProvider const provider) noexcept {
+  return std::ranges::any_of(discussion.turns, [&](DiscussionTurn const& turn) {
+    return turn.burst_number == 1U && turn.role == DiscussionTurnRole::CONTRIBUTOR &&
+           turn.provider == provider;
+  });
+}
+
+std::vector<AgentProvider> missing_burst1_contributors(Discussion const& discussion) {
+  std::vector<AgentProvider> missing;
+  for (AgentProvider const participant : discussion.participants) {
+    if (!has_burst1_contributor_draft(discussion, participant)) {
+      missing.push_back(participant);
+    }
+  }
+  return missing;
+}
+
+bool all_burst1_contributors_committed(Discussion const& discussion) noexcept {
+  if (discussion.participants.empty()) {
+    return false;
+  }
+  return std::ranges::all_of(discussion.participants, [&](AgentProvider const participant) {
+    return has_burst1_contributor_draft(discussion, participant);
+  });
+}
+
+bool is_unfinished_synthesis_burst1(Discussion const& discussion) noexcept {
+  return discussion.mode == DiscussionMode::SYNTHESIS &&
+         !has_committed_synthesizer_turn(discussion);
+}
+
+bool current_burst_has_synthesizer_turn(Discussion const& discussion) noexcept {
+  if (discussion.mode != DiscussionMode::SYNTHESIS || !discussion.manager_provider.has_value()) {
+    return false;
+  }
+  return std::ranges::any_of(discussion.turns, [&](DiscussionTurn const& turn) {
+    return turn.burst_number == discussion.burst_number &&
+           turn.role == DiscussionTurnRole::SYNTHESIZER &&
+           turn.provider == *discussion.manager_provider;
+  });
 }
 
 std::vector<std::string> normalize_string_list(std::vector<std::string> const& items) {
@@ -118,6 +176,14 @@ bool has_brief_point_not_agreed(std::vector<DiscussionPointSummary> const& summa
   return std::ranges::any_of(summaries, [](DiscussionPointSummary const& summary) {
     return !summary.point.outside_signed_off_brief &&
            summary.consensus != DiscussionPointConsensus::AGREED;
+  });
+}
+
+bool has_brief_point_not_synthesized(
+    std::vector<DiscussionPointSummary> const& summaries) noexcept {
+  return std::ranges::any_of(summaries, [](DiscussionPointSummary const& summary) {
+    return !summary.point.outside_signed_off_brief &&
+           summary.consensus != DiscussionPointConsensus::SYNTHESIZED;
   });
 }
 
@@ -363,10 +429,22 @@ void start_new_burst(Discussion& discussion, DiscussionTimestamp const now) {
   discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
   discussion.needs_action_reason = std::nullopt;
   discussion.status_detail = std::nullopt;
-  discussion.active_attempt_id = 0U;
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+  discussion.active_turns.clear();
+  discussion.last_failure_diagnostics.clear();
+  ++discussion.summary_revision;
+  discussion.state_entered_at = now;
+  discussion.last_activity_at = now;
+}
+
+void resume_unfinished_synthesis_burst1(Discussion& discussion, DiscussionTimestamp const now) {
+  discussion.burst_number = 1U;
+  discussion.paused = false;
+  discussion.burst_in_progress = true;
+  discussion.state = AgentSessionState::WORKING;
+  discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
+  discussion.needs_action_reason = std::nullopt;
+  discussion.status_detail = std::nullopt;
+  discussion.active_turns.clear();
   discussion.last_failure_diagnostics.clear();
   ++discussion.summary_revision;
   discussion.state_entered_at = now;
@@ -374,6 +452,37 @@ void start_new_burst(Discussion& discussion, DiscussionTimestamp const now) {
 }
 
 }  // namespace
+
+std::optional<std::string> validate_discussion_mode_config(
+    DiscussionMode const mode, std::optional<AgentProvider> const manager_provider,
+    std::vector<AgentProvider> const& participants) {
+  if (mode == DiscussionMode::ITERATIVE) {
+    if (manager_provider.has_value()) {
+      return "back-and-forth discussion does not accept a manager provider";
+    }
+    if (participants.size() != 2U || has_duplicate_providers(participants)) {
+      return "back-and-forth discussion requires exactly two distinct providers";
+    }
+    return std::nullopt;
+  }
+
+  if (!manager_provider.has_value()) {
+    return "synthesis discussion requires a manager provider";
+  }
+  if (participants.empty()) {
+    return "synthesis discussion requires at least one contributor";
+  }
+  if (has_duplicate_providers(participants)) {
+    return "synthesis contributors must be distinct";
+  }
+  bool const has_other_contributor = std::ranges::any_of(
+      participants, [&](AgentProvider const provider) { return provider != *manager_provider; });
+  if (!has_other_contributor) {
+    return "synthesis discussion requires at least one contributor distinct from the manager "
+           "provider";
+  }
+  return std::nullopt;
+}
 
 Discussion create_discussion(DiscussionCreateRequest request, DiscussionTimestamp const now) {
   std::string trimmed_topic = base::trim_ascii_whitespace(request.topic);
@@ -383,11 +492,25 @@ Discussion create_discussion(DiscussionCreateRequest request, DiscussionTimestam
   if (request.location.workspace_path.empty() || !request.location.workspace_path.is_absolute()) {
     throw std::invalid_argument("discussion workspace path must be an absolute path");
   }
-  std::vector<AgentProvider> participants = normalize_participants(request.participants);
+  std::vector<AgentProvider> participants = std::move(request.participants);
+  if (participants.empty()) {
+    participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX};
+  }
+  std::optional<AgentProvider> manager_provider = request.manager_provider;
+  if (request.mode == DiscussionMode::SYNTHESIS && !manager_provider.has_value()) {
+    manager_provider = AgentProvider::ANTIGRAVITY;
+  }
+  if (std::optional<std::string> const error =
+          validate_discussion_mode_config(request.mode, manager_provider, participants);
+      error.has_value()) {
+    throw std::invalid_argument(*error);
+  }
   Discussion discussion{
       .id = std::move(request.id),
       .topic = std::move(trimmed_topic),
       .location = std::move(request.location),
+      .mode = request.mode,
+      .manager_provider = manager_provider,
       .participants = std::move(participants),
       .state = AgentSessionState::WORKING,
       .resolution_status = DiscussionResolutionStatus::IN_PROGRESS,
@@ -400,7 +523,7 @@ Discussion create_discussion(DiscussionCreateRequest request, DiscussionTimestam
       .summary_revision = 1U,
       .last_seen_summary_revision = 0U,
       .next_attempt_id = 1U,
-      .active_attempt_id = 0U,
+      .active_turns = {},
       .review_checkpoints = {},
       .current_brief = {},
       .current_points = {},
@@ -423,6 +546,7 @@ std::vector<DiscussionPointSummary> compute_point_summaries(Discussion const& di
   summaries.reserve(discussion.current_points.size());
   bool const has_unincorporated_steering =
       discussion.brief_nudge_sequence != latest_nudge_sequence(discussion);
+  std::vector<AgentProvider> const evaluators = stance_evaluator_providers(discussion);
 
   for (DiscussionDecisionPoint const& point : discussion.current_points) {
     DiscussionPointSummary summary{
@@ -433,11 +557,11 @@ std::vector<DiscussionPointSummary> compute_point_summaries(Discussion const& di
     };
 
     bool has_dissent = false;
-    for (AgentProvider const participant : discussion.participants) {
+    for (AgentProvider const evaluator : evaluators) {
       std::optional<DiscussionPointStance> matched;
       for (DiscussionPointStance const& stance : discussion.current_stances) {
         if (stance.point_id == point.id && stance.revision == point.revision &&
-            stance.brief_revision == discussion.brief_revision && stance.provider == participant) {
+            stance.brief_revision == discussion.brief_revision && stance.provider == evaluator) {
           matched = stance;
         }
       }
@@ -447,16 +571,19 @@ std::vector<DiscussionPointSummary> compute_point_summaries(Discussion const& di
         }
         summary.stances.push_back(std::move(*matched));
       } else {
-        summary.pending_providers.push_back(participant);
+        summary.pending_providers.push_back(evaluator);
       }
     }
 
     if (has_dissent) {
       summary.consensus = DiscussionPointConsensus::CONTROVERSIAL;
-    } else if (!summary.pending_providers.empty() || has_unincorporated_steering) {
+    } else if (evaluators.empty() || !summary.pending_providers.empty() ||
+               has_unincorporated_steering) {
       summary.consensus = DiscussionPointConsensus::PENDING;
     } else {
-      summary.consensus = DiscussionPointConsensus::AGREED;
+      summary.consensus = discussion.mode == DiscussionMode::SYNTHESIS
+                              ? DiscussionPointConsensus::SYNTHESIZED
+                              : DiscussionPointConsensus::AGREED;
     }
     summaries.push_back(std::move(summary));
   }
@@ -468,6 +595,7 @@ std::vector<DiscussionPointSummary> compute_point_summaries(Discussion const& di
       case DiscussionPointConsensus::PENDING:
         return 1U;
       case DiscussionPointConsensus::AGREED:
+      case DiscussionPointConsensus::SYNTHESIZED:
         return 2U;
     }
     return 3U;
@@ -488,25 +616,28 @@ std::vector<AgentProvider> compute_alternative_pending_providers(
     return {};
   }
   std::vector<AgentProvider> pending;
-  for (AgentProvider const participant : discussion.participants) {
-    if (participant == stance.provider) {
+  for (AgentProvider const evaluator : stance_evaluator_providers(discussion)) {
+    if (evaluator == stance.provider) {
       continue;
     }
     bool responded_after = false;
     for (DiscussionPointStance const& other : summary.stances) {
-      if (other.provider == participant && other.turn_number > stance.turn_number) {
+      if (other.provider == evaluator && other.turn_number > stance.turn_number) {
         responded_after = true;
         break;
       }
     }
     if (!responded_after) {
-      pending.push_back(participant);
+      pending.push_back(evaluator);
     }
   }
   return pending;
 }
 
 bool is_brief_fully_verified(Discussion const& discussion) {
+  if (discussion.mode != DiscussionMode::ITERATIVE) {
+    return false;
+  }
   if (discussion.current_brief.empty() || discussion.brief_revision == 0U ||
       discussion.turns.empty() || !has_any_in_brief_point(discussion.current_points)) {
     return false;
@@ -527,9 +658,46 @@ bool is_brief_fully_verified(Discussion const& discussion) {
   return !has_brief_point_not_agreed(summaries);
 }
 
+bool is_brief_synthesized(Discussion const& discussion) {
+  if (discussion.mode != DiscussionMode::SYNTHESIS || !discussion.manager_provider.has_value()) {
+    return false;
+  }
+  if (base::trim_ascii_whitespace(discussion.current_brief).empty() ||
+      discussion.brief_revision == 0U || discussion.turns.empty() ||
+      !has_any_in_brief_point(discussion.current_points)) {
+    return false;
+  }
+  if (!all_burst1_contributors_committed(discussion)) {
+    return false;
+  }
+  if (has_unaddressed_nudges(discussion) ||
+      discussion.brief_nudge_sequence != latest_nudge_sequence(discussion)) {
+    return false;
+  }
+  if (!discussion.batched_user_decisions.empty()) {
+    return false;
+  }
+  DiscussionTurn const& latest = discussion.turns.back();
+  if (latest.role != DiscussionTurnRole::SYNTHESIZER ||
+      latest.provider != *discussion.manager_provider || latest.hard_blocked ||
+      latest.burst_number != discussion.burst_number ||
+      latest.brief_revision != discussion.brief_revision) {
+    return false;
+  }
+  std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
+  return !has_brief_point_not_synthesized(summaries);
+}
+
 std::optional<std::string> validate_turn_payload_for_dispatch(
     Discussion const& discussion, DiscussionTurnRole const role,
     ParsedDiscussionTurnPayload const& payload) {
+  if (role == DiscussionTurnRole::CONTRIBUTOR) {
+    if (trim_sv(payload.prose).empty()) {
+      return "contributor turn must produce non-empty prose";
+    }
+    return std::nullopt;
+  }
+
   // Operational hard blocks route directly to retryable failure without mutating state.
   if (payload.hard_blocked && payload.hard_block_kind == DiscussionHardBlockKind::OPERATIONAL) {
     return std::nullopt;
@@ -574,6 +742,7 @@ std::optional<std::string> validate_turn_payload_for_dispatch(
   }
 
   std::map<std::string, std::uint32_t> expected_point_revisions;
+  std::vector<std::string> required_in_brief_point_ids;
   if (role == DiscussionTurnRole::REVIEWER) {
     if (std::optional<std::string> err = reviewer_canonical_mutation_error(discussion, payload);
         err.has_value()) {
@@ -586,18 +755,21 @@ std::optional<std::string> validate_turn_payload_for_dispatch(
       expected_point_revisions[added.id.value()] = added.revision;
     }
   } else {
+    // PROPOSER and SYNTHESIZER both own canonical brief, in-brief points, and working_assumptions.
+    char const* const owner_label =
+        role == DiscussionTurnRole::SYNTHESIZER ? "synthesizer" : "proposer";
     bool const has_points_field = payload.has_points || !payload.points.empty();
     if (!payload.hard_blocked) {
       std::string const resulting_brief =
           payload.brief.has_value() ? trim_sv(*payload.brief) : trim_sv(discussion.current_brief);
       if (resulting_brief.empty()) {
-        return "proposer must supply a non-empty brief";
+        return std::string(owner_label) + " must supply a non-empty brief";
       }
       bool const resulting_has_in_brief_point =
           has_points_field ? !payload.points.empty()
                            : has_any_in_brief_point(discussion.current_points);
       if (!resulting_has_in_brief_point) {
-        return "proposer must supply at least one in-brief decision point";
+        return std::string(owner_label) + " must supply at least one in-brief decision point";
       }
     }
     if (has_points_field) {
@@ -619,6 +791,7 @@ std::optional<std::string> validate_turn_payload_for_dispatch(
           }
         }
         expected_point_revisions[incoming.id.value()] = incoming.revision;
+        required_in_brief_point_ids.push_back(incoming.id.value());
       }
       for (DiscussionDecisionPoint const& existing : discussion.current_points) {
         if (existing.outside_signed_off_brief &&
@@ -629,6 +802,9 @@ std::optional<std::string> validate_turn_payload_for_dispatch(
     } else {
       for (DiscussionDecisionPoint const& existing : discussion.current_points) {
         expected_point_revisions[existing.id.value()] = existing.revision;
+        if (!existing.outside_signed_off_brief) {
+          required_in_brief_point_ids.push_back(existing.id.value());
+        }
       }
     }
     for (DiscussionDecisionPoint const& added : payload.new_points) {
@@ -647,51 +823,196 @@ std::optional<std::string> validate_turn_payload_for_dispatch(
              std::to_string(iter->second);
     }
   }
+  if (role == DiscussionTurnRole::SYNTHESIZER && !payload.hard_blocked) {
+    for (std::string const& point_id : required_in_brief_point_ids) {
+      if (!seen_stance_ids.contains(point_id)) {
+        return "synthesizer must emit explicit point_stances for in-brief point '" + point_id + "'";
+      }
+    }
+  }
   return std::nullopt;
 }
 
-std::optional<DiscussionDispatchPlan> next_discussion_dispatch(Discussion const& discussion) {
+std::vector<DiscussionDispatchPlan> next_discussion_dispatches(Discussion const& discussion) {
   if (discussion.state != AgentSessionState::WORKING || discussion.paused ||
-      discussion.active_turn_provider.has_value() || discussion.active_attempt_id != 0U) {
-    return std::nullopt;
+      !discussion.active_turns.empty()) {
+    return {};
   }
-  if (discussion.burst_turns_completed >= MAX_DISCUSSION_TURNS_PER_BURST) {
-    return std::nullopt;
+  if (discussion.mode == DiscussionMode::ITERATIVE) {
+    if (discussion.burst_turns_completed >= MAX_DISCUSSION_TURNS_PER_BURST) {
+      return {};
+    }
+    return {DiscussionDispatchPlan{
+        .attempt_id = std::max<std::uint64_t>(1U, discussion.next_attempt_id),
+        .provider = pick_next_provider(discussion),
+        .role = next_role_for_burst(discussion),
+        .turn_number = static_cast<std::uint32_t>(discussion.turns.size() + 1U),
+        .burst_number = discussion.burst_number,
+        .max_nudge_sequence = latest_nudge_sequence(discussion),
+    }};
   }
-  return DiscussionDispatchPlan{
+
+  // SYNTHESIS mode.
+  if (!discussion.manager_provider.has_value()) {
+    return {};
+  }
+  if (!has_committed_synthesizer_turn(discussion)) {
+    std::vector<AgentProvider> const missing = missing_burst1_contributors(discussion);
+    if (!missing.empty()) {
+      std::vector<DiscussionDispatchPlan> plans;
+      plans.reserve(missing.size());
+      std::uint64_t next_attempt = std::max<std::uint64_t>(1U, discussion.next_attempt_id);
+      auto next_turn = static_cast<std::uint32_t>(discussion.turns.size() + 1U);
+      for (AgentProvider const contributor : missing) {
+        plans.push_back(DiscussionDispatchPlan{
+            .attempt_id = next_attempt++,
+            .provider = contributor,
+            .role = DiscussionTurnRole::CONTRIBUTOR,
+            .turn_number = next_turn++,
+            .burst_number = discussion.burst_number,
+            .max_nudge_sequence = 0U,
+        });
+      }
+      return plans;
+    }
+    return {DiscussionDispatchPlan{
+        .attempt_id = std::max<std::uint64_t>(1U, discussion.next_attempt_id),
+        .provider = *discussion.manager_provider,
+        .role = DiscussionTurnRole::SYNTHESIZER,
+        .turn_number = static_cast<std::uint32_t>(discussion.turns.size() + 1U),
+        .burst_number = discussion.burst_number,
+        .max_nudge_sequence = latest_nudge_sequence(discussion),
+    }};
+  }
+
+  // Burst 2+ (after initial manager SYNTHESIZER committed): single manager SYNTHESIZER turn.
+  if (discussion.burst_turns_completed >= 1U || current_burst_has_synthesizer_turn(discussion)) {
+    return {};
+  }
+  return {DiscussionDispatchPlan{
       .attempt_id = std::max<std::uint64_t>(1U, discussion.next_attempt_id),
-      .provider = pick_next_provider(discussion),
-      .role = next_role_for_burst(discussion),
+      .provider = *discussion.manager_provider,
+      .role = DiscussionTurnRole::SYNTHESIZER,
       .turn_number = static_cast<std::uint32_t>(discussion.turns.size() + 1U),
       .burst_number = discussion.burst_number,
       .max_nudge_sequence = latest_nudge_sequence(discussion),
-  };
+  }};
 }
 
-void mark_turn_dispatched(Discussion& discussion, DiscussionDispatchPlan const& plan,
-                          DiscussionTimestamp const now) {
-  std::uint64_t const attempt_id = plan.attempt_id != 0U
-                                       ? plan.attempt_id
-                                       : std::max<std::uint64_t>(1U, discussion.next_attempt_id);
+std::optional<DiscussionDispatchPlan> next_discussion_dispatch(Discussion const& discussion) {
+  std::vector<DiscussionDispatchPlan> const plans = next_discussion_dispatches(discussion);
+  if (plans.empty()) {
+    return std::nullopt;
+  }
+  return plans.front();
+}
+
+void mark_turns_dispatched(Discussion& discussion, std::vector<DiscussionDispatchPlan> const& plans,
+                           DiscussionTimestamp const now) {
+  if (plans.empty()) {
+    return;
+  }
   discussion.state = AgentSessionState::WORKING;
   discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
   discussion.needs_action_reason = std::nullopt;
   discussion.status_detail = std::nullopt;
-  discussion.active_attempt_id = attempt_id;
-  discussion.next_attempt_id = std::max(discussion.next_attempt_id, attempt_id) + 1U;
-  discussion.active_turn_provider = plan.provider;
-  discussion.active_turn_role = plan.role;
-  discussion.active_turn_started_at = now;
+  discussion.active_turns.clear();
+  discussion.active_turns.reserve(plans.size());
+  for (DiscussionDispatchPlan const& plan : plans) {
+    std::uint64_t attempt_id = plan.attempt_id != 0U
+                                   ? plan.attempt_id
+                                   : std::max<std::uint64_t>(1U, discussion.next_attempt_id);
+    if (std::ranges::any_of(discussion.active_turns, [&](DiscussionActiveTurn const& existing) {
+          return existing.attempt_id == attempt_id;
+        })) {
+      attempt_id = std::max<std::uint64_t>(1U, discussion.next_attempt_id);
+    }
+    discussion.next_attempt_id = std::max(discussion.next_attempt_id, attempt_id) + 1U;
+    discussion.active_turns.push_back(DiscussionActiveTurn{
+        .attempt_id = attempt_id,
+        .provider = plan.provider,
+        .role = plan.role,
+        .started_at = now,
+    });
+  }
   discussion.last_activity_at = now;
+}
+
+void mark_turn_dispatched(Discussion& discussion, DiscussionDispatchPlan const& plan,
+                          DiscussionTimestamp const now) {
+  mark_turns_dispatched(discussion, std::vector<DiscussionDispatchPlan>{plan}, now);
 }
 
 bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput input,
                            DiscussionTimestamp const now) {
-  if (discussion.state == AgentSessionState::ARCHIVED || discussion.active_attempt_id == 0U ||
-      input.attempt_id != discussion.active_attempt_id) {
+  if (discussion.state == AgentSessionState::ARCHIVED || input.attempt_id == 0U) {
+    return false;
+  }
+  auto const active_it = std::ranges::find_if(
+      discussion.active_turns,
+      [&](DiscussionActiveTurn const& active) { return active.attempt_id == input.attempt_id; });
+  if (active_it == discussion.active_turns.end() || active_it->provider != input.provider ||
+      active_it->role != input.role) {
     return false;
   }
   ParsedDiscussionTurnPayload& payload = input.payload;
+
+  // Independent CONTRIBUTOR turns append plain prose drafts without touching canonical brief,
+  // stances, decisions, trail, or user nudge addressed flags.
+  if (input.role == DiscussionTurnRole::CONTRIBUTOR) {
+    auto const turn_number = static_cast<std::uint32_t>(discussion.turns.size() + 1U);
+    discussion.turns.push_back(DiscussionTurn{
+        .turn_number = turn_number,
+        .burst_number = discussion.burst_number,
+        .provider = input.provider,
+        .role = DiscussionTurnRole::CONTRIBUTOR,
+        .verdict = DiscussionTurnVerdict::PROPOSAL,
+        .hard_blocked = false,
+        .hard_block_kind = DiscussionHardBlockKind::USER_DECISION,
+        .hard_block_reason = std::nullopt,
+        .prose = std::move(payload.prose),
+        .brief = std::nullopt,
+        .disputed_decision = std::nullopt,
+        .evidence = std::nullopt,
+        .resolution_condition = std::nullopt,
+        .refs = {},
+        .working_assumptions = {},
+        .deferred_user_decisions = {},
+        .points = {},
+        .point_stances = {},
+        .new_points = {},
+        .trail = {},
+        .stderr_diagnostics = std::move(input.stderr_diagnostics),
+        .tool_denial_detected = input.tool_denial_detected,
+        .brief_revision = discussion.brief_revision,
+        .created_at = now,
+    });
+    ++discussion.burst_turns_completed;
+    discussion.active_turns.erase(active_it);
+    discussion.last_failure_diagnostics.clear();
+    ++discussion.summary_revision;
+    discussion.last_activity_at = now;
+
+    if (!discussion.active_turns.empty()) {
+      discussion.burst_in_progress = true;
+      discussion.state = AgentSessionState::WORKING;
+      discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
+      return true;
+    }
+    if (discussion.paused) {
+      discussion.burst_in_progress = true;
+      discussion.state = AgentSessionState::UNREAD_FINISHED;
+      discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
+      discussion.needs_action_reason = std::nullopt;
+      discussion.status_detail = "Paused";
+      discussion.state_entered_at = now;
+      return true;
+    }
+    discussion.burst_in_progress = true;
+    discussion.state = AgentSessionState::WORKING;
+    discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
+    return true;
+  }
 
   // Classify operational hard blocks BEFORE mutating canonical state, marking nudges addressed,
   // incrementing burst_turns_completed, or appending a committed turn so Retry re-runs this exact
@@ -735,10 +1056,13 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
   }
 
   auto const turn_number = static_cast<std::uint32_t>(discussion.turns.size() + 1U);
+  bool const is_canonical_owner =
+      input.role == DiscussionTurnRole::PROPOSER || input.role == DiscussionTurnRole::SYNTHESIZER;
 
-  // Mark nudges as addressed once a proposer turn has incorporated them (so a reviewer turn cannot
-  // prematurely mark a nudge addressed before the proposer updates the canonical brief).
-  if (input.role == DiscussionTurnRole::PROPOSER) {
+  // Mark nudges as addressed once a proposer or synthesizer turn has incorporated them (so a
+  // reviewer or contributor turn cannot prematurely mark a nudge addressed before canonical brief
+  // ownership updates).
+  if (is_canonical_owner) {
     for (DiscussionUserNudge& nudge : discussion.nudges) {
       if (nudge.sequence <= input.dispatched_nudge_sequence) {
         nudge.addressed = true;
@@ -782,7 +1106,7 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
   std::vector<DiscussionPointStance> committed_turn_stances;
   committed_turn_stances.reserve(payload.point_stances.size());
 
-  if (input.role == DiscussionTurnRole::PROPOSER) {
+  if (is_canonical_owner) {
     bool brief_text_changed = false;
     if (payload.brief.has_value()) {
       std::string trimmed_brief = trim_sv(*payload.brief);
@@ -1034,10 +1358,7 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
   });
 
   ++discussion.burst_turns_completed;
-  discussion.active_attempt_id = 0U;
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+  discussion.active_turns.erase(active_it);
   discussion.last_failure_diagnostics.clear();
   ++discussion.summary_revision;
   discussion.last_activity_at = now;
@@ -1057,7 +1378,9 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
         discussion.state = AgentSessionState::UNREAD_FINISHED;
         discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
         discussion.needs_action_reason = std::nullopt;
-        discussion.status_detail = "Pending re-review after user nudge";
+        discussion.status_detail = discussion.mode == DiscussionMode::SYNTHESIS
+                                       ? "Pending re-synthesis after user nudge"
+                                       : "Pending re-review after user nudge";
         discussion.state_entered_at = now;
         return true;
       }
@@ -1074,6 +1397,41 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
   }
 
   std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
+  if (input.role == DiscussionTurnRole::SYNTHESIZER) {
+    discussion.burst_in_progress = false;
+    if (has_unaddressed_nudges(discussion) && !discussion.paused) {
+      start_new_burst(discussion, now);
+      return true;
+    }
+    if (!discussion.batched_user_decisions.empty()) {
+      discussion.state = AgentSessionState::NEEDS_ACTION;
+      discussion.resolution_status = DiscussionResolutionStatus::NEEDS_USER_DECISION;
+      discussion.needs_action_reason = DiscussionNeedsActionReason::BATCHED_USER_DECISION;
+      discussion.status_detail =
+          std::to_string(discussion.batched_user_decisions.size()) + " batched decision(s) needed";
+      discussion.state_entered_at = now;
+      return true;
+    }
+
+    discussion.state = AgentSessionState::UNREAD_FINISHED;
+    discussion.needs_action_reason = std::nullopt;
+    discussion.state_entered_at = now;
+    if (is_brief_synthesized(discussion)) {
+      discussion.resolution_status = DiscussionResolutionStatus::SYNTHESIZED;
+      discussion.status_detail = "Synthesized";
+    } else if (any_point_has_dissent(summaries)) {
+      discussion.resolution_status = DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
+      discussion.status_detail = "Synthesized with dissent";
+    } else if (discussion.brief_nudge_sequence != latest_nudge_sequence(discussion)) {
+      discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
+      discussion.status_detail = "Pending re-synthesis after user nudge";
+    } else {
+      discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
+      discussion.status_detail = "Synthesis incomplete";
+    }
+    return true;
+  }
+
   bool const brief_agreed_by_providers =
       !discussion.current_brief.empty() && discussion.brief_revision > 0U &&
       discussion.brief_nudge_sequence == input.dispatched_nudge_sequence &&
@@ -1147,14 +1505,16 @@ bool apply_discussion_turn(Discussion& discussion, DiscussionTurnCommitInput inp
 bool apply_discussion_turn_failure(Discussion& discussion,
                                    DiscussionTurnFailureInput const& failure,
                                    DiscussionTimestamp const now) {
-  if (discussion.state == AgentSessionState::ARCHIVED || discussion.active_attempt_id == 0U ||
-      failure.attempt_id != discussion.active_attempt_id) {
+  if (discussion.state == AgentSessionState::ARCHIVED || failure.attempt_id == 0U) {
     return false;
   }
-  discussion.active_attempt_id = 0U;
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+  bool const matches_active = std::ranges::any_of(
+      discussion.active_turns,
+      [&](DiscussionActiveTurn const& active) { return active.attempt_id == failure.attempt_id; });
+  if (!matches_active) {
+    return false;
+  }
+  discussion.active_turns.clear();
   discussion.burst_in_progress = false;
   discussion.state = AgentSessionState::NEEDS_ACTION;
   discussion.resolution_status = DiscussionResolutionStatus::OPERATIONAL_FAILURE;
@@ -1217,13 +1577,16 @@ void append_discussion_nudge(Discussion& discussion, std::string message,
   ++discussion.summary_revision;
   discussion.last_activity_at = now;
 
-  // Immediately invalidate any prior settled status (Verified OR Recommendation with Dissent)
-  // until providers incorporate the new steering, even when paused.
+  // Immediately invalidate any prior settled status (Verified, Synthesized, OR Recommendation with
+  // Dissent) until providers incorporate the new steering, even when paused.
   if (discussion.resolution_status == DiscussionResolutionStatus::VERIFIED ||
+      discussion.resolution_status == DiscussionResolutionStatus::SYNTHESIZED ||
       discussion.resolution_status == DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT ||
-      discussion.status_detail == "Verified") {
+      discussion.status_detail == "Verified" || discussion.status_detail == "Synthesized") {
     discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
-    discussion.status_detail = "Pending re-review after user nudge";
+    discussion.status_detail = discussion.mode == DiscussionMode::SYNTHESIS
+                                   ? "Pending re-synthesis after user nudge"
+                                   : "Pending re-review after user nudge";
   }
 
   if (discussion.state == AgentSessionState::WORKING || discussion.paused ||
@@ -1235,13 +1598,17 @@ void append_discussion_nudge(Discussion& discussion, std::string message,
     return;
   }
 
+  if (is_unfinished_synthesis_burst1(discussion)) {
+    resume_unfinished_synthesis_burst1(discussion, now);
+    return;
+  }
+
   start_new_burst(discussion, now);
 }
 
 void pause_discussion(Discussion& discussion) {
   discussion.paused = true;
-  if (discussion.state == AgentSessionState::WORKING &&
-      !discussion.active_turn_provider.has_value()) {
+  if (discussion.state == AgentSessionState::WORKING && discussion.active_turns.empty()) {
     std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
     discussion.state = AgentSessionState::SEEN_IDLE;
     discussion.resolution_status = any_point_has_dissent(summaries)
@@ -1264,12 +1631,21 @@ void resume_discussion(Discussion& discussion, DiscussionTimestamp const now) {
   }
   if (discussion.state == AgentSessionState::NEEDS_ACTION) {
     if (has_unaddressed_nudges(discussion)) {
-      start_new_burst(discussion, now);
+      if (is_unfinished_synthesis_burst1(discussion)) {
+        resume_unfinished_synthesis_burst1(discussion, now);
+      } else {
+        start_new_burst(discussion, now);
+      }
     }
     return;
   }
+  if (is_unfinished_synthesis_burst1(discussion)) {
+    resume_unfinished_synthesis_burst1(discussion, now);
+    return;
+  }
   if (discussion.burst_in_progress &&
-      discussion.burst_turns_completed < MAX_DISCUSSION_TURNS_PER_BURST) {
+      (discussion.mode == DiscussionMode::SYNTHESIS ||
+       discussion.burst_turns_completed < MAX_DISCUSSION_TURNS_PER_BURST)) {
     // Resume the paused mid-burst exchange while preserving its turn ceiling.
     discussion.state = AgentSessionState::WORKING;
     discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
@@ -1285,20 +1661,18 @@ void resume_discussion(Discussion& discussion, DiscussionTimestamp const now) {
 }
 
 void cancel_active_discussion_turn(Discussion& discussion, DiscussionTimestamp const now) {
-  if (!discussion.active_turn_provider.has_value() && discussion.active_attempt_id == 0U &&
-      discussion.state != AgentSessionState::WORKING) {
+  if (discussion.active_turns.empty() && discussion.state != AgentSessionState::WORKING) {
     return;
   }
-  discussion.active_attempt_id = 0U;
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+  discussion.active_turns.clear();
   discussion.paused = true;
   discussion.state = AgentSessionState::SEEN_IDLE;
   discussion.needs_action_reason = std::nullopt;
   std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
   if (is_brief_fully_verified(discussion)) {
     discussion.resolution_status = DiscussionResolutionStatus::VERIFIED;
+  } else if (is_brief_synthesized(discussion)) {
+    discussion.resolution_status = DiscussionResolutionStatus::SYNTHESIZED;
   } else if (any_point_has_dissent(summaries)) {
     discussion.resolution_status = DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
   } else {
@@ -1343,10 +1717,7 @@ bool reconcile_discussion_restart(Discussion& discussion, DiscussionTimestamp co
     }
     return reconciled;
   }
-  discussion.active_attempt_id = 0U;
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+  discussion.active_turns.clear();
   discussion.burst_in_progress = false;
   discussion.state = AgentSessionState::NEEDS_ACTION;
   discussion.resolution_status = DiscussionResolutionStatus::INTERRUPTED;
@@ -1368,16 +1739,17 @@ bool retry_discussion_turn(Discussion& discussion, DiscussionTimestamp const now
       reason != DiscussionNeedsActionReason::BLOCKING_TOOL_DENIAL) {
     return false;
   }
+  if (is_unfinished_synthesis_burst1(discussion)) {
+    resume_unfinished_synthesis_burst1(discussion, now);
+    return true;
+  }
   discussion.paused = false;
   discussion.burst_in_progress = true;
   discussion.state = AgentSessionState::WORKING;
   discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
   discussion.needs_action_reason = std::nullopt;
   discussion.status_detail = std::nullopt;
-  discussion.active_attempt_id = 0U;
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+  discussion.active_turns.clear();
   discussion.last_failure_diagnostics.clear();
   ++discussion.summary_revision;
   discussion.state_entered_at = now;
@@ -1388,15 +1760,20 @@ bool retry_discussion_turn(Discussion& discussion, DiscussionTimestamp const now
 void archive_discussion(Discussion& discussion, DiscussionTimestamp const now) {
   // Record whether this discussion genuinely reached a settled burst boundary before archiving
   // so reopening an interrupted/unfinished exchange can never fabricate settlement eligibility.
+  bool const settled_verified =
+      discussion.resolution_status == DiscussionResolutionStatus::VERIFIED &&
+      is_brief_fully_verified(discussion);
+  bool const settled_synthesized =
+      discussion.resolution_status == DiscussionResolutionStatus::SYNTHESIZED &&
+      is_brief_synthesized(discussion);
+  bool const settled_dissent =
+      discussion.resolution_status == DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT &&
+      (discussion.mode != DiscussionMode::SYNTHESIS || has_committed_synthesizer_turn(discussion));
   discussion.settled_before_archive =
       !discussion.burst_in_progress && !has_unaddressed_nudges(discussion) &&
       !base::trim_ascii_whitespace(discussion.current_brief).empty() &&
-      (discussion.resolution_status == DiscussionResolutionStatus::VERIFIED ||
-       discussion.resolution_status == DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT);
-  discussion.active_attempt_id = 0U;
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+      (settled_verified || settled_synthesized || settled_dissent);
+  discussion.active_turns.clear();
   discussion.paused = false;
   discussion.burst_in_progress = false;
   discussion.state = AgentSessionState::ARCHIVED;
@@ -1412,10 +1789,7 @@ bool reopen_archived_discussion(Discussion& discussion, DiscussionTimestamp cons
   }
   bool const was_settled = discussion.settled_before_archive;
   discussion.settled_before_archive = false;
-  discussion.active_attempt_id = 0U;
-  discussion.active_turn_provider = std::nullopt;
-  discussion.active_turn_role = std::nullopt;
-  discussion.active_turn_started_at = std::nullopt;
+  discussion.active_turns.clear();
   discussion.paused = false;
   discussion.burst_in_progress = false;
   if (!discussion.batched_user_decisions.empty()) {
@@ -1432,13 +1806,20 @@ bool reopen_archived_discussion(Discussion& discussion, DiscussionTimestamp cons
         was_settled && !has_unaddressed_nudges(discussion) &&
         !base::trim_ascii_whitespace(discussion.current_brief).empty() &&
         discussion.turns.size() >= discussion.participants.size() &&
+        (discussion.mode != DiscussionMode::SYNTHESIS ||
+         has_committed_synthesizer_turn(discussion)) &&
         any_point_has_dissent(summaries);
     if (has_unaddressed_nudges(discussion)) {
       discussion.resolution_status = DiscussionResolutionStatus::UNVERIFIED_PENDING;
-      discussion.status_detail = "Pending re-review after user nudge";
+      discussion.status_detail = discussion.mode == DiscussionMode::SYNTHESIS
+                                     ? "Pending re-synthesis after user nudge"
+                                     : "Pending re-review after user nudge";
     } else if (was_settled && is_brief_fully_verified(discussion)) {
       discussion.resolution_status = DiscussionResolutionStatus::VERIFIED;
       discussion.status_detail = "Verified";
+    } else if (was_settled && is_brief_synthesized(discussion)) {
+      discussion.resolution_status = DiscussionResolutionStatus::SYNTHESIZED;
+      discussion.status_detail = "Synthesized";
     } else if (settled_dissent_ready) {
       discussion.resolution_status = DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT;
       discussion.status_detail = "Reopened";

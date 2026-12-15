@@ -2,10 +2,13 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include "src/parent/discussion/discussion_reducer.h"
+#include "src/parent/discussion/discussion_store.h"
 
 namespace moe::parent {
 namespace {
@@ -23,14 +26,13 @@ Discussion make_handed_off_discussion() {
                   .is_git_repository = true,
               },
           .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+          .mode = DiscussionMode::ITERATIVE,
       },
       DiscussionTimestamp(100));
   disc.state = AgentSessionState::SEEN_IDLE;
   disc.resolution_status = DiscussionResolutionStatus::VERIFIED;
   disc.burst_in_progress = false;
-  disc.active_attempt_id = 0U;
-  disc.active_turn_provider = std::nullopt;
-  disc.active_turn_role = std::nullopt;
+  disc.active_turns.clear();
   disc.current_brief = "Add review_reply IPC op.";
   disc.approved_handoff_prompt = "Implement review_reply IPC op in workspace_ipc_wire.proto.";
   disc.bound_implementer_session_id = AgentSessionId("impl-sess-1");
@@ -407,6 +409,142 @@ TEST(DiscussionReviewReducerTest, StopHookFallbackChangedAndUnchangedDiff) {
   EXPECT_NE(payload.find("moe review-reply --checkpoint chk-1 --pass 1"), std::string::npos);
   EXPECT_FALSE(payload.empty());
   EXPECT_NE(payload.back(), '\n');
+}
+
+TEST(DiscussionReviewReducerTest,
+     SynthesisCrossProviderReviewUsesEligibleUnionAndPreservesSynthesizedStatus) {
+  Discussion disc = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-synth-rev"),
+          .topic = "Synthesis cross-provider review",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "worktree:/tmp/repo",
+                  .tray_label = "repo",
+                  .workspace_path = "/tmp/repo",
+                  .is_git_repository = true,
+              },
+          .participants = {AgentProvider::ANTIGRAVITY},
+          .mode = DiscussionMode::SYNTHESIS,
+          .manager_provider = AgentProvider::CODEX,
+      },
+      DiscussionTimestamp(100));
+
+  // Complete Burst 1 (Agy contributor -> Codex manager synthesizer) so disc is SYNTHESIZED.
+  std::vector<DiscussionDispatchPlan> const contrib_plans = next_discussion_dispatches(disc);
+  ASSERT_EQ(contrib_plans.size(), 1U);
+  mark_turns_dispatched(disc, contrib_plans, DiscussionTimestamp(110));
+  ParsedDiscussionTurnPayload contrib;
+  contrib.verdict = DiscussionTurnVerdict::PROPOSAL;
+  contrib.prose = "Agy independent proposal";
+  ASSERT_TRUE(apply_discussion_turn(disc,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = contrib_plans[0].attempt_id,
+                                        .provider = contrib_plans[0].provider,
+                                        .role = contrib_plans[0].role,
+                                        .payload = std::move(contrib),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(120)));
+
+  std::vector<DiscussionDispatchPlan> const synth_plans = next_discussion_dispatches(disc);
+  ASSERT_EQ(synth_plans.size(), 1U);
+  ASSERT_EQ(synth_plans[0].provider, AgentProvider::CODEX);
+  ASSERT_EQ(synth_plans[0].role, DiscussionTurnRole::SYNTHESIZER);
+  mark_turns_dispatched(disc, synth_plans, DiscussionTimestamp(130));
+  ParsedDiscussionTurnPayload synth;
+  synth.verdict = DiscussionTurnVerdict::PROPOSAL;
+  synth.prose = "Codex synthesis";
+  synth.brief = "Synthesis brief";
+  synth.points = {
+      DiscussionDecisionPoint{
+          .id = DecisionPointId("p1"),
+          .revision = 1U,
+          .title = "Choice",
+          .recommendation = "Use option A",
+          .raised_by = AgentProvider::CODEX,
+      },
+  };
+  synth.point_stances = {
+      DiscussionPointStance{
+          .point_id = DecisionPointId("p1"),
+          .revision = 1U,
+          .provider = AgentProvider::CODEX,
+          .stance = DiscussionPointStanceKind::SUPPORT,
+          .rationale = "Clean",
+      },
+  };
+  ASSERT_TRUE(apply_discussion_turn(disc,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = synth_plans[0].attempt_id,
+                                        .provider = synth_plans[0].provider,
+                                        .role = synth_plans[0].role,
+                                        .payload = std::move(synth),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(140)));
+  ASSERT_EQ(disc.resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+
+  // Eligible union is {CODEX, ANTIGRAVITY}:
+  // - Implementer ANTIGRAVITY -> reviewer CODEX (manager, even though not in participants!)
+  // - Implementer CODEX -> reviewer ANTIGRAVITY
+  disc.bound_implementer_session_id = AgentSessionId("impl-agy");
+  disc.bound_implementer_provider = AgentProvider::ANTIGRAVITY;
+  EXPECT_EQ(resolve_coding_reviewer_provider(disc),
+            std::optional<AgentProvider>(AgentProvider::CODEX));
+
+  disc.bound_implementer_session_id = AgentSessionId("impl-codex");
+  disc.bound_implementer_provider = AgentProvider::CODEX;
+  EXPECT_EQ(resolve_coding_reviewer_provider(disc),
+            std::optional<AgentProvider>(AgentProvider::ANTIGRAVITY));
+
+  // Sign-off (AGREED) on coding review MUST restore SYNTHESIZED (never VERIFIED) so store reload
+  // passes all synthesis invariants!
+  CodingReviewStartResult const started =
+      start_coding_review_checkpoint(disc, DiscussionTimestamp(200));
+  if (!started.checkpoint_id.has_value()) {
+    FAIL() << "expected checkpoint_id";
+    return;
+  }
+  CheckpointId const chk_id = *started.checkpoint_id;
+  EXPECT_EQ(started.reviewer_provider, AgentProvider::ANTIGRAVITY);
+  EXPECT_EQ(disc.active_turns.size(), 1U);
+
+  ParsedDiscussionTurnPayload agreed;
+  agreed.verdict = DiscussionTurnVerdict::AGREED;
+  agreed.prose = "Implementation matches synthesis brief.";
+  ASSERT_TRUE(apply_coding_review_pass_result(
+      disc,
+      CodingReviewPassCommitInput{
+          .checkpoint_id = chk_id,
+          .pass_number = started.pass_number,
+          .attempt_id = started.attempt_id,
+          .snapshot = make_snapshot("fp-synth-1"),
+          .post_review_fingerprint = SnapshotFingerprint("fp-synth-1"),
+          .payload = agreed,
+          .stderr_diagnostics = {},
+      },
+      DiscussionTimestamp(300)));
+  EXPECT_EQ(disc.resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
+  EXPECT_TRUE(disc.active_turns.empty());
+
+  char const* const tmp = std::getenv("TEST_TMPDIR");
+  std::filesystem::path const base = (tmp != nullptr && tmp[0] != '\0')
+                                         ? std::filesystem::path(tmp)
+                                         : std::filesystem::temp_directory_path();
+  std::filesystem::path const store_path = base / "synth_review_roundtrip" / "discussions.pb";
+  std::error_code ignored;
+  std::filesystem::remove_all(store_path.parent_path(), ignored);
+  std::filesystem::create_directories(store_path.parent_path());
+  DiscussionStore const store(store_path);
+  store.save({disc});
+  std::vector<Discussion> const reloaded = store.load();
+  ASSERT_EQ(reloaded.size(), 1U);
+  EXPECT_EQ(reloaded[0].resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
 }
 
 }  // namespace

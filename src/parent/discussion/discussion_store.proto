@@ -26,10 +26,18 @@ enum DiscussionTurnVerdictProto {
   DISCUSSION_TURN_VERDICT_PUSHBACK = 3;
 }
 
+enum DiscussionModeProto {
+  DISCUSSION_MODE_UNSPECIFIED = 0;
+  DISCUSSION_MODE_ITERATIVE = 1;
+  DISCUSSION_MODE_SYNTHESIS = 2;
+}
+
 enum DiscussionTurnRoleProto {
   DISCUSSION_TURN_ROLE_UNSPECIFIED = 0;
   DISCUSSION_TURN_ROLE_PROPOSER = 1;
   DISCUSSION_TURN_ROLE_REVIEWER = 2;
+  DISCUSSION_TURN_ROLE_CONTRIBUTOR = 3;
+  DISCUSSION_TURN_ROLE_SYNTHESIZER = 4;
 }
 
 enum DiscussionHardBlockKindProto {
@@ -53,6 +61,7 @@ enum DiscussionResolutionStatusProto {
   DISCUSSION_RESOLUTION_STATUS_NEEDS_USER_DECISION = 5;
   DISCUSSION_RESOLUTION_STATUS_OPERATIONAL_FAILURE = 6;
   DISCUSSION_RESOLUTION_STATUS_INTERRUPTED = 7;
+  DISCUSSION_RESOLUTION_STATUS_SYNTHESIZED = 8;
 }
 
 enum DiscussionNeedsActionReasonProto {
@@ -135,6 +144,14 @@ message DiscussionTurnRecord {
   uint32 brief_revision = 26;
 }
 
+message DiscussionActiveTurnRecord {
+  uint64 attempt_id = 1;
+  DiscussionProviderProto provider = 2;
+  DiscussionTurnRoleProto role = 3;
+  int64 started_at_ms = 4;
+  bool has_started_at = 5;
+}
+
 message DiscussionRecord {
   string id = 1;
   string topic = 2;
@@ -183,6 +200,9 @@ message DiscussionRecord {
   string explicit_diff_base = 45;
   uint32 next_checkpoint_sequence = 46;
   repeated CodingReviewCheckpointRecord review_checkpoints = 47;
+  DiscussionModeProto mode = 48;
+  DiscussionProviderProto manager_provider = 49;
+  repeated DiscussionActiveTurnRecord active_turns = 50;
 }
 
 enum ReviewCheckpointStatusProto {

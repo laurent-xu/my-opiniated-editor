@@ -20,6 +20,10 @@ std::string_view role_label(DiscussionTurnRole const role) noexcept {
       return "Proposer / Brief Author";
     case DiscussionTurnRole::REVIEWER:
       return "Reviewer / Challenger";
+    case DiscussionTurnRole::CONTRIBUTOR:
+      return "Independent Contributor";
+    case DiscussionTurnRole::SYNTHESIZER:
+      return "Synthesis Manager";
   }
   return "Participant";
 }
@@ -83,17 +87,66 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
                                          DiscussionTurnRole const role,
                                          std::uint32_t const next_turn_number) {
   std::ostringstream out;
-  out << "You are " << agent_provider_display_name(provider) << " acting as " << role_label(role)
-      << " on Turn " << next_turn_number << " (Burst " << discussion.burst_number << ", step "
-      << (discussion.burst_turns_completed + 1U) << "/" << MAX_DISCUSSION_TURNS_PER_BURST
-      << ") of a multi-provider read-only architecture discussion.\n";
-  out << "Workspace: " << discussion.location.workspace_path.string() << " ("
-      << (discussion.location.is_git_repository ? "git repository" : "non-git directory") << ")\n";
-  out << "Do not edit any files. Keep codebase inspection targeted to the files directly relevant "
-         "to this turn (avoid exhaustive repo-wide audits) so you finish promptly with a concise "
-         "proposal or critique and the required terminal JSON trailer.\n\n";
+  if (role == DiscussionTurnRole::CONTRIBUTOR) {
+    out << "You are " << agent_provider_display_name(provider) << " acting as " << role_label(role)
+        << " of a multi-provider read-only synthesis discussion.\n";
+    out << "Workspace: " << discussion.location.workspace_path.string() << " ("
+        << (discussion.location.is_git_repository ? "git repository" : "non-git directory")
+        << ")\n";
+    out << "Do not edit any files. Keep codebase inspection targeted to the files directly "
+           "relevant to this topic (avoid exhaustive repo-wide audits). Form your independent "
+           "design recommendation directly from the topic below without waiting on or anchoring "
+           "to other providers.\n";
+    out << "Respond in clear, concise prose covering your recommended approach, key decision "
+           "points and tradeoffs, working assumptions, and cited file:line references. Do NOT "
+           "emit a JSON trailer.\n\n";
+    out << "## Topic\n" << discussion.topic << "\n";
+    return out.str();
+  }
+
+  if (role == DiscussionTurnRole::SYNTHESIZER) {
+    out << "You are " << agent_provider_display_name(provider) << " acting as " << role_label(role)
+        << " on Turn " << next_turn_number << " (Burst " << discussion.burst_number
+        << ") of a multi-provider read-only synthesis discussion.\n";
+    out << "Workspace: " << discussion.location.workspace_path.string() << " ("
+        << (discussion.location.is_git_repository ? "git repository" : "non-git directory")
+        << ")\n";
+    out << "Do not edit any files. Synthesize the independent contributor drafts below (and any "
+           "user nudges or decisions) into one concise canonical design brief and the required "
+           "terminal JSON trailer.\n\n";
+  } else {
+    out << "You are " << agent_provider_display_name(provider) << " acting as " << role_label(role)
+        << " on Turn " << next_turn_number << " (Burst " << discussion.burst_number << ", step "
+        << (discussion.burst_turns_completed + 1U) << "/" << MAX_DISCUSSION_TURNS_PER_BURST
+        << ") of a multi-provider read-only architecture discussion.\n";
+    out << "Workspace: " << discussion.location.workspace_path.string() << " ("
+        << (discussion.location.is_git_repository ? "git repository" : "non-git directory")
+        << ")\n";
+    out << "Do not edit any files. Keep codebase inspection targeted to the files directly "
+           "relevant to this turn (avoid exhaustive repo-wide audits) so you finish promptly with "
+           "a concise proposal or critique and the required terminal JSON trailer.\n\n";
+  }
 
   out << "## Topic\n" << discussion.topic << "\n\n";
+
+  if (role == DiscussionTurnRole::SYNTHESIZER) {
+    bool any_contributor = false;
+    for (DiscussionTurn const& turn : discussion.turns) {
+      if (turn.role != DiscussionTurnRole::CONTRIBUTOR) {
+        continue;
+      }
+      if (!any_contributor) {
+        out << "## Independent Contributor Drafts\n";
+        any_contributor = true;
+      }
+      out << "### Turn " << turn.turn_number << " (" << agent_provider_display_name(turn.provider)
+          << " - Independent Contributor)\n";
+      if (!turn.prose.empty()) {
+        out << turn.prose << "\n";
+      }
+      out << "\n";
+    }
+  }
 
   if (!discussion.nudges.empty()) {
     out << "## User Nudges And Decisions\n";
@@ -223,7 +276,7 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
            "using explicit working_assumptions.\n\n";
   }
 
-  if (!discussion.turns.empty()) {
+  if (!discussion.turns.empty() && role != DiscussionTurnRole::SYNTHESIZER) {
     out << "## Recent Exchange\n";
     std::size_t const start_index =
         discussion.turns.size() > 4U ? discussion.turns.size() - 4U : 0U;
@@ -245,10 +298,46 @@ std::string build_discussion_turn_prompt(Discussion const& discussion, AgentProv
       }
     }
     out << "\n";
+  } else if (role == DiscussionTurnRole::SYNTHESIZER) {
+    std::vector<DiscussionTurn const*> prior_syntheses;
+    for (DiscussionTurn const& turn : discussion.turns) {
+      if (turn.role == DiscussionTurnRole::SYNTHESIZER) {
+        prior_syntheses.push_back(&turn);
+      }
+    }
+    if (!prior_syntheses.empty()) {
+      out << "## Prior Synthesis Turns\n";
+      std::size_t const start_index =
+          prior_syntheses.size() > 3U ? prior_syntheses.size() - 3U : 0U;
+      for (std::size_t idx = start_index; idx < prior_syntheses.size(); ++idx) {
+        DiscussionTurn const& turn = *prior_syntheses[idx];
+        out << "### Turn " << turn.turn_number << " (" << agent_provider_display_name(turn.provider)
+            << " - Synthesis Manager)\n";
+        if (!turn.prose.empty()) {
+          out << turn.prose << "\n";
+        }
+      }
+      out << "\n";
+    }
   }
 
   out << "## Role Instructions\n";
-  if (role == DiscussionTurnRole::PROPOSER) {
+  if (role == DiscussionTurnRole::SYNTHESIZER) {
+    out << "- You exclusively own the canonical brief, in-brief points, working_assumptions, "
+           "refs, deferred_user_decisions, and trail.\n";
+    out << "- Synthesize the strongest ideas across all independent contributor drafts into the "
+           "simplest viable unified design, resolving disagreements explicitly and noting key "
+           "tradeoffs and attributions.\n";
+    out << "- Keep the user out of the bottleneck: make explicit working assumptions and finish "
+           "all unblocked design work before batching only irreducible product/scope decisions.\n";
+    out << "- Return `\"verdict\": \"PROPOSAL\"`, a non-empty brief, the complete current set of "
+           "at least one in-brief decision point (unique point_id values p1, p2, ...; increment "
+           "revision on any material change), and explicit point_stances (`\"support\"`) for "
+           "yourself on every current in-brief (point_id, revision).\n";
+    out << "- Draft up to 5 curated trail bullets attributing contributor ideas (non-empty title, "
+           "attribution, summary, and valid source_turns <= "
+        << next_turn_number << "); pass `\"trail\": []` to clear stale entries.\n";
+  } else if (role == DiscussionTurnRole::PROPOSER) {
     out << "- You exclusively own the canonical brief, in-brief points, and working_assumptions.\n";
     out << "- Propose or revise the simplest viable design (simpler is better) and state its "
            "most fragile assumption.\n";
@@ -297,9 +386,10 @@ std::string build_discussion_repair_prompt(DiscussionRepairPromptInput const& in
     out << "\n";
   }
   out << "## Role Contract\n";
-  if (input.role == DiscussionTurnRole::PROPOSER) {
+  if (input.role == DiscussionTurnRole::PROPOSER || input.role == DiscussionTurnRole::SYNTHESIZER) {
     out << "- Supply a non-empty brief and at least one in-brief point with unique point_id "
-           "values, bumping revision on any material change.\n";
+           "values, bumping revision on any material change, and emit explicit point_stances on "
+           "every current in-brief (point_id, revision).\n";
   } else {
     out << "- Do NOT modify canonical brief, in-brief points, or working_assumptions; express "
            "stances on exact (point_id, revision) values or raise new_points.\n";

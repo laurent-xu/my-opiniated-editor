@@ -122,6 +122,8 @@ struct LedgerContext {
 struct PendingDiscussionCreate {
   DiscussionLocation base_location;
   std::string topic;
+  DiscussionMode mode = DiscussionMode::SYNTHESIS;
+  std::optional<AgentProvider> manager_provider = std::nullopt;
   std::vector<AgentProvider> participants;
   std::optional<std::string> ledger_item_id = std::nullopt;
   bool open_in_ui = true;
