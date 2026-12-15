@@ -160,29 +160,143 @@ struct DiscussionFinalizeCreateResult {
   bool sources_invalidated = false;
 };
 
+struct DiscussionCreateSpec {
+  DiscussionLocation location;
+  std::string topic;
+  DiscussionMode mode = DiscussionMode::SYNTHESIS;
+  std::optional<AgentProvider> manager_provider = std::nullopt;
+  std::vector<AgentProvider> participants;
+  std::optional<std::string> ledger_item_id = std::nullopt;
+  bool autopilot_enabled = false;
+  std::optional<AgentProvider> autopilot_implementer_provider = std::nullopt;
+  bool open_in_ui = true;
+};
+
+struct ReviewFindingsDeliveryAttempt {
+  bool delivered = false;
+  bool changed = false;
+  std::optional<std::string> error = std::nullopt;
+  std::optional<AgentProvider> bound_provider = std::nullopt;
+  std::optional<AgentSessionId> bound_session_id = std::nullopt;
+};
+
+ReviewFindingsDeliveryAttempt deliver_review_findings_to_live_implementer(
+    TrayManager& trays, AgentContext& agent, WorkspaceServices& services, DiscussionId const& id,
+    CheckpointId const& checkpoint_id, std::uint32_t const pass_number,
+    bool const require_idle_implementer, DiscussionTimestamp const now,
+    ParentChannels const channels) {
+  DiscussionManager& manager = services.discussion.manager;
+  Discussion const* const existing = manager.find(id);
+  CodingReviewCheckpoint const* const checkpoint =
+      existing != nullptr ? latest_review_checkpoint(*existing) : nullptr;
+  if (existing == nullptr || checkpoint == nullptr || checkpoint->id != checkpoint_id ||
+      checkpoint->pass_number != pass_number ||
+      checkpoint->status != ReviewCheckpointStatus::FINDINGS_READY) {
+    return {.error = "Review findings are not ready to send for this checkpoint."};
+  }
+  AgentSession const* const bound = agent.runtime.find(checkpoint->implementer_session_id);
+  bool const live_pane = bound != nullptr && bound->state != AgentSessionState::ARCHIVED &&
+                         bound->state != AgentSessionState::CLOSED &&
+                         pane_owned_by_live_agent_session(agent, trays, bound->location.tray_key,
+                                                          bound->location.pane_id, bound->id);
+  if (!live_pane) {
+    return {.error = "Bound implementer session (" + checkpoint->implementer_session_id.value() +
+                     ") is no longer live on its pane -- inspect pane or hand off a new "
+                     "implementer."};
+  }
+  if (require_idle_implementer && bound->state != AgentSessionState::UNREAD_FINISHED &&
+      bound->state != AgentSessionState::SEEN_IDLE) {
+    return {};
+  }
+
+  DiscussionSnapshotCaptureResult const fresh_snap =
+      capture_discussion_snapshot(DiscussionSnapshotRequest{
+          .workspace_path = existing->location.workspace_path,
+          .explicit_base_commit = existing->explicit_diff_base,
+          .implementer_start_commit = existing->implementer_start_commit,
+      });
+  if (!fresh_snap.snapshot.has_value()) {
+    return {.error =
+                fresh_snap.error.value_or("Failed to verify workspace snapshot before delivery.")};
+  }
+
+  AgentSessionId const bound_id = bound->id;
+  AgentProvider const bound_provider = bound->provider;
+  std::string const bound_tray_key = bound->location.tray_key;
+  PaneId const bound_pane_id = bound->location.pane_id;
+  SnapshotFingerprint const expected_fp = fresh_snap.snapshot->fingerprint;
+
+  CodingReviewDeliveryResult const delivered =
+      manager.deliver_review_findings(id, checkpoint_id, pass_number, expected_fp, now);
+  if (!delivered.ok) {
+    return {.delivered = false,
+            .changed = delivered.stale,
+            .error = delivered.error.empty() ? "Review findings could not be delivered."
+                                             : delivered.error};
+  }
+
+  Discussion const* const updated = manager.find(id);
+  CodingReviewCheckpoint const* const updated_chk =
+      updated != nullptr ? latest_review_checkpoint(*updated) : nullptr;
+  if (updated == nullptr || updated_chk == nullptr) {
+    return {.delivered = false, .changed = true, .error = "Review checkpoint became unavailable."};
+  }
+
+  std::string const payload_text = format_review_delivery_payload(*updated, *updated_chk);
+  bool const enqueued = enqueue_pane_paste(trays, agent, services.clipboard,
+                                           PanePasteRequest{
+                                               .tray_key = bound_tray_key,
+                                               .pane_id = bound_pane_id,
+                                               .text = payload_text,
+                                               .submit_enter_after = true,
+                                               .expected_agent_session_id = bound_id,
+                                               .review_delivery_guard =
+                                                   PendingReviewDeliveryGuard{
+                                                       .discussion_id = id,
+                                                       .checkpoint_id = checkpoint_id,
+                                                       .pass_number = pass_number,
+                                                       .expected_fingerprint = expected_fp,
+                                                   },
+                                           },
+                                           &services.discussion, channels.view);
+  if (!enqueued) {
+    static_cast<void>(
+        manager.mark_review_stale(id, checkpoint_id, pass_number,
+                                  "Unable to write review findings to implementer pane.", now));
+    return {.delivered = false,
+            .changed = true,
+            .error = "Unable to write review findings to implementer pane."};
+  }
+  return {
+      .delivered = true,
+      .changed = true,
+      .error = std::nullopt,
+      .bound_provider = bound_provider,
+      .bound_session_id = bound_id,
+  };
+}
+
 DiscussionFinalizeCreateResult finalize_discussion_create(
     TrayManager& trays, ParentCommandDispatcher& dispatcher, AgentContext& agent,
-    WorkspaceServices& services, DiscussionLocation const& location, std::string topic,
-    DiscussionMode const mode, std::optional<AgentProvider> const manager_provider,
-    std::vector<AgentProvider> participants, std::optional<std::string> const& ledger_id,
-    bool const open_in_ui, ParentChannels const channels) {
+    WorkspaceServices& services, DiscussionCreateSpec spec, ParentChannels const channels) {
   DiscussionManager& manager = services.discussion.manager;
-  DiscussionCreateOutcome const created =
-      manager.create_and_start(std::move(topic), location, std::move(participants),
-                               current_discussion_timestamp(), ledger_id, mode, manager_provider);
+  DiscussionCreateOutcome const created = manager.create_and_start(
+      std::move(spec.topic), spec.location, std::move(spec.participants),
+      current_discussion_timestamp(), spec.ledger_item_id, spec.mode, spec.manager_provider,
+      spec.autopilot_enabled, spec.autopilot_implementer_provider);
   if (!created.id.has_value()) {
     std::string const err = created.error.value_or("Failed to start discussion.");
     manager.set_status_notice(err);
     return {.error = err};
   }
   std::optional<std::string> ledger_warning;
-  if (ledger_id.has_value() && is_valid_ledger_item_id(*ledger_id)) {
+  if (spec.ledger_item_id.has_value() && is_valid_ledger_item_id(*spec.ledger_item_id)) {
     LedgerMutationResult const dispatch_res = services.ledger.manager.record_dispatch(
         LedgerDispatchRecord{
-            .id = LedgerItemId(*ledger_id),
+            .id = LedgerItemId(*spec.ledger_item_id),
             .mode = LedgerDispatchMode::MULTI_AGENT_DISCUSSION,
             .provider = "discussion",
-            .tray_key = location.tray_key,
+            .tray_key = spec.location.tray_key,
             .session_id = std::nullopt,
             .discussion_id = created.id->value(),
         },
@@ -197,7 +311,7 @@ DiscussionFinalizeCreateResult finalize_discussion_create(
   services.discussion.queue.sync_from_sources(agent.runtime, manager);
   reload_agent_overlay_if_open(agent, services);
   bool opened = false;
-  if (open_in_ui) {
+  if (spec.open_in_ui) {
     opened = open_discussion_in_ui(trays, dispatcher, agent, services, *created.id, channels);
   }
   if (ledger_warning.has_value()) {
@@ -273,6 +387,145 @@ bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatch
   return true;
 }
 
+bool maybe_run_autopilot_step(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
+                              AgentContext& agent, WorkspaceServices& services,
+                              DiscussionId const& id, ParentChannels const channels,
+                              bool const browser_pane_view) {
+  DiscussionManager& manager = services.discussion.manager;
+  DiscussionTimestamp const now = current_discussion_timestamp();
+  Discussion const* const existing = manager.find(id);
+  if (existing == nullptr || !existing->autopilot_enabled || existing->paused ||
+      existing->state == AgentSessionState::ARCHIVED ||
+      existing->state == AgentSessionState::WORKING) {
+    return false;
+  }
+
+  // Path A: Uncontested settled brief -> automatically launch implementer without stealing focus.
+  if (discussion_eligible_for_autopilot_handoff(*existing) &&
+      !has_pending_handoff_for_discussion(agent, id)) {
+    Discussion const snapshot = *existing;
+    std::optional<AgentProvider> const chosen = resolve_autopilot_implementer_provider(snapshot);
+    std::error_code dir_error;
+    bool const workspace_ready =
+        !snapshot.location.workspace_path.empty() &&
+        std::filesystem::is_directory(snapshot.location.workspace_path, dir_error) && !dir_error;
+    std::string const approved_prompt = build_discussion_handoff_prompt(snapshot);
+    if (!chosen.has_value() || !workspace_ready ||
+        base::trim_ascii_whitespace(approved_prompt).empty() ||
+        approved_prompt.find('\0') != std::string::npos ||
+        approved_prompt.size() > MAX_EXECVE_AGENT_PROMPT_BYTES) {
+      static_cast<void>(
+          manager.mark_autopilot_handoff_attempted(snapshot.id, snapshot.summary_revision, now));
+      if (!workspace_ready) {
+        manager.set_status_notice("Autopilot paused: frozen workspace directory no longer exists.");
+      } else if (approved_prompt.size() > MAX_EXECVE_AGENT_PROMPT_BYTES) {
+        manager.set_status_notice(
+            "Autopilot paused: handoff prompt exceeds 120 KiB direct-delivery limit.");
+      }
+      return true;
+    }
+
+    std::string launch_tray_key;
+    if (!snapshot.location.tray_key.empty() &&
+        trays.tray_snapshot(snapshot.location.tray_key).has_value()) {
+      launch_tray_key = snapshot.location.tray_key;
+    } else if (snapshot.location.tray_key.empty() ||
+               snapshot.location.tray_key.starts_with("external:") ||
+               switch_to_discussion_handoff_tray(trays, snapshot.location.tray_key)) {
+      launch_tray_key = trays.active_id().key();
+    } else {
+      static_cast<void>(
+          manager.mark_autopilot_handoff_attempted(snapshot.id, snapshot.summary_revision, now));
+      manager.set_status_notice("Autopilot paused: target tray '" + snapshot.location.tray_key +
+                                "' is unavailable.");
+      return true;
+    }
+
+    static_cast<void>(
+        manager.mark_autopilot_handoff_attempted(snapshot.id, snapshot.summary_revision, now));
+    try {
+      AgentLaunchProvenance provenance{
+          .spawned_by = "Discussion " + snapshot.id.value() + " (Autopilot)",
+          .ledger_item_id = snapshot.ledger_item_id,
+          .spawn_depth = 0U,
+      };
+      PendingDiscussionHandoffInfo handoff_info{
+          .discussion_id = snapshot.id,
+          .request_id = {},
+          .provider = *chosen,
+          .approved_prompt = approved_prompt,
+          .approved_summary_revision = snapshot.summary_revision,
+          .allow_replace_live_implementer = false,
+          .autopilot_initiated = true,
+          .ledger_item_id = snapshot.ledger_item_id,
+          .initiating_navigation_epoch = services.user_navigation_epoch,
+      };
+      AgentLaunchResult const launched = launch_agent_in_tray(
+          trays, dispatcher, agent, services, launch_tray_key, *chosen, approved_prompt, channels,
+          std::move(provenance), snapshot.location.workspace_path, handoff_info,
+          /*ledger_dispatch_mode=*/std::nullopt, /*success_notice=*/std::nullopt,
+          /*focus_on_complete=*/false);
+      if (launched.pending) {
+        manager.set_status_notice("Autopilot starting " +
+                                  std::string(agent_provider_display_name(*chosen)) + "...");
+      } else if (!launched.launched || !launched.session_id.has_value()) {
+        manager.set_status_notice("Autopilot handoff failed: " +
+                                  launched.error.value_or("unable to launch implementer agent."));
+      } else {
+        finalize_discussion_handoff_launch(trays, dispatcher, agent, services, handoff_info,
+                                           launched.tray_key, launched.pane_id,
+                                           *launched.session_id, channels, browser_pane_view);
+      }
+    } catch (std::exception const& error) {
+      manager.set_status_notice(std::string("Autopilot handoff failed: ") + error.what());
+    }
+    return true;
+  }
+
+  // Path B: Actionable review findings -> automatically deliver to idle bound implementer.
+  CodingReviewCheckpoint const* const checkpoint = latest_review_checkpoint(*existing);
+  if (checkpoint != nullptr && checkpoint->status == ReviewCheckpointStatus::FINDINGS_READY &&
+      existing->batched_user_decisions.empty() && !has_controversial_review_finding(*checkpoint)) {
+    if (checkpoint->pass_number >= MAX_AUTOPILOT_REVIEW_PASSES ||
+        checkpoint->burst_turns_completed >= MAX_DISCUSSION_TURNS_PER_BURST) {
+      manager.set_status_notice("Autopilot review cap reached (" +
+                                std::to_string(MAX_AUTOPILOT_REVIEW_PASSES) +
+                                " passes) -- review findings manually or click Send findings.");
+      return true;
+    }
+    CheckpointId const target_checkpoint = checkpoint->id;
+    std::uint32_t const target_pass = checkpoint->pass_number;
+    ReviewFindingsDeliveryAttempt const attempt = deliver_review_findings_to_live_implementer(
+        trays, agent, services, id, target_checkpoint, target_pass,
+        /*require_idle_implementer=*/true, now, channels);
+    if (attempt.delivered) {
+      std::string const provider_name =
+          attempt.bound_provider.has_value()
+              ? std::string(agent_provider_display_name(*attempt.bound_provider))
+              : std::string("implementer");
+      std::string const sess_suffix = attempt.bound_session_id.has_value()
+                                          ? " (" + attempt.bound_session_id->value() + ")"
+                                          : std::string{};
+      manager.set_status_notice("Autopilot sent pass " + std::to_string(target_pass) +
+                                " findings to " + provider_name + sess_suffix + ".");
+    } else if (attempt.changed && attempt.error.has_value()) {
+      manager.set_status_notice(*attempt.error);
+    }
+    if (attempt.changed) {
+      services.discussion.queue.sync_from_sources(agent.runtime, manager);
+      reload_agent_overlay_if_open(agent, services);
+      if (manager.open_discussion_id() == id) {
+        if (Discussion const* const detail = manager.find(id); detail != nullptr) {
+          send_discussion_detail_event(channels.view, *detail, services.discussion.queue,
+                                       agent.runtime, manager.live_progress(id));
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
                                      AgentContext& agent, WorkspaceServices& services,
                                      ParentChannels const channels, bool const browser_pane_view) {
@@ -290,6 +543,10 @@ bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher
           trays, dispatcher, agent, services, id,
           "Discussion updated while implementer was preparing; refresh preview before handing off.",
           channels);
+    }
+    for (DiscussionId const& id : changed) {
+      static_cast<void>(maybe_run_autopilot_step(trays, dispatcher, agent, services, id, channels,
+                                                 browser_pane_view));
     }
     services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
     reload_agent_overlay_if_open(agent, services);
@@ -370,9 +627,19 @@ bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher
         trays.active_id().key() == finished.active_tray_at_request &&
         trays.active_focused_pane_id() == finished.active_pane_at_request;
     DiscussionFinalizeCreateResult const created = finalize_discussion_create(
-        trays, dispatcher, agent, services, finished.base_location, std::move(finished.topic),
-        finished.mode, finished.manager_provider, std::move(finished.participants),
-        finished.ledger_item_id, should_open, channels);
+        trays, dispatcher, agent, services,
+        DiscussionCreateSpec{
+            .location = finished.base_location,
+            .topic = std::move(finished.topic),
+            .mode = finished.mode,
+            .manager_provider = finished.manager_provider,
+            .participants = std::move(finished.participants),
+            .ledger_item_id = std::move(finished.ledger_item_id),
+            .autopilot_enabled = finished.autopilot_enabled,
+            .autopilot_implementer_provider = finished.autopilot_implementer_provider,
+            .open_in_ui = should_open,
+        },
+        channels);
     any_redraw = created.redraw || any_redraw;
     any_completed = true;
   }
@@ -420,13 +687,15 @@ void fail_discussion_handoff_launch(TrayManager const& trays,
                                     ParentChannels const channels) {
   services.discussion.manager.set_status_notice(error_message);
   services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
-  send_discussion_handoff_result_event(channels.view,
-                                       DiscussionHandoffResultEventInput{
-                                           .request_id = handoff.request_id,
-                                           .discussion_id = handoff.discussion_id.value(),
-                                           .ok = false,
-                                           .error = error_message,
-                                       });
+  if (!handoff.autopilot_initiated || !handoff.request_id.empty()) {
+    send_discussion_handoff_result_event(channels.view,
+                                         DiscussionHandoffResultEventInput{
+                                             .request_id = handoff.request_id,
+                                             .discussion_id = handoff.discussion_id.value(),
+                                             .ok = false,
+                                             .error = error_message,
+                                         });
+  }
   publish_parent_status(trays, dispatcher, agent, services, channels.status);
 }
 
@@ -558,32 +827,42 @@ void finalize_discussion_handoff_launch(
     }
   }
 
-  // R6-H5 + R7-H5: Only steal focus to the launched pane when no intervening user navigation
-  // (tray switch, previous tray, worktree switch, focusPane, openTray, discussion switch) occurred
-  // since handoff started AND the initiating discussion is STILL open.
+  // R6-H5 + R7-H5: Only steal focus to the launched pane when handoff was manual, no intervening
+  // user navigation occurred since handoff started, AND the initiating discussion is STILL open.
   bool const initiating_discussion_still_open =
+      !handoff.autopilot_initiated &&
       services.user_navigation_epoch == handoff.initiating_navigation_epoch &&
       manager.open_discussion_id() == handoff.discussion_id;
   if (launched_pane_id.has_value() && initiating_discussion_still_open) {
     static_cast<void>(trays.focus_tray_pane(launched_tray_key, *launched_pane_id));
   }
-  if (Discussion const* const updated = manager.find(handoff.discussion_id); updated != nullptr) {
-    send_discussion_detail_event(channels.view, *updated, queue, agent.runtime);
+  if (!handoff.autopilot_initiated || manager.open_discussion_id() == handoff.discussion_id) {
+    if (Discussion const* const updated = manager.find(handoff.discussion_id); updated != nullptr) {
+      send_discussion_detail_event(channels.view, *updated, queue, agent.runtime);
+    }
   }
-  send_discussion_handoff_result_event(channels.view,
-                                       DiscussionHandoffResultEventInput{
-                                           .request_id = handoff.request_id,
-                                           .discussion_id = handoff.discussion_id.value(),
-                                           .ok = true,
-                                           .session_id = session_id.value(),
-                                       });
+  if (!handoff.autopilot_initiated || !handoff.request_id.empty()) {
+    send_discussion_handoff_result_event(channels.view,
+                                         DiscussionHandoffResultEventInput{
+                                             .request_id = handoff.request_id,
+                                             .discussion_id = handoff.discussion_id.value(),
+                                             .ok = true,
+                                             .session_id = session_id.value(),
+                                         });
+  }
   if (initiating_discussion_still_open) {
     manager.set_open_discussion(std::nullopt);
   }
   if (disc_persisted && ledger_persisted && warning_detail.empty()) {
-    manager.set_status_notice("Handed off to " +
-                              std::string(agent_provider_display_name(handoff.provider)) + " (" +
-                              session_id.value() + ")");
+    if (handoff.autopilot_initiated) {
+      manager.set_status_notice("Autopilot launched " +
+                                std::string(agent_provider_display_name(handoff.provider)) + " (" +
+                                session_id.value() + ") -- will auto-review diff when finished.");
+    } else {
+      manager.set_status_notice("Handed off to " +
+                                std::string(agent_provider_display_name(handoff.provider)) + " (" +
+                                session_id.value() + ")");
+    }
   } else {
     manager.set_status_notice("Implementer launched (" + session_id.value() +
                               "), but metadata save reported a warning: " + warning_detail);
@@ -591,7 +870,10 @@ void finalize_discussion_handoff_launch(
   queue.sync_from_sources(agent.runtime, manager);
   reload_agent_overlay_if_open(agent, services);
   publish_parent_status(trays, dispatcher, agent, services, channels.status);
-  redraw_active_surface(trays, agent, services, browser_pane_view);
+  if (!handoff.autopilot_initiated || launched_tray_key == trays.active_id().key() ||
+      agent.overlay != nullptr) {
+    redraw_active_surface(trays, agent, services, browser_pane_view);
+  }
 }
 
 bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatcher& dispatcher,
@@ -712,30 +994,72 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
                        config_error.has_value()) {
               manager.set_status_notice(*config_error);
               publish = true;
-            } else if (validated.structural_git_candidate) {
-              services.discussion.pending_creates.push_back(PendingDiscussionCreate{
-                  .base_location = *validated.location,
-                  .topic = action.topic,
-                  .mode = *parsed_mode,
-                  .manager_provider = parsed_manager,
-                  .participants = std::move(parsed_participants.participants),
-                  .ledger_item_id = std::move(ledger_id),
-                  .open_in_ui = true,
-                  .open_discussion_at_request = manager.open_discussion_id(),
-                  .active_tray_at_request = trays.active_id().key(),
-                  .active_pane_at_request = trays.active_focused_pane_id(),
-                  .probe = AsyncGitWorktreeProbe::start(validated.location->workspace_path, true),
-              });
-              manager.set_status_notice("Inspecting workspace...");
-              publish = true;
             } else {
-              DiscussionFinalizeCreateResult const created = finalize_discussion_create(
-                  trays, dispatcher, agent, services, *validated.location, action.topic,
-                  *parsed_mode, parsed_manager, std::move(parsed_participants.participants),
-                  ledger_id, /*open_in_ui=*/true, channels);
-              sources_invalidated = created.sources_invalidated || sources_invalidated;
-              redraw = created.redraw || redraw;
-              publish = true;
+              bool const autopilot_enabled = action.autopilot.value_or(false);
+              std::optional<AgentProvider> parsed_autopilot_impl;
+              bool autopilot_impl_valid = true;
+              if (action.autopilot_implementer.has_value() &&
+                  !action.autopilot_implementer->empty()) {
+                parsed_autopilot_impl = parse_discussion_provider(*action.autopilot_implementer);
+                if (!parsed_autopilot_impl.has_value()) {
+                  manager.set_status_notice("Unknown autopilot implementer provider: '" +
+                                            *action.autopilot_implementer + "'.");
+                  publish = true;
+                  autopilot_impl_valid = false;
+                } else {
+                  bool const eligible =
+                      (*parsed_mode == DiscussionMode::SYNTHESIS &&
+                       parsed_manager == parsed_autopilot_impl) ||
+                      std::ranges::find(parsed_participants.participants, *parsed_autopilot_impl) !=
+                          parsed_participants.participants.end();
+                  if (!eligible) {
+                    manager.set_status_notice(
+                        "Autopilot implementer must be one of the discussion's providers.");
+                    publish = true;
+                    autopilot_impl_valid = false;
+                  }
+                }
+              }
+              if (autopilot_impl_valid) {
+                if (validated.structural_git_candidate) {
+                  services.discussion.pending_creates.push_back(PendingDiscussionCreate{
+                      .base_location = *validated.location,
+                      .topic = action.topic,
+                      .mode = *parsed_mode,
+                      .manager_provider = parsed_manager,
+                      .participants = std::move(parsed_participants.participants),
+                      .ledger_item_id = std::move(ledger_id),
+                      .autopilot_enabled = autopilot_enabled,
+                      .autopilot_implementer_provider = parsed_autopilot_impl,
+                      .open_in_ui = true,
+                      .open_discussion_at_request = manager.open_discussion_id(),
+                      .active_tray_at_request = trays.active_id().key(),
+                      .active_pane_at_request = trays.active_focused_pane_id(),
+                      .probe =
+                          AsyncGitWorktreeProbe::start(validated.location->workspace_path, true),
+                  });
+                  manager.set_status_notice("Inspecting workspace...");
+                  publish = true;
+                } else {
+                  DiscussionFinalizeCreateResult const created = finalize_discussion_create(
+                      trays, dispatcher, agent, services,
+                      DiscussionCreateSpec{
+                          .location = *validated.location,
+                          .topic = action.topic,
+                          .mode = *parsed_mode,
+                          .manager_provider = parsed_manager,
+                          .participants = std::move(parsed_participants.participants),
+                          .ledger_item_id = std::move(ledger_id),
+                          .autopilot_enabled = autopilot_enabled,
+                          .autopilot_implementer_provider = parsed_autopilot_impl,
+                          .open_in_ui = true,
+                      },
+                      channels);
+                  sources_invalidated = created.sources_invalidated || sources_invalidated;
+                  redraw = created.redraw || redraw;
+                  publish = true;
+                }
+              }
             }
           }
         }
@@ -974,11 +1298,53 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
       invalidate_pending_handoffs_for_discussion(
           trays, dispatcher, agent, services, *id,
           "Discussion resumed before pending handoff launched; refresh preview.", channels);
+      if (!manager.has_in_flight_worker(*id)) {
+        static_cast<void>(
+            maybe_run_autopilot_step(trays, dispatcher, agent, services, *id, channels, true));
+      }
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
         send_discussion_detail_event(channels.view, *detail, queue, agent.runtime,
                                      manager.live_progress(*id));
       }
       publish = true;
+    }
+  } else if (kind == "setAutopilot") {
+    if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
+        id.has_value()) {
+      Discussion const* const existing = manager.find(*id);
+      if (existing != nullptr && existing->state != AgentSessionState::ARCHIVED) {
+        DiscussionAutopilotUpdate update{
+            .enabled = action.autopilot.value_or(existing->autopilot_enabled),
+            .update_implementer_provider = action.autopilot_implementer.has_value(),
+            .implementer_provider = std::nullopt,
+        };
+        bool impl_valid = true;
+        if (action.autopilot_implementer.has_value() && !action.autopilot_implementer->empty()) {
+          update.implementer_provider = parse_discussion_provider(*action.autopilot_implementer);
+          if (!update.implementer_provider.has_value()) {
+            manager.set_status_notice("Unknown autopilot implementer provider: '" +
+                                      *action.autopilot_implementer + "'.");
+            impl_valid = false;
+            publish = true;
+          }
+        }
+        if (impl_valid && manager.set_autopilot(*id, update, now)) {
+          if (update.enabled) {
+            static_cast<void>(
+                maybe_run_autopilot_step(trays, dispatcher, agent, services, *id, channels, true));
+          }
+          queue.sync_from_sources(agent.runtime, manager);
+          reload_agent_overlay_if_open(agent, services);
+          if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+            send_discussion_detail_event(channels.view, *detail, queue, agent.runtime,
+                                         manager.live_progress(*id));
+          }
+          redraw = agent.overlay != nullptr;
+          publish = true;
+        } else if (impl_valid) {
+          publish = true;
+        }
+      }
     }
   } else if (kind == "cancel") {
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
@@ -1129,85 +1495,21 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
         send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
         publish = true;
       } else {
-        AgentSession const* const bound = agent.runtime.find(checkpoint->implementer_session_id);
-        bool const live_pane =
-            bound != nullptr && bound->state != AgentSessionState::ARCHIVED &&
-            bound->state != AgentSessionState::CLOSED &&
-            pane_owned_by_live_agent_session(agent, trays, bound->location.tray_key,
-                                             bound->location.pane_id, bound->id);
-        if (!live_pane) {
-          manager.set_status_notice("Bound implementer session (" +
-                                    checkpoint->implementer_session_id.value() +
-                                    ") is no longer live on its pane -- inspect pane or hand off "
-                                    "a new implementer.");
-          send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
-          publish = true;
-        } else {
-          DiscussionSnapshotCaptureResult const fresh_snap =
-              capture_discussion_snapshot(DiscussionSnapshotRequest{
-                  .workspace_path = existing->location.workspace_path,
-                  .explicit_base_commit = existing->explicit_diff_base,
-                  .implementer_start_commit = existing->implementer_start_commit,
-              });
-          if (!fresh_snap.snapshot.has_value()) {
-            manager.set_status_notice(
-                fresh_snap.error.value_or("Failed to verify workspace snapshot before delivery."));
-            send_discussion_detail_event(channels.view, *existing, queue, agent.runtime);
-            publish = true;
-          } else {
-            CheckpointId const target_checkpoint_id = checkpoint->id;
-            std::uint32_t const target_pass_number = checkpoint->pass_number;
-            AgentSessionId const bound_id = bound->id;
-            std::string const bound_tray_key = bound->location.tray_key;
-            PaneId const bound_pane_id = bound->location.pane_id;
-            SnapshotFingerprint const expected_fp = fresh_snap.snapshot->fingerprint;
-
-            CodingReviewDeliveryResult const delivered = manager.deliver_review_findings(
-                *id, target_checkpoint_id, target_pass_number, expected_fp, now);
-            if (!delivered.ok) {
-              manager.set_status_notice(delivered.error.empty()
-                                            ? "Review findings could not be delivered."
-                                            : delivered.error);
-            } else {
-              Discussion const* const updated = manager.find(*id);
-              CodingReviewCheckpoint const* const updated_chk =
-                  updated != nullptr ? latest_review_checkpoint(*updated) : nullptr;
-              if (updated != nullptr && updated_chk != nullptr) {
-                std::string const payload_text =
-                    format_review_delivery_payload(*updated, *updated_chk);
-                bool const enqueued =
-                    enqueue_pane_paste(trays, agent, services.clipboard,
-                                       PanePasteRequest{
-                                           .tray_key = bound_tray_key,
-                                           .pane_id = bound_pane_id,
-                                           .text = payload_text,
-                                           .submit_enter_after = true,
-                                           .expected_agent_session_id = bound_id,
-                                           .review_delivery_guard =
-                                               PendingReviewDeliveryGuard{
-                                                   .discussion_id = *id,
-                                                   .checkpoint_id = target_checkpoint_id,
-                                                   .pass_number = target_pass_number,
-                                                   .expected_fingerprint = expected_fp,
-                                               },
-                                       },
-                                       &services.discussion, channels.view);
-                if (!enqueued) {
-                  static_cast<void>(manager.mark_review_stale(
-                      *id, target_checkpoint_id, target_pass_number,
-                      "Unable to write review findings to implementer pane.", now));
-                }
-              }
-            }
-            queue.sync_from_sources(agent.runtime, manager);
-            reload_agent_overlay_if_open(agent, services);
-            if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-              send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
-            }
-            redraw = agent.overlay != nullptr;
-            publish = true;
-          }
+        ReviewFindingsDeliveryAttempt const attempt = deliver_review_findings_to_live_implementer(
+            trays, agent, services, *id, checkpoint->id, checkpoint->pass_number,
+            /*require_idle_implementer=*/false, now, channels);
+        if (!attempt.delivered && attempt.error.has_value()) {
+          manager.set_status_notice(*attempt.error);
         }
+        if (attempt.changed) {
+          queue.sync_from_sources(agent.runtime, manager);
+          reload_agent_overlay_if_open(agent, services);
+          redraw = agent.overlay != nullptr;
+        }
+        if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
+          send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+        }
+        publish = true;
       }
     }
   } else if (kind == "handoff") {
@@ -1425,9 +1727,18 @@ TrayAgentSpawnResult start_ledger_discussion(TrayManager& trays,
     };
   }
 
-  DiscussionFinalizeCreateResult const created = finalize_discussion_create(
-      trays, dispatcher, agent, services, *validated.location, std::move(topic), mode,
-      manager_provider, std::move(participants), valid_ledger_id, request.focus, channels);
+  DiscussionFinalizeCreateResult const created =
+      finalize_discussion_create(trays, dispatcher, agent, services,
+                                 DiscussionCreateSpec{
+                                     .location = *validated.location,
+                                     .topic = std::move(topic),
+                                     .mode = mode,
+                                     .manager_provider = manager_provider,
+                                     .participants = std::move(participants),
+                                     .ledger_item_id = valid_ledger_id,
+                                     .open_in_ui = request.focus,
+                                 },
+                                 channels);
   if (!created.id.has_value()) {
     TrayAgentSpawnResult err;
     err.ok = false;

@@ -547,5 +547,98 @@ TEST(DiscussionReviewReducerTest,
   EXPECT_EQ(reloaded[0].resolution_status, DiscussionResolutionStatus::SYNTHESIZED);
 }
 
+TEST(DiscussionReviewReducerTest, AutopilotAdvancePassOnStopCapAndDeliveryPayload) {
+  Discussion disc = make_handed_off_discussion();
+  disc.autopilot_enabled = true;
+
+  CodingReviewStartResult const pass1 =
+      start_coding_review_checkpoint(disc, DiscussionTimestamp(200));
+  if (!pass1.checkpoint_id.has_value()) {
+    FAIL() << "expected pass 1 checkpoint_id";
+    return;
+  }
+  CheckpointId const chk_id = *pass1.checkpoint_id;
+
+  ParsedDiscussionTurnPayload pushback;
+  pushback.verdict = DiscussionTurnVerdict::PUSHBACK;
+  pushback.prose = "Need bounds check.";
+  pushback.points = {
+      DiscussionDecisionPoint{
+          .id = DecisionPointId("f1"),
+          .revision = 1U,
+          .title = "Bounds check",
+          .recommendation = "Guard empty vector",
+          .raised_by = AgentProvider::ANTIGRAVITY,
+      },
+  };
+  ASSERT_TRUE(
+      apply_coding_review_pass_result(disc,
+                                      CodingReviewPassCommitInput{
+                                          .checkpoint_id = chk_id,
+                                          .pass_number = 1U,
+                                          .attempt_id = pass1.attempt_id,
+                                          .snapshot = make_snapshot("fp-1"),
+                                          .post_review_fingerprint = SnapshotFingerprint("fp-1"),
+                                          .payload = pushback,
+                                          .stderr_diagnostics = {},
+                                      },
+                                      DiscussionTimestamp(300)));
+
+  CodingReviewCheckpoint const* const latest = latest_review_checkpoint(disc);
+  ASSERT_NE(latest, nullptr);
+  EXPECT_FALSE(has_controversial_review_finding(*latest));
+
+  // Autopilot payload instructs direct workspace edits without requiring moe review-reply --kind
+  // fixed.
+  std::string const auto_payload = format_review_delivery_payload(disc, *latest);
+  EXPECT_NE(auto_payload.find("Autopilot is ON"), std::string::npos);
+  EXPECT_NE(auto_payload.find("--kind <rebuttal|need_user>"), std::string::npos);
+
+  disc.autopilot_enabled = false;
+  std::string const manual_payload = format_review_delivery_payload(disc, *latest);
+  EXPECT_EQ(manual_payload.find("Autopilot is ON"), std::string::npos);
+  EXPECT_NE(manual_payload.find("--kind <fixed|rebuttal|need_user>"), std::string::npos);
+  disc.autopilot_enabled = true;
+
+  ASSERT_TRUE(record_review_findings_delivered(disc, chk_id, 1U, SnapshotFingerprint("fp-1"),
+                                               DiscussionTimestamp(350))
+                  .ok);
+  ASSERT_TRUE(handle_implementer_stop_hook(disc, AgentSessionId("impl-sess-1"),
+                                           SnapshotFingerprint("fp-2"), DiscussionTimestamp(400)));
+  ASSERT_EQ(latest_review_checkpoint(disc)->status,
+            ReviewCheckpointStatus::READY_FOR_MANUAL_RECHECK);
+
+  CodingReviewStartResult const pass2 =
+      advance_coding_review_pass_on_stop(disc, DiscussionTimestamp(410));
+  ASSERT_TRUE(pass2.checkpoint_id.has_value());
+  EXPECT_EQ(pass2.pass_number, 2U);
+  EXPECT_EQ(disc.state, AgentSessionState::WORKING);
+  ASSERT_EQ(disc.active_turns.size(), 1U);
+  EXPECT_EQ(disc.active_turns[0].provider, AgentProvider::ANTIGRAVITY);
+
+  // Enforce MAX_AUTOPILOT_REVIEW_PASSES cap cleanly.
+  disc.state = AgentSessionState::UNREAD_FINISHED;
+  disc.active_turns.clear();
+  CodingReviewCheckpoint* const mut_chk = latest_review_checkpoint(disc);
+  ASSERT_NE(mut_chk, nullptr);
+  mut_chk->status = ReviewCheckpointStatus::READY_FOR_MANUAL_RECHECK;
+  mut_chk->pass_number = MAX_AUTOPILOT_REVIEW_PASSES;
+  CodingReviewStartResult const capped =
+      advance_coding_review_pass_on_stop(disc, DiscussionTimestamp(500));
+  EXPECT_FALSE(capped.checkpoint_id.has_value());
+  EXPECT_TRUE(capped.error.has_value());
+
+  // Dissenting implementer stance marks finding controversial.
+  mut_chk->finding_stances.push_back(ReviewFindingStance{
+      .finding_id = "f1",
+      .resolution_revision = 1U,
+      .provider = AgentProvider::CODEX,
+      .stance = DiscussionPointStanceKind::DISSENT,
+      .rationale = "Invariant holds",
+      .pass_number = 2U,
+  });
+  EXPECT_TRUE(has_controversial_review_finding(*mut_chk));
+}
+
 }  // namespace
 }  // namespace moe::parent

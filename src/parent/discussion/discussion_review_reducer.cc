@@ -60,13 +60,6 @@ std::string findings_progress_signature(CodingReviewCheckpoint const& checkpoint
   return out.str();
 }
 
-bool any_controversial_finding(CodingReviewCheckpoint const& checkpoint) {
-  std::vector<ReviewFindingSummary> const summaries = compute_review_finding_summaries(checkpoint);
-  return std::ranges::any_of(summaries, [](ReviewFindingSummary const& summary) {
-    return summary.consensus == DiscussionPointConsensus::CONTROVERSIAL;
-  });
-}
-
 void append_unique_user_decision(std::vector<DiscussionUserDecision>& target,
                                  DiscussionUserDecision const& incoming) {
   for (DiscussionUserDecision& existing : target) {
@@ -162,6 +155,13 @@ std::vector<ReviewFindingSummary> compute_review_finding_summaries(
   return summaries;
 }
 
+bool has_controversial_review_finding(CodingReviewCheckpoint const& checkpoint) {
+  std::vector<ReviewFindingSummary> const summaries = compute_review_finding_summaries(checkpoint);
+  return std::ranges::any_of(summaries, [](ReviewFindingSummary const& summary) {
+    return summary.consensus == DiscussionPointConsensus::CONTROVERSIAL;
+  });
+}
+
 CodingReviewStartResult start_coding_review_checkpoint(Discussion& discussion,
                                                        DiscussionTimestamp const now) {
   if (discussion.state == AgentSessionState::ARCHIVED) {
@@ -239,6 +239,58 @@ CodingReviewStartResult start_coding_review_checkpoint(Discussion& discussion,
       .pass_number = 1U,
       .attempt_id = attempt_id,
       .reviewer_provider = reviewer,
+      .error = std::nullopt,
+  };
+}
+
+CodingReviewStartResult advance_coding_review_pass_on_stop(Discussion& discussion,
+                                                           DiscussionTimestamp const now) {
+  if (discussion.state == AgentSessionState::ARCHIVED) {
+    return {.error = "Archived discussions cannot advance a diff review."};
+  }
+  if (discussion.state == AgentSessionState::WORKING || !discussion.active_turns.empty()) {
+    return {.error = "Wait for the active discussion or review turn to finish first."};
+  }
+  CodingReviewCheckpoint* const checkpoint = latest_review_checkpoint(discussion);
+  if (checkpoint == nullptr ||
+      checkpoint->status != ReviewCheckpointStatus::READY_FOR_MANUAL_RECHECK) {
+    return {.error = "No updated coding review checkpoint is ready to recheck."};
+  }
+  if (checkpoint->pass_number >= MAX_AUTOPILOT_REVIEW_PASSES ||
+      checkpoint->burst_turns_completed >= MAX_DISCUSSION_TURNS_PER_BURST) {
+    return {.error = "Autopilot review pass cap reached."};
+  }
+
+  checkpoint->pass_number += 1U;
+  checkpoint->stop_seen_for_pass = false;
+  checkpoint->status = ReviewCheckpointStatus::REVIEWING;
+  checkpoint->status_notice = std::nullopt;
+  std::uint64_t const attempt_id = discussion.next_attempt_id++;
+  checkpoint->active_attempt_id = attempt_id;
+  checkpoint->updated_at = now;
+
+  discussion.paused = false;
+  discussion.burst_in_progress = false;
+  discussion.state = AgentSessionState::WORKING;
+  discussion.resolution_status = DiscussionResolutionStatus::IN_PROGRESS;
+  discussion.needs_action_reason = std::nullopt;
+  discussion.status_detail = "Autopilot re-reviewing diff (" + checkpoint->id.value() + ", pass " +
+                             std::to_string(checkpoint->pass_number) + ")";
+  discussion.active_turns = {DiscussionActiveTurn{
+      .attempt_id = attempt_id,
+      .provider = checkpoint->reviewer_provider,
+      .role = DiscussionTurnRole::REVIEWER,
+      .started_at = now,
+  }};
+  ++discussion.summary_revision;
+  discussion.state_entered_at = now;
+  discussion.last_activity_at = now;
+
+  return CodingReviewStartResult{
+      .checkpoint_id = checkpoint->id,
+      .pass_number = checkpoint->pass_number,
+      .attempt_id = attempt_id,
+      .reviewer_provider = checkpoint->reviewer_provider,
       .error = std::nullopt,
   };
 }
@@ -475,7 +527,7 @@ bool apply_coding_review_pass_result(Discussion& discussion,
   }
 
   discussion.state = AgentSessionState::UNREAD_FINISHED;
-  discussion.resolution_status = any_controversial_finding(*checkpoint)
+  discussion.resolution_status = has_controversial_review_finding(*checkpoint)
                                      ? DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT
                                      : DiscussionResolutionStatus::UNVERIFIED_PENDING;
   discussion.needs_action_reason = std::nullopt;
@@ -692,7 +744,7 @@ ImplementerReviewReplyOutcome apply_implementer_review_reply(
     checkpoint->status_notice =
         "Rebuttal reached 6-turn ceiling -- inspect findings or start a new Review diff.";
     discussion.state = AgentSessionState::UNREAD_FINISHED;
-    discussion.resolution_status = any_controversial_finding(*checkpoint)
+    discussion.resolution_status = has_controversial_review_finding(*checkpoint)
                                        ? DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT
                                        : DiscussionResolutionStatus::UNVERIFIED_PENDING;
     discussion.needs_action_reason = std::nullopt;
@@ -765,7 +817,7 @@ bool handle_implementer_stop_hook(Discussion& discussion, AgentSessionId const& 
   }
 
   discussion.state = AgentSessionState::UNREAD_FINISHED;
-  discussion.resolution_status = any_controversial_finding(*checkpoint)
+  discussion.resolution_status = has_controversial_review_finding(*checkpoint)
                                      ? DiscussionResolutionStatus::RECOMMENDATION_WITH_DISSENT
                                      : DiscussionResolutionStatus::UNVERIFIED_PENDING;
   discussion.needs_action_reason = std::nullopt;
@@ -795,12 +847,23 @@ std::string format_review_delivery_payload(Discussion const& discussion,
     }
     out << "\n";
   }
-  out << "After addressing or rebutting these findings, report back via:\n"
-      << "moe review-reply"
-      << " --checkpoint " << checkpoint.id.value() << " --pass " << checkpoint.pass_number
-      << " --session-id " << checkpoint.implementer_session_id.value()
-      << " --kind <fixed|rebuttal|need_user>"
-      << " --summary \"<concise summary>\"";
+  if (discussion.autopilot_enabled) {
+    out << "Autopilot is ON: fix the valid findings directly in the workspace and finish your "
+           "turn; MOE will automatically re-review your updated diff when you stop.\n"
+           "Only run the command below if you need to rebut a finding or ask the user:\n"
+        << "moe review-reply"
+        << " --checkpoint " << checkpoint.id.value() << " --pass " << checkpoint.pass_number
+        << " --session-id " << checkpoint.implementer_session_id.value()
+        << " --kind <rebuttal|need_user>"
+        << " --summary \"<concise summary>\"";
+  } else {
+    out << "After addressing or rebutting these findings, report back via:\n"
+        << "moe review-reply"
+        << " --checkpoint " << checkpoint.id.value() << " --pass " << checkpoint.pass_number
+        << " --session-id " << checkpoint.implementer_session_id.value()
+        << " --kind <fixed|rebuttal|need_user>"
+        << " --summary \"<concise summary>\"";
+  }
   if (!summaries.empty()) {
     out << " --stance \"" << summaries.front().finding.finding_id << "@"
         << summaries.front().finding.resolution_revision

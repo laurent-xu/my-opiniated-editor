@@ -410,6 +410,16 @@ std::string browser_html() {
             <span class="disc-dialog-label">Participants</span>
             <div id="discussion-create-participants" role="radiogroup" aria-label="Discussion participants"></div>
           </div>
+          <div class="disc-dialog-field">
+            <label class="disc-checkbox-row" for="discussion-create-autopilot">
+              <input id="discussion-create-autopilot" type="checkbox" checked>
+              <span><strong>Autopilot</strong> &mdash; auto-implement uncontested briefs, auto-review diffs, and auto-deliver findings (up to 4 passes)</span>
+            </label>
+            <div id="discussion-create-implementer-wrap" class="disc-dialog-sub-field">
+              <span class="disc-dialog-label">Implementer</span>
+              <div id="discussion-create-implementer" role="radiogroup" aria-label="Autopilot implementer provider"></div>
+            </div>
+          </div>
           <footer class="disc-dialog-footer">
             <span class="disc-dialog-hint"><kbd>Ctrl+Enter</kbd> start &middot; <kbd>Esc</kbd> cancel</span>
             <div class="disc-dialog-actions">

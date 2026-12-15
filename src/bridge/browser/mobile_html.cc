@@ -274,6 +274,16 @@ std::string mobile_html() {
                 <button type="button" class="seg-btn" data-participants="codex,claude">Codex + Claude</button>
               </div>
             </div>
+            <div class="field-sub-group">
+              <label class="mobile-checkbox-row" for="mobile-discussion-autopilot">
+                <input id="mobile-discussion-autopilot" type="checkbox" checked>
+                <span><strong>Autopilot</strong> &mdash; auto-implement &amp; auto-review (up to 4 passes)</span>
+              </label>
+              <div id="mobile-discussion-implementer-wrap" class="field-sub-group">
+                <label class="field-label">Implementer</label>
+                <div id="mobile-discussion-implementer" class="segmented segmented-3" role="radiogroup" aria-label="Autopilot implementer provider"></div>
+              </div>
+            </div>
           </div>
           <div id="mobile-tray-field-group" class="field-group">
             <label class="field-label">Tray / Worktree</label>

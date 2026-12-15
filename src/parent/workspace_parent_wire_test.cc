@@ -1431,5 +1431,79 @@ TEST(WorkspaceParentWireTest, ParsesSynthesisCreateActionAndSerializesSynthesisD
   EXPECT_TRUE(settled_msg.discussion().handoff_eligible());
 }
 
+TEST(WorkspaceParentWireTest, ParsesAutopilotActionsAndSerializesAutopilotDetail) {
+  std::optional<BrowserDiscussionActionPayload> const create_action =
+      parse_browser_discussion_action(
+          R"({"action":"create","topic":"Autopilot task","workspacePath":"/tmp/repo",)"
+          R"("mode":"synthesis","managerProvider":"antigravity",)"
+          R"("participants":["antigravity","codex"],"autopilot":true,)"
+          R"("autopilotImplementer":"codex"})");
+  if (!create_action.has_value()) {
+    FAIL() << "expected create action to parse";
+    return;
+  }
+  EXPECT_EQ(create_action->autopilot, std::optional<bool>(true));
+  EXPECT_EQ(create_action->autopilot_implementer, std::optional<std::string>("codex"));
+
+  std::optional<BrowserDiscussionActionPayload> const set_action = parse_browser_discussion_action(
+      R"({"action":"setAutopilot","discussionId":"disc-1","autopilot":false,)"
+      R"("autopilotImplementer":""})");
+  if (!set_action.has_value()) {
+    FAIL() << "expected setAutopilot action to parse";
+    return;
+  }
+  EXPECT_EQ(set_action->action, "setAutopilot");
+  EXPECT_EQ(set_action->autopilot, std::optional<bool>(false));
+  EXPECT_EQ(set_action->autopilot_implementer, std::optional<std::string>(""));
+
+  Discussion disc = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-auto-wire"),
+          .topic = "Autopilot wire detail",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "worktree:/tmp/repo",
+                  .tray_label = "repo",
+                  .workspace_path = "/tmp/repo",
+                  .is_git_repository = true,
+              },
+          .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+          .mode = DiscussionMode::SYNTHESIS,
+          .manager_provider = AgentProvider::ANTIGRAVITY,
+          .autopilot_enabled = true,
+          .autopilot_implementer_provider = AgentProvider::CODEX,
+      },
+      DiscussionTimestamp(1700000000000));
+
+  std::optional<std::string> const json =
+      serialize_discussion_detail_event(disc, std::nullopt, false);
+  if (!json.has_value()) {
+    FAIL() << "expected detail JSON";
+    return;
+  }
+  discussion_wire::DiscussionDetailEvent msg;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*json, &msg).ok());
+  EXPECT_TRUE(msg.discussion().autopilot_enabled());
+  EXPECT_EQ(msg.discussion().autopilot_implementer_provider(), "codex");
+  EXPECT_EQ(msg.discussion().autopilot_implementer_provider_label(), "Codex");
+  EXPECT_EQ(msg.discussion().autopilot_effective_implementer_provider(), "codex");
+  EXPECT_EQ(msg.discussion().autopilot_effective_implementer_provider_label(), "Codex");
+
+  // Auto implementer falls back to manager_provider in Synthesis mode.
+  disc.autopilot_implementer_provider = std::nullopt;
+  std::optional<std::string> const auto_json =
+      serialize_discussion_detail_event(disc, std::nullopt, false);
+  if (!auto_json.has_value()) {
+    FAIL() << "expected auto detail JSON";
+    return;
+  }
+  discussion_wire::DiscussionDetailEvent auto_msg;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*auto_json, &auto_msg).ok());
+  EXPECT_TRUE(auto_msg.discussion().autopilot_enabled());
+  EXPECT_FALSE(auto_msg.discussion().has_autopilot_implementer_provider());
+  EXPECT_EQ(auto_msg.discussion().autopilot_effective_implementer_provider(), "antigravity");
+  EXPECT_EQ(auto_msg.discussion().autopilot_effective_implementer_provider_label(), "Agy");
+}
+
 }  // namespace
 }  // namespace moe::parent

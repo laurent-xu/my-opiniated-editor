@@ -1147,8 +1147,16 @@ bool poll_pending_agent_launches(TrayManager& trays, ParentCommandDispatcher& di
         // R13-H3: The forwarder writes & closes MOE_AGENT_EVENT_SOCKET strictly before writing the
         // ack FIFO token that lets the supervisor publish "ok". Re-drain here so the confirming
         // hook is guaranteed to have been routed before checking collisions or finalizing handoff.
-        if (drain_agent_provider_events(trays, agent, services, channels.view)) {
+        std::vector<DiscussionId> autopilot_candidates;
+        if (drain_agent_provider_events(trays, agent, services, channels.view,
+                                        &autopilot_candidates)) {
           any_publish = true;
+        }
+        for (DiscussionId const& cand : autopilot_candidates) {
+          if (maybe_run_autopilot_step(trays, dispatcher, agent, services, cand, channels,
+                                       browser_pane_view)) {
+            any_publish = true;
+          }
         }
       }
       if (pending.collision_error.has_value()) {
@@ -1375,7 +1383,8 @@ bool pane_owned_by_live_agent_session(AgentContext const& agent, TrayManager con
 
 bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
                                  WorkspaceServices& services,
-                                 std::optional<base::FileDescriptor> const view_descriptor) {
+                                 std::optional<base::FileDescriptor> const view_descriptor,
+                                 std::vector<DiscussionId>* const autopilot_candidates) {
   bool any_state_changed = false;
   AgentSessionTimestamp const event_now = current_agent_timestamp();
   auto reject_handoff_collision = [&agent, &services](AgentSessionId const& launch_id) {
@@ -1440,11 +1449,21 @@ bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
           if (services.discussion.manager.open_discussion_id() == updated_disc) {
             if (Discussion const* const detail = services.discussion.manager.find(*updated_disc);
                 detail != nullptr) {
-              send_discussion_detail_event(view_descriptor, *detail, services.discussion.queue,
-                                           agent.runtime);
+              send_discussion_detail_event(
+                  view_descriptor, *detail, services.discussion.queue, agent.runtime,
+                  services.discussion.manager.live_progress(*updated_disc));
             }
           }
           any_state_changed = true;
+        }
+        if (autopilot_candidates != nullptr) {
+          if (std::optional<DiscussionId> const bound_disc =
+                  services.discussion.manager.find_discussion_by_bound_implementer(
+                      *routed.session_id);
+              bound_disc.has_value() && std::ranges::find(*autopilot_candidates, *bound_disc) ==
+                                            autopilot_candidates->end()) {
+            autopilot_candidates->push_back(*bound_disc);
+          }
         }
       }
       any_state_changed = routed.state_changed || any_state_changed;

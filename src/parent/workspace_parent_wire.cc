@@ -190,6 +190,9 @@ std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
       .test_output = proto.test_output(),
       .mode = proto.mode(),
       .manager_provider = proto.manager_provider(),
+      .autopilot_implementer = proto.has_autopilot_implementer()
+                                   ? std::optional<std::string>(proto.autopilot_implementer())
+                                   : std::nullopt,
       .from_index = proto.from_index(),
       .max_turns = proto.max_turns(),
       .from_prose_byte_offset = proto.from_prose_byte_offset(),
@@ -200,6 +203,7 @@ std::optional<BrowserDiscussionActionPayload> parse_browser_discussion_action(
       .confirmed = proto.confirmed(),
       .allow_replace_live_implementer = proto.allow_replace_live_implementer(),
       .from_aux_continuation = proto.from_aux_continuation(),
+      .autopilot = proto.has_autopilot() ? std::optional<bool>(proto.autopilot()) : std::nullopt,
   };
   action.participants.reserve(static_cast<std::size_t>(proto.participants_size()));
   for (std::string const& participant : proto.participants()) {
@@ -696,6 +700,21 @@ std::optional<std::string> serialize_discussion_detail_event(
     out->set_manager_provider_label(
         std::string(agent_provider_display_name(*discussion.manager_provider)));
   }
+  out->set_autopilot_enabled(discussion.autopilot_enabled);
+  if (discussion.autopilot_implementer_provider.has_value()) {
+    out->set_autopilot_implementer_provider(
+        std::string(agent_provider_wire_name(*discussion.autopilot_implementer_provider)));
+    out->set_autopilot_implementer_provider_label(
+        std::string(agent_provider_display_name(*discussion.autopilot_implementer_provider)));
+  }
+  if (std::optional<AgentProvider> const effective_impl =
+          resolve_autopilot_implementer_provider(discussion);
+      effective_impl.has_value()) {
+    out->set_autopilot_effective_implementer_provider(
+        std::string(agent_provider_wire_name(*effective_impl)));
+    out->set_autopilot_effective_implementer_provider_label(
+        std::string(agent_provider_display_name(*effective_impl)));
+  }
   for (AgentProvider const participant : discussion.participants) {
     discussion_wire::DiscussionParticipantEvent* const entry = out->add_participants();
     entry->set_wire(std::string(agent_provider_wire_name(participant)));
@@ -1121,6 +1140,10 @@ std::optional<std::string> serialize_discussion_detail_event(
   out->clear_active_turns();
   out->clear_manager_provider();
   out->clear_manager_provider_label();
+  out->clear_autopilot_implementer_provider();
+  out->clear_autopilot_implementer_provider_label();
+  out->clear_autopilot_effective_implementer_provider();
+  out->clear_autopilot_effective_implementer_provider_label();
   out->clear_live_step_count();
   out->clear_live_activity();
   out->clear_live_recent_activities();

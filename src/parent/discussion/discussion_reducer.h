@@ -21,6 +21,8 @@ struct DiscussionCreateRequest {
   };
   DiscussionMode mode = DiscussionMode::SYNTHESIS;
   std::optional<AgentProvider> manager_provider = std::nullopt;
+  bool autopilot_enabled = false;
+  std::optional<AgentProvider> autopilot_implementer_provider = std::nullopt;
 };
 
 struct DiscussionDispatchPlan {
@@ -66,6 +68,11 @@ struct DiscussionTurnFailureInput {
 [[nodiscard]] bool is_brief_fully_verified(Discussion const& discussion);
 
 [[nodiscard]] bool is_brief_synthesized(Discussion const& discussion);
+
+[[nodiscard]] std::optional<AgentProvider> resolve_autopilot_implementer_provider(
+    Discussion const& discussion) noexcept;
+
+[[nodiscard]] bool discussion_eligible_for_autopilot_handoff(Discussion const& discussion);
 
 [[nodiscard]] std::optional<std::string> validate_turn_payload_for_dispatch(
     Discussion const& discussion, DiscussionTurnRole role,

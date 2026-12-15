@@ -178,6 +178,12 @@ struct DiscussionIdleExpiry {
   DiscussionTimestamp archived_at = DiscussionTimestamp(0);
 };
 
+struct DiscussionAutopilotUpdate {
+  bool enabled = false;
+  bool update_implementer_provider = false;
+  std::optional<AgentProvider> implementer_provider = std::nullopt;
+};
+
 class DiscussionManager {
  public:
   [[nodiscard]] static DiscussionManager load(
@@ -199,7 +205,8 @@ class DiscussionManager {
       std::string topic, DiscussionLocation location, std::vector<AgentProvider> participants,
       DiscussionTimestamp now, std::optional<std::string> ledger_item_id = std::nullopt,
       DiscussionMode mode = DiscussionMode::SYNTHESIS,
-      std::optional<AgentProvider> manager_provider = std::nullopt);
+      std::optional<AgentProvider> manager_provider = std::nullopt, bool autopilot_enabled = false,
+      std::optional<AgentProvider> autopilot_implementer_provider = std::nullopt);
 
   [[nodiscard]] std::vector<DiscussionId> poll_completed_turns(DiscussionTimestamp now);
   [[nodiscard]] std::vector<DiscussionId> poll_live_progress(DiscussionTimestamp now);
@@ -214,6 +221,11 @@ class DiscussionManager {
   [[nodiscard]] bool retry(DiscussionId const& id, DiscussionTimestamp now);
   [[nodiscard]] bool mark_seen(DiscussionId const& id, std::uint64_t summary_revision,
                                DiscussionTimestamp now);
+  [[nodiscard]] bool set_autopilot(DiscussionId const& id, DiscussionAutopilotUpdate const& update,
+                                   DiscussionTimestamp now);
+  [[nodiscard]] bool mark_autopilot_handoff_attempted(DiscussionId const& id,
+                                                      std::uint64_t summary_revision,
+                                                      DiscussionTimestamp now);
 
   [[nodiscard]] AgentArchiveOutcome request_archive(DiscussionId const& id,
                                                     DiscussionTimestamp now);
@@ -252,6 +264,8 @@ class DiscussionManager {
       std::uint64_t expected_summary_revision = 0U,
       std::optional<std::string> implementer_start_commit = std::nullopt);
   [[nodiscard]] bool has_bound_implementer_session(AgentSessionId const& session_id) const;
+  [[nodiscard]] std::optional<DiscussionId> find_discussion_by_bound_implementer(
+      AgentSessionId const& session_id) const;
 
   struct ReviewReplyDispatchResult {
     bool ok = false;

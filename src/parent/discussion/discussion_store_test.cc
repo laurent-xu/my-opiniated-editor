@@ -1103,5 +1103,78 @@ TEST(DiscussionStoreTest, DowngradeSafeV2AndV3PersistenceAndSynthesisValidation)
   }
 }
 
+TEST(DiscussionStoreTest, AutopilotFieldsV3RoundTripAndValidation) {
+  std::filesystem::path const dir = unique_temp_dir("autopilot_v3_roundtrip");
+  std::filesystem::path const store_file = dir / "discussions.pb";
+  std::filesystem::path const workspace = dir / "workspace";
+  std::filesystem::create_directories(workspace);
+  DiscussionStore const store(store_file);
+
+  auto read_raw_record = [&]() {
+    std::ifstream in(store_file, std::ios::binary);
+    std::string const bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    discussion_persistence::DiscussionStoreRecord rec;
+    EXPECT_TRUE(rec.ParseFromString(bytes));
+    return rec;
+  };
+  auto write_raw_record = [&](discussion_persistence::DiscussionStoreRecord const& rec) {
+    std::string bytes;
+    ASSERT_TRUE(rec.SerializeToString(&bytes));
+    std::ofstream out(store_file, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+  };
+
+  Discussion disc = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-auto-store"),
+          .topic = "Autopilot persistence",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "anonymous:1",
+                  .tray_label = "ws",
+                  .workspace_path = workspace,
+                  .is_git_repository = true,
+              },
+          .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+          .mode = DiscussionMode::ITERATIVE,
+          .autopilot_enabled = true,
+          .autopilot_implementer_provider = AgentProvider::CODEX,
+      },
+      DiscussionTimestamp(1000));
+  disc.autopilot_handoff_attempted_revision = 3U;
+
+  store.save({disc});
+  discussion_persistence::DiscussionStoreRecord const raw_v3 = read_raw_record();
+  EXPECT_EQ(raw_v3.format_version(), DiscussionStore::FORMAT_VERSION_V3);
+  ASSERT_EQ(raw_v3.discussions_size(), 1);
+  EXPECT_TRUE(raw_v3.discussions(0).autopilot_enabled());
+  EXPECT_EQ(raw_v3.discussions(0).autopilot_implementer_provider(),
+            discussion_persistence::DISCUSSION_PROVIDER_CODEX);
+  EXPECT_EQ(raw_v3.discussions(0).autopilot_handoff_attempted_revision(), 3U);
+
+  std::vector<Discussion> const loaded = store.load();
+  ASSERT_EQ(loaded.size(), 1U);
+  EXPECT_EQ(loaded[0], disc);
+
+  // Reject v2 records carrying any autopilot field.
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v3;
+    bad.set_format_version(DiscussionStore::FORMAT_VERSION_V2);
+    bad.mutable_discussions(0)->set_mode(discussion_persistence::DISCUSSION_MODE_UNSPECIFIED);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+
+  // Reject v3 record whose autopilot_implementer_provider is not an eligible provider.
+  {
+    discussion_persistence::DiscussionStoreRecord bad = raw_v3;
+    bad.mutable_discussions(0)->set_autopilot_implementer_provider(
+        discussion_persistence::DISCUSSION_PROVIDER_CLAUDE_CODE);
+    write_raw_record(bad);
+    EXPECT_THROW(static_cast<void>(store.load()), DiscussionStoreCorruptError);
+  }
+}
+
 }  // namespace
 }  // namespace moe::parent

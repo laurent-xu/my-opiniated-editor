@@ -2089,6 +2089,24 @@ body {
   color: #f8b8bf !important;
 }
 
+.disc-autopilot-on {
+  background: #1b382f !important;
+  border-color: #4f9a7d !important;
+  color: #b7f5d9 !important;
+  font-weight: 600;
+}
+
+.disc-autopilot-off {
+  color: #9ba8a3;
+}
+
+.disc-dialog-sub-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+}
+
 .disc-banner {
   border-bottom: 1px solid #26332f;
   flex: 0 0 auto;

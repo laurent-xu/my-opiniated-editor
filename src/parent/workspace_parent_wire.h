@@ -127,6 +127,7 @@ struct BrowserDiscussionActionPayload {
   std::string test_output;
   std::string mode;
   std::string manager_provider;
+  std::optional<std::string> autopilot_implementer = std::nullopt;
   std::uint32_t from_index = 0U;
   std::uint32_t max_turns = 0U;
   std::uint32_t from_prose_byte_offset = 0U;
@@ -137,6 +138,7 @@ struct BrowserDiscussionActionPayload {
   bool confirmed = false;
   bool allow_replace_live_implementer = false;
   bool from_aux_continuation = false;
+  std::optional<bool> autopilot = std::nullopt;
 };
 
 std::optional<BrowserClipboardActionPayload> parse_browser_clipboard_action(

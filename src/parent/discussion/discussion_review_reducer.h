@@ -81,8 +81,13 @@ struct ImplementerReviewReplyOutcome {
 [[nodiscard]] std::vector<ReviewFindingSummary> compute_review_finding_summaries(
     CodingReviewCheckpoint const& checkpoint);
 
+[[nodiscard]] bool has_controversial_review_finding(CodingReviewCheckpoint const& checkpoint);
+
 [[nodiscard]] CodingReviewStartResult start_coding_review_checkpoint(Discussion& discussion,
                                                                      DiscussionTimestamp now);
+
+[[nodiscard]] CodingReviewStartResult advance_coding_review_pass_on_stop(Discussion& discussion,
+                                                                         DiscussionTimestamp now);
 
 [[nodiscard]] bool apply_coding_review_pass_result(Discussion& discussion,
                                                    CodingReviewPassCommitInput const& input,

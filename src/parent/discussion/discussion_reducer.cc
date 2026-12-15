@@ -505,6 +505,17 @@ Discussion create_discussion(DiscussionCreateRequest request, DiscussionTimestam
       error.has_value()) {
     throw std::invalid_argument(*error);
   }
+  if (request.autopilot_implementer_provider.has_value()) {
+    bool const eligible =
+        (request.mode == DiscussionMode::SYNTHESIS &&
+         manager_provider == request.autopilot_implementer_provider) ||
+        std::ranges::find(participants, *request.autopilot_implementer_provider) !=
+            participants.end();
+    if (!eligible) {
+      throw std::invalid_argument(
+          "autopilot implementer provider must be an eligible discussion participant");
+    }
+  }
   Discussion discussion{
       .id = std::move(request.id),
       .topic = std::move(trimmed_topic),
@@ -516,12 +527,15 @@ Discussion create_discussion(DiscussionCreateRequest request, DiscussionTimestam
       .resolution_status = DiscussionResolutionStatus::IN_PROGRESS,
       .paused = false,
       .burst_in_progress = true,
+      .autopilot_enabled = request.autopilot_enabled,
+      .autopilot_implementer_provider = request.autopilot_implementer_provider,
       .burst_number = 1U,
       .burst_turns_completed = 0U,
       .brief_revision = 0U,
       .brief_nudge_sequence = 0U,
       .summary_revision = 1U,
       .last_seen_summary_revision = 0U,
+      .autopilot_handoff_attempted_revision = 0U,
       .next_attempt_id = 1U,
       .active_turns = {},
       .review_checkpoints = {},
@@ -686,6 +700,69 @@ bool is_brief_synthesized(Discussion const& discussion) {
   }
   std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
   return !has_brief_point_not_synthesized(summaries);
+}
+
+std::optional<AgentProvider> resolve_autopilot_implementer_provider(
+    Discussion const& discussion) noexcept {
+  if (discussion.autopilot_implementer_provider.has_value()) {
+    AgentProvider const chosen = *discussion.autopilot_implementer_provider;
+    bool const eligible =
+        (discussion.mode == DiscussionMode::SYNTHESIS && discussion.manager_provider == chosen) ||
+        std::ranges::find(discussion.participants, chosen) != discussion.participants.end();
+    if (eligible) {
+      return chosen;
+    }
+  }
+  if (discussion.mode == DiscussionMode::SYNTHESIS && discussion.manager_provider.has_value()) {
+    return discussion.manager_provider;
+  }
+  if (!discussion.participants.empty()) {
+    return discussion.participants.front();
+  }
+  return std::nullopt;
+}
+
+bool discussion_eligible_for_autopilot_handoff(Discussion const& discussion) {
+  if (!discussion.autopilot_enabled || discussion.paused) {
+    return false;
+  }
+  if (discussion.state == AgentSessionState::ARCHIVED ||
+      discussion.state == AgentSessionState::WORKING || discussion.burst_in_progress) {
+    return false;
+  }
+  if (discussion.bound_implementer_session_id.has_value()) {
+    return false;
+  }
+  if (discussion.autopilot_handoff_attempted_revision == discussion.summary_revision) {
+    return false;
+  }
+  if (!discussion.batched_user_decisions.empty() || has_unaddressed_nudges(discussion)) {
+    return false;
+  }
+  if (base::trim_ascii_whitespace(discussion.current_brief).empty()) {
+    return false;
+  }
+  if (discussion.mode == DiscussionMode::SYNTHESIS) {
+    if (discussion.resolution_status != DiscussionResolutionStatus::SYNTHESIZED ||
+        !is_brief_synthesized(discussion)) {
+      return false;
+    }
+  } else {
+    if (discussion.resolution_status != DiscussionResolutionStatus::VERIFIED ||
+        !is_brief_fully_verified(discussion)) {
+      return false;
+    }
+  }
+  std::vector<DiscussionPointSummary> const summaries = compute_point_summaries(discussion);
+  bool const has_unresolved_point =
+      std::ranges::any_of(summaries, [](DiscussionPointSummary const& summary) {
+        return summary.consensus == DiscussionPointConsensus::CONTROVERSIAL ||
+               summary.consensus == DiscussionPointConsensus::PENDING;
+      });
+  if (has_unresolved_point) {
+    return false;
+  }
+  return resolve_autopilot_implementer_provider(discussion).has_value();
 }
 
 std::optional<std::string> validate_turn_payload_for_dispatch(

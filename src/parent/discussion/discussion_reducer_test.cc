@@ -2118,5 +2118,217 @@ TEST(DiscussionReducerTest, SynthesisUnfinishedBurst1ArchiveReopenNudgeAndCancel
   EXPECT_EQ(c_next[0].role, DiscussionTurnRole::CONTRIBUTOR);
 }
 
+TEST(DiscussionReducerTest, AutopilotImplementerResolutionAndHandoffEligibility) {
+  DiscussionLocation const loc{
+      .tray_key = "worktree:/tmp/demo",
+      .tray_label = "demo",
+      .workspace_path = "/tmp/demo",
+      .is_git_repository = true,
+  };
+
+  // Synthesis default implementer is manager_provider; explicit eligible override is respected;
+  // ineligible override is rejected.
+  Discussion synth = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-auto-synth"),
+          .topic = "Autopilot synthesis eligibility",
+          .location = loc,
+          .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+          .mode = DiscussionMode::SYNTHESIS,
+          .manager_provider = AgentProvider::CODEX,
+          .autopilot_enabled = true,
+      },
+      DiscussionTimestamp(1000));
+  EXPECT_EQ(resolve_autopilot_implementer_provider(synth),
+            std::optional<AgentProvider>(AgentProvider::CODEX));
+  EXPECT_FALSE(discussion_eligible_for_autopilot_handoff(synth));
+
+  Discussion synth_override = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-auto-synth-ov"),
+          .topic = "Autopilot synthesis override",
+          .location = loc,
+          .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+          .mode = DiscussionMode::SYNTHESIS,
+          .manager_provider = AgentProvider::CODEX,
+          .autopilot_enabled = true,
+          .autopilot_implementer_provider = AgentProvider::ANTIGRAVITY,
+      },
+      DiscussionTimestamp(1000));
+  EXPECT_EQ(resolve_autopilot_implementer_provider(synth_override),
+            std::optional<AgentProvider>(AgentProvider::ANTIGRAVITY));
+
+  EXPECT_THROW(static_cast<void>(create_discussion(
+                   DiscussionCreateRequest{
+                       .id = DiscussionId("disc-auto-bad-impl"),
+                       .topic = "Invalid autopilot implementer",
+                       .location = loc,
+                       .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+                       .mode = DiscussionMode::SYNTHESIS,
+                       .manager_provider = AgentProvider::CODEX,
+                       .autopilot_enabled = true,
+                       .autopilot_implementer_provider = AgentProvider::CLAUDE_CODE,
+                   },
+                   DiscussionTimestamp(1000))),
+               std::invalid_argument);
+
+  // Settle Synthesis discussion cleanly -> eligible for Autopilot handoff!
+  std::vector<DiscussionDispatchPlan> const fanout = next_discussion_dispatches(synth);
+  ASSERT_EQ(fanout.size(), 2U);
+  mark_turns_dispatched(synth, fanout, DiscussionTimestamp(1010));
+  for (std::size_t idx = 0U; idx < fanout.size(); ++idx) {
+    ParsedDiscussionTurnPayload draft;
+    draft.verdict = DiscussionTurnVerdict::PROPOSAL;
+    draft.prose = "Contributor draft " + std::to_string(idx + 1U);
+    ASSERT_TRUE(apply_discussion_turn(synth,
+                                      DiscussionTurnCommitInput{
+                                          .attempt_id = fanout[idx].attempt_id,
+                                          .provider = fanout[idx].provider,
+                                          .role = fanout[idx].role,
+                                          .payload = std::move(draft),
+                                          .stderr_diagnostics = {},
+                                          .tool_denial_detected = false,
+                                          .dispatched_nudge_sequence = 0U,
+                                      },
+                                      DiscussionTimestamp(1020 + static_cast<std::int64_t>(idx))));
+  }
+  std::vector<DiscussionDispatchPlan> const synth_plan = next_discussion_dispatches(synth);
+  ASSERT_EQ(synth_plan.size(), 1U);
+  mark_turns_dispatched(synth, synth_plan, DiscussionTimestamp(1030));
+  ParsedDiscussionTurnPayload synth_payload;
+  synth_payload.verdict = DiscussionTurnVerdict::PROPOSAL;
+  synth_payload.prose = "Synthesized cleanly.";
+  synth_payload.brief = "Implement clean design.";
+  synth_payload.points = {make_point("p1", 1U, "Design", "Simple path")};
+  synth_payload.point_stances = {
+      make_stance("p1", 1U, AgentProvider::CODEX, DiscussionPointStanceKind::SUPPORT, "Clean")};
+  ASSERT_TRUE(apply_discussion_turn(synth,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = synth_plan[0].attempt_id,
+                                        .provider = synth_plan[0].provider,
+                                        .role = synth_plan[0].role,
+                                        .payload = std::move(synth_payload),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(1040)));
+  EXPECT_TRUE(discussion_eligible_for_autopilot_handoff(synth));
+
+  // Paused, disabled, already attempted, already bound, open user decisions, or any
+  // controversial/pending point MUST block auto-handoff!
+  {
+    Discussion copy = synth;
+    copy.autopilot_enabled = false;
+    EXPECT_FALSE(discussion_eligible_for_autopilot_handoff(copy));
+  }
+  {
+    Discussion copy = synth;
+    copy.paused = true;
+    EXPECT_FALSE(discussion_eligible_for_autopilot_handoff(copy));
+  }
+  {
+    Discussion copy = synth;
+    copy.autopilot_handoff_attempted_revision = copy.summary_revision;
+    EXPECT_FALSE(discussion_eligible_for_autopilot_handoff(copy));
+  }
+  {
+    Discussion copy = synth;
+    copy.bound_implementer_session_id = AgentSessionId("agent-1");
+    EXPECT_FALSE(discussion_eligible_for_autopilot_handoff(copy));
+  }
+  {
+    Discussion copy = synth;
+    copy.batched_user_decisions.push_back(DiscussionUserDecision{
+        .id = "u1",
+        .question = "Pick option?",
+        .options = {"A", "B"},
+        .recommendation = "A",
+    });
+    EXPECT_FALSE(discussion_eligible_for_autopilot_handoff(copy));
+  }
+  {
+    Discussion copy = synth;
+    copy.current_points.push_back(DiscussionDecisionPoint{
+        .id = DecisionPointId("p2"),
+        .revision = 1U,
+        .title = "Side point",
+        .recommendation = "Pending outside point",
+        .outside_signed_off_brief = true,
+    });
+    EXPECT_FALSE(discussion_eligible_for_autopilot_handoff(copy));
+  }
+
+  // Iterative mode defaults to participants[0], respects explicit override, and requires VERIFIED.
+  Discussion iter = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-auto-iter"),
+          .topic = "Autopilot iterative eligibility",
+          .location = loc,
+          .participants = {AgentProvider::ANTIGRAVITY, AgentProvider::CODEX},
+          .mode = DiscussionMode::ITERATIVE,
+          .autopilot_enabled = true,
+      },
+      DiscussionTimestamp(2000));
+  EXPECT_EQ(resolve_autopilot_implementer_provider(iter),
+            std::optional<AgentProvider>(AgentProvider::ANTIGRAVITY));
+  iter.autopilot_implementer_provider = AgentProvider::CODEX;
+  EXPECT_EQ(resolve_autopilot_implementer_provider(iter),
+            std::optional<AgentProvider>(AgentProvider::CODEX));
+
+  std::optional<DiscussionDispatchPlan> const opt_p1 = next_discussion_dispatch(iter);
+  if (!opt_p1.has_value()) {
+    FAIL() << "expected initial iterative dispatch plan";
+    return;
+  }
+  DiscussionDispatchPlan const p1 = *opt_p1;
+  mark_turn_dispatched(iter, p1, DiscussionTimestamp(2010));
+  ParsedDiscussionTurnPayload prop;
+  prop.verdict = DiscussionTurnVerdict::PROPOSAL;
+  prop.prose = "Proposal.";
+  prop.brief = "Brief.";
+  prop.points = {make_point("p1", 1U, "Design", "Simple")};
+  prop.point_stances = {make_stance("p1", 1U, AgentProvider::ANTIGRAVITY,
+                                    DiscussionPointStanceKind::SUPPORT, "Good")};
+  ASSERT_TRUE(apply_discussion_turn(iter,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = p1.attempt_id,
+                                        .provider = p1.provider,
+                                        .role = p1.role,
+                                        .payload = std::move(prop),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(2020)));
+  EXPECT_FALSE(discussion_eligible_for_autopilot_handoff(iter));
+
+  std::optional<DiscussionDispatchPlan> const opt_p2 = next_discussion_dispatch(iter);
+  if (!opt_p2.has_value()) {
+    FAIL() << "expected reviewer dispatch plan";
+    return;
+  }
+  DiscussionDispatchPlan const p2 = *opt_p2;
+  mark_turn_dispatched(iter, p2, DiscussionTimestamp(2030));
+  ParsedDiscussionTurnPayload rev;
+  rev.verdict = DiscussionTurnVerdict::AGREED;
+  rev.prose = "Agreed.";
+  rev.point_stances = {
+      make_stance("p1", 1U, AgentProvider::CODEX, DiscussionPointStanceKind::SUPPORT, "Agreed")};
+  ASSERT_TRUE(apply_discussion_turn(iter,
+                                    DiscussionTurnCommitInput{
+                                        .attempt_id = p2.attempt_id,
+                                        .provider = p2.provider,
+                                        .role = p2.role,
+                                        .payload = std::move(rev),
+                                        .stderr_diagnostics = {},
+                                        .tool_denial_detected = false,
+                                        .dispatched_nudge_sequence = 0U,
+                                    },
+                                    DiscussionTimestamp(2040)));
+  EXPECT_EQ(iter.resolution_status, DiscussionResolutionStatus::VERIFIED);
+  EXPECT_TRUE(discussion_eligible_for_autopilot_handoff(iter));
+}
+
 }  // namespace
 }  // namespace moe::parent

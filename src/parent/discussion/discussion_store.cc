@@ -821,7 +821,9 @@ std::optional<std::string> optional_string(std::string const& value) {
 bool discussion_requires_v3_format(Discussion const& discussion) noexcept {
   if (discussion.mode != DiscussionMode::ITERATIVE || discussion.manager_provider.has_value() ||
       discussion.resolution_status == DiscussionResolutionStatus::SYNTHESIZED ||
-      discussion.active_turns.size() > 1U) {
+      discussion.active_turns.size() > 1U || discussion.autopilot_enabled ||
+      discussion.autopilot_implementer_provider.has_value() ||
+      discussion.autopilot_handoff_attempted_revision != 0U) {
     return true;
   }
   for (DiscussionActiveTurn const& active : discussion.active_turns) {
@@ -847,6 +849,12 @@ void validate_v2_record_restrictions(discussion_persistence::DiscussionRecord co
   if (entry.active_turns_size() > 0) {
     throw std::invalid_argument(
         "format v2 discussion record must not contain v3 active_turns field");
+  }
+  if (entry.autopilot_enabled() ||
+      entry.autopilot_implementer_provider() !=
+          discussion_persistence::DISCUSSION_PROVIDER_UNSPECIFIED ||
+      entry.autopilot_handoff_attempted_revision() != 0U) {
+    throw std::invalid_argument("format v2 discussion record must not contain v3 autopilot fields");
   }
   if (entry.resolution_status() ==
       discussion_persistence::DISCUSSION_RESOLUTION_STATUS_SYNTHESIZED) {
@@ -884,6 +892,13 @@ void validate_loaded_discussion(Discussion const& discussion,
       config_error.has_value()) {
     throw std::invalid_argument("persisted discussion invalid mode configuration: " +
                                 *config_error);
+  }
+  if (discussion.autopilot_implementer_provider.has_value()) {
+    std::vector<AgentProvider> const eligible = discussion_eligible_providers(discussion);
+    if (std::ranges::find(eligible, *discussion.autopilot_implementer_provider) == eligible.end()) {
+      throw std::invalid_argument(
+          "persisted discussion autopilot_implementer_provider is not an eligible provider");
+    }
   }
   if (discussion.burst_number == 0U) {
     throw std::invalid_argument("persisted discussion burst_number must be >= 1");
@@ -1151,6 +1166,10 @@ DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
           .paused = entry.paused(),
           .burst_in_progress = entry.burst_in_progress(),
           .settled_before_archive = entry.settled_before_archive(),
+          .autopilot_enabled = is_v2_format ? false : entry.autopilot_enabled(),
+          .autopilot_implementer_provider =
+              is_v2_format ? std::nullopt
+                           : from_optional_provider(entry.autopilot_implementer_provider()),
           .burst_number = entry.burst_number(),
           .burst_turns_completed = entry.burst_turns_completed(),
           .brief_revision = entry.brief_revision(),
@@ -1158,6 +1177,8 @@ DiscussionStoreSnapshot DiscussionStore::load_snapshot() const {
           .summary_revision = entry.summary_revision(),
           .last_seen_summary_revision = entry.last_seen_summary_revision(),
           .handoff_summary_revision = entry.handoff_summary_revision(),
+          .autopilot_handoff_attempted_revision =
+              is_v2_format ? 0U : entry.autopilot_handoff_attempted_revision(),
           .next_attempt_id = entry.next_attempt_id(),
           .active_turns = std::move(decoded_active_turns),
           .bound_implementer_session_id = entry.bound_implementer_session_id().empty()
@@ -1384,6 +1405,13 @@ void DiscussionStore::save(std::vector<Discussion> const& discussions,
       if (discussion.manager_provider.has_value()) {
         entry->set_manager_provider(to_proto(*discussion.manager_provider));
       }
+      entry->set_autopilot_enabled(discussion.autopilot_enabled);
+      if (discussion.autopilot_implementer_provider.has_value()) {
+        entry->set_autopilot_implementer_provider(
+            to_proto(*discussion.autopilot_implementer_provider));
+      }
+      entry->set_autopilot_handoff_attempted_revision(
+          discussion.autopilot_handoff_attempted_revision);
     }
     for (AgentProvider const provider : discussion.participants) {
       entry->add_participants(to_proto(provider));

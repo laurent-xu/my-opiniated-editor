@@ -12673,6 +12673,241 @@ async function testDesktopAndMobileSynthesisModeUi() {
   }
 }
 
+async function testDesktopAndMobileAutopilotUi() {
+  // Desktop: Create dialog defaults to Autopilot ON + Auto implementer, updates on mode/manager
+  // switches, supports explicit implementer override and disabling Autopilot, and header renders
+  // 1-click Autopilot: ON/OFF toggle + contention pause banner.
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(BROWSER_DISCUSSION_JS, env.ctx);
+      vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "worktree:/tmp/auto-repo",
+          trayLabel: "auto-repo",
+          overlay: "none",
+          agentQueue: {
+            sidePaneOpen: true,
+            activeWorkspacePath: "/tmp/auto-repo",
+            activeWorkspaceIsGit: true,
+            sessions: [],
+            counts: { agents: 0, working: 0, action: 0, unread: 0 },
+          },
+          panes: [{ trayKey: "worktree:/tmp/auto-repo", trayLabel: "auto-repo", paneId: "1", busy: false, focused: true, activeTray: true }],
+        }),
+      );
+
+      const createBtn = env.document.getElementById("agent-launch-discussion");
+      const topicInput = env.document.getElementById("discussion-create-topic");
+      const submitBtn = env.document.getElementById("discussion-create-submit");
+      const managerEl = env.document.getElementById("discussion-create-manager");
+      const modeEl = env.document.getElementById("discussion-create-mode");
+      const autopilotInput = env.document.getElementById("discussion-create-autopilot");
+      const implWrap = env.document.getElementById("discussion-create-implementer-wrap");
+      const implEl = env.document.getElementById("discussion-create-implementer");
+
+      // Default open: Autopilot checked, Auto (Agy) selected, sends autopilot=true without override.
+      createBtn.click();
+      assert.equal(autopilotInput.checked, true, "Desktop Autopilot must default to ON");
+      assert.equal(implWrap.hidden, false);
+      const initialImplLabels = Array.from(implEl.querySelectorAll("button")).map((b) => b.textContent);
+      assert.deepEqual(initialImplLabels, ["Auto (Agy)", "Agy", "Codex"]);
+
+      // Switching manager to Codex updates default label to Auto (Codex), then pick explicit Agy.
+      managerEl.querySelector('button[data-manager="codex"]').click();
+      assert.equal(implEl.querySelector('button[data-implementer=""]').textContent, "Auto (Codex)");
+      implEl.querySelector('button[data-implementer="antigravity"]').click();
+      topicInput.value = "Autopilot explicit implementer";
+      ws.sent.length = 0;
+      submitBtn.click();
+      const explicitCreate = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create",
+      );
+      assert.ok(explicitCreate);
+      assert.equal(explicitCreate.json.autopilot, true);
+      assert.equal(explicitCreate.json.autopilotImplementer, "antigravity");
+
+      // Reopen, uncheck Autopilot -> hides implementer picker and sends autopilot=false.
+      createBtn.click();
+      assert.equal(autopilotInput.checked, true);
+      autopilotInput.click();
+      autopilotInput.dispatchEvent(new FakeEvent("change", { bubbles: true }));
+      assert.equal(autopilotInput.checked, false);
+      assert.equal(implWrap.hidden, true);
+      modeEl.querySelector('button[data-mode="iterative"]').click();
+      topicInput.value = "Manual iterative";
+      ws.sent.length = 0;
+      submitBtn.click();
+      const manualCreate = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create",
+      );
+      assert.ok(manualCreate);
+      assert.equal(manualCreate.json.mode, "iterative");
+      assert.equal(manualCreate.json.autopilot, false);
+      assert.equal(manualCreate.json.autopilotImplementer, undefined);
+
+      // Header Autopilot: ON toggle + contention waiting banner.
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "openDiscussion", discussionId: "disc-auto-1" }),
+      );
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: {
+            id: "disc-auto-1",
+            topic: "Autopilot contention check",
+            mode: "synthesis",
+            modeLabel: "Synthesis",
+            managerProvider: "antigravity",
+            managerProviderLabel: "Agy",
+            autopilotEnabled: true,
+            autopilotEffectiveImplementerProvider: "antigravity",
+            autopilotEffectiveImplementerProviderLabel: "Agy",
+            state: "unread",
+            stateLabel: "Finished",
+            resolutionStatus: "recommendationWithDissent",
+            resolutionLabel: "Recommendation with dissent",
+            burstNumber: 1,
+            burstInProgress: false,
+            summaryRevision: 2,
+            turnCount: 3,
+            workspacePath: "/tmp/auto-repo",
+            isGitRepository: true,
+            currentBrief: "Draft with contention.",
+            participants: [
+              { wire: "antigravity", label: "Agy" },
+              { wire: "codex", label: "Codex" },
+            ],
+            points: [],
+            decisions: [],
+            nudges: [],
+          },
+        }),
+      );
+      const headerActions = env.document.getElementById("discussion-header-actions");
+      const bannerEl = env.document.getElementById("discussion-status-banner");
+      assert.ok(
+        bannerEl.textContent.includes("Autopilot paused: resolve contention"),
+        `Expected Autopilot contention hint in banner; got: ${bannerEl.textContent}`,
+      );
+      const autoBtn = findButtonByText(headerActions, "Autopilot: ON");
+      assert.ok(autoBtn, "Header must show Autopilot: ON button");
+      ws.sent.length = 0;
+      autoBtn.click();
+      const toggleOff = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "setAutopilot",
+      );
+      assert.ok(toggleOff, "Clicking Autopilot: ON must send setAutopilot");
+      assert.equal(toggleOff.json.discussionId, "disc-auto-1");
+      assert.equal(toggleOff.json.autopilot, false);
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // Mobile: Create sheet defaults to Autopilot ON + implementer selector, and discussion bar
+  // shows Autopilot: ON/OFF toggle sending setAutopilot.
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          trayKey: "worktree:/tmp/auto-mobile",
+          trayLabel: "auto-mobile",
+          activeOverlay: "none",
+          agentQueue: {
+            activeWorkspacePath: "/tmp/auto-mobile",
+            activeWorkspaceIsGit: true,
+            sessions: [],
+            counts: { agents: 0, working: 0, action: 0, unread: 0 },
+          },
+        }),
+      );
+
+      env.document.getElementById("mobile-new-btn").click();
+      env.document.getElementById("mobile-provider-picker").querySelector('button[data-provider="discussion"]').click();
+      const mobAutoInput = env.document.getElementById("mobile-discussion-autopilot");
+      const mobImplEl = env.document.getElementById("mobile-discussion-implementer");
+      assert.equal(mobAutoInput.checked, true, "Mobile Autopilot must default to ON");
+      mobImplEl.querySelector('button[data-disc-implementer="codex"]').click();
+      env.document.getElementById("mobile-initial-prompt").value = "Mobile autopilot task";
+      ws.sent.length = 0;
+      env.document.getElementById("mobile-launch-btn").click();
+      const mobCreate = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create",
+      );
+      assert.ok(mobCreate);
+      assert.equal(mobCreate.json.autopilot, true);
+      assert.equal(mobCreate.json.autopilotImplementer, "codex");
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({ event: "openDiscussion", discussionId: "disc-mauto" }),
+      );
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: {
+            id: "disc-mauto",
+            topic: "Mobile autopilot bar",
+            mode: "synthesis",
+            modeLabel: "Synthesis",
+            managerProvider: "antigravity",
+            managerProviderLabel: "Agy",
+            autopilotEnabled: false,
+            autopilotEffectiveImplementerProvider: "antigravity",
+            autopilotEffectiveImplementerProviderLabel: "Agy",
+            state: "unread",
+            stateLabel: "Finished",
+            resolutionStatus: "synthesized",
+            resolutionLabel: "Synthesized",
+            burstNumber: 1,
+            burstInProgress: false,
+            summaryRevision: 2,
+            turnCount: 3,
+            workspacePath: "/tmp/auto-mobile",
+            isGitRepository: true,
+            currentBrief: "Ready.",
+            participants: [
+              { wire: "antigravity", label: "Agy" },
+              { wire: "codex", label: "Codex" },
+            ],
+            points: [],
+            decisions: [],
+            nudges: [],
+          },
+        }),
+      );
+      const mobAutoBtn = findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Autopilot: OFF");
+      assert.ok(mobAutoBtn, "Mobile discussion bar must show Autopilot: OFF toggle");
+      ws.sent.length = 0;
+      mobAutoBtn.click();
+      const mobToggleOn = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "setAutopilot",
+      );
+      assert.ok(mobToggleOn);
+      assert.equal(mobToggleOn.json.discussionId, "disc-mauto");
+      assert.equal(mobToggleOn.json.autopilot, true);
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -12698,6 +12933,7 @@ async function main() {
   await testDesktopSlice4QuoteIntoDiscussion();
   await testDesktopAndMobileLiveTurnProgressBanner();
   await testDesktopAndMobileSynthesisModeUi();
+  await testDesktopAndMobileAutopilotUi();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

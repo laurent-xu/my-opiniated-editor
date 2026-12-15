@@ -1187,9 +1187,24 @@ button:disabled {
 #mobile-discussion-fields[hidden],
 #mobile-discussion-synthesis-fields[hidden],
 #mobile-discussion-iterative-fields[hidden],
+#mobile-discussion-implementer-wrap[hidden],
 #mobile-discussion-contributors-error[hidden],
 #mobile-tray-field-group[hidden] {
   display: none;
+}
+
+.mobile-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.mobile-checkbox-row input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
 }
 
 .mobile-inline-error {

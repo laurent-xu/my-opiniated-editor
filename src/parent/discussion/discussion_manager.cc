@@ -1579,7 +1579,8 @@ bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTi
 DiscussionCreateOutcome DiscussionManager::create_and_start(
     std::string topic, DiscussionLocation location, std::vector<AgentProvider> participants,
     DiscussionTimestamp const now, std::optional<std::string> ledger_item_id,
-    DiscussionMode const mode, std::optional<AgentProvider> manager_provider) {
+    DiscussionMode const mode, std::optional<AgentProvider> manager_provider,
+    bool const autopilot_enabled, std::optional<AgentProvider> autopilot_implementer_provider) {
   notice.reset();
   std::string trimmed_topic = base::trim_ascii_whitespace(std::move(topic));
   if (trimmed_topic.empty()) {
@@ -1605,6 +1606,14 @@ DiscussionCreateOutcome DiscussionManager::create_and_start(
       config_error.has_value()) {
     return {.error = config_error};
   }
+  if (autopilot_implementer_provider.has_value()) {
+    bool const eligible =
+        (mode == DiscussionMode::SYNTHESIS && manager_provider == autopilot_implementer_provider) ||
+        std::ranges::find(participants, *autopilot_implementer_provider) != participants.end();
+    if (!eligible) {
+      return {.error = "Autopilot implementer must be one of the discussion's providers."};
+    }
+  }
 
   std::uint64_t const previous_sequence = next_sequence;
   DiscussionId const id = allocate_discussion_id();
@@ -1616,6 +1625,8 @@ DiscussionCreateOutcome DiscussionManager::create_and_start(
           .participants = std::move(participants),
           .mode = mode,
           .manager_provider = manager_provider,
+          .autopilot_enabled = autopilot_enabled,
+          .autopilot_implementer_provider = autopilot_implementer_provider,
       },
       now);
   if (ledger_item_id.has_value() && !ledger_item_id->empty()) {
@@ -1955,6 +1966,55 @@ bool DiscussionManager::mark_seen(DiscussionId const& id, std::uint64_t const su
   return true;
 }
 
+bool DiscussionManager::set_autopilot(DiscussionId const& id,
+                                      DiscussionAutopilotUpdate const& update,
+                                      DiscussionTimestamp const now) {
+  Discussion* const discussion = find_mutable(id);
+  if (discussion == nullptr || discussion->state == AgentSessionState::ARCHIVED) {
+    return false;
+  }
+  if (update.update_implementer_provider && update.implementer_provider.has_value()) {
+    std::vector<AgentProvider> const eligible = discussion_eligible_providers(*discussion);
+    if (std::ranges::find(eligible, *update.implementer_provider) == eligible.end()) {
+      set_status_notice("Autopilot implementer must be one of this discussion's providers.");
+      return false;
+    }
+  }
+  bool const was_enabled = discussion->autopilot_enabled;
+  bool changed = (discussion->autopilot_enabled != update.enabled);
+  discussion->autopilot_enabled = update.enabled;
+  if (!was_enabled && update.enabled && discussion->autopilot_handoff_attempted_revision != 0U) {
+    discussion->autopilot_handoff_attempted_revision = 0U;
+    changed = true;
+  }
+  if (update.update_implementer_provider &&
+      discussion->autopilot_implementer_provider != update.implementer_provider) {
+    discussion->autopilot_implementer_provider = update.implementer_provider;
+    changed = true;
+  }
+  if (!changed) {
+    return true;
+  }
+  ++discussion->summary_revision;
+  discussion->last_activity_at = now;
+  if (discussion->state == AgentSessionState::SEEN_IDLE) {
+    discussion->last_seen_summary_revision = discussion->summary_revision;
+  }
+  return try_persist("update autopilot");
+}
+
+bool DiscussionManager::mark_autopilot_handoff_attempted(DiscussionId const& id,
+                                                         std::uint64_t const summary_revision,
+                                                         DiscussionTimestamp const now) {
+  Discussion* const discussion = find_mutable(id);
+  if (discussion == nullptr || discussion->state == AgentSessionState::ARCHIVED) {
+    return false;
+  }
+  discussion->autopilot_handoff_attempted_revision = summary_revision;
+  discussion->last_activity_at = now;
+  return try_persist("mark autopilot handoff attempted");
+}
+
 AgentArchiveOutcome DiscussionManager::request_archive(DiscussionId const& id,
                                                        DiscussionTimestamp const now) {
   Discussion* const discussion = find_mutable(id);
@@ -2275,23 +2335,89 @@ std::optional<DiscussionId> DiscussionManager::handle_implementer_stop_hook(
     if (discussion.state == AgentSessionState::ARCHIVED) {
       continue;
     }
-    CodingReviewCheckpoint const* const latest = latest_review_checkpoint(discussion);
-    if (latest == nullptr || latest->implementer_session_id != session_id ||
-        latest->status != ReviewCheckpointStatus::AWAITING_IMPLEMENTER) {
+    CodingReviewCheckpoint* const latest = latest_review_checkpoint(discussion);
+    if (latest != nullptr && latest->implementer_session_id == session_id &&
+        latest->status == ReviewCheckpointStatus::AWAITING_IMPLEMENTER) {
+      std::optional<SnapshotFingerprint> current_fp;
+      DiscussionSnapshotCaptureResult const snap =
+          capture_discussion_snapshot(DiscussionSnapshotRequest{
+              .workspace_path = discussion.location.workspace_path,
+              .explicit_base_commit = discussion.explicit_diff_base,
+              .implementer_start_commit = discussion.implementer_start_commit,
+          });
+      if (snap.snapshot.has_value()) {
+        current_fp = snap.snapshot->fingerprint;
+      }
+      if (!moe::parent::handle_implementer_stop_hook(discussion, session_id, current_fp, now)) {
+        continue;
+      }
+      if (latest->status == ReviewCheckpointStatus::READY_FOR_MANUAL_RECHECK &&
+          discussion.autopilot_enabled && !discussion.paused) {
+        if (latest->pass_number < MAX_AUTOPILOT_REVIEW_PASSES &&
+            latest->burst_turns_completed < MAX_DISCUSSION_TURNS_PER_BURST &&
+            !worker->has_in_flight(discussion.id)) {
+          Discussion const rollback = discussion;
+          CodingReviewStartResult const started =
+              advance_coding_review_pass_on_stop(discussion, now);
+          if (started.checkpoint_id.has_value()) {
+            CodingReviewCheckpoint const* const updated_latest =
+                latest_review_checkpoint(discussion);
+            if (try_persist("autopilot advance coding review") && updated_latest != nullptr &&
+                worker->start_coding_review(CodingReviewWorkerRequest{
+                    .discussion_id = discussion.id,
+                    .checkpoint_id = *started.checkpoint_id,
+                    .pass_number = started.pass_number,
+                    .attempt_id = started.attempt_id,
+                    .discussion_snapshot = discussion,
+                    .checkpoint_snapshot = *updated_latest,
+                    .test_output = std::nullopt,
+                    .config = provider_config,
+                })) {
+              seed_live_progress(discussion.id, started.attempt_id,
+                                 "Autopilot: capturing updated diff & starting pass " +
+                                     std::to_string(started.pass_number) + "...",
+                                 now);
+              return discussion.id;
+            }
+            discussion = rollback;
+          }
+        } else if (latest->pass_number >= MAX_AUTOPILOT_REVIEW_PASSES ||
+                   latest->burst_turns_completed >= MAX_DISCUSSION_TURNS_PER_BURST) {
+          latest->status_notice = "Autopilot review cap reached (" +
+                                  std::to_string(MAX_AUTOPILOT_REVIEW_PASSES) +
+                                  " passes) -- run Review diff manually or inspect pane.";
+          discussion.status_detail = latest->status_notice;
+        }
+      }
+      static_cast<void>(try_persist("implementer stop hook fallback"));
+      return discussion.id;
+    }
+
+    bool const eligible_initial_or_followup_review =
+        discussion.bound_implementer_session_id == session_id && discussion.autopilot_enabled &&
+        !discussion.paused && discussion.state != AgentSessionState::WORKING &&
+        discussion.active_turns.empty() && !worker->has_in_flight(discussion.id) &&
+        discussion.location.is_git_repository &&
+        resolve_coding_reviewer_provider(discussion).has_value() &&
+        (latest == nullptr || latest->status == ReviewCheckpointStatus::VERIFIED ||
+         latest->status == ReviewCheckpointStatus::STALE);
+    if (!eligible_initial_or_followup_review) {
       continue;
     }
-    std::optional<SnapshotFingerprint> current_fp;
     DiscussionSnapshotCaptureResult const snap =
         capture_discussion_snapshot(DiscussionSnapshotRequest{
             .workspace_path = discussion.location.workspace_path,
             .explicit_base_commit = discussion.explicit_diff_base,
             .implementer_start_commit = discussion.implementer_start_commit,
         });
-    if (snap.snapshot.has_value()) {
-      current_fp = snap.snapshot->fingerprint;
+    if (!snap.snapshot.has_value() || !snap.snapshot->has_changes) {
+      continue;
     }
-    if (moe::parent::handle_implementer_stop_hook(discussion, session_id, current_fp, now)) {
-      static_cast<void>(try_persist("implementer stop hook fallback"));
+    if (latest != nullptr && latest->snapshot_fingerprint == snap.snapshot->fingerprint) {
+      continue;
+    }
+    CodingReviewStartResult const started = start_coding_review(discussion.id, std::nullopt, now);
+    if (started.checkpoint_id.has_value()) {
       return discussion.id;
     }
   }
@@ -2302,6 +2428,18 @@ bool DiscussionManager::has_bound_implementer_session(AgentSessionId const& sess
   return std::ranges::any_of(discussions, [&session_id](Discussion const& discussion) {
     return discussion.bound_implementer_session_id == session_id;
   });
+}
+
+std::optional<DiscussionId> DiscussionManager::find_discussion_by_bound_implementer(
+    AgentSessionId const& session_id) const {
+  auto const it = std::ranges::find_if(discussions, [&session_id](Discussion const& discussion) {
+    return discussion.state != AgentSessionState::ARCHIVED &&
+           discussion.bound_implementer_session_id == session_id;
+  });
+  if (it == discussions.end()) {
+    return std::nullopt;
+  }
+  return it->id;
 }
 
 void DiscussionManager::set_open_discussion(std::optional<DiscussionId> id) {

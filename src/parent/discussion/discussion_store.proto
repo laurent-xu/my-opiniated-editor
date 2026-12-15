@@ -203,6 +203,9 @@ message DiscussionRecord {
   DiscussionModeProto mode = 48;
   DiscussionProviderProto manager_provider = 49;
   repeated DiscussionActiveTurnRecord active_turns = 50;
+  bool autopilot_enabled = 51;
+  DiscussionProviderProto autopilot_implementer_provider = 52;
+  uint64 autopilot_handoff_attempted_revision = 53;
 }
 
 enum ReviewCheckpointStatusProto {

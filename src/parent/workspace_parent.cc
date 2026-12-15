@@ -2583,12 +2583,23 @@ int run_workspace_parent() {
         break;
       }
     }
-    if (agent_event_ready &&
-        drain_agent_provider_events(*trays, agent, services, parent_view_descriptor)) {
-      reload_agent_overlay_if_open(agent, services);
-      publish_parent_status(*trays, command_dispatcher, agent, services, parent_status_descriptor);
-      if (agent.overlay != nullptr) {
-        redraw_active_surface(*trays, agent, services, browser_pane_view);
+    if (agent_event_ready) {
+      std::vector<DiscussionId> autopilot_candidates;
+      bool event_changed = drain_agent_provider_events(
+          *trays, agent, services, parent_view_descriptor, &autopilot_candidates);
+      for (DiscussionId const& cand : autopilot_candidates) {
+        if (maybe_run_autopilot_step(*trays, command_dispatcher, agent, services, cand, channels,
+                                     browser_pane_view)) {
+          event_changed = true;
+        }
+      }
+      if (event_changed) {
+        reload_agent_overlay_if_open(agent, services);
+        publish_parent_status(*trays, command_dispatcher, agent, services,
+                              parent_status_descriptor);
+        if (agent.overlay != nullptr) {
+          redraw_active_surface(*trays, agent, services, browser_pane_view);
+        }
       }
     }
 
@@ -2699,10 +2710,11 @@ int run_workspace_parent() {
       // Drain any hook events emitted right before the foreground process exited so clean
       // Stop/SessionEnd completions take precedence over unexpected-exit reconciliation.
       bool any_changed = any_pane_agent_state_changed;
+      std::vector<DiscussionId> autopilot_candidates;
       if (!panes_returned_to_prompt.empty()) {
-        any_changed =
-            drain_agent_provider_events(*trays, agent, services, parent_view_descriptor) ||
-            any_changed;
+        any_changed = drain_agent_provider_events(*trays, agent, services, parent_view_descriptor,
+                                                  &autopilot_candidates) ||
+                      any_changed;
         AgentSessionTimestamp const reconcile_now = current_agent_timestamp();
         for (auto const& [tray_key, pane_id] : panes_returned_to_prompt) {
           if (has_pending_verified_launch_for_pane(agent, tray_key, pane_id)) {
@@ -2724,12 +2736,25 @@ int run_workspace_parent() {
             if (services.discussion.manager.open_discussion_id() == updated_disc) {
               if (Discussion const* const detail = services.discussion.manager.find(*updated_disc);
                   detail != nullptr) {
-                send_discussion_detail_event(parent_view_descriptor, *detail,
-                                             services.discussion.queue, agent.runtime);
+                send_discussion_detail_event(
+                    parent_view_descriptor, *detail, services.discussion.queue, agent.runtime,
+                    services.discussion.manager.live_progress(*updated_disc));
               }
             }
             any_changed = true;
           }
+          if (std::optional<DiscussionId> const bound_disc =
+                  services.discussion.manager.find_discussion_by_bound_implementer(completed_id);
+              bound_disc.has_value() &&
+              std::ranges::find(autopilot_candidates, *bound_disc) == autopilot_candidates.end()) {
+            autopilot_candidates.push_back(*bound_disc);
+          }
+        }
+      }
+      for (DiscussionId const& cand : autopilot_candidates) {
+        if (maybe_run_autopilot_step(*trays, command_dispatcher, agent, services, cand, channels,
+                                     browser_pane_view)) {
+          any_changed = true;
         }
       }
       if (any_changed) {

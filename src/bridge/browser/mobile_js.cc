@@ -144,6 +144,9 @@ std::string mobile_js() {
   const discussionContributorsErrorEl = document.getElementById("mobile-discussion-contributors-error");
   const discussionIterativeFieldsEl = document.getElementById("mobile-discussion-iterative-fields");
   const discussionParticipantsEl = document.getElementById("mobile-discussion-participants");
+  const discussionAutopilotInput = document.getElementById("mobile-discussion-autopilot");
+  const discussionImplementerWrapEl = document.getElementById("mobile-discussion-implementer-wrap");
+  const discussionImplementerEl = document.getElementById("mobile-discussion-implementer");
   const trayFieldGroupEl = document.getElementById("mobile-tray-field-group");
   const trayModePickerEl = document.getElementById("mobile-tray-mode-picker");
   const existingTrayFieldsEl = document.getElementById("mobile-existing-tray-fields");
@@ -733,6 +736,8 @@ std::string mobile_js() {
   let selectedDiscussionManager = "antigravity";
   let selectedDiscussionContributors = new Set(["antigravity", "codex"]);
   let selectedDiscussionParticipants = "antigravity,codex";
+  let selectedDiscussionAutopilot = true;
+  let selectedDiscussionImplementer = "";
   let mobileHandoffProvider = "";
   let mobileHandoffTarget = null;
   let mobileHandoffRequestCounter = 0;
@@ -2157,6 +2162,32 @@ std::string mobile_js() {
     if (detailObj.statusDetail) {
       bannerParts.push(detailObj.statusDetail);
     }
+    if (detailObj.autopilotEnabled && !detailObj.paused && !isWorking) {
+      if (!detailObj.boundImplementerSessionId &&
+          (detailObj.resolutionStatus === "recommendationWithDissent" ||
+           detailObj.resolutionStatus === "needsUserDecision" ||
+           detailObj.resolutionStatus === "unverifiedPending")) {
+        bannerParts.push(
+          "Autopilot paused: resolve contention or open decisions to auto-implement.",
+        );
+        if (!bannerCls.includes("banner-alert")) {
+          bannerCls += " banner-warn";
+        }
+      } else if (detailObj.activeReviewCheckpoint &&
+                 detailObj.activeReviewCheckpoint.status === "findingsReady") {
+        if (Number(detailObj.activeReviewCheckpoint.passNumber || 0) >= 4) {
+          bannerParts.push("Autopilot reached 4-pass review cap — review findings manually.");
+          if (!bannerCls.includes("banner-alert")) {
+            bannerCls += " banner-warn";
+          }
+        } else if (detailObj.resolutionStatus === "recommendationWithDissent") {
+          bannerParts.push("Autopilot paused on controversial review finding — arbitrate or nudge.");
+          if (!bannerCls.includes("banner-alert")) {
+            bannerCls += " banner-warn";
+          }
+        }
+      }
+    }
     const savedDiscNotice = mobileDiscussionNoticeById.get(detailObj.id) || "";
     if (savedDiscNotice) {
       bannerParts.push(savedDiscNotice);
@@ -2282,6 +2313,25 @@ std::string mobile_js() {
       });
     }
     if (detail.state !== "archived") {
+      const autopilotOn = Boolean(detail.autopilotEnabled);
+      const autopilotImplLabel = detail.autopilotEffectiveImplementerProviderLabel ||
+        detail.autopilotEffectiveImplementerProvider ||
+        detail.managerProviderLabel || "default";
+      addBarBtn(
+        autopilotOn ? "Autopilot: ON" : "Autopilot: OFF",
+        () => {
+          sendDiscussionAction({
+            action: "setAutopilot",
+            discussionId: detail.id,
+            autopilot: !autopilotOn,
+          });
+        },
+        autopilotOn ? "btn-primary btn-sm m-autopilot-on" : "btn-secondary btn-sm m-autopilot-off",
+        false,
+        autopilotOn
+          ? `Autopilot ON (implementer: ${autopilotImplLabel}) — tap to turn OFF`
+          : "Autopilot OFF — tap to auto-implement uncontested briefs and auto-review diffs",
+      );
       if (detail.boundImplementerSessionId && detail.isGitRepository) {
         const canReview = Boolean(detail.canReviewDiff);
         addBarBtn(
@@ -3899,6 +3949,8 @@ std::string mobile_js() {
     selectedDiscussionMode = "synthesis";
     selectedDiscussionManager = "antigravity";
     selectedDiscussionContributors = new Set(["antigravity", "codex"]);
+    selectedDiscussionAutopilot = true;
+    selectedDiscussionImplementer = "";
     renderTrayList();
     syncNewTrayModeUi();
     syncNewSheetLabels();
@@ -7614,6 +7666,8 @@ std::string mobile_js() {
     selectedDiscussionMode = "synthesis";
     selectedDiscussionManager = "antigravity";
     selectedDiscussionContributors = new Set(["antigravity", "codex"]);
+    selectedDiscussionAutopilot = true;
+    selectedDiscussionImplementer = "";
     renderTrayList();
     syncNewTrayModeUi();
     syncNewSheetLabels();
@@ -7962,6 +8016,80 @@ std::string mobile_js() {
     return "";
   }
 
+  function mobileProviderLabel(wire) {
+    if (wire === "antigravity") {
+      return "Agy";
+    }
+    if (wire === "codex") {
+      return "Codex";
+    }
+    if (wire === "claude") {
+      return "Claude";
+    }
+    return wire;
+  }
+
+  function mobileEligibleDiscussionImplementers() {
+    const list = [];
+    if (selectedDiscussionMode === "synthesis") {
+      if (selectedDiscussionManager) {
+        list.push(selectedDiscussionManager);
+      }
+      for (const wire of mobileOrderedContributors()) {
+        if (!list.includes(wire)) {
+          list.push(wire);
+        }
+      }
+    } else {
+      for (const wire of selectedDiscussionParticipants.split(",").filter(Boolean)) {
+        if (!list.includes(wire)) {
+          list.push(wire);
+        }
+      }
+    }
+    return list;
+  }
+
+  function renderMobileDiscussionAutopilotControls() {
+    if (discussionAutopilotInput) {
+      discussionAutopilotInput.checked = Boolean(selectedDiscussionAutopilot);
+    }
+    if (discussionImplementerWrapEl) {
+      discussionImplementerWrapEl.hidden = !selectedDiscussionAutopilot;
+    }
+    if (!discussionImplementerEl) {
+      return;
+    }
+    const eligible = mobileEligibleDiscussionImplementers();
+    if (selectedDiscussionImplementer && !eligible.includes(selectedDiscussionImplementer)) {
+      selectedDiscussionImplementer = "";
+    }
+    const defaultWire = eligible[0] || "antigravity";
+    const options = [
+      { wire: "", label: `Auto (${mobileProviderLabel(defaultWire)})` },
+      ...eligible.map((wire) => ({ wire, label: mobileProviderLabel(wire) })),
+    ];
+    discussionImplementerEl.replaceChildren();
+    for (const opt of options) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "seg-btn";
+      btn.dataset.discImplementer = opt.wire;
+      const active = opt.wire === selectedDiscussionImplementer;
+      if (active) {
+        btn.classList.add("active");
+      }
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+      btn.textContent = opt.label;
+      btn.addEventListener("click", () => {
+        selectedDiscussionImplementer = opt.wire;
+        renderMobileDiscussionAutopilotControls();
+      });
+      discussionImplementerEl.append(btn);
+    }
+  }
+
   function syncMobileDiscussionConfigUi() {
     const isSynthesis = selectedDiscussionMode === "synthesis";
     if (discussionModeEl) {
@@ -7987,6 +8115,7 @@ std::string mobile_js() {
         seg.setAttribute("aria-pressed", active ? "true" : "false");
       }
     }
+    renderMobileDiscussionAutopilotControls();
     const err = isSynthesis ? validateMobileSynthesisSelection() : "";
     if (discussionContributorsErrorEl) {
       discussionContributorsErrorEl.textContent = err;
@@ -8093,8 +8222,15 @@ std::string mobile_js() {
         for (const other of discussionParticipantsEl.querySelectorAll("button[data-participants]")) {
           other.classList.toggle("active", other === seg);
         }
+        renderMobileDiscussionAutopilotControls();
       });
     }
+  }
+  if (discussionAutopilotInput) {
+    discussionAutopilotInput.addEventListener("change", () => {
+      selectedDiscussionAutopilot = Boolean(discussionAutopilotInput.checked);
+      renderMobileDiscussionAutopilotControls();
+    });
   }
   if (discussionWorkspaceInput) {
     discussionWorkspaceInput.addEventListener("input", syncNewSheetLabels);
@@ -8179,22 +8315,32 @@ std::string mobile_js() {
             showNotice(synthesisErr);
             return;
           }
-          sendDiscussionAction({
+          const payload = {
             action: "create",
             topic: initialPrompt,
             workspacePath,
             mode: "synthesis",
             managerProvider: selectedDiscussionManager,
             participants: mobileOrderedContributors(),
-          });
+            autopilot: Boolean(selectedDiscussionAutopilot),
+          };
+          if (selectedDiscussionAutopilot && selectedDiscussionImplementer) {
+            payload.autopilotImplementer = selectedDiscussionImplementer;
+          }
+          sendDiscussionAction(payload);
         } else {
-          sendDiscussionAction({
+          const payload = {
             action: "create",
             topic: initialPrompt,
             workspacePath,
             mode: "iterative",
             participants: selectedDiscussionParticipants.split(",").filter(Boolean),
-          });
+            autopilot: Boolean(selectedDiscussionAutopilot),
+          };
+          if (selectedDiscussionAutopilot && selectedDiscussionImplementer) {
+            payload.autopilotImplementer = selectedDiscussionImplementer;
+          }
+          sendDiscussionAction(payload);
         }
       }
       initialPromptInput.value = "";

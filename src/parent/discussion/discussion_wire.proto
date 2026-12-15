@@ -172,6 +172,8 @@ message BrowserDiscussionAction {
   string test_output = 29;
   string mode = 30;
   string manager_provider = 31;
+  optional bool autopilot = 32;
+  optional string autopilot_implementer = 33;
 }
 
 message OpenDiscussionEvent {
@@ -368,6 +370,11 @@ message DiscussionDetailPayload {
   optional string manager_provider = 58;
   optional string manager_provider_label = 59;
   repeated DiscussionActiveTurnEvent active_turns = 60;
+  bool autopilot_enabled = 61;
+  optional string autopilot_implementer_provider = 62;
+  optional string autopilot_implementer_provider_label = 63;
+  optional string autopilot_effective_implementer_provider = 64;
+  optional string autopilot_effective_implementer_provider_label = 65;
 }
 
 message DiscussionDetailEvent {

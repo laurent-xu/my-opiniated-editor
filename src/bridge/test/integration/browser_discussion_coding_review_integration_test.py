@@ -1020,6 +1020,299 @@ done
                 client.close()
             stop_bridge(process)
 
+    def test_autopilot_zero_click_handoff_review_delivery_and_contention_gate(self):
+        port = free_loopback_port()
+        tmp_dir = Path(os.environ["TEST_TMPDIR"]) / f"coding-review-autopilot-{port}"
+        home_dir = tmp_dir / "fake-home"
+        repo_dir = tmp_dir / "sample-repo"
+        home_dir.mkdir(parents=True, exist_ok=True)
+        init_disposable_git_repo(repo_dir)
+        home_dir = home_dir.resolve()
+        repo_dir = repo_dir.resolve()
+
+        codex_synth_mode_file = tmp_dir / "codex-synth-mode.txt"
+        agy_review_mode_file = tmp_dir / "agy-review-mode.txt"
+        agy_review_count_file = tmp_dir / "agy-review-count.txt"
+        impl_launch_count_file = tmp_dir / "impl-launch-count.txt"
+        impl_env_file = tmp_dir / "impl-env.txt"
+        impl_stdin_log = tmp_dir / "impl-stdin.log"
+        codex_synth_mode_file.write_text("clean\n", encoding="utf-8")
+        agy_review_mode_file.write_text("pushback\n", encoding="utf-8")
+
+        fake_agy = write_executable_script(
+            tmp_dir / "fake-agy.sh",
+            f"""#!/bin/sh
+prompt=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-p" ] && [ $# -ge 2 ]; then
+    prompt="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+case "$prompt" in
+  *"Independent Contributor"*)
+    printf '%s\\n' '{{"event":"result","result":{{"conversation_id":"agy-contrib","status":"SUCCESS","response":"Agy draft: validate x is not None in compute()."}}}}'
+    exit 0
+    ;;
+esac
+rc=0
+if [ -f "{agy_review_count_file}" ]; then
+  rc=$(cat "{agy_review_count_file}")
+fi
+rc=$((rc + 1))
+printf '%s' "$rc" > "{agy_review_count_file}"
+mode=$(cat "{agy_review_mode_file}" 2>/dev/null || echo agreed)
+if [ "$mode" = "pushback" ]; then
+  printf '%s\\n' '{{"event":"result","result":{{"conversation_id":"agy-rev","status":"SUCCESS","response":"Missing None check.\\n```json\\n{{\\"verdict\\":\\"PUSHBACK\\",\\"disputed_decision\\":\\"None guard\\",\\"evidence\\":\\"app.py:2\\",\\"resolution_condition\\":\\"Raise ValueError on None\\",\\"refs\\":[\\"app.py:2\\"],\\"points\\":[{{\\"point_id\\":\\"f1\\",\\"revision\\":1,\\"title\\":\\"Handle None\\",\\"recommendation\\":\\"Check if x is None\\"}}],\\"point_stances\\":[{{\\"point_id\\":\\"f1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Prevents TypeError\\"}}]}}\\n```"}}}}'
+else
+  printf '%s\\n' '{{"event":"result","result":{{"conversation_id":"agy-rev","status":"SUCCESS","response":"Verified clean fix.\\n```json\\n{{\\"verdict\\":\\"AGREED\\",\\"refs\\":[\\"app.py:2\\"],\\"point_stances\\":[{{\\"point_id\\":\\"f1\\",\\"revision\\":1,\\"stance\\":\\"support\\",\\"rationale\\":\\"Fix verified\\"}}]}}\\n```"}}}}'
+fi
+""",
+        )
+
+        fake_codex = write_executable_script(
+            tmp_dir / "fake-codex.sh",
+            f"""#!/bin/sh
+if [ "$1" = "exec" ]; then
+  out=''
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "-o" ] && [ $# -ge 2 ]; then
+      out="$2"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  prompt_body=$(cat)
+  case "$prompt_body" in
+    *"Independent Contributor"*)
+      printf 'Codex draft: add ValueError guard in compute().\\n' > "$out"
+      ;;
+    *)
+      smode=$(cat "{codex_synth_mode_file}" 2>/dev/null || echo clean)
+      if [ "$smode" = "dissent" ]; then
+        cat <<'EOF' > "$out"
+Synthesized with unresolved dissent on error type.
+```json
+{{"verdict":"PROPOSAL","brief":"Guard None input in compute().","points":[{{"point_id":"p1","revision":1,"title":"None guard","recommendation":"Raise ValueError on None"}}],"point_stances":[{{"point_id":"p1","revision":1,"stance":"dissent","rationale":"TypeError may be preferred","alternative":"Raise TypeError instead"}}]}}
+```
+EOF
+      else
+        cat <<'EOF' > "$out"
+Synthesized cleanly without contention.
+```json
+{{"verdict":"PROPOSAL","brief":"Raise ValueError when x is None in compute().","points":[{{"point_id":"p1","revision":1,"title":"None guard","recommendation":"Raise ValueError on None"}}],"point_stances":[{{"point_id":"p1","revision":1,"stance":"support","rationale":"Clear and minimal"}}]}}
+```
+EOF
+      fi
+      ;;
+  esac
+  printf '%s\\n' '{{"type":"turn.completed"}}'
+  exit 0
+fi
+
+# Interactive live implementer mode (launched automatically by Autopilot!).
+lc=0
+if [ -f "{impl_launch_count_file}" ]; then
+  lc=$(cat "{impl_launch_count_file}")
+fi
+lc=$((lc + 1))
+printf '%s' "$lc" > "{impl_launch_count_file}"
+{{
+  printf 'MOE_AGENT_LAUNCH_ID=%s\\n' "$MOE_AGENT_LAUNCH_ID"
+  printf 'MOE_WORKSPACE_HELPER=%s\\n' "$MOE_WORKSPACE_HELPER"
+  printf 'MOE_WORKSPACE_SOCKET=%s\\n' "$MOE_WORKSPACE_SOCKET"
+  printf 'MOE_AGENT_HOOK_FORWARDER=%s\\n' "$MOE_AGENT_HOOK_FORWARDER"
+  printf 'MOE_AGENT_EVENT_SOCKET=%s\\n' "$MOE_AGENT_EVENT_SOCKET"
+  printf 'MOE_AGENT_PROVIDER=%s\\n' "$MOE_AGENT_PROVIDER"
+}} > "{impl_env_file}"
+printf '{{"session_id":"codex-autopilot-live-%s","hook_event_name":"SessionStart"}}' "$lc" | "$MOE_AGENT_HOOK_FORWARDER" --forward-agent-hook-event >/dev/null
+while IFS= read -r line; do
+  printf '%s\\n' "$line" >> "{impl_stdin_log}"
+done
+""",
+        )
+
+        process = start_bridge(
+            port,
+            cwd=home_dir,
+            extra_environment={
+                "HOME": str(home_dir),
+                "MOE_AGY_COMMAND": fake_agy,
+                "MOE_CODEX_COMMAND": fake_codex,
+            },
+        )
+        client = None
+        try:
+            wait_for_health(port, process)
+            client = WebSocketClient(port)
+            client.read_parent_status_until({"trayKey": "anonymous:1"})
+
+            # Scenario A: Zero-click Synthesis -> auto-handoff to default Manager (Codex) ->
+            # implementer edits + Stop -> auto-review Pass 1 (PUSHBACK) -> auto-deliver findings
+            # to idle implementer -> implementer fixes + Stop -> auto-review Pass 2 (VERIFIED)!
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "mode": "synthesis",
+                    "managerProvider": "codex",
+                    "participants": ["antigravity", "codex"],
+                    "topic": "Autopilot end-to-end guard",
+                    "workspacePath": str(repo_dir),
+                    "autopilot": True,
+                }
+            )
+            # Zero manual clicks: discussion settles AND auto-launches Codex while staying open!
+            auto_handed_off = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1"
+                and bool(e.get("discussion", {}).get("boundImplementerSessionId")),
+                "disc-1 auto-handed off to manager Codex without manual click",
+                timeout_seconds=15.0,
+            )["discussion"]
+            self.assertTrue(auto_handed_off.get("autopilotEnabled"))
+            self.assertEqual(auto_handed_off.get("boundImplementerProvider"), "codex")
+            self.assertEqual(auto_handed_off.get("resolutionStatus"), "synthesized")
+            wait_for_file(impl_env_file, timeout_seconds=10.0)
+            impl_env = parse_env_file(impl_env_file)
+            self.assertEqual(
+                impl_env.get("MOE_AGENT_LAUNCH_ID"),
+                auto_handed_off.get("boundImplementerSessionId"),
+            )
+
+            # Implementer makes initial edit and emits Stop hook (zero clicks!).
+            (repo_dir / "app.py").write_text(
+                "def compute(x):\n    return x + 2\n", encoding="utf-8"
+            )
+            emit_stop_hook(impl_env, "codex-autopilot-live-1")
+
+            # Autopilot auto-runs Pass 1 (PUSHBACK) AND auto-delivers findings to idle Codex!
+            client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1"
+                and e.get("discussion", {})
+                .get("activeReviewCheckpoint", {})
+                .get("status")
+                == "awaitingImplementer",
+                "Autopilot auto-reviewed Pass 1 and auto-delivered findings to implementer",
+                timeout_seconds=15.0,
+            )
+            delivered_text = wait_for_file_contains(
+                impl_stdin_log, "--kind <rebuttal|need_user>", timeout_seconds=8.0
+            )
+            self.assertIn("Autopilot is ON", delivered_text)
+            self.assertIn("f1@1", delivered_text)
+
+            # Implementer fixes app.py and emits Stop hook (no moe review-reply needed!).
+            agy_review_mode_file.write_text("agreed\n", encoding="utf-8")
+            (repo_dir / "app.py").write_text(
+                "def compute(x):\n    if x is None:\n        raise ValueError('x')\n    return x + 2\n",
+                encoding="utf-8",
+            )
+            emit_stop_hook(impl_env, "codex-autopilot-live-1")
+
+            verified_disc = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1"
+                and e.get("discussion", {})
+                .get("activeReviewCheckpoint", {})
+                .get("passNumber")
+                == 2
+                and e.get("discussion", {})
+                .get("activeReviewCheckpoint", {})
+                .get("status")
+                == "verified",
+                "Autopilot auto-re-reviewed Pass 2 on Stop and landed in verified",
+                timeout_seconds=15.0,
+            )["discussion"]
+            self.assertEqual(verified_disc.get("resolutionStatus"), "synthesized")
+            self.assertEqual(
+                int(agy_review_count_file.read_text(encoding="utf-8").strip()), 2
+            )
+
+            # Another Stop hook with UNCHANGED diff MUST NOT loop into Pass 3!
+            emit_stop_hook(impl_env, "codex-autopilot-live-1")
+            time.sleep(0.35)
+            self.assertEqual(
+                int(agy_review_count_file.read_text(encoding="utf-8").strip()),
+                2,
+                "Unchanged diff on Stop must never trigger another review pass",
+            )
+
+            # Toggling Autopilot OFF via setAutopilot updates discussionDetail cleanly.
+            client.send_discussion_action(
+                {
+                    "action": "setAutopilot",
+                    "discussionId": "disc-1",
+                    "autopilot": False,
+                }
+            )
+            toggled_off = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-1"
+                and e.get("discussion", {}).get("autopilotEnabled") is False,
+                "setAutopilot OFF reflected in detail",
+                timeout_seconds=8.0,
+            )["discussion"]
+            self.assertFalse(toggled_off.get("autopilotEnabled"))
+
+            # Scenario B: Contention (recommendationWithDissent) MUST block auto-handoff until
+            # user nudges and settles cleanly!
+            codex_synth_mode_file.write_text("dissent\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "create",
+                    "mode": "synthesis",
+                    "managerProvider": "codex",
+                    "participants": ["antigravity", "codex"],
+                    "topic": "Autopilot contention gate",
+                    "workspacePath": str(repo_dir),
+                    "autopilot": True,
+                }
+            )
+            contested = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-2"
+                and e.get("discussion", {}).get("resolutionStatus")
+                == "recommendationWithDissent"
+                and e.get("discussion", {}).get("burstInProgress") is False,
+                "disc-2 settled with dissent",
+                timeout_seconds=12.0,
+            )["discussion"]
+            self.assertFalse(contested.get("boundImplementerSessionId"))
+            time.sleep(0.35)
+            self.assertEqual(
+                int(impl_launch_count_file.read_text(encoding="utf-8").strip()),
+                1,
+                "Contention MUST block auto-handoff",
+            )
+
+            # User nudges to resolve contention -> clean SYNTHESIZED -> Autopilot auto-hands off!
+            codex_synth_mode_file.write_text("clean\n", encoding="utf-8")
+            client.send_discussion_action(
+                {
+                    "action": "nudge",
+                    "discussionId": "disc-2",
+                    "message": "Use ValueError on None.",
+                    "requestId": "req-auto-nudge",
+                }
+            )
+            disc2_auto = client.read_ui_event_where(
+                lambda e: e.get("event") == "discussionDetail"
+                and e.get("discussion", {}).get("id") == "disc-2"
+                and bool(e.get("discussion", {}).get("boundImplementerSessionId")),
+                "disc-2 auto-handed off once post-nudge synthesis converged cleanly",
+                timeout_seconds=15.0,
+            )["discussion"]
+            self.assertEqual(disc2_auto.get("resolutionStatus"), "synthesized")
+            self.assertEqual(disc2_auto.get("boundImplementerProvider"), "codex")
+        finally:
+            if client is not None:
+                client.close()
+            stop_bridge(process)
+
 
 if __name__ == "__main__":
     unittest.main()

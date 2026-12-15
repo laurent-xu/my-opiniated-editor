@@ -126,6 +126,8 @@ struct PendingDiscussionCreate {
   std::optional<AgentProvider> manager_provider = std::nullopt;
   std::vector<AgentProvider> participants;
   std::optional<std::string> ledger_item_id = std::nullopt;
+  bool autopilot_enabled = false;
+  std::optional<AgentProvider> autopilot_implementer_provider = std::nullopt;
   bool open_in_ui = true;
   bool cancelled = false;
   std::optional<DiscussionId> open_discussion_at_request = std::nullopt;
@@ -242,6 +244,7 @@ struct PendingDiscussionHandoffInfo {
   std::string approved_prompt;
   std::uint64_t approved_summary_revision = 0U;
   bool allow_replace_live_implementer = false;
+  bool autopilot_initiated = false;
   std::optional<std::string> ledger_item_id = std::nullopt;
   std::optional<std::string> invalidated_reason = std::nullopt;
   std::uint64_t initiating_navigation_epoch = 0U;
@@ -537,9 +540,10 @@ void cancel_pending_agent_launches(AgentContext& agent);
                                                     TrayManager const& trays,
                                                     std::string_view tray_key, PaneId pane_id,
                                                     AgentSessionId const& expected_id);
-bool drain_agent_provider_events(
-    TrayManager const& trays, AgentContext& agent, WorkspaceServices& services,
-    std::optional<base::FileDescriptor> view_descriptor = std::nullopt);
+bool drain_agent_provider_events(TrayManager const& trays, AgentContext& agent,
+                                 WorkspaceServices& services,
+                                 std::optional<base::FileDescriptor> view_descriptor = std::nullopt,
+                                 std::vector<DiscussionId>* autopilot_candidates = nullptr);
 PaneSplitAxis auto_split_axis_for_pane(TrayManager const& trays, std::string_view tray_key,
                                        PaneId pane_id);
 FocusOrResumeResult focus_or_resume_session(AgentSessionId const& session_id, TrayManager& trays,
@@ -599,6 +603,10 @@ bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatch
 bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
                                      AgentContext& agent, WorkspaceServices& services,
                                      ParentChannels channels, bool browser_pane_view);
+bool maybe_run_autopilot_step(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
+                              AgentContext& agent, WorkspaceServices& services,
+                              DiscussionId const& id, ParentChannels channels,
+                              bool browser_pane_view);
 bool poll_pending_discussion_creates(TrayManager& trays, ParentCommandDispatcher& dispatcher,
                                      AgentContext& agent, WorkspaceServices& services,
                                      ParentChannels channels, bool browser_pane_view);

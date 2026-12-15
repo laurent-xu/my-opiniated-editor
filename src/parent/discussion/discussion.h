@@ -15,6 +15,7 @@
 namespace moe::parent {
 
 inline constexpr std::uint32_t MAX_DISCUSSION_TURNS_PER_BURST = 6U;
+inline constexpr std::uint32_t MAX_AUTOPILOT_REVIEW_PASSES = 4U;
 inline constexpr std::size_t MAX_DISCUSSION_TRAIL_ITEMS = 5U;
 
 enum class DiscussionMode : std::uint8_t {
@@ -310,6 +311,8 @@ struct Discussion {
   bool paused = false;
   bool burst_in_progress = true;
   bool settled_before_archive = false;
+  bool autopilot_enabled = false;
+  std::optional<AgentProvider> autopilot_implementer_provider = std::nullopt;
   std::uint32_t burst_number = 1U;
   std::uint32_t burst_turns_completed = 0U;
   std::uint32_t brief_revision = 0U;
@@ -317,6 +320,7 @@ struct Discussion {
   std::uint64_t summary_revision = 1U;
   std::uint64_t last_seen_summary_revision = 0U;
   std::uint64_t handoff_summary_revision = 0U;
+  std::uint64_t autopilot_handoff_attempted_revision = 0U;
   std::uint64_t next_attempt_id = 1U;
   std::vector<DiscussionActiveTurn> active_turns;
   std::optional<AgentSessionId> bound_implementer_session_id = std::nullopt;
