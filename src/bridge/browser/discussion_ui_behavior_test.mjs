@@ -9496,7 +9496,6 @@ async function testDesktopAndMobileRound11Hardening() {
 
 async function testDesktopAndMobileRound12Hardening() {
   const BROWSER_AGENT_ACTION = "B";
-  const BROWSER_PANE_INPUT = "p";
   const findAll = (root, pred) => {
     const out = [];
     const visit = (node) => {
@@ -10262,7 +10261,6 @@ async function testDesktopAndMobileRound12Hardening() {
 
 async function testDesktopAndMobileRound13Hardening() {
   const BROWSER_AGENT_ACTION = "B";
-  const BROWSER_PANE_INPUT = "p";
   const findAll = (root, pred) => {
     const out = [];
     const visit = (node) => {
@@ -10887,6 +10885,517 @@ async function testDesktopAndMobileRound13Hardening() {
   }
 }
 
+async function testDesktopAndMobileRound14Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+  const findAll = (root, pred) => {
+    const out = [];
+    const visit = (node) => {
+      if (!node) {
+        return;
+      }
+      if (pred(node)) {
+        out.push(node);
+      }
+      for (const child of (node.children || [])) {
+        visit(child);
+      }
+    };
+    visit(root);
+    return out;
+  };
+  assert.equal(
+    BROWSER_PANE_INPUT,
+    "4",
+    "R14-L1: global BROWSER_PANE_INPUT must match application_message_discriminators.h ('4')",
+  );
+
+  // ---------------------------------------------------------------------------
+  // 1. R14-H1A: Explicit destination switch during held Send (both to agent
+  //    with saved draft AND to shell pane verified with real discriminator "4")
+  //    MUST preserve cancellation ownership and emit ZERO unintended frames!
+  // ---------------------------------------------------------------------------
+  for (const targetKind of ["agent", "shell"]) {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const composeSendBtn = env.document.getElementById("mobile-compose-send");
+
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            sidePaneOpen: false,
+            openDiscussionId: "",
+            sessions: [
+              {
+                kind: "agent",
+                id: "a1",
+                provider: "codex",
+                providerLabel: "Codex",
+                trayKey: "anonymous:1",
+                trayLabel: "tray 1",
+                paneId: "1",
+                state: "idle",
+                stateLabel: "Idle",
+                promptSnippet: "Existing agent",
+              },
+              {
+                kind: "discussion",
+                id: "d1",
+                topic: "R14-H1A Topic",
+                state: "needs_action",
+                stateLabel: "Action",
+                summaryRevision: 1,
+              },
+            ],
+          },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", agentSessionId: "a1", busy: true, focused: true, activeTray: true },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: false, activeTray: true },
+          ],
+        }),
+      );
+
+      // Save an unsent draft on agent a1 (or shell pane 2) first, then switch to d1.
+      if (targetKind === "agent") {
+        selectMobileQueueItem(env, "Codex", "mobile-tab-agents");
+        composeInput.value = "unsent draft for agent";
+        composeInput.dispatchEvent(new FakeEvent("input"));
+      } else {
+        selectMobileQueueItem(env, "pane 2", "mobile-tab-panes");
+        composeInput.value = "";
+        composeInput.dispatchEvent(new FakeEvent("input"));
+      }
+
+      selectMobileQueueItem(env, "R14-H1A Topic", "mobile-tab-agents");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({ id: "d1", topic: "R14-H1A Topic", summaryRevision: 1 }),
+        }),
+      );
+      composeInput.value = "nudge draft on d1";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+
+      // Press Send on d1, then explicitly navigate to a1 or shell pane 2 BEFORE release/click/submit.
+      composeSendBtn.dispatchEvent(
+        Object.assign(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }), {
+          pointerId: 141,
+          pointerType: "touch",
+          isPrimary: true,
+        }),
+      );
+      if (targetKind === "agent") {
+        selectMobileQueueItem(env, "Codex", "mobile-tab-agents");
+        assert.equal(composeInput.value, "unsent draft for agent", "R14-H1A: a1 draft restored on explicit switch");
+      } else {
+        selectMobileQueueItem(env, "pane 2", "mobile-tab-panes");
+      }
+      ws.sent.length = 0;
+
+      // Deliver remaining events of the original d1 Send gesture.
+      env.window.dispatchEvent(
+        Object.assign(new FakeEvent("pointerup", { bubbles: true, cancelable: true }), {
+          pointerId: 141,
+          pointerType: "touch",
+        }),
+      );
+      const staleClick = new FakeEvent("click", { bubbles: true, cancelable: true });
+      composeSendBtn.dispatchEvent(staleClick);
+      assert.equal(
+        staleClick.defaultPrevented,
+        true,
+        `R14-H1A (${targetKind}): stale Send click after explicit navigation must be prevented`,
+      );
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const leaked = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_PANE_INPUT ||
+          (f.kind === BROWSER_AGENT_ACTION &&
+            (f.json?.action === "injectPrompt" || f.json?.action === "sendInput")) ||
+          (f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge"),
+      );
+      assert.equal(
+        leaked.length,
+        0,
+        `R14-H1A (${targetKind}): explicit switch during held Send must emit ZERO input frames (got ${JSON.stringify(leaked)})`,
+      );
+      if (targetKind === "agent") {
+        assert.equal(composeInput.value, "unsent draft for agent", "R14-H1A: unsent draft on a1 must survive blocked stale Send");
+      }
+
+      // Fresh intentional Send activation on the new destination works cleanly.
+      ws.sent.length = 0;
+      composeSendBtn.dispatchEvent(
+        Object.assign(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }), {
+          pointerId: 142,
+          pointerType: "touch",
+          isPrimary: true,
+        }),
+      );
+      env.window.dispatchEvent(
+        Object.assign(new FakeEvent("pointerup", { bubbles: true, cancelable: true }), {
+          pointerId: 142,
+          pointerType: "touch",
+        }),
+      );
+      const freshClick = new FakeEvent("click", { bubbles: true, cancelable: true });
+      composeSendBtn.dispatchEvent(freshClick);
+      assert.equal(freshClick.defaultPrevented, false, `R14-H1A (${targetKind}): fresh intentional Send must proceed`);
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      if (targetKind === "agent") {
+        const sentPrompt = env.decodedFrames(ws).find(
+          (f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt",
+        );
+        assert.ok(sentPrompt && sentPrompt.json.sessionId === "a1" && sentPrompt.json.initialPrompt === "unsent draft for agent");
+      } else {
+        const sentRaw = env.decodedFrames(ws).find((f) => f.kind === BROWSER_PANE_INPUT);
+        assert.ok(sentRaw, "R14-H1A (shell): fresh intentional Send must emit raw pane input ('4')");
+      }
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. R14-H1B: Automatic handoff while Send is held + composer refocus (and
+  //    input) BEFORE stale click MUST still cancel the stale activation!
+  // ---------------------------------------------------------------------------
+  for (const interveningEvent of ["focus", "focus+input"]) {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const composeSendBtn = env.document.getElementById("mobile-compose-send");
+
+      const statusForHandoff = (withA1) => JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneView: { focusedPane: "1" },
+        agentQueue: {
+          sidePaneOpen: true,
+          openDiscussionId: "d1",
+          sessions: [
+            { kind: "discussion", id: "d1", topic: "R14-H1B", state: "needs_action", stateLabel: "Action", summaryRevision: 2 },
+            ...(withA1
+              ? [{ kind: "agent", id: "a1", provider: "codex", providerLabel: "Codex", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", state: "working", stateLabel: "Working" }]
+              : []),
+          ],
+        },
+        panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", agentSessionId: withA1 ? "a1" : "", busy: withA1, focused: true, activeTray: true }],
+      });
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusForHandoff(false));
+      selectMobileQueueItem(env, "R14-H1B", "mobile-tab-agents");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({ id: "d1", topic: "R14-H1B", summaryRevision: 2, handoffEligible: true }),
+        }),
+      );
+      findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off").click();
+      env.document.getElementById("mobile-handoff-submit-btn").click();
+      const hoReq = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff",
+      );
+      assert.ok(hoReq);
+      composeInput.value = "message intended for d1";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+
+      composeSendBtn.dispatchEvent(
+        Object.assign(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }), {
+          pointerId: 143,
+          pointerType: "touch",
+          isPrimary: true,
+        }),
+      );
+
+      // Automatic handoff completes while Send is held.
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusForHandoff(true));
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          discussionId: "d1",
+          requestId: hoReq.json.requestId,
+          ok: true,
+          sessionId: "a1",
+        }),
+      );
+      ws.sent.length = 0;
+
+      // Composer refocus (and optional input) arrives BEFORE stale release/click/submit.
+      composeInput.focus();
+      if (interveningEvent === "focus+input") {
+        composeInput.dispatchEvent(new FakeEvent("input"));
+      }
+      env.window.dispatchEvent(
+        Object.assign(new FakeEvent("pointerup", { bubbles: true, cancelable: true }), {
+          pointerId: 143,
+          pointerType: "touch",
+        }),
+      );
+      const staleClick = new FakeEvent("click", { bubbles: true, cancelable: true });
+      composeSendBtn.dispatchEvent(staleClick);
+      assert.equal(
+        staleClick.defaultPrevented,
+        true,
+        `R14-H1B (${interveningEvent}): composer refocus before stale click must NOT authorize stale Send`,
+      );
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const leaked = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_PANE_INPUT ||
+          (f.kind === BROWSER_AGENT_ACTION &&
+            (f.json?.action === "injectPrompt" || f.json?.action === "sendInput")),
+      );
+      assert.equal(
+        leaked.length,
+        0,
+        `R14-H1B (${interveningEvent}): must emit ZERO input frames after handoff + refocus`,
+      );
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. R14-M3: Authoritative openDiscussionId transitions ("" -> "d1" AND
+  //    "d1" -> "") while local mobile destination remains d1 MUST preserve an
+  //    in-progress intentional Send on d1!
+  // ---------------------------------------------------------------------------
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const composeSendBtn = env.document.getElementById("mobile-compose-send");
+
+      const statusWithOpenDisc = (openDisc) => JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneView: { focusedPane: "1" },
+        agentQueue: {
+          sidePaneOpen: Boolean(openDisc),
+          openDiscussionId: openDisc,
+          sessions: [
+            { kind: "discussion", id: "d1", topic: "R14-M3 Topic", state: "needs_action", stateLabel: "Action", summaryRevision: 1 },
+          ],
+        },
+        panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+      });
+
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusWithOpenDisc(""));
+      selectMobileQueueItem(env, "R14-M3 Topic", "mobile-tab-agents");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({ id: "d1", topic: "R14-M3 Topic", summaryRevision: 1 }),
+        }),
+      );
+      composeInput.value = "intentional nudge across open-state transitions";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+
+      composeSendBtn.dispatchEvent(
+        Object.assign(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }), {
+          pointerId: 144,
+          pointerType: "touch",
+          isPrimary: true,
+        }),
+      );
+      // Authoritative openDiscussionId transitions "" -> "d1" -> "" mid-Send while local view stays d1.
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusWithOpenDisc("d1"));
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusWithOpenDisc(""));
+      ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify({ event: "openDiscussion", discussionId: "d1" }));
+
+      env.window.dispatchEvent(
+        Object.assign(new FakeEvent("pointerup", { bubbles: true, cancelable: true }), {
+          pointerId: 144,
+          pointerType: "touch",
+        }),
+      );
+      const clickEvt = new FakeEvent("click", { bubbles: true, cancelable: true });
+      composeSendBtn.dispatchEvent(clickEvt);
+      assert.equal(
+        clickEvt.defaultPrevented,
+        false,
+        "R14-M3: openDiscussionId transitions while local destination stays d1 must NOT cancel Send",
+      );
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const nudges = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
+      );
+      assert.equal(nudges.length, 1, "R14-M3: intentional nudge must be submitted cleanly");
+      assert.equal(nudges[0].json.message, "intentional nudge across open-state transitions");
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. R14-M1: Both Desktop & Mobile MUST reject option continuations that
+  //    mutate question/recommendation text OR alter declared totalOptions
+  //    (tested directly against real C++ header_then_option serializer output!).
+  // ---------------------------------------------------------------------------
+  if (wireDumper) {
+    const meta = dumpWireJson(["meta", "header_then_option"]);
+    const realDetailEvent = dumpWireJson(["detail", "header_then_option"]);
+    for (const isMobile of [false, true]) {
+      for (const mutationMode of ["rewrite_question_at_offset", "rewrite_question_at_option_start", "shrink_total_options"]) {
+        const env = createBrowserEnv(isMobile ? MOBILE_HTML : BROWSER_HTML);
+        try {
+          if (isMobile) {
+            vm.runInContext(MOBILE_JS, env.ctx);
+          } else {
+            vm.runInContext(BROWSER_DISCUSSION_JS, env.ctx);
+            vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+          }
+          await new Promise((resolve) => setImmediate(resolve));
+          const ws = env.sockets[0];
+          ws.simulateOpen();
+          ws.simulateFrame(
+            BRIDGE_PARENT_STATUS,
+            JSON.stringify({
+              type: "parent.status",
+              trayKey: "anonymous:1",
+              trayLabel: "tray 1",
+              overlay: "none",
+              paneView: { focusedPane: "1" },
+              agentQueue: {
+                sidePaneOpen: true,
+                openDiscussionId: meta.discussionId,
+                sessions: [
+                  {
+                    kind: "discussion",
+                    id: meta.discussionId,
+                    topic: "R14-M1 Real Wire",
+                    state: "needs_action",
+                    stateLabel: "Action",
+                    summaryRevision: meta.summaryRevision,
+                  },
+                ],
+              },
+              panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+            }),
+          );
+          if (isMobile) {
+            selectMobileQueueItem(env, "R14-M1 Real Wire", "mobile-tab-agents");
+          }
+          ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify(realDetailEvent));
+          const bodyRoot = env.document.getElementById(isMobile ? "mobile-discussion-body" : "discussion-body");
+
+          let rejected = false;
+          for (let step = 0; step < 15; ++step) {
+            const loadBtn = findAll(bodyRoot, (el) => el.tagName === "BUTTON").find(
+              (b) => /^Load (full|more|remaining)/.test(b.textContent || ""),
+            );
+            assert.ok(loadBtn, `R14-M1 (${isMobile ? "Mobile" : "Desktop"} ${mutationMode}): expected Load button at step ${step}`);
+            ws.sent.length = 0;
+            loadBtn.click();
+            const reqFrame = env.decodedFrames(ws).find(
+              (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions",
+            );
+            assert.ok(reqFrame);
+            const req = reqFrame.json;
+            const pageEvt = dumpWireJson([
+              "page",
+              "header_then_option",
+              String(req.requestId || ""),
+              String(req.fromIndex ?? 0),
+              String(req.fromOptionIndex ?? 0),
+              String(req.fromField ?? ""),
+              String(req.fromByteOffset ?? 0),
+              String(req.summaryRevision ?? 0),
+            ]);
+
+            let mutatedThisPage = false;
+            if (mutationMode === "rewrite_question_at_option_start" &&
+                req.fromField === "option" && Number(req.fromByteOffset || 0) === 0) {
+              pageEvt.decisions[0].question = "INJECTED QUESTION AT OPTION START";
+              mutatedThisPage = true;
+            } else if (mutationMode === "rewrite_question_at_offset" &&
+                req.fromField === "option" && Number(req.fromByteOffset || 0) > 0) {
+              pageEvt.decisions[0].question = "REWRITTEN QUESTION AT BYTE OFFSET";
+              mutatedThisPage = true;
+            } else if (mutationMode === "shrink_total_options" &&
+                req.fromField === "option" && Number(req.fromByteOffset || 0) > 0) {
+              // Real header_then_option has 2 options; shrink declared totalOptions from 2 to 1.
+              assert.equal(Number(pageEvt.decisions[0].totalOptions), 2);
+              pageEvt.decisions[0].totalOptions = 1;
+              pageEvt.decisions[0].optionsTruncated = false;
+              pageEvt.hasMore = false;
+              pageEvt.nextIndex = 1;
+              pageEvt.nextOptionIndex = 0;
+              pageEvt.nextField = "";
+              pageEvt.nextByteOffset = 0;
+              mutatedThisPage = true;
+            }
+
+            ws.sent.length = 0;
+            ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify(pageEvt));
+            if (mutatedThisPage) {
+              const refreshed = env.decodedFrames(ws).some(
+                (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "refreshDetail",
+              );
+              assert.ok(
+                refreshed,
+                `R14-M1 (${isMobile ? "Mobile" : "Desktop"} ${mutationMode}): mutated continuation must trigger refreshDetail`,
+              );
+              assert.ok(
+                !(bodyRoot.textContent || "").includes("REWRITTEN QUESTION") &&
+                !(bodyRoot.textContent || "").includes("INJECTED QUESTION"),
+                `R14-M1 (${isMobile ? "Mobile" : "Desktop"} ${mutationMode}): mutated question must never render`,
+              );
+              const enabledOptBtns = findAll(bodyRoot, (el) => el.tagName === "BUTTON").filter(
+                (b) => !b.disabled &&
+                  (b.className || "").includes("decision-opt") &&
+                  !(b.textContent || "").includes("Custom"),
+              );
+              assert.equal(
+                enabledOptBtns.length,
+                0,
+                `R14-M1 (${isMobile ? "Mobile" : "Desktop"} ${mutationMode}): decision options must stay disabled after inconsistent continuation`,
+              );
+              rejected = true;
+              break;
+            }
+          }
+          assert.ok(
+            rejected,
+            `R14-M1 (${isMobile ? "Mobile" : "Desktop"} ${mutationMode}): test must exercise mutated continuation page`,
+          );
+        } finally {
+          env.cleanup();
+        }
+      }
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -10906,6 +11415,7 @@ async function main() {
   await testDesktopAndMobileRound11Hardening();
   await testDesktopAndMobileRound12Hardening();
   await testDesktopAndMobileRound13Hardening();
+  await testDesktopAndMobileRound14Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

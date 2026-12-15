@@ -232,6 +232,7 @@ std::string mobile_js() {
   let unboundPreAuthorityInputCleared = false;
   let mobileInitialSelectionDone = false;
   let mobileNavigationEpoch = 0;
+  let mobileDestinationEpoch = 0;
   let mobileExplicitNavigationEpoch = 0;
   let lastAuthoritativeOpenDiscussionId = null;
   let mobileHandoffPromptRequestCounter = 0;
@@ -263,22 +264,85 @@ std::string mobile_js() {
     };
   }
 
-  function mergeMobileDecisionOptions(existingDec, incomingDec, fromDecisionsPage = false) {
+  function mergeMobileDecisionOptions(
+    existingDec,
+    incomingDec,
+    fromDecisionsPage = false,
+    continuationContext = null,
+  ) {
     const optStart = Number(incomingDec.optionStartIndex || 0);
     const incomingOpts = Array.isArray(incomingDec.options) ? incomingDec.options : [];
     const incomingTokens = Array.isArray(incomingDec.optionTokens) ? incomingDec.optionTokens : [];
-    const totalOpts = Number(
-      incomingDec.totalOptions ||
-      Math.max(existingDec ? Number(existingDec.totalOptions || 0) : 0, optStart + incomingOpts.length),
-    );
+    const hasDeclaredTotal = incomingDec.totalOptions !== undefined && incomingDec.totalOptions !== null;
+    const declaredTotalOpts = hasDeclaredTotal ? Number(incomingDec.totalOptions) : NaN;
+    const prevKnownTotal = existingDec && Number.isInteger(existingDec._knownTotalOptions)
+      ? existingDec._knownTotalOptions
+      : null;
     const qOffset = Number(incomingDec.questionByteOffset || 0);
     const rOffset = Number(incomingDec.recommendationByteOffset || 0);
     const optByteOffset = Number(incomingDec.optionByteOffset || 0);
     const optTotalBytes = Number(incomingDec.optionTotalBytes || 0);
     const qTotalBytes = Number(incomingDec.questionTotalBytes || 0);
     const rTotalBytes = Number(incomingDec.recommendationTotalBytes || 0);
+    const qLen = utf8ByteLength(incomingDec.question || "");
+    const rLen = utf8ByteLength(incomingDec.recommendation || "");
 
     let inconsistent = false;
+    const reqField = (continuationContext && continuationContext.fromField) || "";
+    const reqOptIdx = Number((continuationContext && continuationContext.fromOptionIndex) || 0);
+    const isOptionStream = fromDecisionsPage && (reqField === "option" || optByteOffset > 0);
+    const isWholeOptionContinuation = fromDecisionsPage && !isOptionStream && (reqOptIdx > 0 || optStart > 0);
+    const isQuestionStream = fromDecisionsPage && (reqField === "question" || qOffset > 0);
+    const isRecommendationStream = fromDecisionsPage && (reqField === "recommendation" || rOffset > 0);
+
+    if (fromDecisionsPage) {
+      if (hasDeclaredTotal && (!Number.isInteger(declaredTotalOpts) || declaredTotalOpts < 0)) {
+        inconsistent = true;
+      }
+      // R14-M1: Option cardinality must remain immutable across all continuations of a decision.
+      if (prevKnownTotal !== null && hasDeclaredTotal && declaredTotalOpts !== prevKnownTotal) {
+        inconsistent = true;
+      }
+      // R14-M1: Enforce strict serializer field ownership during single-field streaming.
+      if (isOptionStream) {
+        if (!existingDec || qLen > 0 || rLen > 0 ||
+            qOffset !== 0 || qTotalBytes !== 0 ||
+            rOffset !== 0 || rTotalBytes !== 0 ||
+            Boolean(incomingDec.textTruncated)) {
+          inconsistent = true;
+        }
+      } else if (isWholeOptionContinuation) {
+        if (!existingDec || qOffset !== 0 || qTotalBytes !== 0 ||
+            rOffset !== 0 || rTotalBytes !== 0 ||
+            Boolean(incomingDec.textTruncated) ||
+            (qLen > 0 && incomingDec.question !== (existingDec.question || "")) ||
+            (rLen > 0 && incomingDec.recommendation !== (existingDec.recommendation || ""))) {
+          inconsistent = true;
+        }
+      } else if (isQuestionStream) {
+        if (rLen > 0 || rOffset !== 0 || rTotalBytes !== 0 ||
+            incomingOpts.length > 0 || incomingTokens.length > 0 ||
+            optStart !== 0 || optByteOffset !== 0 || optTotalBytes !== 0) {
+          inconsistent = true;
+        }
+      } else if (isRecommendationStream) {
+        if (!existingDec || qLen > 0 || qOffset !== 0 || qTotalBytes !== 0 ||
+            incomingOpts.length > 0 || incomingTokens.length > 0 ||
+            optStart !== 0 || optByteOffset !== 0 || optTotalBytes !== 0) {
+          inconsistent = true;
+        }
+        if (rOffset === 0 && utf8ByteLength(existingDec ? (existingDec.recommendation || "") : "") > 0) {
+          inconsistent = true;
+        }
+      }
+    }
+
+    const totalOpts = prevKnownTotal !== null
+      ? prevKnownTotal
+      : (hasDeclaredTotal && Number.isInteger(declaredTotalOpts) && declaredTotalOpts >= 0
+          ? declaredTotalOpts
+          : (optStart + incomingOpts.length));
+
     const prevQTotalBytes = existingDec ? Number(existingDec._qTotalBytes || 0) : 0;
     const prevRTotalBytes = existingDec ? Number(existingDec._rTotalBytes || 0) : 0;
     const optionTotalBytesByIndex = existingDec && existingDec._optionTotalBytesByIndex
@@ -287,7 +351,7 @@ std::string mobile_js() {
     let mergedQuestion = existingDec ? (existingDec.question || "") : "";
     let trackedQTotalBytes = prevQTotalBytes;
     if (qOffset > 0) {
-      const qChunkBytes = utf8ByteLength(incomingDec.question || "");
+      const qChunkBytes = qLen;
       const nextQEnd = qOffset + qChunkBytes;
       if (!existingDec || qChunkBytes <= 0 || qTotalBytes <= 0 ||
           qOffset !== utf8ByteLength(mergedQuestion) ||
@@ -299,10 +363,13 @@ std::string mobile_js() {
         trackedQTotalBytes = qTotalBytes;
       }
     } else if (incomingDec.question) {
-      if (optStart > 0 && existingDec && existingDec.question &&
+      if (fromDecisionsPage && existingDec && existingDec.loadedFromDecisionsPage &&
+          incomingDec.question !== (existingDec.question || "")) {
+        inconsistent = true;
+      } else if (optStart > 0 && existingDec && existingDec.question &&
           incomingDec.question !== existingDec.question) {
         inconsistent = true;
-      } else if (qTotalBytes > 0 && utf8ByteLength(incomingDec.question) > qTotalBytes) {
+      } else if (qTotalBytes > 0 && qLen > qTotalBytes) {
         inconsistent = true;
       } else {
         mergedQuestion = incomingDec.question;
@@ -315,7 +382,7 @@ std::string mobile_js() {
     let mergedRec = existingDec ? (existingDec.recommendation || "") : "";
     let trackedRTotalBytes = prevRTotalBytes;
     if (rOffset > 0) {
-      const rChunkBytes = utf8ByteLength(incomingDec.recommendation || "");
+      const rChunkBytes = rLen;
       const nextREnd = rOffset + rChunkBytes;
       if (!existingDec || rChunkBytes <= 0 || rTotalBytes <= 0 ||
           rOffset !== utf8ByteLength(mergedRec) ||
@@ -327,7 +394,12 @@ std::string mobile_js() {
         trackedRTotalBytes = rTotalBytes;
       }
     } else if (incomingDec.recommendation) {
-      if (rTotalBytes > 0 && utf8ByteLength(incomingDec.recommendation) > rTotalBytes) {
+      const allowedRecTransition = isRecommendationStream && existingDec &&
+        utf8ByteLength(existingDec.recommendation || "") === 0;
+      if (fromDecisionsPage && existingDec && existingDec.loadedFromDecisionsPage &&
+          !allowedRecTransition && incomingDec.recommendation !== (existingDec.recommendation || "")) {
+        inconsistent = true;
+      } else if (rTotalBytes > 0 && rLen > rTotalBytes) {
         inconsistent = true;
       } else {
         mergedRec = incomingDec.recommendation;
@@ -351,14 +423,12 @@ std::string mobile_js() {
       if (incomingTokens.length > 0 && incomingTokens.length !== incomingOpts.length) {
         inconsistent = true;
       }
-      if (totalOpts > 0 && (optStart + incomingOpts.length) > totalOpts) {
+      if ((optStart + incomingOpts.length) > totalOpts) {
         inconsistent = true;
       }
-      const qPartialNow = qTotalBytes > 0 &&
-        (qOffset + utf8ByteLength(incomingDec.question)) < qTotalBytes;
-      const rPartialNow = rTotalBytes > 0 &&
-        (rOffset + utf8ByteLength(incomingDec.recommendation)) < rTotalBytes;
-      if (qPartialNow && (incomingOpts.length > 0 || utf8ByteLength(incomingDec.recommendation) > 0)) {
+      const qPartialNow = qTotalBytes > 0 && (qOffset + qLen) < qTotalBytes;
+      const rPartialNow = rTotalBytes > 0 && (rOffset + rLen) < rTotalBytes;
+      if (qPartialNow && (incomingOpts.length > 0 || rLen > 0)) {
         inconsistent = true;
       }
       if (rPartialNow && incomingOpts.length > 0) {
@@ -490,6 +560,7 @@ std::string mobile_js() {
       _qTotalBytes: trackedQTotalBytes,
       _rTotalBytes: trackedRTotalBytes,
       _optionTotalBytesByIndex: optionTotalBytesByIndex,
+      _knownTotalOptions: totalOpts,
       _inconsistent: inconsistent,
     };
   }
@@ -2486,21 +2557,29 @@ std::string mobile_js() {
     if (discussionId) {
       mobileInitialSelectionDone = true;
     }
+    const changed = selectedDiscussionId !== discussionId;
+    const destinationChanged = changed || openServer || destinationInvalidated !== null ||
+      !mobileDraftRestoredForCurrentTarget || fromAutoInitialSelection;
     if (openServer) {
       ++mobileExplicitNavigationEpoch;
       pendingDeepLinkSession = null;
       pendingConfirmedMobileHandoffSessionId = null;
-      suppressedSubmitEpoch = null;
-      activeSendGesture = null;
       mobileReconnectSyncPending = false;
       unboundPreAuthorityInputCleared = false;
     }
-    const changed = selectedDiscussionId !== discussionId;
     // R9-M1: Always bump navigation epoch on local OR broadcast openDiscussion (including
     // reopening the same discussion after an authoritative close).
     ++mobileNavigationEpoch;
-    if (!openServer) {
-      cancelPendingSendGesture();
+    // R14-H1 + R14-M3: Bump destination epoch and cancel pending Send ownership whenever the
+    // local input destination changes or explicitly re-selects; never erase an active gesture's
+    // cancellation before its remaining release/click/submit events finish.
+    if (destinationChanged) {
+      ++mobileDestinationEpoch;
+      if (activeSendGesture !== null) {
+        cancelPendingSendGesture();
+      } else if (openServer) {
+        suppressedSubmitEpoch = null;
+      }
     }
     if (changed) {
       pendingConfirmedMobileHandoffSessionId = null;
@@ -2652,16 +2731,20 @@ std::string mobile_js() {
       mobileInitialSelectionDone = true;
     }
     ++mobileNavigationEpoch;
+    ++mobileDestinationEpoch;
     pendingConfirmedMobileHandoffSessionId = null;
     if (focusParent) {
       ++mobileExplicitNavigationEpoch;
       pendingDeepLinkSession = null;
-      suppressedSubmitEpoch = null;
-      activeSendGesture = null;
       mobileReconnectSyncPending = false;
       unboundPreAuthorityInputCleared = false;
-    } else {
+    }
+    // R14-H1: Preserve cancellation ownership on BOTH explicit and automatic destination switches
+    // so an already-pressed Send button cannot submit the newly selected destination's draft or "\r".
+    if (activeSendGesture !== null) {
       cancelPendingSendGesture();
+    } else if (focusParent) {
+      suppressedSubmitEpoch = null;
     }
     if (!skipSaveDraft) {
       saveCurrentMobileDraft();
@@ -2706,19 +2789,6 @@ std::string mobile_js() {
 
   function selectPane(trayKey, paneId, focusParent = true, options = {}) {
     const { skipSaveDraft = false, fromAutoInitialSelection = false } = options;
-    clearKeybarPress();
-    if (trayKey && paneId) {
-      mobileInitialSelectionDone = true;
-    }
-    pendingConfirmedMobileHandoffSessionId = null;
-    if (focusParent) {
-      ++mobileExplicitNavigationEpoch;
-      pendingDeepLinkSession = null;
-      suppressedSubmitEpoch = null;
-      activeSendGesture = null;
-      mobileReconnectSyncPending = false;
-      unboundPreAuthorityInputCleared = false;
-    }
     const pane = findPane(trayKey, paneId);
     if (pane && pane.agentSessionId && findSession(pane.agentSessionId)) {
       selectSession(pane.agentSessionId, focusParent, {
@@ -2727,9 +2797,24 @@ std::string mobile_js() {
       });
       return;
     }
+    clearKeybarPress();
+    if (trayKey && paneId) {
+      mobileInitialSelectionDone = true;
+    }
+    pendingConfirmedMobileHandoffSessionId = null;
     ++mobileNavigationEpoch;
-    if (!focusParent) {
+    ++mobileDestinationEpoch;
+    if (focusParent) {
+      ++mobileExplicitNavigationEpoch;
+      pendingDeepLinkSession = null;
+      mobileReconnectSyncPending = false;
+      unboundPreAuthorityInputCleared = false;
+    }
+    // R14-H1: Preserve cancellation ownership across explicit and automatic pane switches.
+    if (activeSendGesture !== null) {
       cancelPendingSendGesture();
+    } else if (focusParent) {
+      suppressedSubmitEpoch = null;
     }
     if (!skipSaveDraft) {
       saveCurrentMobileDraft();
@@ -4330,6 +4415,7 @@ std::string mobile_js() {
         };
         mobileReconnectSyncPending = false;
         ++mobileNavigationEpoch;
+        ++mobileDestinationEpoch;
         selectedDiscussionId = null;
         selectedDiscussionSeenInStatus = false;
         activeDiscussionDetail = null;
@@ -4389,6 +4475,7 @@ std::string mobile_js() {
             nextOwnerLabel,
           };
           ++mobileNavigationEpoch;
+          ++mobileDestinationEpoch;
           cancelPendingSendGesture();
           blurActiveComposerOrKeybarControl();
           selectedSessionId = null;
@@ -4412,6 +4499,7 @@ std::string mobile_js() {
             nextOwnerLabel: "Select a destination from Queue",
           };
           ++mobileNavigationEpoch;
+          ++mobileDestinationEpoch;
           cancelPendingSendGesture();
           blurActiveComposerOrKeybarControl();
         }
@@ -4433,6 +4521,7 @@ std::string mobile_js() {
             nextOwnerLabel,
           };
           ++mobileNavigationEpoch;
+          ++mobileDestinationEpoch;
           cancelPendingSendGesture();
           blurActiveComposerOrKeybarControl();
           if (composeInput) {
@@ -4462,8 +4551,9 @@ std::string mobile_js() {
             (s) => s.trayKey === status.trayKey && String(s.paneId) === String(status.paneView?.focusedPane),
           );
           const chosen = focused || agentSessions[0];
-          deactivateCurrentMobileDraftAndDecisions({ fromAutoInitialSelection: true });
           ++mobileNavigationEpoch;
+          ++mobileDestinationEpoch;
+          deactivateCurrentMobileDraftAndDecisions({ fromAutoInitialSelection: true });
           selectedSessionId = chosen.id;
           selectedPaneRef = { trayKey: chosen.trayKey, paneId: String(chosen.paneId) };
           mobileInitialSelectionDone = true;
@@ -4476,8 +4566,9 @@ std::string mobile_js() {
           // R11-H1: Automatic initial shell selection must deactivate/clear any unbound
           // pre-authority composer text/focus and cancel any pending keybar press!
           const focusedPane = panes.find((p) => p.focused) || panes[0];
-          deactivateCurrentMobileDraftAndDecisions({ fromAutoInitialSelection: true });
           ++mobileNavigationEpoch;
+          ++mobileDestinationEpoch;
+          deactivateCurrentMobileDraftAndDecisions({ fromAutoInitialSelection: true });
           selectedPaneRef = { trayKey: focusedPane.trayKey, paneId: String(focusedPane.paneId) };
           if (focusedPane.agentSessionId && queueIncomplete) {
             selectedSessionId = focusedPane.agentSessionId;
@@ -4732,6 +4823,7 @@ std::string mobile_js() {
               mobileDecisionsPagination.nextByteOffset = initCursor.fromByteOffset;
               mobileDecisionsPagination.hasMore = Boolean(next.decisionsTruncated) || initCursor.hasMore;
               ++mobileNavigationEpoch;
+              ++mobileDestinationEpoch;
               deactivateCurrentMobileDraftAndDecisions({ fromAutoInitialSelection: true });
               renderHeader();
               mountSelectedPane();
@@ -5078,7 +5170,7 @@ std::string mobile_js() {
                   }
                   const serverIdx = fromIdx + offset;
                   const prevDec = mobileDecisionsPagination.fullById.get(dec.id) || null;
-                  const merged = mergeMobileDecisionOptions(prevDec, dec, true);
+                  const merged = mergeMobileDecisionOptions(prevDec, dec, true, offset === 0 ? expectedReq : null);
                   if (merged._inconsistent) {
                     anyInconsistent = true;
                     break;
@@ -5467,10 +5559,6 @@ std::string mobile_js() {
   composeInput.addEventListener("input", () => {
     if (hasBoundMobileDestination() && !mobileAuthorityPending && destinationInvalidated === null) {
       unboundPreAuthorityInputCleared = false;
-      suppressedSubmitEpoch = null;
-      if (activeSendGesture && (activeSendGesture.canceled || activeSendGesture.released)) {
-        activeSendGesture = null;
-      }
     }
     saveCurrentMobileDraft();
     autoSizeComposeInput();
@@ -5478,10 +5566,6 @@ std::string mobile_js() {
   composeInput.addEventListener("focus", () => {
     if (hasBoundMobileDestination() && !mobileAuthorityPending && destinationInvalidated === null) {
       unboundPreAuthorityInputCleared = false;
-      suppressedSubmitEpoch = null;
-      if (activeSendGesture && (activeSendGesture.canceled || activeSendGesture.released)) {
-        activeSendGesture = null;
-      }
     }
     claimActivePaneSize();
   });
@@ -5603,7 +5687,7 @@ std::string mobile_js() {
   function cancelPendingSendGesture() {
     if (activeSendGesture !== null) {
       activeSendGesture.canceled = true;
-      suppressedSubmitEpoch = mobileNavigationEpoch;
+      suppressedSubmitEpoch = mobileDestinationEpoch;
     }
   }
 
@@ -5615,7 +5699,7 @@ std::string mobile_js() {
       mobileAuthorityPending ||
       destinationInvalidated !== null ||
       currentMobileDraftKey() !== activeSendGesture.startDestinationKey ||
-      mobileNavigationEpoch !== activeSendGesture.startNavigationEpoch;
+      mobileDestinationEpoch !== activeSendGesture.startDestinationEpoch;
   }
 
   function beginSendActivation(kind, extra = {}) {
@@ -5630,28 +5714,22 @@ std::string mobile_js() {
       kind,
       ...extra,
       startDestinationKey,
-      startNavigationEpoch: mobileNavigationEpoch,
+      startDestinationEpoch: mobileDestinationEpoch,
       released: false,
       canceled: invalidStart,
     };
-    suppressedSubmitEpoch = invalidStart ? mobileNavigationEpoch : null;
+    suppressedSubmitEpoch = invalidStart ? mobileDestinationEpoch : null;
   }
 
   if (composeSendBtn) {
-    // R12-H2 + R13-H1: Bind both pointer and keyboard Send activations to starting destination
-    // identity and navigation epoch from press through pointerup/keyup, click, and form submit.
+    // R12-H2 + R13-H1 + R14-H1 + R14-M3: Bind both pointer and keyboard Send activations to
+    // starting destination identity and local destination epoch from press through pointerup/keyup,
+    // click, and form submit. Only a genuinely new Send activation establishes fresh ownership.
     composeSendBtn.addEventListener("pointerdown", (event) => {
       if (event.isPrimary === false || (event.pointerType === "mouse" && event.button !== 0)) {
         return;
       }
       beginSendActivation("pointer", { pointerId: event.pointerId });
-    });
-
-    composeSendBtn.addEventListener("focus", () => {
-      if (hasBoundMobileDestination() && !mobileAuthorityPending && destinationInvalidated === null &&
-          (activeSendGesture === null || activeSendGesture.released)) {
-        suppressedSubmitEpoch = null;
-      }
     });
 
     composeSendBtn.addEventListener("keydown", (event) => {
@@ -5661,7 +5739,7 @@ std::string mobile_js() {
       if (event.repeat && activeSendGesture !== null && activeSendGesture.kind === "keyboard") {
         if (isActiveSendGestureStale()) {
           event.preventDefault();
-          suppressedSubmitEpoch = mobileNavigationEpoch;
+          suppressedSubmitEpoch = mobileDestinationEpoch;
         }
         return;
       }
@@ -5680,7 +5758,7 @@ std::string mobile_js() {
         if (isActiveSendGestureStale()) {
           event.preventDefault();
           activeSendGesture.canceled = true;
-          suppressedSubmitEpoch = mobileNavigationEpoch;
+          suppressedSubmitEpoch = mobileDestinationEpoch;
         } else {
           activeSendGesture.released = true;
         }
@@ -5688,12 +5766,12 @@ std::string mobile_js() {
     });
 
     composeSendBtn.addEventListener("click", (event) => {
-      if (isActiveSendGestureStale() || suppressedSubmitEpoch === mobileNavigationEpoch) {
+      if (isActiveSendGestureStale() || suppressedSubmitEpoch === mobileDestinationEpoch) {
         event.preventDefault();
         if (typeof event.stopImmediatePropagation === "function") {
           event.stopImmediatePropagation();
         }
-        const rejectedEpoch = mobileNavigationEpoch;
+        const rejectedEpoch = mobileDestinationEpoch;
         activeSendGesture = null;
         suppressedSubmitEpoch = rejectedEpoch;
         Promise.resolve().then(() => {
@@ -5717,7 +5795,7 @@ std::string mobile_js() {
 
   composeForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    if (isActiveSendGestureStale() || suppressedSubmitEpoch === mobileNavigationEpoch) {
+    if (isActiveSendGestureStale() || suppressedSubmitEpoch === mobileDestinationEpoch) {
       activeSendGesture = null;
       suppressedSubmitEpoch = null;
       showNotice("Destination changed \u2014 confirm destination before sending.");
@@ -5888,7 +5966,7 @@ std::string mobile_js() {
         startY: event.clientY,
         startScrollLeft: keybarScrollLeft(),
         startDestinationKey,
-        startNavigationEpoch: mobileNavigationEpoch,
+        startDestinationEpoch: mobileDestinationEpoch,
         onActivate,
         didRepeat: false,
       };
@@ -5899,7 +5977,7 @@ std::string mobile_js() {
         destinationInvalidated !== null ||
         selectedDiscussionId !== null ||
         currentMobileDraftKey() !== press.startDestinationKey ||
-        mobileNavigationEpoch !== press.startNavigationEpoch
+        mobileDestinationEpoch !== press.startDestinationEpoch
       );
       if (repeatable) {
         repeatDelayTimer = setTimeout(() => {
@@ -5979,7 +6057,7 @@ std::string mobile_js() {
         event.pointerId === activeSendGesture.pointerId) {
       if (isActiveSendGestureStale()) {
         activeSendGesture.canceled = true;
-        suppressedSubmitEpoch = mobileNavigationEpoch;
+        suppressedSubmitEpoch = mobileDestinationEpoch;
       } else {
         // R13-H1A: Keep ownership alive through the pending click/submit rather than clearing on
         // pointerup so a confirmed handoff arriving between release and click still invalidates it.
@@ -5997,7 +6075,7 @@ std::string mobile_js() {
       destinationInvalidated !== null ||
       selectedDiscussionId !== null ||
       currentMobileDraftKey() !== press.startDestinationKey ||
-      mobileNavigationEpoch !== press.startNavigationEpoch;
+      mobileDestinationEpoch !== press.startDestinationEpoch;
     clearKeybarPress();
     if (!dragged && !leftMouseButton && !destinationChanged &&
         !press.didRepeat && !press.button.disabled) {
@@ -6009,7 +6087,7 @@ std::string mobile_js() {
     if (activeSendGesture !== null && activeSendGesture.kind === "pointer" &&
         event.pointerId === activeSendGesture.pointerId) {
       activeSendGesture.canceled = true;
-      suppressedSubmitEpoch = mobileNavigationEpoch;
+      suppressedSubmitEpoch = mobileDestinationEpoch;
     }
     if (activeKeybarPress !== null && event.pointerId === activeKeybarPress.pointerId) {
       clearKeybarPress();
@@ -6022,7 +6100,7 @@ std::string mobile_js() {
       if (isActiveSendGestureStale()) {
         event.preventDefault();
         activeSendGesture.canceled = true;
-        suppressedSubmitEpoch = mobileNavigationEpoch;
+        suppressedSubmitEpoch = mobileDestinationEpoch;
       } else {
         activeSendGesture.released = true;
       }

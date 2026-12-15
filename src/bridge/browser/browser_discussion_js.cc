@@ -132,22 +132,85 @@ std::string browser_discussion_js() {
       return utf8Encoder.encode(String(value || "")).length;
     }
 
-    function mergeDecisionOptions(existingDec, incomingDec, fromDecisionsPage = false) {
+    function mergeDecisionOptions(
+      existingDec,
+      incomingDec,
+      fromDecisionsPage = false,
+      continuationContext = null,
+    ) {
       const optStart = Number(incomingDec.optionStartIndex || 0);
       const incomingOpts = Array.isArray(incomingDec.options) ? incomingDec.options : [];
       const incomingTokens = Array.isArray(incomingDec.optionTokens) ? incomingDec.optionTokens : [];
-      const totalOpts = Number(
-        incomingDec.totalOptions ||
-        Math.max(existingDec ? Number(existingDec.totalOptions || 0) : 0, optStart + incomingOpts.length),
-      );
+      const hasDeclaredTotal = incomingDec.totalOptions !== undefined && incomingDec.totalOptions !== null;
+      const declaredTotalOpts = hasDeclaredTotal ? Number(incomingDec.totalOptions) : NaN;
+      const prevKnownTotal = existingDec && Number.isInteger(existingDec._knownTotalOptions)
+        ? existingDec._knownTotalOptions
+        : null;
       const qOffset = Number(incomingDec.questionByteOffset || 0);
       const rOffset = Number(incomingDec.recommendationByteOffset || 0);
       const optByteOffset = Number(incomingDec.optionByteOffset || 0);
       const optTotalBytes = Number(incomingDec.optionTotalBytes || 0);
       const qTotalBytes = Number(incomingDec.questionTotalBytes || 0);
       const rTotalBytes = Number(incomingDec.recommendationTotalBytes || 0);
+      const qLen = utf8ByteLength(incomingDec.question || "");
+      const rLen = utf8ByteLength(incomingDec.recommendation || "");
 
       let inconsistent = false;
+      const reqField = (continuationContext && continuationContext.fromField) || "";
+      const reqOptIdx = Number((continuationContext && continuationContext.fromOptionIndex) || 0);
+      const isOptionStream = fromDecisionsPage && (reqField === "option" || optByteOffset > 0);
+      const isWholeOptionContinuation = fromDecisionsPage && !isOptionStream && (reqOptIdx > 0 || optStart > 0);
+      const isQuestionStream = fromDecisionsPage && (reqField === "question" || qOffset > 0);
+      const isRecommendationStream = fromDecisionsPage && (reqField === "recommendation" || rOffset > 0);
+
+      if (fromDecisionsPage) {
+        if (hasDeclaredTotal && (!Number.isInteger(declaredTotalOpts) || declaredTotalOpts < 0)) {
+          inconsistent = true;
+        }
+        // R14-M1: Option cardinality must remain immutable across all continuations of a decision.
+        if (prevKnownTotal !== null && hasDeclaredTotal && declaredTotalOpts !== prevKnownTotal) {
+          inconsistent = true;
+        }
+        // R14-M1: Enforce strict serializer field ownership during single-field streaming.
+        if (isOptionStream) {
+          if (!existingDec || qLen > 0 || rLen > 0 ||
+              qOffset !== 0 || qTotalBytes !== 0 ||
+              rOffset !== 0 || rTotalBytes !== 0 ||
+              Boolean(incomingDec.textTruncated)) {
+            inconsistent = true;
+          }
+        } else if (isWholeOptionContinuation) {
+          if (!existingDec || qOffset !== 0 || qTotalBytes !== 0 ||
+              rOffset !== 0 || rTotalBytes !== 0 ||
+              Boolean(incomingDec.textTruncated) ||
+              (qLen > 0 && incomingDec.question !== (existingDec.question || "")) ||
+              (rLen > 0 && incomingDec.recommendation !== (existingDec.recommendation || ""))) {
+            inconsistent = true;
+          }
+        } else if (isQuestionStream) {
+          if (rLen > 0 || rOffset !== 0 || rTotalBytes !== 0 ||
+              incomingOpts.length > 0 || incomingTokens.length > 0 ||
+              optStart !== 0 || optByteOffset !== 0 || optTotalBytes !== 0) {
+            inconsistent = true;
+          }
+        } else if (isRecommendationStream) {
+          if (!existingDec || qLen > 0 || qOffset !== 0 || qTotalBytes !== 0 ||
+              incomingOpts.length > 0 || incomingTokens.length > 0 ||
+              optStart !== 0 || optByteOffset !== 0 || optTotalBytes !== 0) {
+            inconsistent = true;
+          }
+          if (rOffset === 0 && utf8ByteLength(existingDec ? (existingDec.recommendation || "") : "") > 0) {
+            inconsistent = true;
+          }
+        }
+      }
+
+      const totalOpts = prevKnownTotal !== null
+        ? prevKnownTotal
+        : (hasDeclaredTotal && Number.isInteger(declaredTotalOpts) && declaredTotalOpts >= 0
+            ? declaredTotalOpts
+            : (optStart + incomingOpts.length));
+
       const prevQTotalBytes = existingDec ? Number(existingDec._qTotalBytes || 0) : 0;
       const prevRTotalBytes = existingDec ? Number(existingDec._rTotalBytes || 0) : 0;
       const optionTotalBytesByIndex = existingDec && existingDec._optionTotalBytesByIndex
@@ -156,7 +219,7 @@ std::string browser_discussion_js() {
       let mergedQuestion = existingDec ? (existingDec.question || "") : "";
       let trackedQTotalBytes = prevQTotalBytes;
       if (qOffset > 0) {
-        const qChunkBytes = utf8ByteLength(incomingDec.question || "");
+        const qChunkBytes = qLen;
         const nextQEnd = qOffset + qChunkBytes;
         if (!existingDec || qChunkBytes <= 0 || qTotalBytes <= 0 ||
             qOffset !== utf8ByteLength(mergedQuestion) ||
@@ -168,10 +231,13 @@ std::string browser_discussion_js() {
           trackedQTotalBytes = qTotalBytes;
         }
       } else if (incomingDec.question) {
-        if (optStart > 0 && existingDec && existingDec.question &&
+        if (fromDecisionsPage && existingDec && existingDec.loadedFromDecisionsPage &&
+            incomingDec.question !== (existingDec.question || "")) {
+          inconsistent = true;
+        } else if (optStart > 0 && existingDec && existingDec.question &&
             incomingDec.question !== existingDec.question) {
           inconsistent = true;
-        } else if (qTotalBytes > 0 && utf8ByteLength(incomingDec.question) > qTotalBytes) {
+        } else if (qTotalBytes > 0 && qLen > qTotalBytes) {
           inconsistent = true;
         } else {
           mergedQuestion = incomingDec.question;
@@ -184,7 +250,7 @@ std::string browser_discussion_js() {
       let mergedRec = existingDec ? (existingDec.recommendation || "") : "";
       let trackedRTotalBytes = prevRTotalBytes;
       if (rOffset > 0) {
-        const rChunkBytes = utf8ByteLength(incomingDec.recommendation || "");
+        const rChunkBytes = rLen;
         const nextREnd = rOffset + rChunkBytes;
         if (!existingDec || rChunkBytes <= 0 || rTotalBytes <= 0 ||
             rOffset !== utf8ByteLength(mergedRec) ||
@@ -196,7 +262,12 @@ std::string browser_discussion_js() {
           trackedRTotalBytes = rTotalBytes;
         }
       } else if (incomingDec.recommendation) {
-        if (rTotalBytes > 0 && utf8ByteLength(incomingDec.recommendation) > rTotalBytes) {
+        const allowedRecTransition = isRecommendationStream && existingDec &&
+          utf8ByteLength(existingDec.recommendation || "") === 0;
+        if (fromDecisionsPage && existingDec && existingDec.loadedFromDecisionsPage &&
+            !allowedRecTransition && incomingDec.recommendation !== (existingDec.recommendation || "")) {
+          inconsistent = true;
+        } else if (rTotalBytes > 0 && rLen > rTotalBytes) {
           inconsistent = true;
         } else {
           mergedRec = incomingDec.recommendation;
@@ -220,14 +291,12 @@ std::string browser_discussion_js() {
         if (incomingTokens.length > 0 && incomingTokens.length !== incomingOpts.length) {
           inconsistent = true;
         }
-        if (totalOpts > 0 && (optStart + incomingOpts.length) > totalOpts) {
+        if ((optStart + incomingOpts.length) > totalOpts) {
           inconsistent = true;
         }
-        const qPartialNow = qTotalBytes > 0 &&
-          (qOffset + utf8ByteLength(incomingDec.question)) < qTotalBytes;
-        const rPartialNow = rTotalBytes > 0 &&
-          (rOffset + utf8ByteLength(incomingDec.recommendation)) < rTotalBytes;
-        if (qPartialNow && (incomingOpts.length > 0 || utf8ByteLength(incomingDec.recommendation) > 0)) {
+        const qPartialNow = qTotalBytes > 0 && (qOffset + qLen) < qTotalBytes;
+        const rPartialNow = rTotalBytes > 0 && (rOffset + rLen) < rTotalBytes;
+        if (qPartialNow && (incomingOpts.length > 0 || rLen > 0)) {
           inconsistent = true;
         }
         if (rPartialNow && incomingOpts.length > 0) {
@@ -359,6 +428,7 @@ std::string browser_discussion_js() {
         _qTotalBytes: trackedQTotalBytes,
         _rTotalBytes: trackedRTotalBytes,
         _optionTotalBytesByIndex: optionTotalBytesByIndex,
+        _knownTotalOptions: totalOpts,
         _inconsistent: inconsistent,
       };
     }
@@ -2660,7 +2730,7 @@ std::string browser_discussion_js() {
             }
             const serverIdx = fromIdx + offset;
             const prevDec = decisionsPagination.fullById.get(dec.id) || null;
-            const merged = mergeDecisionOptions(prevDec, dec, true);
+            const merged = mergeDecisionOptions(prevDec, dec, true, offset === 0 ? expectedReq : null);
             if (merged._inconsistent) {
               anyInconsistent = true;
               break;
