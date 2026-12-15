@@ -232,6 +232,7 @@ std::string mobile_js() {
   let unboundPreAuthorityInputCleared = false;
   let mobileInitialSelectionDone = false;
   let mobileNavigationEpoch = 0;
+  let mobileExplicitNavigationEpoch = 0;
   let lastAuthoritativeOpenDiscussionId = null;
   let mobileHandoffPromptRequestCounter = 0;
   let pendingMobileHandoffPromptLoad = null;
@@ -346,6 +347,25 @@ std::string mobile_js() {
       ? existingDec.optionTokens.slice()
       : [];
 
+    if (fromDecisionsPage) {
+      if (incomingTokens.length > 0 && incomingTokens.length !== incomingOpts.length) {
+        inconsistent = true;
+      }
+      if (totalOpts > 0 && (optStart + incomingOpts.length) > totalOpts) {
+        inconsistent = true;
+      }
+      const qPartialNow = qTotalBytes > 0 &&
+        (qOffset + utf8ByteLength(incomingDec.question)) < qTotalBytes;
+      const rPartialNow = rTotalBytes > 0 &&
+        (rOffset + utf8ByteLength(incomingDec.recommendation)) < rTotalBytes;
+      if (qPartialNow && (incomingOpts.length > 0 || utf8ByteLength(incomingDec.recommendation) > 0)) {
+        inconsistent = true;
+      }
+      if (rPartialNow && incomingOpts.length > 0) {
+        inconsistent = true;
+      }
+    }
+
     if (optByteOffset > 0) {
       const existingOpt = mergedOpts[optStart] || "";
       const existingToken = typeof mergedTokens[optStart] === "string"
@@ -358,14 +378,16 @@ std::string mobile_js() {
       const nextOptEnd = optByteOffset + incomingOptBytes;
       const contiguousOffset = existingDec !== null &&
         optByteOffset === utf8ByteLength(existingOpt);
-      // R10-M5 + R11-M2: Continuation chunks must make strict byte progress with non-zero
-      // consistent optionTotalBytes and identical non-empty initial/continuation tokens.
+      // R10-M5 + R11-M2 + R13-M2: Continuation chunks must follow the serializer's single-option
+      // byte-streaming contract, have no options after optStart, and make strict byte progress
+      // with non-zero consistent optionTotalBytes and identical non-empty tokens.
       const tokenMatches = Boolean(existingToken) && Boolean(incomingToken) &&
         existingToken === incomingToken;
       const totalBytesConsistent = optTotalBytes > 0 &&
         (prevOptTotal === 0 || optTotalBytes === prevOptTotal) &&
         nextOptEnd <= optTotalBytes;
-      if (incomingOpts.length === 0 || incomingOptBytes <= 0 || !contiguousOffset ||
+      if (incomingOpts.length !== 1 || mergedOpts.length !== optStart + 1 ||
+          incomingOptBytes <= 0 || !contiguousOffset ||
           !tokenMatches || !totalBytesConsistent) {
         inconsistent = true;
         mergedOpts[optStart] = "";
@@ -382,8 +404,20 @@ std::string mobile_js() {
         }
       }
     } else if (incomingOpts.length > 0) {
-      if (fromDecisionsPage && (optStart < 0 || optStart > mergedOpts.length)) {
-        inconsistent = true;
+      if (fromDecisionsPage) {
+        if (optStart < 0 || optStart > mergedOpts.length) {
+          inconsistent = true;
+        }
+        for (const pIdx of partialOpts) {
+          if (pIdx < optStart || (optTotalBytes > 0 && pIdx !== optStart)) {
+            inconsistent = true;
+          }
+        }
+        // R13-M2: Single-option byte-streaming contract — when optionTotalBytes is set,
+        // the page must deliver only that option and never append subsequent options after it.
+        if (optTotalBytes > 0 && (incomingOpts.length !== 1 || mergedOpts.length > optStart + 1)) {
+          inconsistent = true;
+        }
       }
       if (optStart === 0 && !existingDec) {
         mergedOpts.length = 0;
@@ -413,6 +447,12 @@ std::string mobile_js() {
         } else {
           partialOpts.delete(optIdx);
         }
+      }
+    }
+    if (fromDecisionsPage && partialOpts.size > 0) {
+      // R13-M2: An incomplete option must be the sole partial option and the final loaded option.
+      if (partialOpts.size !== 1 || !partialOpts.has(mergedOpts.length - 1)) {
+        inconsistent = true;
       }
     }
 
@@ -553,7 +593,7 @@ std::string mobile_js() {
   let queueSheetTab = "agents";
   const initialDeepLinkSessionId = new URLSearchParams(window.location.search).get("session") || null;
   let pendingDeepLinkSession = initialDeepLinkSessionId
-    ? { sessionId: initialDeepLinkSessionId, navigationEpoch: 0 }
+    ? { sessionId: initialDeepLinkSessionId, explicitNavigationEpoch: 0 }
     : null;
   let activeSendGesture = null;
   let suppressedSubmitEpoch = null;
@@ -1407,6 +1447,9 @@ std::string mobile_js() {
         btn.disabled = !allowKeybar;
       }
     }
+    if (!allowSend) {
+      cancelPendingSendGesture();
+    }
     if (!allowKeybar) {
       clearKeybarPress();
     }
@@ -1444,12 +1487,29 @@ std::string mobile_js() {
     activeMobileDecisions = parked ? new Map(parked) : new Map();
   }
 
+  function blurActiveComposerOrKeybarControl() {
+    const active = document.activeElement;
+    if (!active || typeof active.blur !== "function") {
+      return;
+    }
+    const insideComposeForm = active === composeInput ||
+      active === composeSendBtn ||
+      Boolean(composeForm && typeof composeForm.contains === "function" && composeForm.contains(active));
+    const insideKeybar = Boolean(
+      keybarEl && typeof keybarEl.contains === "function" && keybarEl.contains(active),
+    );
+    if (insideComposeForm || insideKeybar) {
+      active.blur();
+    }
+  }
+
   function deactivateCurrentMobileDraftAndDecisions(options = {}) {
-    // R10-H2 + R11-H1: Treat free text, option selections, and custom-answer markers as one
-    // destination-bound draft, and cancel any pending keybar press across involuntary/automatic
-    // destination switches.
+    // R10-H2 + R11-H1 + R13-H1: Treat free text, option selections, custom-answer markers, and
+    // focused composer/Send/keybar controls as one destination-bound draft, cancelling any pending
+    // keybar or Send activation and blurring focused composer controls on automatic switches.
     const { fromAutoInitialSelection = false } = options;
     clearKeybarPress();
+    cancelPendingSendGesture();
     const hadUnboundInput = Boolean(
       composeInput &&
       (composeInput.value.length > 0 || document.activeElement === composeInput),
@@ -1459,10 +1519,8 @@ std::string mobile_js() {
     }
     mobileDraftRestoredForCurrentTarget = false;
     activeMobileDecisions = new Map();
+    blurActiveComposerOrKeybarControl();
     if (composeInput) {
-      if (document.activeElement === composeInput && typeof composeInput.blur === "function") {
-        composeInput.blur();
-      }
       composeInput.value = "";
     }
   }
@@ -2429,6 +2487,7 @@ std::string mobile_js() {
       mobileInitialSelectionDone = true;
     }
     if (openServer) {
+      ++mobileExplicitNavigationEpoch;
       pendingDeepLinkSession = null;
       pendingConfirmedMobileHandoffSessionId = null;
       suppressedSubmitEpoch = null;
@@ -2595,6 +2654,7 @@ std::string mobile_js() {
     ++mobileNavigationEpoch;
     pendingConfirmedMobileHandoffSessionId = null;
     if (focusParent) {
+      ++mobileExplicitNavigationEpoch;
       pendingDeepLinkSession = null;
       suppressedSubmitEpoch = null;
       activeSendGesture = null;
@@ -2652,6 +2712,7 @@ std::string mobile_js() {
     }
     pendingConfirmedMobileHandoffSessionId = null;
     if (focusParent) {
+      ++mobileExplicitNavigationEpoch;
       pendingDeepLinkSession = null;
       suppressedSubmitEpoch = null;
       activeSendGesture = null;
@@ -4128,10 +4189,11 @@ std::string mobile_js() {
     const panes = panesList();
 
     if (pendingDeepLinkSession !== null) {
-      // R12-H2: Bind delayed session deep links to the navigation epoch at which they were
-      // requested, cancel after intervening explicit local navigation, and never retain composer
-      // focus or restore parked drafts during automatic resolution.
-      if (pendingDeepLinkSession.navigationEpoch !== mobileNavigationEpoch) {
+      // R12-H2 + R13-M3: Bind delayed session deep links to the EXPLICIT navigation epoch so
+      // automatic initial fallback selection does not cancel a legitimate delayed URL target,
+      // while intervening explicit local navigation cancels it immediately and automatic resolution
+      // still blurs composer focus and clears visible drafts.
+      if (pendingDeepLinkSession.explicitNavigationEpoch !== mobileExplicitNavigationEpoch) {
         pendingDeepLinkSession = null;
       } else {
         const target = findSession(pendingDeepLinkSession.sessionId);
@@ -4326,6 +4388,9 @@ std::string mobile_js() {
             reason: "Session ended",
             nextOwnerLabel,
           };
+          ++mobileNavigationEpoch;
+          cancelPendingSendGesture();
+          blurActiveComposerOrKeybarControl();
           selectedSessionId = null;
           selectedPaneRef = curPane
             ? { trayKey: curPane.trayKey, paneId: String(curPane.paneId) }
@@ -4347,6 +4412,8 @@ std::string mobile_js() {
             nextOwnerLabel: "Select a destination from Queue",
           };
           ++mobileNavigationEpoch;
+          cancelPendingSendGesture();
+          blurActiveComposerOrKeybarControl();
         }
         selectedPaneRef = null;
         if (composeInput) {
@@ -4366,6 +4433,8 @@ std::string mobile_js() {
             nextOwnerLabel,
           };
           ++mobileNavigationEpoch;
+          cancelPendingSendGesture();
+          blurActiveComposerOrKeybarControl();
           if (composeInput) {
             composeInput.value = "";
           }
@@ -4961,6 +5030,9 @@ std::string mobile_js() {
                 if (!anyInconsistent && incoming.length > 0 && (fromIdx + incoming.length) > totalDecisions) {
                   anyInconsistent = true;
                 }
+                if (!anyInconsistent && expectedReq.fromByteOffset > 0 && incoming.length !== 1) {
+                  anyInconsistent = true;
+                }
 
                 for (let offset = 0; !anyInconsistent && offset < incoming.length; ++offset) {
                   const dec = incoming[offset];
@@ -4973,7 +5045,7 @@ std::string mobile_js() {
                     if (expectedReq.fromByteOffset > 0) {
                       if ((expectedReq.fromField === "option" &&
                            (Number(dec.optionByteOffset || 0) !== expectedReq.fromByteOffset ||
-                            incomingOpts0.length === 0 ||
+                            incomingOpts0.length !== 1 ||
                             utf8ByteLength(incomingOpts0[0] || "") <= 0 ||
                             Number(dec.optionTotalBytes || 0) <= expectedReq.fromByteOffset)) ||
                           (expectedReq.fromField === "question" &&
@@ -5119,10 +5191,12 @@ std::string mobile_js() {
                            lastMerged._optionTotalBytesByIndex[serverNextOptIdx]) || 0,
                         );
                         if (serverNextOptIdx >= lastMerged.totalOptions ||
+                            serverNextOptIdx !== lastMerged.options.length - 1 ||
                             typeof targetOpt !== "string" || !targetTok ||
                             utf8ByteLength(targetOpt) !== serverNextByteOffset ||
                             trackedOptTotal <= serverNextByteOffset ||
-                            !lastMerged.partialOptionIndices.includes(serverNextOptIdx) ||
+                            lastMerged.partialOptionIndices.length !== 1 ||
+                            lastMerged.partialOptionIndices[0] !== serverNextOptIdx ||
                             !lastMerged.optionsTruncated) {
                           anyInconsistent = true;
                         }
@@ -5394,6 +5468,9 @@ std::string mobile_js() {
     if (hasBoundMobileDestination() && !mobileAuthorityPending && destinationInvalidated === null) {
       unboundPreAuthorityInputCleared = false;
       suppressedSubmitEpoch = null;
+      if (activeSendGesture && (activeSendGesture.canceled || activeSendGesture.released)) {
+        activeSendGesture = null;
+      }
     }
     saveCurrentMobileDraft();
     autoSizeComposeInput();
@@ -5402,6 +5479,9 @@ std::string mobile_js() {
     if (hasBoundMobileDestination() && !mobileAuthorityPending && destinationInvalidated === null) {
       unboundPreAuthorityInputCleared = false;
       suppressedSubmitEpoch = null;
+      if (activeSendGesture && (activeSendGesture.canceled || activeSendGesture.released)) {
+        activeSendGesture = null;
+      }
     }
     claimActivePaneSize();
   });
@@ -5538,31 +5618,72 @@ std::string mobile_js() {
       mobileNavigationEpoch !== activeSendGesture.startNavigationEpoch;
   }
 
+  function beginSendActivation(kind, extra = {}) {
+    const startDestinationKey = currentMobileDraftKey();
+    const invalidStart = Boolean(
+      (composeSendBtn && composeSendBtn.disabled) ||
+      mobileAuthorityPending ||
+      destinationInvalidated !== null ||
+      !startDestinationKey,
+    );
+    activeSendGesture = {
+      kind,
+      ...extra,
+      startDestinationKey,
+      startNavigationEpoch: mobileNavigationEpoch,
+      released: false,
+      canceled: invalidStart,
+    };
+    suppressedSubmitEpoch = invalidStart ? mobileNavigationEpoch : null;
+  }
+
   if (composeSendBtn) {
-    // R12-H2: Bind Send activation to starting destination identity and navigation epoch so an
-    // in-flight Send gesture spanning a confirmed handoff or destination switch cannot emit "\r"
-    // or unrelated input to the new destination.
+    // R12-H2 + R13-H1: Bind both pointer and keyboard Send activations to starting destination
+    // identity and navigation epoch from press through pointerup/keyup, click, and form submit.
     composeSendBtn.addEventListener("pointerdown", (event) => {
       if (event.isPrimary === false || (event.pointerType === "mouse" && event.button !== 0)) {
         return;
       }
-      const startDestinationKey = currentMobileDraftKey();
-      const invalidStart = Boolean(
-        composeSendBtn.disabled ||
-        mobileAuthorityPending ||
-        destinationInvalidated !== null ||
-        !startDestinationKey,
-      );
-      activeSendGesture = {
-        pointerId: event.pointerId,
-        startDestinationKey,
-        startNavigationEpoch: mobileNavigationEpoch,
-        canceled: invalidStart,
-      };
-      if (invalidStart) {
-        suppressedSubmitEpoch = mobileNavigationEpoch;
-      } else {
+      beginSendActivation("pointer", { pointerId: event.pointerId });
+    });
+
+    composeSendBtn.addEventListener("focus", () => {
+      if (hasBoundMobileDestination() && !mobileAuthorityPending && destinationInvalidated === null &&
+          (activeSendGesture === null || activeSendGesture.released)) {
         suppressedSubmitEpoch = null;
+      }
+    });
+
+    composeSendBtn.addEventListener("keydown", (event) => {
+      if (event.key !== " " && event.key !== "Enter") {
+        return;
+      }
+      if (event.repeat && activeSendGesture !== null && activeSendGesture.kind === "keyboard") {
+        if (isActiveSendGestureStale()) {
+          event.preventDefault();
+          suppressedSubmitEpoch = mobileNavigationEpoch;
+        }
+        return;
+      }
+      beginSendActivation("keyboard", { key: event.key });
+      if (activeSendGesture.canceled) {
+        event.preventDefault();
+      }
+    });
+
+    composeSendBtn.addEventListener("keyup", (event) => {
+      if (event.key !== " " && event.key !== "Enter") {
+        return;
+      }
+      if (activeSendGesture !== null && activeSendGesture.kind === "keyboard" &&
+          (event.key === activeSendGesture.key || event.key === " " || event.key === "Enter")) {
+        if (isActiveSendGestureStale()) {
+          event.preventDefault();
+          activeSendGesture.canceled = true;
+          suppressedSubmitEpoch = mobileNavigationEpoch;
+        } else {
+          activeSendGesture.released = true;
+        }
       }
     });
 
@@ -5572,12 +5693,25 @@ std::string mobile_js() {
         if (typeof event.stopImmediatePropagation === "function") {
           event.stopImmediatePropagation();
         }
+        const rejectedEpoch = mobileNavigationEpoch;
         activeSendGesture = null;
-        suppressedSubmitEpoch = mobileNavigationEpoch;
+        suppressedSubmitEpoch = rejectedEpoch;
+        Promise.resolve().then(() => {
+          if (suppressedSubmitEpoch === rejectedEpoch && activeSendGesture === null) {
+            suppressedSubmitEpoch = null;
+          }
+        });
         showNotice("Destination changed \u2014 confirm destination before sending.");
         return;
       }
-      activeSendGesture = null;
+      const acceptedActivation = activeSendGesture;
+      if (acceptedActivation !== null) {
+        Promise.resolve().then(() => {
+          if (activeSendGesture === acceptedActivation) {
+            activeSendGesture = null;
+          }
+        });
+      }
     });
   }
 
@@ -5590,6 +5724,7 @@ std::string mobile_js() {
       return;
     }
     activeSendGesture = null;
+    suppressedSubmitEpoch = null;
     submitComposeInput();
   });
 
@@ -5698,7 +5833,6 @@ std::string mobile_js() {
       activeKeybarPress.button.classList.remove("is-pressed");
       activeKeybarPress = null;
     }
-    cancelPendingSendGesture();
   }
 
   function keybarScrollLeft() {
@@ -5841,11 +5975,16 @@ std::string mobile_js() {
   }, { passive: true });
 
   window.addEventListener("pointerup", (event) => {
-    if (activeSendGesture !== null && event.pointerId === activeSendGesture.pointerId) {
+    if (activeSendGesture !== null && activeSendGesture.kind === "pointer" &&
+        event.pointerId === activeSendGesture.pointerId) {
       if (isActiveSendGestureStale()) {
+        activeSendGesture.canceled = true;
         suppressedSubmitEpoch = mobileNavigationEpoch;
+      } else {
+        // R13-H1A: Keep ownership alive through the pending click/submit rather than clearing on
+        // pointerup so a confirmed handoff arriving between release and click still invalidates it.
+        activeSendGesture.released = true;
       }
-      activeSendGesture = null;
     }
     if (activeKeybarPress === null || event.pointerId !== activeKeybarPress.pointerId) {
       return;
@@ -5867,12 +6006,26 @@ std::string mobile_js() {
   });
 
   window.addEventListener("pointercancel", (event) => {
-    if (activeSendGesture !== null && event.pointerId === activeSendGesture.pointerId) {
+    if (activeSendGesture !== null && activeSendGesture.kind === "pointer" &&
+        event.pointerId === activeSendGesture.pointerId) {
       activeSendGesture.canceled = true;
       suppressedSubmitEpoch = mobileNavigationEpoch;
     }
     if (activeKeybarPress !== null && event.pointerId === activeKeybarPress.pointerId) {
       clearKeybarPress();
+    }
+  });
+
+  window.addEventListener("keyup", (event) => {
+    if (activeSendGesture !== null && activeSendGesture.kind === "keyboard" &&
+        (event.key === activeSendGesture.key || event.key === " " || event.key === "Enter")) {
+      if (isActiveSendGestureStale()) {
+        event.preventDefault();
+        activeSendGesture.canceled = true;
+        suppressedSubmitEpoch = mobileNavigationEpoch;
+      } else {
+        activeSendGesture.released = true;
+      }
     }
   });
 
@@ -7536,7 +7689,7 @@ std::string mobile_js() {
         } else {
           pendingDeepLinkSession = {
             sessionId: event.data.sessionId,
-            navigationEpoch: mobileNavigationEpoch,
+            explicitNavigationEpoch: mobileExplicitNavigationEpoch,
           };
         }
       }
@@ -7570,6 +7723,7 @@ std::string mobile_js() {
       maybeMarkMobileDiscussionSeen();
     } else {
       clearKeybarPress();
+      cancelPendingSendGesture();
     }
     reportVisibility(true);
   });
@@ -7584,6 +7738,7 @@ std::string mobile_js() {
   window.addEventListener("blur", () => {
     windowFocused = false;
     clearKeybarPress();
+    cancelPendingSendGesture();
     reportVisibility(true);
   });
   window.addEventListener("pageshow", () => {
@@ -7597,6 +7752,7 @@ std::string mobile_js() {
   window.addEventListener("pagehide", () => {
     windowFocused = false;
     clearKeybarPress();
+    cancelPendingSendGesture();
     reportVisibility(true);
   });
 

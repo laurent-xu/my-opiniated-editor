@@ -216,6 +216,25 @@ std::string browser_discussion_js() {
         ? existingDec.optionTokens.slice()
         : [];
 
+      if (fromDecisionsPage) {
+        if (incomingTokens.length > 0 && incomingTokens.length !== incomingOpts.length) {
+          inconsistent = true;
+        }
+        if (totalOpts > 0 && (optStart + incomingOpts.length) > totalOpts) {
+          inconsistent = true;
+        }
+        const qPartialNow = qTotalBytes > 0 &&
+          (qOffset + utf8ByteLength(incomingDec.question)) < qTotalBytes;
+        const rPartialNow = rTotalBytes > 0 &&
+          (rOffset + utf8ByteLength(incomingDec.recommendation)) < rTotalBytes;
+        if (qPartialNow && (incomingOpts.length > 0 || utf8ByteLength(incomingDec.recommendation) > 0)) {
+          inconsistent = true;
+        }
+        if (rPartialNow && incomingOpts.length > 0) {
+          inconsistent = true;
+        }
+      }
+
       if (optByteOffset > 0) {
         const existingOpt = mergedOpts[optStart] || "";
         const existingToken = typeof mergedTokens[optStart] === "string"
@@ -228,14 +247,16 @@ std::string browser_discussion_js() {
         const nextOptEnd = optByteOffset + incomingOptBytes;
         const contiguousOffset = existingDec !== null &&
           optByteOffset === utf8ByteLength(existingOpt);
-        // R10-M5 + R11-M2: Continuation chunks must make strict byte progress with non-zero
-        // consistent optionTotalBytes and identical non-empty initial/continuation tokens.
+        // R10-M5 + R11-M2 + R13-M2: Continuation chunks must follow the serializer's single-option
+        // byte-streaming contract, have no options after optStart, and make strict byte progress
+        // with non-zero consistent optionTotalBytes and identical non-empty tokens.
         const tokenMatches = Boolean(existingToken) && Boolean(incomingToken) &&
           existingToken === incomingToken;
         const totalBytesConsistent = optTotalBytes > 0 &&
           (prevOptTotal === 0 || optTotalBytes === prevOptTotal) &&
           nextOptEnd <= optTotalBytes;
-        if (incomingOpts.length === 0 || incomingOptBytes <= 0 || !contiguousOffset ||
+        if (incomingOpts.length !== 1 || mergedOpts.length !== optStart + 1 ||
+            incomingOptBytes <= 0 || !contiguousOffset ||
             !tokenMatches || !totalBytesConsistent) {
           inconsistent = true;
           mergedOpts[optStart] = "";
@@ -252,8 +273,20 @@ std::string browser_discussion_js() {
           }
         }
       } else if (incomingOpts.length > 0) {
-        if (fromDecisionsPage && (optStart < 0 || optStart > mergedOpts.length)) {
-          inconsistent = true;
+        if (fromDecisionsPage) {
+          if (optStart < 0 || optStart > mergedOpts.length) {
+            inconsistent = true;
+          }
+          for (const pIdx of partialOpts) {
+            if (pIdx < optStart || (optTotalBytes > 0 && pIdx !== optStart)) {
+              inconsistent = true;
+            }
+          }
+          // R13-M2: Single-option byte-streaming contract — when optionTotalBytes is set,
+          // the page must deliver only that option and never append subsequent options after it.
+          if (optTotalBytes > 0 && (incomingOpts.length !== 1 || mergedOpts.length > optStart + 1)) {
+            inconsistent = true;
+          }
         }
         if (optStart === 0 && !existingDec) {
           mergedOpts.length = 0;
@@ -283,6 +316,12 @@ std::string browser_discussion_js() {
           } else {
             partialOpts.delete(optIdx);
           }
+        }
+      }
+      if (fromDecisionsPage && partialOpts.size > 0) {
+        // R13-M2: An incomplete option must be the sole partial option and the final loaded option.
+        if (partialOpts.size !== 1 || !partialOpts.has(mergedOpts.length - 1)) {
+          inconsistent = true;
         }
       }
 
@@ -2573,6 +2612,9 @@ std::string browser_discussion_js() {
           if (!anyInconsistent && incoming.length > 0 && (fromIdx + incoming.length) > totalDecisions) {
             anyInconsistent = true;
           }
+          if (!anyInconsistent && expectedReq.fromByteOffset > 0 && incoming.length !== 1) {
+            anyInconsistent = true;
+          }
 
           for (let offset = 0; !anyInconsistent && offset < incoming.length; ++offset) {
             const dec = incoming[offset];
@@ -2585,7 +2627,7 @@ std::string browser_discussion_js() {
               if (expectedReq.fromByteOffset > 0) {
                 if ((expectedReq.fromField === "option" &&
                      (Number(dec.optionByteOffset || 0) !== expectedReq.fromByteOffset ||
-                      incomingOpts0.length === 0 ||
+                      incomingOpts0.length !== 1 ||
                       utf8ByteLength(incomingOpts0[0] || "") <= 0 ||
                       Number(dec.optionTotalBytes || 0) <= expectedReq.fromByteOffset)) ||
                     (expectedReq.fromField === "question" &&
@@ -2733,10 +2775,12 @@ std::string browser_discussion_js() {
                      lastMerged._optionTotalBytesByIndex[serverNextOptIdx]) || 0,
                   );
                   if (serverNextOptIdx >= lastMerged.totalOptions ||
+                      serverNextOptIdx !== lastMerged.options.length - 1 ||
                       typeof targetOpt !== "string" || !targetTok ||
                       utf8ByteLength(targetOpt) !== serverNextByteOffset ||
                       trackedOptTotal <= serverNextByteOffset ||
-                      !lastMerged.partialOptionIndices.includes(serverNextOptIdx) ||
+                      lastMerged.partialOptionIndices.length !== 1 ||
+                      lastMerged.partialOptionIndices[0] !== serverNextOptIdx ||
                       !lastMerged.optionsTruncated) {
                     anyInconsistent = true;
                   }

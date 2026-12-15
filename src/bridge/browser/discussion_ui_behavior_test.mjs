@@ -10260,6 +10260,633 @@ async function testDesktopAndMobileRound12Hardening() {
   }
 }
 
+async function testDesktopAndMobileRound13Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+  const BROWSER_PANE_INPUT = "p";
+  const findAll = (root, pred) => {
+    const out = [];
+    const visit = (node) => {
+      if (!node) {
+        return;
+      }
+      if (pred(node)) {
+        out.push(node);
+      }
+      for (const child of (node.children || [])) {
+        visit(child);
+      }
+    };
+    visit(root);
+    return out;
+  };
+  // ---------------------------------------------------------------------------
+  // 1. R13-H1A: Mobile pointerdown -> pointerup -> confirmed handoff -> click
+  //    -> submit MUST still prevent click and emit ZERO "\r" or input to a1,
+  //    while a subsequent intentional Send tap on a1 works cleanly!
+  // ---------------------------------------------------------------------------
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const composeSendBtn = env.document.getElementById("mobile-compose-send");
+
+      const statusForHandoff = (withA1) => JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneView: { focusedPane: withA1 ? "2" : "1" },
+        agentQueue: {
+          sidePaneOpen: true,
+          openDiscussionId: withA1 ? "" : "d1",
+          sessions: [
+            { kind: "discussion", id: "d1", topic: "Topic D1", state: "seen_idle", stateLabel: "Idle", summaryRevision: 3 },
+            ...(withA1
+              ? [{ kind: "agent", id: "a1", provider: "codex", state: "idle", stateLabel: "Idle", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2" }]
+              : []),
+          ],
+        },
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: !withA1, activeTray: true },
+          ...(withA1
+            ? [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "a1" }]
+            : []),
+        ],
+      });
+
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusForHandoff(false));
+      selectMobileQueueItem(env, "Topic D1", "mobile-tab-agents");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({ id: "d1", topic: "Topic D1", summaryRevision: 3, handoffEligible: true }),
+        }),
+      );
+
+      ws.sent.length = 0;
+      findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off").click();
+      env.document.getElementById("mobile-handoff-submit-btn").click();
+      const hoReq = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff");
+      assert.ok(hoReq);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          requestId: hoReq.json.requestId,
+          discussionId: "d1",
+          ok: true,
+          sessionId: "a1",
+        }),
+      );
+
+      composeInput.focus();
+      composeInput.value = "follow-up before release";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      composeSendBtn.dispatchEvent(
+        Object.assign(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }), {
+          pointerId: 88,
+          pointerType: "touch",
+          isPrimary: true,
+        }),
+      );
+      // Pointer releases BEFORE the deferred handoff status arrives!
+      env.window.dispatchEvent(
+        Object.assign(new FakeEvent("pointerup", { bubbles: true }), {
+          pointerId: 88,
+          pointerType: "touch",
+        }),
+      );
+
+      // Authoritative status with a1 arrives between pointerup and click!
+      ws.sent.length = 0;
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusForHandoff(true));
+      assert.equal(composeInput.value, "", "R13-H1A: handoff clears d1 follow-up draft");
+
+      const clickEvt = new FakeEvent("click", { bubbles: true, cancelable: true });
+      composeSendBtn.dispatchEvent(clickEvt);
+      assert.equal(clickEvt.defaultPrevented, true, "R13-H1A: click after pointerup->handoff must be prevented");
+      if (!clickEvt.defaultPrevented) {
+        composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      }
+      const leaked = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_PANE_INPUT ||
+          (f.kind === BROWSER_AGENT_ACTION &&
+           (f.json?.action === "sendInput" || f.json?.action === "injectPrompt")),
+      );
+      assert.deepEqual(leaked, [], "R13-H1A: pointerup->handoff->click must NOT emit '\\r' or input to a1");
+
+      // Subsequent deliberate tap on a1 works cleanly!
+      ws.sent.length = 0;
+      composeInput.focus();
+      composeInput.value = "deliberate a1 message";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      composeSendBtn.dispatchEvent(
+        Object.assign(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }), {
+          pointerId: 89,
+          pointerType: "touch",
+          isPrimary: true,
+        }),
+      );
+      env.window.dispatchEvent(
+        Object.assign(new FakeEvent("pointerup", { bubbles: true }), {
+          pointerId: 89,
+          pointerType: "touch",
+        }),
+      );
+      const nextClick = new FakeEvent("click", { bubbles: true, cancelable: true });
+      composeSendBtn.dispatchEvent(nextClick);
+      assert.equal(nextClick.defaultPrevented, false, "R13-H1A: deliberate tap on a1 must not be prevented");
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const sentIntentional = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt",
+      );
+      assert.ok(sentIntentional && sentIntentional.json.sessionId === "a1" && sentIntentional.json.initialPrompt === "deliberate a1 message");
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. R13-H1B: Keyboard Space/Enter activation on focused Send button spanning
+  //    confirmed handoff MUST blur Send button, prevent keyup & click, emit ZERO
+  //    "\r" or input to a1, and allow subsequent deliberate keyboard Send on a1!
+  // ---------------------------------------------------------------------------
+  for (const keyName of [" ", "Enter"]) {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const composeSendBtn = env.document.getElementById("mobile-compose-send");
+
+      const statusForHandoff = (withA1) => JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneView: { focusedPane: withA1 ? "2" : "1" },
+        agentQueue: {
+          sidePaneOpen: true,
+          openDiscussionId: withA1 ? "" : "d1",
+          sessions: [
+            { kind: "discussion", id: "d1", topic: "Topic D1", state: "seen_idle", stateLabel: "Idle", summaryRevision: 3 },
+            ...(withA1
+              ? [{ kind: "agent", id: "a1", provider: "codex", state: "idle", stateLabel: "Idle", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2" }]
+              : []),
+          ],
+        },
+        panes: [
+          { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: !withA1, activeTray: true },
+          ...(withA1
+            ? [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: true, activeTray: true, agentSessionId: "a1" }]
+            : []),
+        ],
+      });
+
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusForHandoff(false));
+      selectMobileQueueItem(env, "Topic D1", "mobile-tab-agents");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({ id: "d1", topic: "Topic D1", summaryRevision: 3, handoffEligible: true }),
+        }),
+      );
+
+      ws.sent.length = 0;
+      findButtonByText(env.document.getElementById("mobile-discussion-bar"), "Hand off").click();
+      env.document.getElementById("mobile-handoff-submit-btn").click();
+      const hoReq = env.decodedFrames(ws).find((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "handoff");
+      assert.ok(hoReq);
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionHandoffResult",
+          requestId: hoReq.json.requestId,
+          discussionId: "d1",
+          ok: true,
+          sessionId: "a1",
+        }),
+      );
+
+      composeInput.value = "follow-up for keyboard send";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      composeSendBtn.focus();
+      assert.equal(env.document.activeElement, composeSendBtn);
+      composeSendBtn.dispatchEvent(
+        Object.assign(new FakeEvent("keydown", { bubbles: true, cancelable: true }), { key: keyName }),
+      );
+
+      // Confirmed implementer arrives while Space/Enter is held on Send!
+      ws.sent.length = 0;
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusForHandoff(true));
+      assert.notEqual(
+        env.document.activeElement,
+        composeSendBtn,
+        `R13-H1B (${keyName}): automatic handoff must blur focused Send button`,
+      );
+      assert.equal(composeInput.value, "");
+
+      const keyupEvt = Object.assign(new FakeEvent("keyup", { bubbles: true, cancelable: true }), { key: keyName });
+      env.window.dispatchEvent(keyupEvt);
+      assert.equal(keyupEvt.defaultPrevented, true, `R13-H1B (${keyName}): stale keyup must be prevented`);
+
+      // Even if a browser/harness still fires synthetic click & submit, both MUST be blocked!
+      const clickEvt = new FakeEvent("click", { bubbles: true, cancelable: true });
+      composeSendBtn.dispatchEvent(clickEvt);
+      assert.equal(clickEvt.defaultPrevented, true, `R13-H1B (${keyName}): stale keyboard click must be prevented`);
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const leaked = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_PANE_INPUT ||
+          (f.kind === BROWSER_AGENT_ACTION &&
+           (f.json?.action === "sendInput" || f.json?.action === "injectPrompt")),
+      );
+      assert.deepEqual(leaked, [], `R13-H1B (${keyName}): held keyboard Send across handoff must emit ZERO input to a1`);
+
+      // Subsequent intentional keyboard activation on a1 succeeds!
+      ws.sent.length = 0;
+      composeInput.value = "intentional keyboard msg";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      composeSendBtn.focus();
+      const nextKd = Object.assign(new FakeEvent("keydown", { bubbles: true, cancelable: true }), { key: keyName });
+      composeSendBtn.dispatchEvent(nextKd);
+      assert.equal(nextKd.defaultPrevented, false);
+      const nextKu = Object.assign(new FakeEvent("keyup", { bubbles: true, cancelable: true }), { key: keyName });
+      composeSendBtn.dispatchEvent(nextKu);
+      assert.equal(nextKu.defaultPrevented, false);
+      const nextClick = new FakeEvent("click", { bubbles: true, cancelable: true });
+      composeSendBtn.dispatchEvent(nextClick);
+      assert.equal(nextClick.defaultPrevented, false);
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const intentional = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "injectPrompt",
+      );
+      assert.ok(intentional && intentional.json.sessionId === "a1" && intentional.json.initialPrompt === "intentional keyboard msg");
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. R13-M1: Unchanged authoritative discussion status arriving mid-Send
+  //    (pointerdown -> identical d1 status -> pointerup -> click -> submit)
+  //    MUST NOT cancel an intentional discussion Send!
+  // ---------------------------------------------------------------------------
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      const composeForm = env.document.getElementById("mobile-compose-form");
+      const composeInput = env.document.getElementById("mobile-compose-input");
+      const composeSendBtn = env.document.getElementById("mobile-compose-send");
+
+      const statusD1 = JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneView: { focusedPane: "1" },
+        agentQueue: {
+          sidePaneOpen: true,
+          openDiscussionId: "d1",
+          sessions: [
+            { kind: "discussion", id: "d1", topic: "Topic D1", state: "needs_action", stateLabel: "Action", summaryRevision: 2 },
+          ],
+        },
+        panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+      });
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusD1);
+      selectMobileQueueItem(env, "Topic D1", "mobile-tab-agents");
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({ id: "d1", topic: "Topic D1", summaryRevision: 2 }),
+        }),
+      );
+
+      composeInput.focus();
+      composeInput.value = "legitimate discussion nudge";
+      composeInput.dispatchEvent(new FakeEvent("input"));
+      ws.sent.length = 0;
+
+      composeSendBtn.dispatchEvent(
+        Object.assign(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }), {
+          pointerId: 91,
+          pointerType: "touch",
+          isPrimary: true,
+        }),
+      );
+      // Identical unchanged status refresh arrives while finger is on Send!
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, statusD1);
+      env.window.dispatchEvent(
+        Object.assign(new FakeEvent("pointerup", { bubbles: true }), {
+          pointerId: 91,
+          pointerType: "touch",
+        }),
+      );
+      const clickEvt = new FakeEvent("click", { bubbles: true, cancelable: true });
+      composeSendBtn.dispatchEvent(clickEvt);
+      assert.equal(clickEvt.defaultPrevented, false, "R13-M1: unchanged status must NOT cancel intentional discussion Send");
+      composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+      const nudges = env.decodedFrames(ws).filter(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "nudge",
+      );
+      assert.equal(nudges.length, 1, "R13-M1: intentional discussion Send must emit exactly 1 nudge");
+      assert.equal(nudges[0].json.discussionId, "d1");
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. R13-M2: Malformed decision page placing a second option ("KEEP") AFTER
+  //    an incomplete option 0 ("PART", optionTotalBytes: 12) MUST be rejected on
+  //    BOTH Desktop and Mobile before exposing "KEEP" for selection!
+  // ---------------------------------------------------------------------------
+  const runR13M2ForClient = async (isMobile) => {
+    const env = createBrowserEnv(isMobile ? MOBILE_HTML : BROWSER_HTML);
+    try {
+      if (isMobile) {
+        vm.runInContext(MOBILE_JS, env.ctx);
+      } else {
+        vm.runInContext(BROWSER_DISCUSSION_JS, env.ctx);
+        vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      const baseStatus = JSON.stringify({
+        type: "parent.status",
+        trayKey: "anonymous:1",
+        trayLabel: "tray 1",
+        overlay: "none",
+        paneView: { focusedPane: "1" },
+        agentQueue: {
+          sidePaneOpen: true,
+          openDiscussionId: "d-r13-m2",
+          sessions: [
+            { kind: "discussion", id: "d-r13-m2", topic: "R13-M2", state: "needs_action", stateLabel: "Action", summaryRevision: 4 },
+          ],
+        },
+        panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+      });
+      ws.simulateFrame(BRIDGE_PARENT_STATUS, baseStatus);
+      if (isMobile) {
+        selectMobileQueueItem(env, "R13-M2", "mobile-tab-agents");
+      }
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: makeDetail({
+            id: "d-r13-m2",
+            topic: "R13-M2",
+            summaryRevision: 4,
+            decisionsTruncated: true,
+            totalBatchedUserDecisions: 1,
+            batchedUserDecisions: [
+              { id: "u", question: "Which?", options: [], optionsElided: true, optionsTruncated: true, totalOptions: 2 },
+            ],
+          }),
+        }),
+      );
+      ws.sent.length = 0;
+      const bodyRoot = env.document.getElementById(isMobile ? "mobile-discussion-body" : "discussion-body");
+      findButtonByText(bodyRoot, "Load full decisions").click();
+      const pageReq = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions",
+      );
+      assert.ok(pageReq);
+
+      ws.sent.length = 0;
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDecisionsPage",
+          discussionId: "d-r13-m2",
+          requestId: pageReq.json.requestId,
+          summaryRevision: 4,
+          fromIndex: 0,
+          fromOptionIndex: 0,
+          fromField: "",
+          fromByteOffset: 0,
+          nextIndex: 0,
+          nextOptionIndex: 0,
+          nextField: "option",
+          nextByteOffset: 4,
+          totalDecisions: 1,
+          hasMore: true,
+          decisions: [
+            {
+              id: "u",
+              question: "Which?",
+              options: ["PART", "KEEP"],
+              optionTokens: ["0123456789abcdef", "16e5579394b655af"],
+              optionTotalBytes: 12,
+              optionsTruncated: true,
+              totalOptions: 2,
+            },
+          ],
+        }),
+      );
+      assert.ok(
+        env.decodedFrames(ws).some((f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "refreshDetail"),
+        `R13-M2 (${isMobile ? "Mobile" : "Desktop"}): option following incomplete option must trigger refreshDetail`,
+      );
+      const keepBtn = findAll(bodyRoot, (el) => el.tagName === "BUTTON" && (el.textContent || "").includes("KEEP"));
+      assert.equal(
+        keepBtn.filter((b) => !b.disabled).length,
+        0,
+        `R13-M2 (${isMobile ? "Mobile" : "Desktop"}): 'KEEP' following incomplete option MUST NOT be enabled`,
+      );
+    } finally {
+      env.cleanup();
+    }
+  };
+  await runR13M2ForClient(false);
+  await runR13M2ForClient(true);
+
+  // ---------------------------------------------------------------------------
+  // 5. R13-M3: Delayed URL deep link (?session=a1) MUST survive automatic
+  //    initial fallback to d2 (with no explicit user navigation) and resolve
+  //    cleanly when a1 arrives in a subsequent status frame!
+  // ---------------------------------------------------------------------------
+  {
+    const env = createBrowserEnv(MOBILE_HTML, { search: "?session=a1" });
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      const composeInput = env.document.getElementById("mobile-compose-input");
+
+      // Status 1: Only d2 exists -> automatic initial fallback selects d2.
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            sidePaneOpen: true,
+            openDiscussionId: "",
+            sessions: [
+              { kind: "discussion", id: "d2", topic: "Topic D2", state: "needs_action", stateLabel: "Action", summaryRevision: 2 },
+            ],
+          },
+          panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+        }),
+      );
+      assert.equal(composeInput.placeholder, "Nudge discussion...", "R13-M3: automatic initial fallback opens d2");
+
+      // Status 2: a1 arrives with NO intervening explicit user navigation ->
+      // delayed ?session=a1 MUST resolve, send focus for a1, and blur composer!
+      composeInput.focus();
+      composeInput.value = "transient text";
+      ws.sent.length = 0;
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            sidePaneOpen: true,
+            openDiscussionId: "",
+            sessions: [
+              { kind: "discussion", id: "d2", topic: "Topic D2", state: "needs_action", stateLabel: "Action", summaryRevision: 2 },
+              { kind: "agent", id: "a1", provider: "codex", state: "idle", stateLabel: "Idle", trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2" },
+            ],
+          },
+          panes: [
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true },
+            { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: true, focused: false, activeTray: true, agentSessionId: "a1" },
+          ],
+        }),
+      );
+      assert.equal(composeInput.placeholder, "Message agent...", "R13-M3: delayed ?session=a1 must resolve after auto-fallback");
+      assert.notEqual(env.document.activeElement, composeInput, "R13-M3: delayed ?session=a1 resolution must blur composer");
+      assert.equal(composeInput.value, "", "R13-M3: delayed ?session=a1 resolution must clear visible text");
+      assert.ok(
+        env.decodedFrames(ws).some((f) => f.kind === BROWSER_AGENT_ACTION && f.json?.action === "focus" && f.json?.sessionId === "a1"),
+        "R13-M3: delayed ?session=a1 resolution must notify parent focus for a1",
+      );
+    } finally {
+      env.cleanup();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. R13-M4: Trailing-whitespace authoritative workspace path ("/tmp/project ")
+  //    MUST be preserved verbatim in hint matching AND create submission on BOTH
+  //    Desktop and Mobile (never trimmed to "/tmp/project")!
+  // ---------------------------------------------------------------------------
+  const trailingSpacePath = "/tmp/project ";
+  {
+    const env = createBrowserEnv(BROWSER_HTML);
+    try {
+      vm.runInContext(BROWSER_DISCUSSION_JS, env.ctx);
+      vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          agentQueue: {
+            sidePaneOpen: true,
+            activeWorkspacePath: trailingSpacePath,
+            activeWorkspaceIsGit: true,
+            sessions: [],
+          },
+          panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+        }),
+      );
+      env.document.getElementById("agent-launch-discussion").click();
+      const wsInput = env.document.getElementById("discussion-create-workspace");
+      const wsHint = env.document.getElementById("discussion-create-workspace-hint");
+      const topicInput = env.document.getElementById("discussion-create-topic");
+      assert.equal(wsInput.value, trailingSpacePath, "R13-M4 Desktop: trailing-space path preserved in input");
+      assert.ok((wsHint.textContent || "").includes("Detected Git repository"), "R13-M4 Desktop: hint matches exact trailing-space path");
+      topicInput.value = "Trailing space dir topic";
+      ws.sent.length = 0;
+      env.document.getElementById("discussion-create-submit").click();
+      const createFrame = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create",
+      );
+      assert.ok(createFrame);
+      assert.equal(createFrame.json.workspacePath, trailingSpacePath, "R13-M4 Desktop: create must preserve trailing space verbatim");
+    } finally {
+      env.cleanup();
+    }
+  }
+  {
+    const env = createBrowserEnv(MOBILE_HTML);
+    try {
+      vm.runInContext(MOBILE_JS, env.ctx);
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "anonymous:1",
+          trayLabel: "tray 1",
+          overlay: "none",
+          agentQueue: {
+            sidePaneOpen: true,
+            activeWorkspacePath: trailingSpacePath,
+            activeWorkspaceIsGit: true,
+            sessions: [],
+          },
+          panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+        }),
+      );
+      env.document.getElementById("mobile-new-btn").click();
+      const discProviderBtn = env.document.querySelector("#mobile-provider-picker button[data-provider='discussion']");
+      assert.ok(discProviderBtn);
+      discProviderBtn.click();
+      const wsInput = env.document.getElementById("mobile-discussion-workspace");
+      const wsHint = env.document.getElementById("mobile-discussion-workspace-hint");
+      const promptInput = env.document.getElementById("mobile-initial-prompt");
+      assert.equal(wsInput.value, trailingSpacePath, "R13-M4 Mobile: trailing-space path preserved in input");
+      assert.ok((wsHint.textContent || "").includes("Detected Git repository"), "R13-M4 Mobile: hint matches exact trailing-space path");
+      promptInput.value = "Mobile trailing space dir topic";
+      ws.sent.length = 0;
+      env.document.getElementById("mobile-launch-btn").click();
+      const createFrame = env.decodedFrames(ws).find(
+        (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "create",
+      );
+      assert.ok(createFrame);
+      assert.equal(createFrame.json.workspacePath, trailingSpacePath, "R13-M4 Mobile: create must preserve trailing space verbatim");
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -10278,6 +10905,7 @@ async function main() {
   await testDesktopAndMobileRound10Hardening();
   await testDesktopAndMobileRound11Hardening();
   await testDesktopAndMobileRound12Hardening();
+  await testDesktopAndMobileRound13Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 
