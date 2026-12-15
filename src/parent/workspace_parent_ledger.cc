@@ -347,9 +347,15 @@ TrayAgentSpawnResult execute_tray_agent_spawn(TrayManager& trays,
   }
 
   std::string effective_prompt = request.initial_prompt;
-  std::string effective_repo = base::trim_ascii_whitespace(request.repository_root);
+  std::string effective_repo = request.repository_root;
+  if (base::trim_ascii_whitespace(effective_repo).empty()) {
+    effective_repo.clear();
+  }
   std::string effective_branch = base::trim_ascii_whitespace(request.branch);
-  std::string effective_target_tray = base::trim_ascii_whitespace(request.target_tray_key);
+  std::string effective_target_tray = request.target_tray_key;
+  if (base::trim_ascii_whitespace(effective_target_tray).empty()) {
+    effective_target_tray.clear();
+  }
   std::optional<LedgerItemId> linked_ledger_id;
 
   if (request.ledger_item_id.has_value() && !request.ledger_item_id->empty()) {

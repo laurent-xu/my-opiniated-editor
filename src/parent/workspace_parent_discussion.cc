@@ -555,7 +555,12 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     if (base::trim_ascii_whitespace(workspace_input).empty()) {
       workspace_input.clear();
     }
-    std::string tray_key = base::trim_ascii_whitespace(action.tray_key);
+    // R14-M2: Preserve opaque tray keys verbatim (e.g. "worktree:/tmp/project "); only treat
+    // empty or whitespace-only tray_key as defaulting to the active tray.
+    std::string tray_key = action.tray_key;
+    if (base::trim_ascii_whitespace(tray_key).empty()) {
+      tray_key.clear();
+    }
     std::string tray_label;
     bool tray_valid = true;
     if (tray_key.empty()) {

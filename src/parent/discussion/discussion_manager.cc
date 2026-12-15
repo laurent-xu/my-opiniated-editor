@@ -969,8 +969,10 @@ DiscussionWorkspaceValidation validate_discussion_workspace_path(
       label = resolved.string();
     }
   }
-  std::string key = base::trim_ascii_whitespace(std::string(input.tray_key));
-  if (key.empty()) {
+  // R14-M2: Treat authoritative tray keys (including path-derived "worktree:/tmp/project ")
+  // as opaque identifiers — only fall back when empty or whitespace-only.
+  std::string key(input.tray_key);
+  if (base::trim_ascii_whitespace(key).empty()) {
     key = "external:" + resolved.string();
   }
 

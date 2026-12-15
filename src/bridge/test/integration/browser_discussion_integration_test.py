@@ -1366,13 +1366,14 @@ printf '{{"session_id":"%s","hook_event_name":"Stop","prompt":"Done"}}' "$SID" |
                 timeout_seconds=6.0,
             )
 
-            # 2. R2-H10: Ordinary agent launch after cd into a subdir MUST resume in that subdir!
+            # 2. R2-H10 + R14-H2: Ordinary agent launch after cd into a subdir MUST resume in
+            # that subdir! Use octal-escaped shell_marker_command() so PTY echo cannot satisfy
+            # readiness before cd completes, and verify the recorded workspacePath before archive.
             client.send_pane_input(
                 "anonymous:1",
                 1,
-                f"cd '{ordinary_subdir}' && printf '__IN_SUBDIR__\\n'\r".encode(
-                    "utf-8"
-                ),
+                f"cd '{ordinary_subdir}' && ".encode("utf-8")
+                + shell_marker_command("__IN_SUBDIR__"),
             )
             client.read_pane_output_until("__IN_SUBDIR__", timeout_seconds=8.0)
 
@@ -1385,10 +1386,15 @@ printf '{{"session_id":"%s","hook_event_name":"Stop","prompt":"Done"}}' "$SID" |
                 "ordinary Codex launched and recorded resumable session id",
                 timeout_seconds=12.0,
             )
-            ord_id = next(
-                r["id"]
+            ord_row = next(
+                r
                 for r in ord_status["agentQueue"]["sessions"]
                 if r.get("kind") != "discussion" and r.get("resumable") is True
+            )
+            ord_id = ord_row["id"]
+            self.assertEqual(
+                ord_status["agentQueue"].get("activeWorkspacePath"),
+                str(ordinary_subdir),
             )
             first_log = wait_for_file(codex_log, timeout_seconds=8.0)
             self.assertIn(f"PWD={ordinary_subdir}|", first_log)
@@ -1406,7 +1412,8 @@ printf '{{"session_id":"%s","hook_event_name":"Stop","prompt":"Done"}}' "$SID" |
             client.send_pane_input(
                 "anonymous:1",
                 1,
-                f"cd '{home_dir}' && printf '__BACK_HOME__\\n'\r".encode("utf-8"),
+                f"cd '{home_dir}' && ".encode("utf-8")
+                + shell_marker_command("__BACK_HOME__"),
             )
             client.read_pane_output_until("__BACK_HOME__", timeout_seconds=8.0)
 

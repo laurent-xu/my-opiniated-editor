@@ -1344,6 +1344,24 @@ TEST(DiscussionManagerTest, ValidateDiscussionWorkspacePreservesTrailingWhitespa
   EXPECT_NE(location.workspace_path, std::filesystem::weakly_canonical(plain_dir));
   EXPECT_TRUE(location.workspace_path.string().ends_with("project "));
 
+  // R14-M2: Path-derived worktree tray keys ending in trailing whitespace MUST be preserved
+  // verbatim as opaque identifiers (never trimmed onto a sibling tray key).
+  std::string const plain_worktree_key =
+      "worktree:" + std::filesystem::weakly_canonical(plain_dir).string();
+  std::string const trailing_worktree_key =
+      "worktree:" + std::filesystem::weakly_canonical(trailing_space_dir).string();
+  DiscussionWorkspaceValidation const validated_wt =
+      validate_discussion_workspace_path(DiscussionLocationInput{
+          .tray_key = trailing_worktree_key,
+          .tray_label = "project ",
+          .workspace_path = trailing_str,
+      });
+  ASSERT_TRUE(validated_wt.location.has_value()) << validated_wt.error.value_or("");
+  DiscussionLocation const& wt_location = require_value(validated_wt.location);
+  EXPECT_EQ(wt_location.tray_key, trailing_worktree_key);
+  EXPECT_NE(wt_location.tray_key, plain_worktree_key);
+  EXPECT_EQ(wt_location.workspace_path, std::filesystem::weakly_canonical(trailing_space_dir));
+
   DiscussionWorkspaceValidation const whitespace_only =
       validate_discussion_workspace_path(DiscussionLocationInput{
           .tray_key = "anonymous:1",
