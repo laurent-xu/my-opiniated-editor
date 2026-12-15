@@ -632,7 +632,8 @@ std::string middle_elide_utf8_wire_text(std::string_view const raw, std::size_t 
 
 std::optional<std::string> serialize_discussion_detail_event(
     Discussion const& discussion, std::optional<std::size_t> const priority_rank,
-    bool const has_live_implementer, std::size_t const max_bytes) {
+    bool const has_live_implementer, std::size_t const max_bytes,
+    std::optional<DiscussionLiveProgress> const& live_progress) {
   constexpr std::size_t MAX_DETAIL_NUDGES = 20U;
   constexpr std::size_t MAX_DETAIL_NUDGE_BYTES = 4096U;
   constexpr std::size_t MAX_DETAIL_HANDOFF_PREVIEW_BYTES = static_cast<std::size_t>(64U) * 1024U;
@@ -687,6 +688,20 @@ std::optional<std::string> serialize_discussion_detail_event(
   }
   if (discussion.active_turn_role.has_value()) {
     out->set_active_turn_role(std::string(discussion_role_wire_name(*discussion.active_turn_role)));
+  }
+  if (discussion.active_turn_started_at.has_value()) {
+    out->set_active_turn_started_at_ms(
+        discussion.active_turn_started_at->milliseconds_since_epoch());
+  }
+  if (live_progress.has_value()) {
+    out->set_live_step_count(live_progress->step_count);
+    if (!live_progress->current_activity.empty()) {
+      out->set_live_activity(sanitize_utf8_wire_text(live_progress->current_activity, 256U));
+    }
+    for (std::string const& item : live_progress->recent_activities) {
+      out->add_live_recent_activities(sanitize_utf8_wire_text(item, 256U));
+    }
+    out->set_live_updated_at_ms(live_progress->updated_at.milliseconds_since_epoch());
   }
   if (discussion.bound_implementer_session_id.has_value()) {
     out->set_bound_implementer_session_id(discussion.bound_implementer_session_id->value());
@@ -1075,6 +1090,11 @@ std::optional<std::string> serialize_discussion_detail_event(
   out->clear_active_turn_provider();
   out->clear_active_turn_provider_label();
   out->clear_active_turn_role();
+  out->clear_active_turn_started_at_ms();
+  out->clear_live_step_count();
+  out->clear_live_activity();
+  out->clear_live_recent_activities();
+  out->clear_live_updated_at_ms();
   out->clear_participants();
   out->clear_bound_implementer_session_id();
   out->clear_bound_implementer_provider();
@@ -1092,6 +1112,24 @@ std::optional<std::string> serialize_discussion_detail_event(
   out->clear_tray_key();
   out->clear_topic();
   return serialize_ui_proto(envelope);
+}
+
+std::optional<std::string> serialize_discussion_progress_event(
+    Discussion const& discussion, DiscussionLiveProgress const& progress) {
+  discussion_wire::DiscussionProgressEvent message;
+  message.set_event("discussionProgress");
+  message.set_discussion_id(discussion.id.value());
+  if (discussion.active_turn_started_at.has_value()) {
+    message.set_active_turn_started_at_ms(
+        discussion.active_turn_started_at->milliseconds_since_epoch());
+  }
+  message.set_live_step_count(progress.step_count);
+  message.set_live_activity(sanitize_utf8_wire_text(progress.current_activity, 256U));
+  for (std::string const& item : progress.recent_activities) {
+    message.add_live_recent_activities(sanitize_utf8_wire_text(item, 256U));
+  }
+  message.set_live_updated_at_ms(progress.updated_at.milliseconds_since_epoch());
+  return serialize_ui_proto(message);
 }
 
 namespace {

@@ -265,6 +265,17 @@ struct DiscussionTurn {
                                        DiscussionTurn const& rhs) = default;
 };
 
+struct DiscussionLiveProgress {
+  std::uint64_t attempt_id = 0U;
+  std::string current_activity;
+  std::vector<std::string> recent_activities;
+  DiscussionTimestamp updated_at = DiscussionTimestamp(0);
+  std::uint32_t step_count = 0U;
+
+  [[nodiscard]] friend bool operator==(DiscussionLiveProgress const& lhs,
+                                       DiscussionLiveProgress const& rhs) = default;
+};
+
 struct Discussion {
   DiscussionId id;
   std::string topic;

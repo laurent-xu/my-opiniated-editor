@@ -769,7 +769,8 @@ void send_open_discussion_event(std::optional<base::FileDescriptor> const view_d
 void send_discussion_detail_event(std::optional<base::FileDescriptor> const view_descriptor,
                                   Discussion const& discussion,
                                   UnifiedQueueCoordinator const& queue,
-                                  AgentSessionRuntime const& agent_runtime) {
+                                  AgentSessionRuntime const& agent_runtime,
+                                  std::optional<DiscussionLiveProgress> const& live_progress) {
   if (!view_descriptor.has_value()) {
     return;
   }
@@ -783,9 +784,20 @@ void send_discussion_detail_event(std::optional<base::FileDescriptor> const view
     }
   }
   QueueItemKey const key{.kind = QueueItemKind::DISCUSSION, .id = discussion.id.value()};
+  send_optional_ui_event(
+      view_descriptor,
+      serialize_discussion_detail_event(discussion, queue.priority_rank(key), has_live_implementer,
+                                        static_cast<std::size_t>(60U) * 1024U, live_progress));
+}
+
+void send_discussion_progress_event(std::optional<base::FileDescriptor> const view_descriptor,
+                                    Discussion const& discussion,
+                                    DiscussionLiveProgress const& progress) {
+  if (!view_descriptor.has_value()) {
+    return;
+  }
   send_optional_ui_event(view_descriptor,
-                         serialize_discussion_detail_event(discussion, queue.priority_rank(key),
-                                                           has_live_implementer));
+                         serialize_discussion_progress_event(discussion, progress));
 }
 
 void send_discussion_decisions_page_event(std::optional<base::FileDescriptor> const view_descriptor,

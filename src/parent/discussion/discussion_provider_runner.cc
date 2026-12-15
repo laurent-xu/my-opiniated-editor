@@ -194,12 +194,11 @@ struct SingleAttemptResult {
   bool canceled = false;
 };
 
-SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
-                                                DiscussionLocation const& location,
-                                                std::string_view const prompt,
-                                                DiscussionProviderCommandConfig const& config,
-                                                std::chrono::milliseconds const timeout_budget,
-                                                std::atomic<bool> const* const cancel_flag) {
+SingleAttemptResult run_single_provider_attempt(
+    AgentProvider const provider, DiscussionLocation const& location, std::string_view const prompt,
+    DiscussionProviderCommandConfig const& config, std::chrono::milliseconds const timeout_budget,
+    std::atomic<bool> const* const cancel_flag,
+    std::function<void(DiscussionLiveProgressUpdate const&)> const& on_progress) {
   DiscussionProviderCommandConfig attempt_config = config;
   attempt_config.turn_timeout = timeout_budget;
   BuiltProviderTurnCommand built =
@@ -211,6 +210,22 @@ SingleAttemptResult run_single_provider_attempt(AgentProvider const provider,
 
   DiscussionSubprocess process =
       DiscussionSubprocess::start(built.argv, location.workspace_path, built.stdin_payload);
+  if (on_progress != nullptr) {
+    std::string last_emitted_summary;
+    process.set_on_stdout_line([provider, &on_progress, last = std::move(last_emitted_summary)](
+                                   std::string_view const line) mutable {
+      std::optional<DiscussionLiveProgressUpdate> const parsed =
+          parse_provider_progress_line(provider, line);
+      if (!parsed.has_value() || parsed->summary.empty()) {
+        return;
+      }
+      if (!parsed->counts_as_step && parsed->summary == last) {
+        return;
+      }
+      last = parsed->summary;
+      on_progress(*parsed);
+    });
+  }
   SubprocessRunOutcome const outcome =
       process.wait_for_completion(timeout_budget, cancel_flag, config.cancel_grace_period);
 
@@ -440,6 +455,7 @@ DiscussionSubprocess::DiscussionSubprocess(DiscussionSubprocess&& other) noexcep
       stdout_tail_ring_bytes(std::exchange(other.stdout_tail_ring_bytes, 0U)),
       stderr_buffer(std::move(other.stderr_buffer)),
       reaped_status(std::exchange(other.reaped_status, std::nullopt)),
+      on_stdout_line(std::move(other.on_stdout_line)),
       group_confirmed_empty(std::exchange(other.group_confirmed_empty, false)),
       canceled(std::exchange(other.canceled, false)) {}
 
@@ -465,6 +481,7 @@ DiscussionSubprocess& DiscussionSubprocess::operator=(DiscussionSubprocess&& oth
   stdout_tail_ring_bytes = std::exchange(other.stdout_tail_ring_bytes, 0U);
   stderr_buffer = std::move(other.stderr_buffer);
   reaped_status = std::exchange(other.reaped_status, std::nullopt);
+  on_stdout_line = std::move(other.on_stdout_line);
   group_confirmed_empty = std::exchange(other.group_confirmed_empty, false);
   canceled = std::exchange(other.canceled, false);
   return *this;
@@ -623,6 +640,9 @@ void DiscussionSubprocess::flush_pending_stdout_tail_line() {
   }
   if (pending_stdout_line.empty()) {
     return;
+  }
+  if (on_stdout_line != nullptr) {
+    on_stdout_line(pending_stdout_line);
   }
   if (pending_stdout_line.size() > MAX_TAIL_RING_BYTES) {
     stdout_oversized_line = true;
@@ -943,8 +963,8 @@ DiscussionTurnExecutionResult execute_discussion_turn(
 
   std::chrono::milliseconds const first_budget =
       std::max(std::chrono::milliseconds(1), remaining_budget());
-  SingleAttemptResult first =
-      run_single_provider_attempt(provider, location, prompt, config, first_budget, cancel_flag);
+  SingleAttemptResult first = run_single_provider_attempt(
+      provider, location, prompt, config, first_budget, cancel_flag, context.on_progress);
   if (first.canceled) {
     return DiscussionTurnExecutionResult{
         .stderr_diagnostics = std::move(first.stderr_diagnostics),
@@ -1002,6 +1022,12 @@ DiscussionTurnExecutionResult execute_discussion_turn(
   }
 
   // Single automatic format/contract-repair retry with full role, point, and schema context.
+  if (context.on_progress != nullptr) {
+    context.on_progress(DiscussionLiveProgressUpdate{
+        .summary = "Repairing JSON trailer format...",
+        .counts_as_step = true,
+    });
+  }
   std::string const repair_prompt = build_discussion_repair_prompt(DiscussionRepairPromptInput{
       .previous_response = *first.response_text,
       .parse_error = parsed.error.value_or("invalid structured trailer"),
@@ -1009,8 +1035,8 @@ DiscussionTurnExecutionResult execute_discussion_turn(
       .turn_number = turn_number,
       .current_points = context.current_points,
   });
-  SingleAttemptResult repair = run_single_provider_attempt(provider, location, repair_prompt,
-                                                           config, repair_budget, cancel_flag);
+  SingleAttemptResult repair = run_single_provider_attempt(
+      provider, location, repair_prompt, config, repair_budget, cancel_flag, context.on_progress);
 
   std::string combined_stderr = first.stderr_diagnostics;
   if (!repair.stderr_diagnostics.empty()) {

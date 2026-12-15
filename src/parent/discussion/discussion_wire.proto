@@ -53,6 +53,9 @@ message DiscussionTurnTrailerWire {
 message CodexJsonlItemWire {
   string type = 1;
   string text = 2;
+  string command = 3;
+  string phase = 4;
+  string status = 5;
 }
 
 message CodexJsonlEventWire {
@@ -74,9 +77,25 @@ message AgyStepToolErrorWire {
   string message = 2;
 }
 
+message AgyStepToolParamsWire {
+  string command_line = 1 [json_name = "CommandLine"];
+  string command = 2;
+  string path = 3 [json_name = "Path"];
+  string absolute_path = 4 [json_name = "AbsolutePath"];
+  string directory_path = 5 [json_name = "DirectoryPath"];
+  string search_path = 6 [json_name = "SearchPath"];
+  string query = 7 [json_name = "Query"];
+  string pattern = 8 [json_name = "Pattern"];
+  string file_path = 9;
+  string lower_path = 10 [json_name = "path"];
+  string lower_query = 11 [json_name = "query"];
+  string lower_pattern = 12 [json_name = "pattern"];
+}
+
 message AgyStepToolInfoWire {
   string name = 1;
   AgyStepToolErrorWire error = 2;
+  AgyStepToolParamsWire parameters = 3;
 }
 
 message AgyStepUpdateWire {
@@ -84,6 +103,7 @@ message AgyStepUpdateWire {
   string step_type = 2;
   string tool_name = 3;
   AgyStepToolInfoWire tool_info = 4;
+  uint32 step_index = 5;
 }
 
 message AgyEnvelopeWire {
@@ -328,11 +348,26 @@ message DiscussionDetailPayload {
   bool handoff_prompt_preview_truncated = 48;
   optional CodingReviewCheckpointEvent active_review_checkpoint = 49;
   bool can_review_diff = 50;
+  optional int64 active_turn_started_at_ms = 51;
+  optional uint32 live_step_count = 52;
+  optional string live_activity = 53;
+  repeated string live_recent_activities = 54;
+  optional int64 live_updated_at_ms = 55;
 }
 
 message DiscussionDetailEvent {
   string event = 1;
   DiscussionDetailPayload discussion = 2;
+}
+
+message DiscussionProgressEvent {
+  string event = 1;
+  string discussion_id = 2;
+  optional int64 active_turn_started_at_ms = 3;
+  uint32 live_step_count = 4;
+  string live_activity = 5;
+  repeated string live_recent_activities = 6;
+  int64 live_updated_at_ms = 7;
 }
 
 message DiscussionDecisionsPageEvent {

@@ -70,6 +70,7 @@ void DiscussionTurnWorker::shutdown_and_join() {
   std::scoped_lock const lock(mutex);
   completed.clear();
   completed_reviews.clear();
+  progress_updates.clear();
 }
 
 bool DiscussionTurnWorker::start_turn(DiscussionTurnWorkerRequest request) {
@@ -107,6 +108,26 @@ bool DiscussionTurnWorker::start_turn(DiscussionTurnWorkerRequest request) {
         context.semantic_validator = [&req](ParsedDiscussionTurnPayload const& candidate) {
           return validate_turn_payload_for_dispatch(req.discussion_snapshot, req.plan.role,
                                                     candidate);
+        };
+        context.on_progress = [this, discussion_id = req.discussion_id,
+                               attempt_id = req.plan.attempt_id,
+                               cancel_flag](DiscussionLiveProgressUpdate const& update) {
+          if (cancel_flag->load()) {
+            return;
+          }
+          {
+            std::scoped_lock const lock(mutex);
+            constexpr std::size_t MAX_QUEUED_PROGRESS = 256U;
+            if (progress_updates.size() >= MAX_QUEUED_PROGRESS) {
+              progress_updates.erase(progress_updates.begin());
+            }
+            progress_updates.push_back(DiscussionTurnWorkerProgress{
+                .discussion_id = discussion_id,
+                .attempt_id = attempt_id,
+                .update = update,
+            });
+          }
+          notify_ready();
         };
         result =
             execute_discussion_turn(req.plan.provider, req.discussion_snapshot.location, prompt,
@@ -212,6 +233,26 @@ bool DiscussionTurnWorker::start_coding_review(CodingReviewWorkerRequest request
           context.semantic_validator = [](ParsedDiscussionTurnPayload const& candidate) {
             return validate_coding_review_turn_payload(candidate);
           };
+          context.on_progress = [this, discussion_id = req.discussion_id,
+                                 attempt_id = req.attempt_id,
+                                 cancel_flag](DiscussionLiveProgressUpdate const& update) {
+            if (cancel_flag->load()) {
+              return;
+            }
+            {
+              std::scoped_lock const lock(mutex);
+              constexpr std::size_t MAX_QUEUED_PROGRESS = 256U;
+              if (progress_updates.size() >= MAX_QUEUED_PROGRESS) {
+                progress_updates.erase(progress_updates.begin());
+              }
+              progress_updates.push_back(DiscussionTurnWorkerProgress{
+                  .discussion_id = discussion_id,
+                  .attempt_id = attempt_id,
+                  .update = update,
+              });
+            }
+            notify_ready();
+          };
           completion.result = execute_discussion_turn(
               req.checkpoint_snapshot.reviewer_provider, req.discussion_snapshot.location, prompt,
               req.pass_number, req.config, cancel_flag.get(), context);
@@ -285,6 +326,9 @@ void DiscussionTurnWorker::cancel(DiscussionId const& discussion_id) {
     std::erase_if(completed_reviews, [&discussion_id](CodingReviewWorkerCompletion const& item) {
       return item.discussion_id == discussion_id;
     });
+    std::erase_if(progress_updates, [&discussion_id](DiscussionTurnWorkerProgress const& item) {
+      return item.discussion_id == discussion_id;
+    });
   }
   reap_finished_workers();
 }
@@ -299,6 +343,7 @@ void DiscussionTurnWorker::cancel_all() {
     std::scoped_lock const lock(mutex);
     completed.clear();
     completed_reviews.clear();
+    progress_updates.clear();
   }
   reap_finished_workers();
 }
@@ -321,6 +366,16 @@ std::vector<CodingReviewWorkerCompletion> DiscussionTurnWorker::take_completed_r
   {
     std::scoped_lock const lock(mutex);
     out.swap(completed_reviews);
+  }
+  return out;
+}
+
+std::vector<DiscussionTurnWorkerProgress> DiscussionTurnWorker::take_progress_updates() {
+  drain_notifications();
+  std::vector<DiscussionTurnWorkerProgress> out;
+  {
+    std::scoped_lock const lock(mutex);
+    out.swap(progress_updates);
   }
   return out;
 }

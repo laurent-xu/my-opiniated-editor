@@ -52,7 +52,9 @@ struct SubprocessRunOutcome {
 struct DiscussionTurnExecutionContext {
   DiscussionTurnRole role = DiscussionTurnRole::PROPOSER;
   std::vector<DiscussionDecisionPoint> current_points;
-  std::function<std::optional<std::string>(ParsedDiscussionTurnPayload const&)> semantic_validator;
+  std::function<std::optional<std::string>(ParsedDiscussionTurnPayload const&)> semantic_validator =
+      nullptr;
+  std::function<void(DiscussionLiveProgressUpdate const&)> on_progress = nullptr;
 };
 
 struct DiscussionTurnExecutionResult {
@@ -84,6 +86,9 @@ class DiscussionSubprocess {
                                                   std::optional<std::string> stdin_payload);
 
   [[nodiscard]] base::ProcessId process_id() const noexcept { return child_pid; }
+  void set_on_stdout_line(std::function<void(std::string_view)> callback) {
+    on_stdout_line = std::move(callback);
+  }
 
   void pump_io();
   [[nodiscard]] bool try_reap();
@@ -122,6 +127,7 @@ class DiscussionSubprocess {
   std::size_t stdout_tail_ring_bytes = 0U;
   std::string stderr_buffer;
   std::optional<process::ProcessExitStatus> reaped_status = std::nullopt;
+  std::function<void(std::string_view)> on_stdout_line;
   bool group_confirmed_empty = false;
   bool canceled = false;
 };

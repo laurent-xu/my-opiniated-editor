@@ -12151,6 +12151,147 @@ async function testDesktopSlice4QuoteIntoDiscussion() {
   }
 }
 
+async function testDesktopAndMobileLiveTurnProgressBanner() {
+  for (const isMobile of [false, true]) {
+    const env = createBrowserEnv(isMobile ? MOBILE_HTML : BROWSER_HTML);
+    try {
+      if (isMobile) {
+        vm.runInContext(MOBILE_JS, env.ctx);
+      } else {
+        vm.runInContext(BROWSER_DISCUSSION_JS, env.ctx);
+        vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      const ws = env.sockets[0];
+      ws.simulateOpen();
+      const startedAt = Date.now() - 75000;
+      ws.simulateFrame(
+        BRIDGE_PARENT_STATUS,
+        JSON.stringify({
+          type: "parent.status",
+          trayKey: "worktree:/tmp/repo",
+          trayLabel: "repo",
+          overlay: "none",
+          paneView: { focusedPane: "1" },
+          agentQueue: {
+            sidePaneOpen: true,
+            openDiscussionId: "disc-prog",
+            sessions: [
+              {
+                kind: "discussion",
+                id: "disc-prog",
+                topic: "Live progress check",
+                state: "working",
+                stateLabel: "Working",
+                summaryRevision: 1,
+              },
+            ],
+          },
+          panes: [
+            {
+              trayKey: "worktree:/tmp/repo",
+              trayLabel: "repo",
+              paneId: "1",
+              busy: false,
+              focused: true,
+              activeTray: true,
+            },
+          ],
+        }),
+      );
+      if (isMobile) {
+        selectMobileQueueItem(env, "Live progress check", "mobile-tab-agents");
+      }
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionDetail",
+          discussion: {
+            id: "disc-prog",
+            topic: "Live progress check",
+            trayKey: "worktree:/tmp/repo",
+            trayLabel: "repo",
+            workspacePath: "/tmp/repo",
+            isGitRepository: true,
+            state: "working",
+            stateLabel: "Working",
+            resolutionStatus: "inProgress",
+            resolutionLabel: "In progress",
+            burstInProgress: true,
+            burstNumber: 1,
+            turnCount: 0,
+            summaryRevision: 1,
+            activeTurnProvider: "antigravity",
+            activeTurnProviderLabel: "Agy",
+            activeTurnRole: "proposer",
+            activeTurnStartedAtMs: String(startedAt),
+            liveStepCount: 1,
+            liveActivity: "view_file: discussion/discussion.h",
+            liveRecentActivities: ["view_file: discussion/discussion.h"],
+            liveUpdatedAtMs: String(Date.now()),
+            participants: [
+              { wire: "antigravity", label: "Agy" },
+              { wire: "codex", label: "Codex" },
+            ],
+            points: [],
+            batchedUserDecisions: [],
+            curatedTrail: [],
+            nudges: [],
+          },
+        }),
+      );
+
+      const banner = env.document.getElementById(
+        isMobile ? "mobile-discussion-banner" : "discussion-status-banner",
+      );
+      assert.ok(banner && !banner.hidden, "working banner must be visible");
+      assert.ok(
+        banner.textContent.includes("1m ") &&
+          banner.textContent.includes("1 step") &&
+          banner.textContent.includes("view_file: discussion/discussion.h"),
+        `Initial live banner must show elapsed time, step count, and activity; got: ${banner.textContent}`,
+      );
+
+      // Keep user draft intact across live discussionProgress updates.
+      const draftEl = env.document.getElementById(
+        isMobile ? "mobile-compose-input" : "discussion-nudge-input",
+      );
+      draftEl.value = "unsent nudge draft";
+
+      ws.simulateFrame(
+        BRIDGE_UI_EVENT,
+        JSON.stringify({
+          event: "discussionProgress",
+          discussionId: "disc-prog",
+          activeTurnStartedAtMs: String(startedAt),
+          liveStepCount: 2,
+          liveActivity: "run_command: rg -n poll_completed_turns",
+          liveRecentActivities: [
+            "view_file: discussion/discussion.h",
+            "run_command: rg -n poll_completed_turns",
+          ],
+          liveUpdatedAtMs: String(Date.now()),
+        }),
+      );
+
+      assert.ok(
+        banner.textContent.includes("2 steps") &&
+          banner.textContent.includes("run_command: rg -n poll_completed_turns") &&
+          banner.textContent.includes("view_file: discussion/discussion.h"),
+        `Updated live banner must show 2 steps, current activity, and recent trail; got: ${banner.textContent}`,
+      );
+      assert.equal(
+        draftEl.value,
+        "unsent nudge draft",
+        "discussionProgress event must never disturb unsent user draft",
+      );
+    } finally {
+      env.cleanup();
+    }
+  }
+}
+
 async function main() {
   testJsSyntaxValidation();
   testDesktopDiscussionControllerBehavior();
@@ -12174,6 +12315,7 @@ async function main() {
   await testDesktopAndMobileRound15Hardening();
   await testDesktopAndMobileSlice3CodingReviewUi();
   await testDesktopSlice4QuoteIntoDiscussion();
+  await testDesktopAndMobileLiveTurnProgressBanner();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 

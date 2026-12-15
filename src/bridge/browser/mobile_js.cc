@@ -193,6 +193,7 @@ std::string mobile_js() {
   let mobileReconnectSyncPending = false;
   let mobileAuthorityPending = true;
   let activeDiscussionDetail = null;
+  let mobileDiscussionElapsedTimer = null;
   let discussionTranscriptExpanded = false;
   let discussionTranscriptLoading = false;
   let mobileTranscriptRetryOnOpen = false;
@@ -2043,6 +2044,132 @@ std::string mobile_js() {
     bindMobileHandoffTargetFromDetail(mobileHandoffTarget.latestDetail, true);
   }
 
+  function stopMobileDiscussionElapsedTimer() {
+    if (mobileDiscussionElapsedTimer !== null) {
+      clearInterval(mobileDiscussionElapsedTimer);
+      mobileDiscussionElapsedTimer = null;
+    }
+  }
+
+  function renderMobileDiscussionBanner(detailObj) {
+    if (!discussionBannerEl) {
+      return;
+    }
+    if (!detailObj) {
+      stopMobileDiscussionElapsedTimer();
+      discussionBannerEl.hidden = true;
+      return;
+    }
+    const formatMobileElapsed = (startedAtMs) => {
+      const started = Number(startedAtMs || 0);
+      if (!Number.isFinite(started) || started <= 0) {
+        return "";
+      }
+      const totalSeconds = Math.max(0, Math.floor((Date.now() - started) / 1000));
+      const minutes = Math.floor(totalSeconds / 60);
+      const seconds = totalSeconds % 60;
+      return minutes <= 0 ? `${seconds}s` : `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+    };
+
+    const bannerParts = [];
+    let bannerCls = "mobile-discussion-banner";
+    const isWorking = detailObj.state === "working";
+    if (isWorking) {
+      const provLabel = detailObj.activeTurnProviderLabel ||
+        detailObj.activeTurnProvider || "Agent";
+      const parts = [`Running: ${provLabel} (${detailObj.activeTurnRole || "turn"})`];
+      const elapsed = formatMobileElapsed(detailObj.activeTurnStartedAtMs);
+      if (elapsed) {
+        parts.push(elapsed);
+      }
+      const stepCount = Number(detailObj.liveStepCount || 0);
+      if (stepCount > 0) {
+        parts.push(`${stepCount} ${stepCount === 1 ? "step" : "steps"}`);
+      }
+      bannerParts.push(parts.join(" \u00b7 "));
+    }
+    if (detailObj.paused) {
+      bannerParts.push("Paused");
+      bannerCls += " banner-warn";
+    }
+    if (detailObj.needsActionReason) {
+      bannerParts.push(detailObj.needsActionReason);
+      bannerCls += " banner-alert";
+    }
+    if (detailObj.statusDetail) {
+      bannerParts.push(detailObj.statusDetail);
+    }
+    const savedDiscNotice = mobileDiscussionNoticeById.get(detailObj.id) || "";
+    if (savedDiscNotice) {
+      bannerParts.push(savedDiscNotice);
+      bannerCls += " banner-alert";
+    }
+    if (detailObj.summaryTruncated) {
+      bannerParts.push("Summary compacted for transport; open transcript for full detail");
+    }
+    const liveActivity = isWorking && typeof detailObj.liveActivity === "string"
+      ? detailObj.liveActivity.trim()
+      : "";
+    const liveRecent = isWorking && Array.isArray(detailObj.liveRecentActivities)
+      ? detailObj.liveRecentActivities.filter((entry) => typeof entry === "string" && entry.trim().length > 0)
+      : [];
+
+    const shouldTick = Boolean(
+      selectedDiscussionId && detailObj.id === selectedDiscussionId &&
+      isWorking && Number(detailObj.activeTurnStartedAtMs || 0) > 0,
+    );
+    if (!shouldTick) {
+      stopMobileDiscussionElapsedTimer();
+    } else if (mobileDiscussionElapsedTimer === null) {
+      mobileDiscussionElapsedTimer = setInterval(() => {
+        if (!selectedDiscussionId || !activeDiscussionDetail ||
+            activeDiscussionDetail.id !== selectedDiscussionId ||
+            activeDiscussionDetail.state !== "working") {
+          stopMobileDiscussionElapsedTimer();
+          return;
+        }
+        renderMobileDiscussionBanner(activeDiscussionDetail);
+      }, 1000);
+    }
+
+    discussionBannerEl.replaceChildren();
+    if (bannerParts.length > 0 || liveActivity) {
+      discussionBannerEl.className = bannerCls;
+      if (bannerParts.length > 0) {
+        const line = document.createElement("div");
+        if (isWorking) {
+          const dot = document.createElement("span");
+          dot.className = "m-disc-live-dot";
+          dot.setAttribute("aria-hidden", "true");
+          line.append(dot);
+        }
+        const span = document.createElement("span");
+        span.textContent = bannerParts.join(" \u00b7 ");
+        line.append(span);
+        discussionBannerEl.append(line);
+      }
+      if (liveActivity) {
+        const act = document.createElement("div");
+        act.className = "m-disc-live-activity";
+        act.textContent = `\u25b8 ${liveActivity}`;
+        discussionBannerEl.append(act);
+      }
+      if (liveRecent.length > 1) {
+        const trail = document.createElement("div");
+        trail.className = "m-disc-live-trail";
+        for (const item of liveRecent.slice(0, -1).slice(-3)) {
+          const row = document.createElement("div");
+          row.textContent = `\u00b7 ${item}`;
+          trail.append(row);
+        }
+        discussionBannerEl.append(trail);
+      }
+      discussionBannerEl.hidden = false;
+    } else {
+      discussionBannerEl.hidden = true;
+    }
+  }
+
   function renderMobileDiscussionView() {
     if (!discussionViewEl || !discussionBarEl || !discussionBannerEl || !discussionBodyEl) {
       return;
@@ -2053,7 +2180,7 @@ std::string mobile_js() {
       ? activeDiscussionDetail
       : null;
     if (!detail) {
-      discussionBannerEl.hidden = true;
+      renderMobileDiscussionBanner(null);
       const loading = document.createElement("p");
       loading.className = "notify-status";
       loading.textContent = selectedDiscussionId
@@ -2141,37 +2268,7 @@ std::string mobile_js() {
       );
     }
 
-    const bannerParts = [];
-    let bannerCls = "mobile-discussion-banner";
-    if (detail.state === "working" && detail.activeTurnProviderLabel) {
-      bannerParts.push(`Running: ${detail.activeTurnProviderLabel} (${detail.activeTurnRole || "turn"})...`);
-    }
-    if (detail.paused) {
-      bannerParts.push("Paused");
-      bannerCls += " banner-warn";
-    }
-    if (detail.needsActionReason) {
-      bannerParts.push(detail.needsActionReason);
-      bannerCls += " banner-alert";
-    }
-    if (detail.statusDetail) {
-      bannerParts.push(detail.statusDetail);
-    }
-    const savedDiscNotice = mobileDiscussionNoticeById.get(detail.id) || "";
-    if (savedDiscNotice) {
-      bannerParts.push(savedDiscNotice);
-      bannerCls += " banner-alert";
-    }
-    if (detail.summaryTruncated) {
-      bannerParts.push("Summary compacted for transport; open transcript for full detail");
-    }
-    if (bannerParts.length > 0) {
-      discussionBannerEl.className = bannerCls;
-      discussionBannerEl.textContent = bannerParts.join(" \u00b7 ");
-      discussionBannerEl.hidden = false;
-    } else {
-      discussionBannerEl.hidden = true;
-    }
+    renderMobileDiscussionBanner(detail);
 
     // 1. Brief card
     const briefCard = document.createElement("div");
@@ -5031,6 +5128,24 @@ std::string mobile_js() {
                   renderMobileDiscussionView();
                 }
               }
+            }
+          } else if (uiEvent && uiEvent.event === "discussionProgress" && uiEvent.discussionId) {
+            if (selectedDiscussionId === uiEvent.discussionId && activeDiscussionDetail &&
+                activeDiscussionDetail.id === uiEvent.discussionId) {
+              if (uiEvent.activeTurnStartedAtMs !== undefined &&
+                  uiEvent.activeTurnStartedAtMs !== null) {
+                activeDiscussionDetail.activeTurnStartedAtMs = uiEvent.activeTurnStartedAtMs;
+              }
+              activeDiscussionDetail.liveStepCount = Number(uiEvent.liveStepCount || 0);
+              activeDiscussionDetail.liveActivity = typeof uiEvent.liveActivity === "string"
+                ? uiEvent.liveActivity
+                : "";
+              activeDiscussionDetail.liveRecentActivities =
+                Array.isArray(uiEvent.liveRecentActivities) ? uiEvent.liveRecentActivities : [];
+              if (uiEvent.liveUpdatedAtMs !== undefined && uiEvent.liveUpdatedAtMs !== null) {
+                activeDiscussionDetail.liveUpdatedAtMs = uiEvent.liveUpdatedAtMs;
+              }
+              renderMobileDiscussionBanner(activeDiscussionDetail);
             }
           } else if (uiEvent && uiEvent.event === "discussionDetail" && uiEvent.discussion) {
             const next = uiEvent.discussion;

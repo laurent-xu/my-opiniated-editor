@@ -2088,6 +2088,55 @@ body {
   color: #9ed2fc;
 }
 
+.disc-live-dot {
+  animation: disc-live-pulse 1.4s ease-in-out infinite;
+  background: #67c3ff;
+  border-radius: 999px;
+  display: inline-block;
+  height: 7px;
+  margin-right: 7px;
+  vertical-align: middle;
+  width: 7px;
+}
+
+@keyframes disc-live-pulse {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+.disc-live-activity {
+  color: #d6ecff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.disc-live-trail {
+  color: #88b5d6;
+  display: flex;
+  flex-direction: column;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  gap: 2px;
+  margin-top: 4px;
+  padding-left: 12px;
+}
+
+.disc-live-trail-item {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .disc-banner-warn {
   background: #272013;
   border-bottom-color: #6b5323;

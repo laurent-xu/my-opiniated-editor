@@ -244,39 +244,60 @@ bool open_discussion_in_ui(TrayManager& trays, ParentCommandDispatcher& dispatch
   services.discussion.manager.set_open_discussion(id);
   ++services.user_navigation_epoch;
   send_open_discussion_event(channels.view, id, quoted);
-  send_discussion_detail_event(channels.view, *existing, services.discussion.queue, agent.runtime);
+  send_discussion_detail_event(channels.view, *existing, services.discussion.queue, agent.runtime,
+                               services.discussion.manager.live_progress(id));
   return true;
 }
 
 bool poll_completed_discussion_turns(TrayManager& trays, ParentCommandDispatcher const& dispatcher,
                                      AgentContext& agent, WorkspaceServices& services,
                                      ParentChannels const channels, bool const browser_pane_view) {
-  std::vector<DiscussionId> const changed =
-      services.discussion.manager.poll_completed_turns(current_discussion_timestamp());
-  if (changed.empty()) {
+  DiscussionTimestamp const now = current_discussion_timestamp();
+  std::vector<DiscussionId> const changed = services.discussion.manager.poll_completed_turns(now);
+  std::vector<DiscussionId> const progress_changed =
+      services.discussion.manager.poll_live_progress(now);
+  if (changed.empty() && progress_changed.empty()) {
     return false;
   }
-  for (DiscussionId const& id : changed) {
-    invalidate_pending_handoffs_for_discussion(
-        trays, dispatcher, agent, services, id,
-        "Discussion updated while implementer was preparing; refresh preview before handing off.",
-        channels);
-  }
-  services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
-  reload_agent_overlay_if_open(agent, services);
-  publish_parent_status(trays, dispatcher, agent, services, channels.status);
   std::optional<DiscussionId> const open_id = services.discussion.manager.open_discussion_id();
-  for (DiscussionId const& id : changed) {
+  if (!changed.empty()) {
+    for (DiscussionId const& id : changed) {
+      invalidate_pending_handoffs_for_discussion(
+          trays, dispatcher, agent, services, id,
+          "Discussion updated while implementer was preparing; refresh preview before handing off.",
+          channels);
+    }
+    services.discussion.queue.sync_from_sources(agent.runtime, services.discussion.manager);
+    reload_agent_overlay_if_open(agent, services);
+    publish_parent_status(trays, dispatcher, agent, services, channels.status);
+    for (DiscussionId const& id : changed) {
+      if (open_id.has_value() && *open_id == id) {
+        if (Discussion const* const detail = services.discussion.manager.find(id);
+            detail != nullptr) {
+          send_discussion_detail_event(channels.view, *detail, services.discussion.queue,
+                                       agent.runtime,
+                                       services.discussion.manager.live_progress(id));
+        }
+      }
+    }
+    if (agent.overlay != nullptr) {
+      redraw_active_surface(trays, agent, services, browser_pane_view);
+    }
+  }
+  for (DiscussionId const& id : progress_changed) {
+    if (std::ranges::find(changed, id) != changed.end()) {
+      continue;
+    }
     if (open_id.has_value() && *open_id == id) {
       if (Discussion const* const detail = services.discussion.manager.find(id);
           detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, services.discussion.queue,
-                                     agent.runtime);
+        if (std::optional<DiscussionLiveProgress> const progress =
+                services.discussion.manager.live_progress(id);
+            progress.has_value()) {
+          send_discussion_progress_event(channels.view, *detail, *progress);
+        }
       }
     }
-  }
-  if (agent.overlay != nullptr) {
-    redraw_active_surface(trays, agent, services, browser_pane_view);
   }
   return true;
 }
@@ -683,7 +704,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     }
     if (target.has_value()) {
       if (Discussion const* const detail = manager.find(*target); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime,
+                                     manager.live_progress(*target));
       }
     }
   } else if (kind == "loadDecisions") {
@@ -861,7 +883,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
               "Discussion nudged before pending handoff launched; refresh preview.", channels);
           reload_agent_overlay_if_open(agent, services);
           if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-            send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+            send_discussion_detail_event(channels.view, *detail, queue, agent.runtime,
+                                         manager.live_progress(*id));
           }
           send_discussion_nudge_result_event(channels.view, DiscussionNudgeResultEventInput{
                                                                 .request_id = action.request_id,
@@ -880,7 +903,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
     if (std::optional<DiscussionId> const id = parse_discussion_id(action.discussion_id);
         id.has_value() && manager.pause(*id)) {
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime,
+                                     manager.live_progress(*id));
       }
       publish = true;
     }
@@ -891,7 +915,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
           trays, dispatcher, agent, services, *id,
           "Discussion resumed before pending handoff launched; refresh preview.", channels);
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime,
+                                     manager.live_progress(*id));
       }
       publish = true;
     }
@@ -902,7 +927,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
           trays, dispatcher, agent, services, *id,
           "Discussion changed before pending handoff launched; refresh preview.", channels);
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime,
+                                     manager.live_progress(*id));
       }
       publish = true;
     }
@@ -913,7 +939,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
           trays, dispatcher, agent, services, *id,
           "Discussion retried before pending handoff launched; refresh preview.", channels);
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime,
+                                     manager.live_progress(*id));
       }
       publish = true;
     }
@@ -1016,7 +1043,8 @@ bool handle_discussion_browser_action(TrayManager& trays, ParentCommandDispatche
         redraw = agent.overlay != nullptr;
       }
       if (Discussion const* const detail = manager.find(*id); detail != nullptr) {
-        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime);
+        send_discussion_detail_event(channels.view, *detail, queue, agent.runtime,
+                                     manager.live_progress(*id));
       }
       publish = true;
     }

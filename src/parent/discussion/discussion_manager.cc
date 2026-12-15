@@ -1453,6 +1453,37 @@ bool DiscussionManager::try_persist(std::string_view const context) {
   }
 }
 
+void DiscussionManager::seed_live_progress(DiscussionId const& id, std::uint64_t const attempt_id,
+                                           std::string initial_activity,
+                                           DiscussionTimestamp const now) {
+  DiscussionLiveProgress progress{
+      .attempt_id = attempt_id,
+      .current_activity = std::move(initial_activity),
+      .recent_activities = {},
+      .updated_at = now,
+      .step_count = 0U,
+  };
+  live_progress_by_id.insert_or_assign(id.value(), std::move(progress));
+}
+
+void DiscussionManager::clear_live_progress(DiscussionId const& id) {
+  live_progress_by_id.erase(id.value());
+}
+
+std::optional<DiscussionLiveProgress> DiscussionManager::live_progress(
+    DiscussionId const& id) const {
+  Discussion const* const discussion = find(id);
+  if (discussion == nullptr || discussion->state != AgentSessionState::WORKING ||
+      discussion->active_attempt_id == 0U) {
+    return std::nullopt;
+  }
+  auto const it = live_progress_by_id.find(id.value());
+  if (it == live_progress_by_id.end() || it->second.attempt_id != discussion->active_attempt_id) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
 bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTimestamp const now) {
   if (worker->has_in_flight(discussion.id)) {
     return false;
@@ -1510,6 +1541,7 @@ bool DiscussionManager::maybe_dispatch_next(Discussion& discussion, DiscussionTi
     static_cast<void>(try_persist("worker start failure"));
     return false;
   }
+  seed_live_progress(discussion.id, dispatched_attempt_id, "Starting turn...", now);
   return true;
 }
 
@@ -1591,6 +1623,7 @@ std::vector<DiscussionId> DiscussionManager::poll_completed_turns(DiscussionTime
     if (!accepted) {
       continue;
     }
+    clear_live_progress(discussion->id);
     if (pending_archive.has_value() && pending_archive->id == discussion->id &&
         discussion->state != AgentSessionState::WORKING) {
       pending_archive.reset();
@@ -1655,6 +1688,7 @@ std::vector<DiscussionId> DiscussionManager::poll_completed_turns(DiscussionTime
     if (!accepted) {
       continue;
     }
+    clear_live_progress(discussion->id);
     if (pending_archive.has_value() && pending_archive->id == discussion->id &&
         discussion->state != AgentSessionState::WORKING) {
       pending_archive.reset();
@@ -1674,6 +1708,47 @@ std::vector<DiscussionId> DiscussionManager::poll_completed_turns(DiscussionTime
       if (std::ranges::find(changed, discussion.id) == changed.end()) {
         changed.push_back(discussion.id);
       }
+    }
+  }
+  return changed;
+}
+
+std::vector<DiscussionId> DiscussionManager::poll_live_progress(DiscussionTimestamp const now) {
+  std::vector<DiscussionTurnWorkerProgress> updates = worker->take_progress_updates();
+  std::vector<DiscussionId> changed;
+  constexpr std::size_t MAX_RECENT_ACTIVITIES = 6U;
+  for (DiscussionTurnWorkerProgress& item : updates) {
+    Discussion const* const discussion = find(item.discussion_id);
+    if (discussion == nullptr || discussion->state != AgentSessionState::WORKING ||
+        discussion->active_attempt_id == 0U || discussion->active_attempt_id != item.attempt_id) {
+      continue;
+    }
+    if (item.update.summary.empty()) {
+      continue;
+    }
+    DiscussionLiveProgress& entry = live_progress_by_id[discussion->id.value()];
+    if (entry.attempt_id != item.attempt_id) {
+      entry = DiscussionLiveProgress{
+          .attempt_id = item.attempt_id,
+          .current_activity = {},
+          .recent_activities = {},
+          .updated_at = now,
+          .step_count = 0U,
+      };
+    }
+    if (item.update.counts_as_step) {
+      ++entry.step_count;
+    }
+    entry.current_activity = item.update.summary;
+    entry.updated_at = now;
+    if (entry.recent_activities.empty() || entry.recent_activities.back() != item.update.summary) {
+      entry.recent_activities.push_back(std::move(item.update.summary));
+      if (entry.recent_activities.size() > MAX_RECENT_ACTIVITIES) {
+        entry.recent_activities.erase(entry.recent_activities.begin());
+      }
+    }
+    if (std::ranges::find(changed, discussion->id) == changed.end()) {
+      changed.push_back(discussion->id);
     }
   }
   return changed;
@@ -1729,6 +1804,7 @@ bool DiscussionManager::cancel_active_turn(DiscussionId const& id, DiscussionTim
     return false;
   }
   worker->cancel(id);
+  clear_live_progress(id);
   if (!cancel_active_coding_review_pass(*discussion, now)) {
     cancel_active_discussion_turn(*discussion, now);
   }
@@ -1967,6 +2043,8 @@ CodingReviewStartResult DiscussionManager::start_coding_review(
     static_cast<void>(try_persist("rollback failed coding review dispatch"));
     return {.error = "Unable to start coding review worker."};
   }
+  seed_live_progress(discussion->id, started.attempt_id,
+                     "Capturing workspace diff & starting review...", now);
   return started;
 }
 
@@ -2066,16 +2144,19 @@ DiscussionManager::ReviewReplyDispatchResult DiscussionManager::handle_implement
         }
         test_excerpt = t_out.str();
       }
-      static_cast<void>(worker->start_coding_review(CodingReviewWorkerRequest{
-          .discussion_id = target->id,
-          .checkpoint_id = latest->id,
-          .pass_number = outcome.next_pass_number,
-          .attempt_id = outcome.next_attempt_id,
-          .discussion_snapshot = *target,
-          .checkpoint_snapshot = *latest,
-          .test_output = std::move(test_excerpt),
-          .config = provider_config,
-      }));
+      if (worker->start_coding_review(CodingReviewWorkerRequest{
+              .discussion_id = target->id,
+              .checkpoint_id = latest->id,
+              .pass_number = outcome.next_pass_number,
+              .attempt_id = outcome.next_attempt_id,
+              .discussion_snapshot = *target,
+              .checkpoint_snapshot = *latest,
+              .test_output = std::move(test_excerpt),
+              .config = provider_config,
+          })) {
+        seed_live_progress(target->id, outcome.next_attempt_id,
+                           "Capturing updated diff & starting re-review...", now);
+      }
     }
   }
   return {.ok = true, .text = "accepted", .error = {}, .updated_discussion_id = target->id};

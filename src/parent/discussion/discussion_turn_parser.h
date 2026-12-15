@@ -58,7 +58,15 @@ struct ParsedDiscussionTurnResult {
   std::optional<std::string> error = std::nullopt;
 };
 
+struct DiscussionLiveProgressUpdate {
+  std::string summary;
+  bool counts_as_step = false;
+};
+
 [[nodiscard]] bool detect_tool_denial_in_stderr(std::string_view stderr_bytes) noexcept;
+
+[[nodiscard]] std::optional<DiscussionLiveProgressUpdate> parse_provider_progress_line(
+    AgentProvider provider, std::string_view line);
 
 [[nodiscard]] ProviderResponseExtraction extract_provider_response(
     ProviderResponseInput const& input);

@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "src/base/file_descriptor.h"
@@ -199,6 +200,8 @@ class DiscussionManager {
       DiscussionTimestamp now, std::optional<std::string> ledger_item_id = std::nullopt);
 
   [[nodiscard]] std::vector<DiscussionId> poll_completed_turns(DiscussionTimestamp now);
+  [[nodiscard]] std::vector<DiscussionId> poll_live_progress(DiscussionTimestamp now);
+  [[nodiscard]] std::optional<DiscussionLiveProgress> live_progress(DiscussionId const& id) const;
 
   [[nodiscard]] bool nudge(DiscussionId const& id, std::string message,
                            std::vector<std::string> const& answered_decision_ids,
@@ -316,11 +319,16 @@ class DiscussionManager {
   bool maybe_dispatch_next(Discussion& discussion, DiscussionTimestamp now);
   bool try_persist(std::string_view context);
 
+  void seed_live_progress(DiscussionId const& id, std::uint64_t attempt_id,
+                          std::string initial_activity, DiscussionTimestamp now);
+  void clear_live_progress(DiscussionId const& id);
+
   DiscussionStore store;
   std::vector<Discussion> discussions;
   std::vector<std::string> persisted_unified_priority_order;
   DiscussionProviderCommandConfig provider_config;
   std::unique_ptr<DiscussionTurnWorker> worker;
+  std::unordered_map<std::string, DiscussionLiveProgress> live_progress_by_id;
   std::uint64_t next_sequence = 1U;
   std::uint64_t next_archive_generation = 1U;
   std::optional<DiscussionId> open_id;

@@ -892,6 +892,211 @@ ParsedDiscussionTurnResult parse_discussion_turn_trailer(AgentProvider const pro
   return {.payload = std::move(payload), .error = std::nullopt};
 }
 
+namespace {
+
+std::string compact_progress_text(std::string_view const raw, std::size_t const max_chars = 120U) {
+  std::string out;
+  out.reserve(std::min(raw.size(), max_chars + 3U));
+  bool prev_space = true;
+  for (char const ch : raw) {
+    auto const uch = static_cast<unsigned char>(ch);
+    if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+      if (!prev_space && !out.empty()) {
+        out.push_back(' ');
+        prev_space = true;
+      }
+      continue;
+    }
+    if (uch < 0x20U || uch == 0x7fU) {
+      continue;
+    }
+    if (out.size() >= max_chars) {
+      while (!out.empty() && out.back() == ' ') {
+        out.pop_back();
+      }
+      // Trim trailing incomplete UTF-8 continuation bytes.
+      while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xc0U) == 0x80U) {
+        out.pop_back();
+      }
+      if (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xc0U) == 0xc0U) {
+        out.pop_back();
+      }
+      out.append("...");
+      return out;
+    }
+    out.push_back(ch);
+    prev_space = false;
+  }
+  while (!out.empty() && out.back() == ' ') {
+    out.pop_back();
+  }
+  return out;
+}
+
+std::string short_path_hint(std::string_view const raw_path) {
+  std::string_view path = raw_path;
+  while (path.size() > 1U && path.back() == '/') {
+    path.remove_suffix(1U);
+  }
+  std::size_t const last_slash = path.rfind('/');
+  if (last_slash == std::string_view::npos || last_slash == 0U) {
+    return compact_progress_text(path, 80U);
+  }
+  std::size_t const prev_slash = path.rfind('/', last_slash - 1U);
+  std::string_view const tail =
+      prev_slash == std::string_view::npos ? path : path.substr(prev_slash + 1U);
+  return compact_progress_text(tail, 80U);
+}
+
+std::string strip_codex_shell_wrapper(std::string_view const raw_command) {
+  std::string_view cmd = raw_command;
+  // Codex executes commands as e.g. `/run/current-system/sw/bin/zsh -lc 'rg -n foo'`
+  for (std::string_view const marker : {" -lc ", " -c "}) {
+    std::size_t const pos = cmd.find(marker);
+    if (pos != std::string_view::npos) {
+      std::string_view inner = cmd.substr(pos + marker.size());
+      while (!inner.empty() && inner.front() == ' ') {
+        inner.remove_prefix(1U);
+      }
+      if (inner.size() >= 2U && ((inner.front() == '\'' && inner.back() == '\'') ||
+                                 (inner.front() == '"' && inner.back() == '"'))) {
+        inner = inner.substr(1U, inner.size() - 2U);
+      }
+      cmd = inner;
+      break;
+    }
+  }
+  return compact_progress_text(cmd, 100U);
+}
+
+}  // namespace
+
+std::optional<DiscussionLiveProgressUpdate> parse_provider_progress_line(
+    AgentProvider const provider, std::string_view const line) {
+  std::string const trimmed = trim_sv(line);
+  if (trimmed.empty() || trimmed.front() != '{') {
+    return std::nullopt;
+  }
+
+  google::protobuf::json::ParseOptions parse_options;
+  parse_options.ignore_unknown_fields = true;
+
+  if (provider == AgentProvider::ANTIGRAVITY) {
+    discussion_wire::AgyEnvelopeWire envelope;
+    if (!google::protobuf::json::JsonStringToMessage(trimmed, &envelope, parse_options).ok()) {
+      return std::nullopt;
+    }
+    if (envelope.event() == "init") {
+      return DiscussionLiveProgressUpdate{.summary = "Session initialized",
+                                          .counts_as_step = false};
+    }
+    if (envelope.event() == "step_update" && envelope.has_step_update()) {
+      discussion_wire::AgyStepUpdateWire const& update = envelope.step_update();
+      std::string const step_type = lowercase_ascii(update.step_type());
+      std::string const state = uppercase_ascii(update.state());
+      if (step_type == "tool" && state == "ACTIVE") {
+        std::string tool_name = update.tool_name();
+        if (tool_name.empty() && update.has_tool_info()) {
+          tool_name = update.tool_info().name();
+        }
+        if (tool_name.empty()) {
+          tool_name = "tool";
+        }
+        std::string detail;
+        if (update.has_tool_info() && update.tool_info().has_parameters()) {
+          discussion_wire::AgyStepToolParamsWire const& params = update.tool_info().parameters();
+          if (!params.command_line().empty()) {
+            detail = compact_progress_text(params.command_line(), 90U);
+          } else if (!params.command().empty()) {
+            detail = compact_progress_text(params.command(), 90U);
+          } else if (!params.absolute_path().empty()) {
+            detail = short_path_hint(params.absolute_path());
+          } else if (!params.path().empty()) {
+            detail = short_path_hint(params.path());
+          } else if (!params.file_path().empty()) {
+            detail = short_path_hint(params.file_path());
+          } else if (!params.lower_path().empty()) {
+            detail = short_path_hint(params.lower_path());
+          } else if (!params.directory_path().empty()) {
+            detail = short_path_hint(params.directory_path());
+          } else if (!params.search_path().empty()) {
+            detail = short_path_hint(params.search_path());
+          } else if (!params.query().empty()) {
+            detail = "\"" + compact_progress_text(params.query(), 70U) + "\"";
+          } else if (!params.lower_query().empty()) {
+            detail = "\"" + compact_progress_text(params.lower_query(), 70U) + "\"";
+          } else if (!params.pattern().empty()) {
+            detail = "\"" + compact_progress_text(params.pattern(), 70U) + "\"";
+          } else if (!params.lower_pattern().empty()) {
+            detail = "\"" + compact_progress_text(params.lower_pattern(), 70U) + "\"";
+          }
+        }
+        std::string summary = detail.empty()
+                                  ? compact_progress_text(tool_name, 60U)
+                                  : compact_progress_text(tool_name, 40U) + ": " + detail;
+        return DiscussionLiveProgressUpdate{.summary = std::move(summary), .counts_as_step = true};
+      }
+      if (step_type == "agent_response" && state == "ACTIVE") {
+        return DiscussionLiveProgressUpdate{.summary = "Drafting response...",
+                                            .counts_as_step = false};
+      }
+    }
+    return std::nullopt;
+  }
+
+  if (provider == AgentProvider::CODEX) {
+    discussion_wire::CodexJsonlEventWire event;
+    if (!google::protobuf::json::JsonStringToMessage(trimmed, &event, parse_options).ok()) {
+      return std::nullopt;
+    }
+    if (event.type() == "thread.started" || event.type() == "turn.started") {
+      return DiscussionLiveProgressUpdate{.summary = "Thinking...", .counts_as_step = false};
+    }
+    if (event.type() == "item.started" && event.has_item()) {
+      std::string const item_type = lowercase_ascii(event.item().type());
+      if (item_type == "command_execution") {
+        std::string const cmd = strip_codex_shell_wrapper(event.item().command());
+        return DiscussionLiveProgressUpdate{
+            .summary = cmd.empty() ? "Running command..." : "run: " + cmd,
+            .counts_as_step = true,
+        };
+      }
+      if (item_type == "reasoning") {
+        return DiscussionLiveProgressUpdate{.summary = "Reasoning...", .counts_as_step = false};
+      }
+      if (!item_type.empty() && item_type != "agent_message") {
+        return DiscussionLiveProgressUpdate{
+            .summary = "Running " + compact_progress_text(item_type, 60U) + "...",
+            .counts_as_step = true,
+        };
+      }
+    }
+    if (event.type() == "item.completed" && event.has_item()) {
+      std::string const item_type = lowercase_ascii(event.item().type());
+      if (item_type == "agent_message") {
+        std::string const phase = lowercase_ascii(event.item().phase());
+        if (phase == "final_answer") {
+          return DiscussionLiveProgressUpdate{.summary = "Finalizing response...",
+                                              .counts_as_step = false};
+        }
+        std::string const note = compact_progress_text(event.item().text(), 110U);
+        if (!note.empty()) {
+          return DiscussionLiveProgressUpdate{.summary = note, .counts_as_step = true};
+        }
+      }
+      if (item_type == "reasoning") {
+        std::string const note = compact_progress_text(event.item().text(), 110U);
+        if (!note.empty()) {
+          return DiscussionLiveProgressUpdate{.summary = note, .counts_as_step = false};
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  return std::nullopt;
+}
+
 std::string extract_prose_before_terminal_fence(std::string_view const response_text) {
   std::size_t last_open_start = std::string_view::npos;
   bool in_fence = false;

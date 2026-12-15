@@ -491,5 +491,65 @@ TEST(DiscussionTurnParserTest, SanitizesInvalidUtf8ProseBeforeValidJsonTrailer) 
   EXPECT_EQ(payload.prose.find('\0'), std::string::npos);
 }
 
+TEST(DiscussionTurnParserTest, ParsesLiveProgressUpdatesForAgyAndCodexStreams) {
+  std::optional<DiscussionLiveProgressUpdate> const agy_init = parse_provider_progress_line(
+      AgentProvider::ANTIGRAVITY, R"({"event":"init","conversation_id":"c1"})");
+  if (!agy_init.has_value()) {
+    FAIL() << "expected agy init progress";
+    return;
+  }
+  EXPECT_EQ(agy_init->summary, "Session initialized");
+  EXPECT_FALSE(agy_init->counts_as_step);
+
+  std::optional<DiscussionLiveProgressUpdate> const agy_cmd = parse_provider_progress_line(
+      AgentProvider::ANTIGRAVITY,
+      R"({"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"rg -n poll_completed_turns src/"}}}})");
+  if (!agy_cmd.has_value()) {
+    FAIL() << "expected agy tool progress";
+    return;
+  }
+  EXPECT_EQ(agy_cmd->summary, "run_command: rg -n poll_completed_turns src/");
+  EXPECT_TRUE(agy_cmd->counts_as_step);
+
+  std::optional<DiscussionLiveProgressUpdate> const agy_file = parse_provider_progress_line(
+      AgentProvider::ANTIGRAVITY,
+      R"({"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"/repo/src/parent/discussion/discussion_manager.cc"}}}})");
+  if (!agy_file.has_value()) {
+    FAIL() << "expected agy file progress";
+    return;
+  }
+  EXPECT_EQ(agy_file->summary, "view_file: discussion/discussion_manager.cc");
+  EXPECT_TRUE(agy_file->counts_as_step);
+
+  // Terminal result events must NOT emit live progress (prevents racing turn completion wakeups).
+  EXPECT_FALSE(parse_provider_progress_line(
+                   AgentProvider::ANTIGRAVITY,
+                   R"({"event":"result","result":{"status":"SUCCESS","response":"ok"}})")
+                   .has_value());
+
+  std::optional<DiscussionLiveProgressUpdate> const codex_cmd = parse_provider_progress_line(
+      AgentProvider::CODEX,
+      R"({"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"/run/current-system/sw/bin/zsh -lc 'git diff --stat'","status":"in_progress"}})");
+  if (!codex_cmd.has_value()) {
+    FAIL() << "expected codex command progress";
+    return;
+  }
+  EXPECT_EQ(codex_cmd->summary, "run: git diff --stat");
+  EXPECT_TRUE(codex_cmd->counts_as_step);
+
+  std::optional<DiscussionLiveProgressUpdate> const codex_note = parse_provider_progress_line(
+      AgentProvider::CODEX,
+      R"({"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Inspecting discussion manager hooks.","phase":"commentary"}})");
+  if (!codex_note.has_value()) {
+    FAIL() << "expected codex commentary progress";
+    return;
+  }
+  EXPECT_EQ(codex_note->summary, "Inspecting discussion manager hooks.");
+  EXPECT_TRUE(codex_note->counts_as_step);
+
+  EXPECT_FALSE(parse_provider_progress_line(AgentProvider::CODEX, R"({"type":"turn.completed"})")
+                   .has_value());
+}
+
 }  // namespace
 }  // namespace moe::parent

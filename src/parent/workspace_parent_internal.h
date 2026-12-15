@@ -431,10 +431,13 @@ void send_open_ledger_dispatch_event(std::optional<base::FileDescriptor> view_de
 void send_open_discussion_event(std::optional<base::FileDescriptor> view_descriptor,
                                 DiscussionId const& discussion_id,
                                 std::optional<QuotedPromptContext> const& quoted = std::nullopt);
-void send_discussion_detail_event(std::optional<base::FileDescriptor> view_descriptor,
-                                  Discussion const& discussion,
-                                  UnifiedQueueCoordinator const& queue,
-                                  AgentSessionRuntime const& agent_runtime);
+void send_discussion_detail_event(
+    std::optional<base::FileDescriptor> view_descriptor, Discussion const& discussion,
+    UnifiedQueueCoordinator const& queue, AgentSessionRuntime const& agent_runtime,
+    std::optional<DiscussionLiveProgress> const& live_progress = std::nullopt);
+void send_discussion_progress_event(std::optional<base::FileDescriptor> view_descriptor,
+                                    Discussion const& discussion,
+                                    DiscussionLiveProgress const& progress);
 void send_discussion_decisions_page_event(std::optional<base::FileDescriptor> view_descriptor,
                                           Discussion const& discussion,
                                           DiscussionDecisionsPageRequest const& request);

@@ -1293,5 +1293,61 @@ TEST(WorkspaceParentWireTest, SerializesCodingReviewCheckpointAndParsesReviewAct
   EXPECT_EQ(wire_chk.findings(1).consensus(), "agreed");
 }
 
+TEST(WorkspaceParentWireTest, SerializesLiveProgressInDetailAndProgressEvents) {
+  Discussion disc = create_discussion(
+      DiscussionCreateRequest{
+          .id = DiscussionId("disc-live"),
+          .topic = "Live streaming progress",
+          .location =
+              DiscussionLocation{
+                  .tray_key = "worktree:/tmp/repo",
+                  .tray_label = "repo",
+                  .workspace_path = "/tmp/repo",
+                  .is_git_repository = true,
+              },
+      },
+      DiscussionTimestamp(1700000000000));
+  disc.state = AgentSessionState::WORKING;
+  disc.active_turn_provider = AgentProvider::ANTIGRAVITY;
+  disc.active_turn_role = DiscussionTurnRole::PROPOSER;
+  disc.active_turn_started_at = DiscussionTimestamp(1700000000000);
+
+  DiscussionLiveProgress const progress{
+      .attempt_id = 1U,
+      .current_activity = "run_command: rg -n discussion",
+      .recent_activities = {"view_file: discussion/discussion.h", "run_command: rg -n discussion"},
+      .updated_at = DiscussionTimestamp(1700000012000),
+      .step_count = 2U,
+  };
+
+  std::optional<std::string> const detail_json = serialize_discussion_detail_event(
+      disc, std::nullopt, false, static_cast<std::size_t>(60U) * 1024U, progress);
+  if (!detail_json.has_value()) {
+    FAIL() << "expected detail json";
+    return;
+  }
+  discussion_wire::DiscussionDetailEvent detail_msg;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*detail_json, &detail_msg).ok());
+  EXPECT_EQ(detail_msg.discussion().active_turn_started_at_ms(), 1700000000000);
+  EXPECT_EQ(detail_msg.discussion().live_step_count(), 2U);
+  EXPECT_EQ(detail_msg.discussion().live_activity(), "run_command: rg -n discussion");
+  ASSERT_EQ(detail_msg.discussion().live_recent_activities_size(), 2);
+
+  std::optional<std::string> const progress_json =
+      serialize_discussion_progress_event(disc, progress);
+  if (!progress_json.has_value()) {
+    FAIL() << "expected progress json";
+    return;
+  }
+  discussion_wire::DiscussionProgressEvent prog_msg;
+  ASSERT_TRUE(google::protobuf::json::JsonStringToMessage(*progress_json, &prog_msg).ok());
+  EXPECT_EQ(prog_msg.event(), "discussionProgress");
+  EXPECT_EQ(prog_msg.discussion_id(), "disc-live");
+  EXPECT_EQ(prog_msg.active_turn_started_at_ms(), 1700000000000);
+  EXPECT_EQ(prog_msg.live_step_count(), 2U);
+  EXPECT_EQ(prog_msg.live_activity(), "run_command: rg -n discussion");
+  ASSERT_EQ(prog_msg.live_recent_activities_size(), 2);
+}
+
 }  // namespace
 }  // namespace moe::parent

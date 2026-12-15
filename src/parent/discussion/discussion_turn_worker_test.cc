@@ -266,5 +266,84 @@ TEST(DiscussionTurnWorkerTest, RunsTwoDiscussionsConcurrentlyWithoutCrossTalk) {
   EXPECT_TRUE(saw_ws2);
 }
 
+TEST(DiscussionTurnWorkerTest, StreamsLiveProgressEventsBeforeTurnCompletion) {
+  std::filesystem::path const dir = unique_temp_dir("live_progress");
+  std::filesystem::path const workspace = dir / "workspace";
+  std::filesystem::create_directories(workspace);
+  std::filesystem::path const release_file = dir / "release.flag";
+
+  std::filesystem::path const fake_agy = write_executable_script(
+      dir / "streaming_agy.sh",
+      "#!/bin/sh\n"
+      "printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"a1\"}'\n"
+      "printf '%s\\n' "
+      "'{\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_"
+      "type\":\"tool\",\"tool_name\":\"view_file\",\"tool_info\":{\"name\":\"view_file\","
+      "\"parameters\":{\"AbsolutePath\":\"/repo/src/app.cc\"}}}}'\n"
+      "while [ ! -f '" +
+          release_file.string() +
+          "' ]; do\n"
+          "  sleep 0.02\n"
+          "done\n"
+          "printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"a1\","
+          "\"status\":\"SUCCESS\",\"response\":\"Done\\n```json\\n"
+          "{\\\"verdict\\\":\\\"PROPOSAL\\\",\\\"brief\\\":\\\"Streamed ok\\\","
+          "\\\"points\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+          "\\\"title\\\":\\\"Progress\\\",\\\"recommendation\\\":\\\"Stream live\\\"}],"
+          "\\\"point_stances\\\":[{\\\"point_id\\\":\\\"p1\\\",\\\"revision\\\":1,"
+          "\\\"stance\\\":\\\"support\\\",\\\"rationale\\\":\\\"Visible work\\\"}]}"
+          "\\n```\"}}'\n");
+
+  DiscussionProviderCommandConfig config;
+  config.commands.antigravity = {fake_agy.string()};
+  config.commands.codex = {fake_agy.string()};
+  config.scratch_directory = dir / "scratch";
+
+  Discussion discussion = make_started_discussion("disc-stream", workspace);
+  DiscussionDispatchPlan const plan = require_value(next_discussion_dispatch(discussion));
+  mark_turn_dispatched(discussion, plan, DiscussionTimestamp(1100));
+
+  DiscussionTurnWorker worker;
+  ASSERT_TRUE(worker.start_turn(DiscussionTurnWorkerRequest{
+      .discussion_id = discussion.id,
+      .plan = plan,
+      .discussion_snapshot = discussion,
+      .config = config,
+  }));
+
+  std::vector<std::string> seen;
+  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (wait_for_pipe_ready(worker.notification_descriptor(), std::chrono::milliseconds(100))) {
+      for (DiscussionTurnWorkerProgress const& item : worker.take_progress_updates()) {
+        EXPECT_EQ(item.discussion_id, discussion.id);
+        EXPECT_EQ(item.attempt_id, plan.attempt_id);
+        seen.push_back(item.update.summary);
+      }
+      if (std::ranges::find(seen, "view_file: src/app.cc") != seen.end()) {
+        break;
+      }
+    }
+  }
+  EXPECT_NE(std::ranges::find(seen, "view_file: src/app.cc"), seen.end());
+  EXPECT_TRUE(worker.has_in_flight(discussion.id));
+
+  {
+    std::ofstream rel(release_file);
+    rel << "go\n";
+  }
+
+  std::vector<DiscussionTurnWorkerCompletion> done;
+  auto const finish_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (done.empty() && std::chrono::steady_clock::now() < finish_deadline) {
+    if (wait_for_pipe_ready(worker.notification_descriptor(), std::chrono::milliseconds(100))) {
+      done = worker.take_completed();
+    }
+  }
+  ASSERT_EQ(done.size(), 1U);
+  ASSERT_TRUE(done[0].result.payload.has_value());
+  EXPECT_EQ(require_value(done[0].result.payload).brief, "Streamed ok");
+}
+
 }  // namespace
 }  // namespace moe::parent

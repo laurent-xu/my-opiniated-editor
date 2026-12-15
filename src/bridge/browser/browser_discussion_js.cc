@@ -110,6 +110,47 @@ std::string browser_discussion_js() {
     const composerNoticeByDiscussionId = new Map();
     const draftsByDiscussionId = new Map();
     const lastAckedRevisionById = new Map();
+    let liveElapsedTimer = null;
+
+    function formatElapsedDuration(startedAtMs) {
+      const started = Number(startedAtMs || 0);
+      if (!Number.isFinite(started) || started <= 0) {
+        return "";
+      }
+      const totalSeconds = Math.max(0, Math.floor((Date.now() - started) / 1000));
+      const minutes = Math.floor(totalSeconds / 60);
+      const seconds = totalSeconds % 60;
+      if (minutes <= 0) {
+        return `${seconds}s`;
+      }
+      return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+    }
+
+    function stopLiveElapsedTimer() {
+      if (liveElapsedTimer !== null) {
+        clearInterval(liveElapsedTimer);
+        liveElapsedTimer = null;
+      }
+    }
+
+    function syncLiveElapsedTimer() {
+      const shouldRun = isOpen() && activeDetail && activeDetail.id === openId &&
+        activeDetail.state === "working" && Number(activeDetail.activeTurnStartedAtMs || 0) > 0;
+      if (!shouldRun) {
+        stopLiveElapsedTimer();
+        return;
+      }
+      if (liveElapsedTimer === null) {
+        liveElapsedTimer = setInterval(() => {
+          if (!isOpen() || !activeDetail || activeDetail.id !== openId ||
+              activeDetail.state !== "working") {
+            stopLiveElapsedTimer();
+            return;
+          }
+          renderBanner();
+        }, 1000);
+      }
+    }
 
     function resetDecisionsPagination(discussionId, summaryRevision = 0) {
       decisionsPagination = {
@@ -1176,14 +1217,27 @@ std::string browser_discussion_js() {
       }
       bannerEl.replaceChildren();
       if (!activeDetail) {
+        stopLiveElapsedTimer();
         bannerEl.hidden = true;
         return;
       }
       const messages = [];
       let tone = "info";
-      if (activeDetail.state === "working" && activeDetail.activeTurnProviderLabel) {
+      const isWorking = activeDetail.state === "working";
+      if (isWorking) {
+        const provLabel = activeDetail.activeTurnProviderLabel ||
+          activeDetail.activeTurnProvider || "Agent";
         const role = activeDetail.activeTurnRole ? ` (${activeDetail.activeTurnRole})` : "";
-        messages.push(`Running turn: ${activeDetail.activeTurnProviderLabel}${role}...`);
+        const elapsed = formatElapsedDuration(activeDetail.activeTurnStartedAtMs);
+        const stepCount = Number(activeDetail.liveStepCount || 0);
+        const parts = [`Running turn: ${provLabel}${role}`];
+        if (elapsed) {
+          parts.push(elapsed);
+        }
+        if (stepCount > 0) {
+          parts.push(`${stepCount} ${stepCount === 1 ? "step" : "steps"}`);
+        }
+        messages.push(parts.join(" \u00b7 "));
         tone = "working";
       }
       if (activeDetail.paused) {
@@ -1201,7 +1255,14 @@ std::string browser_discussion_js() {
         messages.push("Summary compacted for transport; open transcript for full detail");
       }
       const hasDiag = Boolean(activeDetail.lastFailureDiagnostics);
-      if (messages.length === 0 && !hasDiag) {
+      const liveActivity = isWorking && typeof activeDetail.liveActivity === "string"
+        ? activeDetail.liveActivity.trim()
+        : "";
+      const liveRecent = isWorking && Array.isArray(activeDetail.liveRecentActivities)
+        ? activeDetail.liveRecentActivities.filter((entry) => typeof entry === "string" && entry.trim().length > 0)
+        : [];
+      syncLiveElapsedTimer();
+      if (messages.length === 0 && !hasDiag && !liveActivity) {
         bannerEl.hidden = true;
         return;
       }
@@ -1210,8 +1271,36 @@ std::string browser_discussion_js() {
       if (messages.length > 0) {
         const line = document.createElement("div");
         line.className = "disc-banner-text";
-        line.textContent = messages.join(" \u00b7 ");
+        if (isWorking && tone === "working") {
+          const dot = document.createElement("span");
+          dot.className = "disc-live-dot";
+          dot.setAttribute("aria-hidden", "true");
+          line.append(dot);
+        }
+        const textSpan = document.createElement("span");
+        textSpan.textContent = messages.join(" \u00b7 ");
+        line.append(textSpan);
         bannerEl.append(line);
+      }
+      if (liveActivity) {
+        const act = document.createElement("div");
+        act.className = "disc-live-activity";
+        act.textContent = `\u25b8 ${liveActivity}`;
+        act.title = liveActivity;
+        bannerEl.append(act);
+      }
+      if (liveRecent.length > 1) {
+        const trail = document.createElement("div");
+        trail.className = "disc-live-trail";
+        const previous = liveRecent.slice(0, -1).slice(-4);
+        for (const item of previous) {
+          const row = document.createElement("div");
+          row.className = "disc-live-trail-item";
+          row.textContent = `\u00b7 ${item}`;
+          row.title = item;
+          trail.append(row);
+        }
+        bannerEl.append(trail);
       }
       if (hasDiag) {
         const details = document.createElement("details");
@@ -2158,6 +2247,7 @@ std::string browser_discussion_js() {
 
     function closePanel() {
       const prev = openId;
+      stopLiveElapsedTimer();
       saveCurrentDraft();
       openId = null;
       deactivateCurrentDraftAndBlur();
@@ -2715,6 +2805,26 @@ std::string browser_discussion_js() {
             }
           : null;
         openDiscussion(detail.discussionId, { localInitiated: false, quoted });
+        return;
+      }
+      if (detail.event === "discussionProgress" && detail.discussionId) {
+        if (openId === detail.discussionId && activeDetail &&
+            activeDetail.id === detail.discussionId) {
+          if (detail.activeTurnStartedAtMs !== undefined && detail.activeTurnStartedAtMs !== null) {
+            activeDetail.activeTurnStartedAtMs = detail.activeTurnStartedAtMs;
+          }
+          activeDetail.liveStepCount = Number(detail.liveStepCount || 0);
+          activeDetail.liveActivity = typeof detail.liveActivity === "string"
+            ? detail.liveActivity
+            : "";
+          activeDetail.liveRecentActivities = Array.isArray(detail.liveRecentActivities)
+            ? detail.liveRecentActivities
+            : [];
+          if (detail.liveUpdatedAtMs !== undefined && detail.liveUpdatedAtMs !== null) {
+            activeDetail.liveUpdatedAtMs = detail.liveUpdatedAtMs;
+          }
+          renderBanner();
+        }
         return;
       }
       if (detail.event === "discussionHandoffResult") {

@@ -40,6 +40,12 @@ struct CodingReviewWorkerRequest {
   DiscussionProviderCommandConfig config;
 };
 
+struct DiscussionTurnWorkerProgress {
+  DiscussionId discussion_id;
+  std::uint64_t attempt_id = 0U;
+  DiscussionLiveProgressUpdate update;
+};
+
 struct CodingReviewWorkerCompletion {
   DiscussionId discussion_id;
   CheckpointId checkpoint_id;
@@ -69,6 +75,7 @@ class DiscussionTurnWorker {
   }
   [[nodiscard]] std::vector<DiscussionTurnWorkerCompletion> take_completed();
   [[nodiscard]] std::vector<CodingReviewWorkerCompletion> take_completed_reviews();
+  [[nodiscard]] std::vector<DiscussionTurnWorkerProgress> take_progress_updates();
   [[nodiscard]] bool has_in_flight(DiscussionId const& discussion_id) const;
   void set_before_start_hook_for_test(std::function<void()> hook) {
     before_start_hook_for_test = std::move(hook);
@@ -92,6 +99,7 @@ class DiscussionTurnWorker {
   mutable std::mutex mutex;
   std::vector<DiscussionTurnWorkerCompletion> completed;
   std::vector<CodingReviewWorkerCompletion> completed_reviews;
+  std::vector<DiscussionTurnWorkerProgress> progress_updates;
   std::vector<WorkerEntry> workers;
   std::function<void()> before_start_hook_for_test;
 };

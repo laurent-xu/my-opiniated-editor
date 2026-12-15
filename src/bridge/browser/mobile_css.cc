@@ -1209,6 +1209,43 @@ button:disabled {
   color: #f6d58e;
 }
 
+.m-disc-live-dot {
+  animation: m-disc-live-pulse 1.4s ease-in-out infinite;
+  background: #67c3ff;
+  border-radius: 999px;
+  display: inline-block;
+  height: 7px;
+  margin-right: 6px;
+  vertical-align: middle;
+  width: 7px;
+}
+
+@keyframes m-disc-live-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+.m-disc-live-activity {
+  margin-top: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  color: #d6ecff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m-disc-live-trail {
+  margin-top: 3px;
+  padding-left: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  color: #88b5d6;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .mobile-discussion-body {
   flex: 1 1 auto;
   overflow-y: auto;

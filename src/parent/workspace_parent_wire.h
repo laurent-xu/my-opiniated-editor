@@ -191,7 +191,11 @@ std::string discussion_option_token(std::string_view full_option_text);
 std::optional<std::string> serialize_discussion_detail_event(
     Discussion const& discussion, std::optional<std::size_t> priority_rank = std::nullopt,
     bool has_live_implementer = false,
-    std::size_t max_bytes = static_cast<std::size_t>(60U) * 1024U);
+    std::size_t max_bytes = static_cast<std::size_t>(60U) * 1024U,
+    std::optional<DiscussionLiveProgress> const& live_progress = std::nullopt);
+
+std::optional<std::string> serialize_discussion_progress_event(
+    Discussion const& discussion, DiscussionLiveProgress const& progress);
 
 struct DiscussionDecisionsPageRequest {
   std::size_t from_index = 0U;
