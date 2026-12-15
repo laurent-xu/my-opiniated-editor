@@ -94,6 +94,7 @@ std::string browser_discussion_js() {
       discussionId: null,
       summaryRevision: 0,
       fullById: new Map(),
+      previewBaselineById: new Map(),
       orderByIndex: new Map(),
       coveredIndices: new Set(),
       nextIndex: 0,
@@ -115,6 +116,7 @@ std::string browser_discussion_js() {
         discussionId: discussionId || null,
         summaryRevision: Number(summaryRevision || 0),
         fullById: new Map(),
+        previewBaselineById: new Map(),
         orderByIndex: new Map(),
         coveredIndices: new Set(),
         nextIndex: 0,
@@ -124,6 +126,26 @@ std::string browser_discussion_js() {
         hasMore: false,
         totalDecisions: 0,
       };
+    }
+
+    function recordDecisionPreviewBaseline(dec) {
+      if (!dec || !dec.id || decisionsPagination.previewBaselineById.has(dec.id)) {
+        return;
+      }
+      const hasPreviewTotal = dec.totalOptions !== undefined && dec.totalOptions !== null &&
+        Number.isInteger(Number(dec.totalOptions)) && Number(dec.totalOptions) >= 0;
+      const previewTotal = hasPreviewTotal
+        ? Number(dec.totalOptions)
+        : ((!dec.optionsTruncated && !dec.optionsElided && Array.isArray(dec.options))
+            ? dec.options.length
+            : null);
+      decisionsPagination.previewBaselineById.set(dec.id, {
+        knownTotalOptions: previewTotal,
+        exactQuestion: !dec.textTruncated && typeof dec.question === "string" ? dec.question : null,
+        exactRecommendation: !dec.textTruncated && typeof dec.recommendation === "string"
+          ? dec.recommendation
+          : null,
+      });
     }
 
     const MAX_HANDOFF_PROMPT_BYTES = 120 * 1024;
@@ -137,6 +159,7 @@ std::string browser_discussion_js() {
       incomingDec,
       fromDecisionsPage = false,
       continuationContext = null,
+      previewBaseline = null,
     ) {
       const optStart = Number(incomingDec.optionStartIndex || 0);
       const incomingOpts = Array.isArray(incomingDec.options) ? incomingDec.options : [];
@@ -146,6 +169,10 @@ std::string browser_discussion_js() {
       const prevKnownTotal = existingDec && Number.isInteger(existingDec._knownTotalOptions)
         ? existingDec._knownTotalOptions
         : null;
+      const baselineKnownTotal = previewBaseline && Number.isInteger(previewBaseline.knownTotalOptions)
+        ? previewBaseline.knownTotalOptions
+        : null;
+      const expectedKnownTotal = prevKnownTotal !== null ? prevKnownTotal : baselineKnownTotal;
       const qOffset = Number(incomingDec.questionByteOffset || 0);
       const rOffset = Number(incomingDec.recommendationByteOffset || 0);
       const optByteOffset = Number(incomingDec.optionByteOffset || 0);
@@ -167,11 +194,12 @@ std::string browser_discussion_js() {
         if (hasDeclaredTotal && (!Number.isInteger(declaredTotalOpts) || declaredTotalOpts < 0)) {
           inconsistent = true;
         }
-        // R14-M1: Option cardinality must remain immutable across all continuations of a decision.
-        if (prevKnownTotal !== null && hasDeclaredTotal && declaredTotalOpts !== prevKnownTotal) {
+        // R14-M1 + R15-M1: Option cardinality must remain immutable from preview through final option.
+        if (expectedKnownTotal !== null && hasDeclaredTotal && declaredTotalOpts !== expectedKnownTotal) {
           inconsistent = true;
         }
-        // R14-M1: Enforce strict serializer field ownership during single-field streaming.
+        // R14-M1 + R15-M1: Enforce strict serializer field ownership during single-field streaming
+        // and whole-option continuations.
         if (isOptionStream) {
           if (!existingDec || qLen > 0 || rLen > 0 ||
               qOffset !== 0 || qTotalBytes !== 0 ||
@@ -183,6 +211,7 @@ std::string browser_discussion_js() {
           if (!existingDec || qOffset !== 0 || qTotalBytes !== 0 ||
               rOffset !== 0 || rTotalBytes !== 0 ||
               Boolean(incomingDec.textTruncated) ||
+              (reqOptIdx > 0 && optStart !== reqOptIdx) ||
               (qLen > 0 && incomingDec.question !== (existingDec.question || "")) ||
               (rLen > 0 && incomingDec.recommendation !== (existingDec.recommendation || ""))) {
             inconsistent = true;
@@ -205,8 +234,8 @@ std::string browser_discussion_js() {
         }
       }
 
-      const totalOpts = prevKnownTotal !== null
-        ? prevKnownTotal
+      const totalOpts = expectedKnownTotal !== null
+        ? expectedKnownTotal
         : (hasDeclaredTotal && Number.isInteger(declaredTotalOpts) && declaredTotalOpts >= 0
             ? declaredTotalOpts
             : (optStart + incomingOpts.length));
@@ -302,6 +331,36 @@ std::string browser_discussion_js() {
         if (rPartialNow && incomingOpts.length > 0) {
           inconsistent = true;
         }
+        // R15-M1: Verify complete (non-truncated) preview question/recommendation against
+        // incoming decision pages so an option-elided preview cannot be contradicted on page 1.
+        if (previewBaseline) {
+          if (previewBaseline.exactQuestion !== null) {
+            if (qTotalBytes > 0) {
+              const expectedQBytes = utf8ByteLength(previewBaseline.exactQuestion);
+              if (qTotalBytes !== expectedQBytes ||
+                  (qPartialNow && !previewBaseline.exactQuestion.startsWith(mergedQuestion)) ||
+                  (!qPartialNow && mergedQuestion !== previewBaseline.exactQuestion)) {
+                inconsistent = true;
+              }
+            } else if (!isOptionStream && !isWholeOptionContinuation && !isRecommendationStream &&
+                       mergedQuestion !== previewBaseline.exactQuestion) {
+              inconsistent = true;
+            }
+          }
+          if (previewBaseline.exactRecommendation !== null) {
+            if (rTotalBytes > 0) {
+              const expectedRBytes = utf8ByteLength(previewBaseline.exactRecommendation);
+              if (rTotalBytes !== expectedRBytes ||
+                  (rPartialNow && !previewBaseline.exactRecommendation.startsWith(mergedRec)) ||
+                  (!rPartialNow && mergedRec !== previewBaseline.exactRecommendation)) {
+                inconsistent = true;
+              }
+            } else if (!isOptionStream && !isWholeOptionContinuation && !isQuestionStream &&
+                       !qPartialNow && mergedRec !== previewBaseline.exactRecommendation) {
+              inconsistent = true;
+            }
+          }
+        }
       }
 
       if (optByteOffset > 0) {
@@ -346,6 +405,11 @@ std::string browser_discussion_js() {
           if (optStart < 0 || optStart > mergedOpts.length) {
             inconsistent = true;
           }
+          // R15-M1: Once a decision is loaded via paginated pages, whole-option delivery must be
+          // strictly append-only (never rewinding to overwrite previously loaded completed options).
+          if (existingDec && existingDec.loadedFromDecisionsPage && optStart !== mergedOpts.length) {
+            inconsistent = true;
+          }
           for (const pIdx of partialOpts) {
             if (pIdx < optStart || (optTotalBytes > 0 && pIdx !== optStart)) {
               inconsistent = true;
@@ -366,6 +430,13 @@ std::string browser_discussion_js() {
           const incomingToken = typeof incomingTokens[k] === "string"
             ? incomingTokens[k]
             : "";
+          if (fromDecisionsPage && optIdx < mergedOpts.length && !partialOpts.has(optIdx)) {
+            const prevTok = typeof mergedTokens[optIdx] === "string" ? mergedTokens[optIdx] : "";
+            if (mergedOpts[optIdx] !== incomingOpts[k] ||
+                (prevTok && incomingToken && prevTok !== incomingToken)) {
+              inconsistent = true;
+            }
+          }
           mergedOpts[optIdx] = incomingOpts[k];
           mergedTokens[optIdx] = incomingToken;
           if (k === 0 && optTotalBytes > 0) {
@@ -2410,6 +2481,7 @@ std::string browser_discussion_js() {
           decisionsPagination.totalDecisions = totalDecisions;
           for (let i = 0; i < incomingDecisions.length; ++i) {
             const dec = incomingDecisions[i];
+            recordDecisionPreviewBaseline(dec);
             if (dec && dec.id && !dec.optionsElided && !dec.optionsTruncated && !dec.textTruncated) {
               const norm = mergeDecisionOptions(null, dec, false);
               decisionsPagination.fullById.set(dec.id, norm);
@@ -2435,6 +2507,7 @@ std::string browser_discussion_js() {
           );
           for (let i = 0; i < incomingDecisions.length; ++i) {
             const dec = incomingDecisions[i];
+            recordDecisionPreviewBaseline(dec);
             if (dec && dec.id && !dec.optionsElided && !dec.optionsTruncated && !dec.textTruncated &&
                 !decisionsPagination.fullById.has(dec.id)) {
               const norm = mergeDecisionOptions(null, dec, false);
@@ -2717,12 +2790,11 @@ std::string browser_discussion_js() {
                   anyInconsistent = true;
                   break;
                 }
-              } else if (expectedReq.fromField === "option") {
+              } else if (expectedReq.fromField === "option" || expectedReq.fromOptionIndex > 0) {
                 const expectedTotalOpts = Number(dec.totalOptions || 0);
                 if (Number(dec.optionByteOffset || 0) !== 0 ||
-                    (expectedReq.fromOptionIndex < expectedTotalOpts &&
-                     (Number(dec.optionStartIndex || 0) !== expectedReq.fromOptionIndex ||
-                      incomingOpts0.length === 0))) {
+                    Number(dec.optionStartIndex || 0) !== expectedReq.fromOptionIndex ||
+                    (expectedReq.fromOptionIndex < expectedTotalOpts && incomingOpts0.length === 0)) {
                   anyInconsistent = true;
                   break;
                 }
@@ -2730,7 +2802,14 @@ std::string browser_discussion_js() {
             }
             const serverIdx = fromIdx + offset;
             const prevDec = decisionsPagination.fullById.get(dec.id) || null;
-            const merged = mergeDecisionOptions(prevDec, dec, true, offset === 0 ? expectedReq : null);
+            const previewBaseline = decisionsPagination.previewBaselineById.get(dec.id) || null;
+            const merged = mergeDecisionOptions(
+              prevDec,
+              dec,
+              true,
+              offset === 0 ? expectedReq : null,
+              previewBaseline,
+            );
             if (merged._inconsistent) {
               anyInconsistent = true;
               break;

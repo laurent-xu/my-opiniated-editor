@@ -3637,6 +3637,7 @@ async function testDesktopAndMobileRound4Hardening() {
                   options: [elidedOptA, elidedOptB],
                   optionsElided: true,
                   optionsTruncated: true,
+                  textTruncated: true,
                   recommendation: elidedOptA,
                 },
               ],
@@ -3778,6 +3779,7 @@ async function testDesktopAndMobileRound4Hardening() {
                   options: [elidedOptA, elidedOptB],
                   optionsElided: true,
                   optionsTruncated: true,
+                  textTruncated: true,
                   recommendation: elidedOptA,
                 },
               ],
@@ -3942,6 +3944,7 @@ async function testDesktopAndMobileRound4Hardening() {
                 question: "Pick storage strategy?",
                 options: [elidedOptA, elidedOptB],
                 optionsTruncated: true,
+                textTruncated: true,
                 recommendation: elidedOptA,
               },
             ],
@@ -4055,6 +4058,7 @@ async function testDesktopAndMobileRound4Hardening() {
                 options: [elidedOptA, elidedOptB],
                 optionsElided: true,
                 optionsTruncated: true,
+                textTruncated: true,
                 recommendation: elidedOptA,
               },
             ],
@@ -4696,6 +4700,7 @@ async function testDesktopAndMobileRound6Hardening() {
     options: [`ShortA-${i}...`, `ShortB-${i}...`],
     optionTokens: [`tokA-${i}`, `tokB-${i}`],
     optionsTruncated: true,
+    textTruncated: true,
     recommendation: `ShortA-${i}...`,
   });
   const makeFull = (i) => ({
@@ -6290,8 +6295,9 @@ async function testDesktopAndMobileRound7Hardening() {
               id: "u-m7",
               question: "Compact mobile question...",
               recommendation: "Choice A",
-              options: ["Choice A", "Choice B"],
-              optionTokens: ["mt-a", "mt-b"],
+              options: ["Choice A"],
+              optionTokens: ["mt-a"],
+              totalOptions: 1,
               optionsTruncated: false,
               textTruncated: true,
             }],
@@ -7097,6 +7103,7 @@ async function testDesktopAndMobileRound9Hardening() {
                   optionTokens: ["dac9a27928f04d9f"],
                   optionsElided: true,
                   optionsTruncated: true,
+                  textTruncated: true,
                   recommendation: "KEEP...",
                 },
               ],
@@ -7500,6 +7507,7 @@ async function testDesktopAndMobileRound9Hardening() {
                 optionTokens: ["dac9a27928f04d9f"],
                 optionsElided: true,
                 optionsTruncated: true,
+                textTruncated: true,
                 recommendation: "KEEP...",
               },
             ],
@@ -8976,6 +8984,7 @@ async function testDesktopAndMobileRound11Hardening() {
             optionTokens: ["16e5579394b655af"],
             optionsElided: true,
             optionsTruncated: true,
+            textTruncated: true,
           },
         ],
         totalBatchedUserDecisions: 1,
@@ -9302,6 +9311,7 @@ async function testDesktopAndMobileRound11Hardening() {
             optionTokens: ["16e5579394b655af"],
             optionsElided: true,
             optionsTruncated: true,
+            textTruncated: true,
           },
         ],
         totalBatchedUserDecisions: 1,
@@ -11370,10 +11380,12 @@ async function testDesktopAndMobileRound14Hardening() {
                 !(bodyRoot.textContent || "").includes("INJECTED QUESTION"),
                 `R14-M1 (${isMobile ? "Mobile" : "Desktop"} ${mutationMode}): mutated question must never render`,
               );
+              const optBtnClass = isMobile ? "m-disc-opt-btn" : "disc-option-pill";
               const enabledOptBtns = findAll(bodyRoot, (el) => el.tagName === "BUTTON").filter(
                 (b) => !b.disabled &&
-                  (b.className || "").includes("decision-opt") &&
-                  !(b.textContent || "").includes("Custom"),
+                  b.classList.contains(optBtnClass) &&
+                  b.textContent !== "Answer in nudge" &&
+                  b.textContent !== "Marked answered",
               );
               assert.equal(
                 enabledOptBtns.length,
@@ -11388,6 +11400,405 @@ async function testDesktopAndMobileRound14Hardening() {
             rejected,
             `R14-M1 (${isMobile ? "Mobile" : "Desktop"} ${mutationMode}): test must exercise mutated continuation page`,
           );
+        } finally {
+          env.cleanup();
+        }
+      }
+    }
+  }
+}
+
+async function testDesktopAndMobileRound15Hardening() {
+  const BROWSER_AGENT_ACTION = "B";
+  const findAll = (root, pred) => {
+    const out = [];
+    const visit = (node) => {
+      if (!node) {
+        return;
+      }
+      if (pred(node)) {
+        out.push(node);
+      }
+      for (const child of (node.children || [])) {
+        visit(child);
+      }
+    };
+    visit(root);
+    return out;
+  };
+
+  // ---------------------------------------------------------------------------
+  // 1. R15-H1: Overlapping mixed-input Send activations (touch pointer 141 +
+  //    primary mouse pointer 1) in BOTH orderings across BOTH agent a1 and
+  //    shell pane 2 MUST preserve stale touch cancellation and NEVER authorize
+  //    the stale touch click or emit unintended drafts / extra "\r"!
+  // ---------------------------------------------------------------------------
+  for (const targetKind of ["agent", "shell"]) {
+    for (const ordering of ["stale_release_while_mouse_held", "mouse_completes_before_stale_release"]) {
+      for (const withExplicitPointerIdOnClick of [true, false]) {
+        const env = createBrowserEnv(MOBILE_HTML);
+        try {
+          vm.runInContext(MOBILE_JS, env.ctx);
+          await new Promise((resolve) => setImmediate(resolve));
+          const ws = env.sockets[0];
+          ws.simulateOpen();
+          const composeForm = env.document.getElementById("mobile-compose-form");
+          const composeInput = env.document.getElementById("mobile-compose-input");
+          const composeSendBtn = env.document.getElementById("mobile-compose-send");
+
+          ws.simulateFrame(
+            BRIDGE_PARENT_STATUS,
+            JSON.stringify({
+              type: "parent.status",
+              trayKey: "anonymous:1",
+              trayLabel: "tray 1",
+              overlay: "none",
+              paneView: { focusedPane: "1" },
+              agentQueue: {
+                sidePaneOpen: false,
+                openDiscussionId: "",
+                sessions: [
+                  {
+                    kind: "agent",
+                    id: "a1",
+                    provider: "codex",
+                    providerLabel: "Codex",
+                    trayKey: "anonymous:1",
+                    trayLabel: "tray 1",
+                    paneId: "1",
+                    state: "idle",
+                    stateLabel: "Idle",
+                    promptSnippet: "Existing agent",
+                  },
+                  {
+                    kind: "discussion",
+                    id: "d1",
+                    topic: "R15-H1 Topic",
+                    state: "needs_action",
+                    stateLabel: "Action",
+                    summaryRevision: 1,
+                  },
+                ],
+              },
+              panes: [
+                { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", agentSessionId: "a1", busy: true, focused: true, activeTray: true },
+                { trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "2", busy: false, focused: false, activeTray: true },
+              ],
+            }),
+          );
+
+          // 1. Save draft "saved" on destination (agent a1 or shell pane 2).
+          if (targetKind === "agent") {
+            selectMobileQueueItem(env, "Codex", "mobile-tab-agents");
+          } else {
+            selectMobileQueueItem(env, "pane 2", "mobile-tab-panes");
+          }
+          composeInput.value = "saved";
+          composeInput.dispatchEvent(new FakeEvent("input"));
+
+          // 2. Select discussion d1 and hold Send using touch pointer 141.
+          selectMobileQueueItem(env, "R15-H1 Topic", "mobile-tab-agents");
+          ws.simulateFrame(
+            BRIDGE_UI_EVENT,
+            JSON.stringify({
+              event: "discussionDetail",
+              discussion: makeDetail({ id: "d1", topic: "R15-H1 Topic", summaryRevision: 1 }),
+            }),
+          );
+          composeInput.value = "d1 draft";
+          composeInput.dispatchEvent(new FakeEvent("input"));
+          composeSendBtn.dispatchEvent(
+            Object.assign(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }), {
+              pointerId: 141,
+              pointerType: "touch",
+              isPrimary: true,
+            }),
+          );
+
+          // 3. Explicitly select the saved destination while touch pointer 141 is held.
+          if (targetKind === "agent") {
+            selectMobileQueueItem(env, "Codex", "mobile-tab-agents");
+          } else {
+            selectMobileQueueItem(env, "pane 2", "mobile-tab-panes");
+          }
+          assert.equal(composeInput.value, "saved");
+          ws.sent.length = 0;
+
+          // 4. Press Send with primary mouse pointer 1 on the new destination.
+          composeSendBtn.dispatchEvent(
+            Object.assign(new FakeEvent("pointerdown", { bubbles: true, cancelable: true }), {
+              pointerId: 1,
+              pointerType: "mouse",
+              button: 0,
+              isPrimary: true,
+            }),
+          );
+
+          const makeClick = (ptrId, ptrType) => (
+            withExplicitPointerIdOnClick
+              ? Object.assign(new FakeEvent("click", { bubbles: true, cancelable: true }), {
+                  pointerId: ptrId,
+                  pointerType: ptrType,
+                })
+              : new FakeEvent("click", { bubbles: true, cancelable: true })
+          );
+          const countSentInputs = () => env.decodedFrames(ws).filter(
+            (f) => f.kind === BROWSER_PANE_INPUT ||
+              (f.kind === BROWSER_AGENT_ACTION &&
+                (f.json?.action === "injectPrompt" || f.json?.action === "sendInput")),
+          );
+
+          if (ordering === "stale_release_while_mouse_held") {
+            // Deliver stale touch pointer 141 release + click + submit while mouse 1 is still held.
+            env.window.dispatchEvent(
+              Object.assign(new FakeEvent("pointerup", { bubbles: true, cancelable: true }), {
+                pointerId: 141,
+                pointerType: "touch",
+              }),
+            );
+            const staleClick = makeClick(141, "touch");
+            composeSendBtn.dispatchEvent(staleClick);
+            assert.equal(
+              staleClick.defaultPrevented,
+              true,
+              `R15-H1 (${targetKind} ${ordering} ptr=${withExplicitPointerIdOnClick}): stale touch click must be prevented`,
+            );
+            composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+            assert.equal(
+              countSentInputs().length,
+              0,
+              `R15-H1 (${targetKind} ${ordering} ptr=${withExplicitPointerIdOnClick}): stale touch must emit ZERO frames`,
+            );
+            assert.equal(composeInput.value, "saved");
+
+            // Now complete the fresh mouse 1 activation cleanly -> MUST submit "saved" once.
+            ws.sent.length = 0;
+            env.window.dispatchEvent(
+              Object.assign(new FakeEvent("pointerup", { bubbles: true, cancelable: true }), {
+                pointerId: 1,
+                pointerType: "mouse",
+              }),
+            );
+            const freshClick = makeClick(1, "mouse");
+            composeSendBtn.dispatchEvent(freshClick);
+            assert.equal(freshClick.defaultPrevented, false);
+            composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+            const sentAfterFresh = countSentInputs();
+            assert.equal(sentAfterFresh.length, 1);
+          } else {
+            // Variation 2: Complete fresh mouse 1 activation FIRST while touch 141 is still held.
+            env.window.dispatchEvent(
+              Object.assign(new FakeEvent("pointerup", { bubbles: true, cancelable: true }), {
+                pointerId: 1,
+                pointerType: "mouse",
+              }),
+            );
+            const freshClick = makeClick(1, "mouse");
+            composeSendBtn.dispatchEvent(freshClick);
+            assert.equal(
+              freshClick.defaultPrevented,
+              false,
+              `R15-H1 (${targetKind} ${ordering} ptr=${withExplicitPointerIdOnClick}): fresh mouse click must proceed`,
+            );
+            composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+            assert.equal(countSentInputs().length, 1);
+
+            // Now release stale touch 141 -> MUST be prevented and emit ZERO extra "\r"!
+            ws.sent.length = 0;
+            env.window.dispatchEvent(
+              Object.assign(new FakeEvent("pointerup", { bubbles: true, cancelable: true }), {
+                pointerId: 141,
+                pointerType: "touch",
+              }),
+            );
+            const staleClick = makeClick(141, "touch");
+            composeSendBtn.dispatchEvent(staleClick);
+            assert.equal(
+              staleClick.defaultPrevented,
+              true,
+              `R15-H1 (${targetKind} ${ordering} ptr=${withExplicitPointerIdOnClick}): trailing stale touch click must be prevented`,
+            );
+            composeForm.dispatchEvent(new FakeEvent("submit", { bubbles: true, cancelable: true }));
+            assert.equal(
+              countSentInputs().length,
+              0,
+              `R15-H1 (${targetKind} ${ordering} ptr=${withExplicitPointerIdOnClick}): trailing stale touch must emit ZERO extra frames`,
+            );
+          }
+        } finally {
+          env.cleanup();
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. R15-M1 + R15-L1: Both Desktop & Mobile MUST reject:
+  //    (a) whole-option rewind overwriting completed option 0,
+  //    (b) page 1 contradicting an exact untruncated preview question, and
+  //    (c) page 1 reducing an option-elided preview's declared totalOptions,
+  //    verified with real option classes (`disc-option-pill` / `m-disc-opt-btn`)
+  //    AND an explicit positive control proving the selector matches 2 options!
+  // ---------------------------------------------------------------------------
+  if (wireDumper) {
+    const meta = dumpWireJson(["meta", "header_then_option"]);
+    const realDetailEvent = dumpWireJson(["detail", "header_then_option"]);
+    for (const isMobile of [false, true]) {
+      const optBtnClass = isMobile ? "m-disc-opt-btn" : "disc-option-pill";
+      const findEnabledOptions = (bodyRoot) => findAll(bodyRoot, (el) => el.tagName === "BUTTON").filter(
+        (b) => !b.disabled &&
+          b.classList.contains(optBtnClass) &&
+          b.textContent !== "Answer in nudge" &&
+          b.textContent !== "Marked answered",
+      );
+
+      for (const mode of [
+        "positive_control",
+        "rewind_replace_option0",
+        "page1_contradicts_preview_question",
+        "page1_reduces_preview_total_options",
+      ]) {
+        const env = createBrowserEnv(isMobile ? MOBILE_HTML : BROWSER_HTML);
+        try {
+          if (isMobile) {
+            vm.runInContext(MOBILE_JS, env.ctx);
+          } else {
+            vm.runInContext(BROWSER_DISCUSSION_JS, env.ctx);
+            vm.runInContext(BROWSER_CLIENT_JS, env.ctx);
+          }
+          await new Promise((resolve) => setImmediate(resolve));
+          const ws = env.sockets[0];
+          ws.simulateOpen();
+          ws.simulateFrame(
+            BRIDGE_PARENT_STATUS,
+            JSON.stringify({
+              type: "parent.status",
+              trayKey: "anonymous:1",
+              trayLabel: "tray 1",
+              overlay: "none",
+              paneView: { focusedPane: "1" },
+              agentQueue: {
+                sidePaneOpen: true,
+                openDiscussionId: meta.discussionId,
+                sessions: [
+                  {
+                    kind: "discussion",
+                    id: meta.discussionId,
+                    topic: "R15-M1 Real Wire",
+                    state: "needs_action",
+                    stateLabel: "Action",
+                    summaryRevision: meta.summaryRevision,
+                  },
+                ],
+              },
+              panes: [{ trayKey: "anonymous:1", trayLabel: "tray 1", paneId: "1", busy: false, focused: true, activeTray: true }],
+            }),
+          );
+          if (isMobile) {
+            selectMobileQueueItem(env, "R15-M1 Real Wire", "mobile-tab-agents");
+          }
+          // Verify real header_then_option preview has exact question (!textTruncated) and
+          // option-elided totalOptions === 2 so our preview-baseline tests exercise real wire shapes.
+          const previewClone = JSON.parse(JSON.stringify(realDetailEvent));
+          assert.equal(Boolean(previewClone.discussion.batchedUserDecisions[0].textTruncated), false);
+          assert.equal(Number(previewClone.discussion.batchedUserDecisions[0].totalOptions), 2);
+          ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify(previewClone));
+          const bodyRoot = env.document.getElementById(isMobile ? "mobile-discussion-body" : "discussion-body");
+
+          let observedOpt0Token = "";
+          let rejected = false;
+          for (let step = 0; step < 15; ++step) {
+            const loadBtn = findAll(bodyRoot, (el) => el.tagName === "BUTTON").find(
+              (b) => /^Load (full|more|remaining)/.test(b.textContent || ""),
+            );
+            if (!loadBtn) {
+              break;
+            }
+            ws.sent.length = 0;
+            loadBtn.click();
+            const reqFrame = env.decodedFrames(ws).find(
+              (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "loadDecisions",
+            );
+            assert.ok(reqFrame);
+            const req = reqFrame.json;
+            const pageEvt = dumpWireJson([
+              "page",
+              "header_then_option",
+              String(req.requestId || ""),
+              String(req.fromIndex ?? 0),
+              String(req.fromOptionIndex ?? 0),
+              String(req.fromField ?? ""),
+              String(req.fromByteOffset ?? 0),
+              String(req.summaryRevision ?? 0),
+            ]);
+            if (pageEvt.decisions?.[0]?.optionTokens?.[0] && Number(req.fromOptionIndex || 0) === 0) {
+              observedOpt0Token = pageEvt.decisions[0].optionTokens[0];
+            }
+
+            let mutatedThisPage = false;
+            if (mode === "rewind_replace_option0" &&
+                !req.fromField && Number(req.fromOptionIndex || 0) === 1) {
+              assert.ok(observedOpt0Token, "must have captured real option 0 token");
+              const genuineOpt1 = pageEvt.decisions[0].options[0];
+              const genuineTok1 = pageEvt.decisions[0].optionTokens[0];
+              pageEvt.decisions[0].optionStartIndex = 0;
+              pageEvt.decisions[0].options = ["REPLACEMENT", genuineOpt1];
+              pageEvt.decisions[0].optionTokens = [observedOpt0Token, genuineTok1];
+              mutatedThisPage = true;
+            } else if (mode === "page1_contradicts_preview_question" && step === 0) {
+              pageEvt.decisions[0].question = "CONTRADICTED PREVIEW QUESTION";
+              mutatedThisPage = true;
+            } else if (mode === "page1_reduces_preview_total_options" && step === 0) {
+              pageEvt.decisions[0].totalOptions = 1;
+              pageEvt.decisions[0].options = ["ONLY ONE"];
+              pageEvt.decisions[0].optionTokens = ["1111111111111111"];
+              pageEvt.decisions[0].optionsTruncated = false;
+              pageEvt.hasMore = false;
+              pageEvt.nextIndex = 1;
+              pageEvt.nextOptionIndex = 0;
+              pageEvt.nextField = "";
+              pageEvt.nextByteOffset = 0;
+              mutatedThisPage = true;
+            }
+
+            ws.sent.length = 0;
+            ws.simulateFrame(BRIDGE_UI_EVENT, JSON.stringify(pageEvt));
+            if (mutatedThisPage) {
+              const refreshed = env.decodedFrames(ws).some(
+                (f) => f.kind === BROWSER_DISCUSSION_ACTION && f.json?.action === "refreshDetail",
+              );
+              assert.ok(
+                refreshed,
+                `R15-M1 (${isMobile ? "Mobile" : "Desktop"} ${mode}): must trigger refreshDetail`,
+              );
+              assert.ok(
+                !(bodyRoot.textContent || "").includes("REPLACEMENT") &&
+                !(bodyRoot.textContent || "").includes("CONTRADICTED PREVIEW QUESTION"),
+                `R15-M1 (${isMobile ? "Mobile" : "Desktop"} ${mode}): mutated text must never render`,
+              );
+              assert.equal(
+                findEnabledOptions(bodyRoot).length,
+                0,
+                `R15-M1 (${isMobile ? "Mobile" : "Desktop"} ${mode}): real ${optBtnClass} buttons must stay disabled`,
+              );
+              rejected = true;
+              break;
+            }
+          }
+
+          if (mode === "positive_control") {
+            // R15-L1 positive control: proves our optBtnClass selector finds both genuine options!
+            assert.equal(
+              findEnabledOptions(bodyRoot).length,
+              2,
+              `R15-L1 positive control (${isMobile ? "Mobile" : "Desktop"}): expected 2 enabled ${optBtnClass} buttons`,
+            );
+          } else {
+            assert.ok(
+              rejected,
+              `R15-M1 (${isMobile ? "Mobile" : "Desktop"} ${mode}): test must exercise mutated page`,
+            );
+          }
         } finally {
           env.cleanup();
         }
@@ -11416,6 +11827,7 @@ async function main() {
   await testDesktopAndMobileRound12Hardening();
   await testDesktopAndMobileRound13Hardening();
   await testDesktopAndMobileRound14Hardening();
+  await testDesktopAndMobileRound15Hardening();
   console.log("discussion_ui_behavior_test: all desktop and mobile UI behavior checks passed");
 }
 
