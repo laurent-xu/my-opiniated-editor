@@ -24,7 +24,8 @@ subdirectories override or extend this file.
   explicitly so the pre-commit hook checks the complete proposed commit instead
   of only the index changes relative to `HEAD`.
 - Use the repo-local `$run-bazel-tests` skill when running, selecting, or
-  triaging Bazel test commands.
+  triaging Bazel test commands, and `$manual-test` when rebasing onto
+  `origin/master` and rebuilding/restarting the port-7683 manual-test bridge.
 - Prefer Bazel targets over ad hoc scripts.
 - Use the narrowest practical Bazel visibility. Prefer package-private targets;
   make targets public only when there is a concrete cross-package API.

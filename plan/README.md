@@ -7,8 +7,7 @@ keyboard-first, AI-agent-native development workspace.
 
 Build an owned C++ parent workspace/editor process and serve that process
 through one primary browser session. The browser bridge should be thin:
-xterm.js for terminal surfaces and WebSocket for bytes/control. Browser
-clipboard support is parked until the network path runs under HTTPS.
+xterm.js for terminal surfaces and WebSocket for bytes/control.
 
 The C++ parent process owns tiling, editor behavior, shell panes, agent panes,
 LSP/build state, plan review, and command routing. Shells and coding-agent CLIs

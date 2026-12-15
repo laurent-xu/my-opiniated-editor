@@ -125,8 +125,12 @@ live MOE session (for example, an external `agy` or `codex` session).
 
 Canonical skill instructions live inside the MOE repository:
 
-- `.codex/skills/moe-ledger-and-trays/` (Codex)
-- `.agents/skills/moe-ledger-and-trays/` (Antigravity)
+- `.agents/skills/moe-ledger-and-trays/SKILL.md` (canonical, loaded by
+  Antigravity)
+- `.codex/skills/moe-ledger-and-trays/` (Codex test-enforced mirror of
+  `SKILL.md`, plus `agents/openai.yaml`)
+- `.claude/skills/moe-ledger-and-trays/` (Claude Code test-enforced mirror of
+  `SKILL.md`)
 
 Run `tools/skills/install.sh` to install global symlinks in
 `~/.codex/skills/moe-ledger-and-trays` and

@@ -1,149 +1,84 @@
 # Start Here
 
-This is the operating summary for future `/goal` sessions. Use the detailed
-docs as references, not as required pre-reading.
+Evergreen current-state index for MOE (`my-opiniated-editor`). Use the linked
+docs as deep references rather than required pre-reading.
 
-## Current Direction
+## Architecture And Invariants
 
-- Build an owned C++ parent workspace/editor app.
-- Serve it through one primary browser session and parent PTY, with tagged raw
-  streams for parent-owned terminal panes.
-- Shells, agents, panes, editor state, git workspace state, plans, and
-  diagnostics are owned by the parent app.
-- The browser bridge is plumbing: terminal rendering, WebSocket, auth, and
-  reconnect. Clipboard is parked until HTTPS is in place.
-- Use Bazel early. `bazel test //...` should become the default confidence
-  command.
+- Owned C++23 parent process (`src/parent`) manages trays, panes, child PTYs,
+  agent sessions, idea ledger, discussions, clipboard, and file search.
+- Thin C++ WebSocket bridge (`src/bridge`) serves one primary parent PTY plus
+  tagged raw pane view streams (`src/parent/view`) on loopback only.
+- Loopback Python HTTPS/auth proxy (`tools/bridge/https_proxy.py`) provides TLS,
+  scrypt auth, SQLite sessions, and Web Push behind Tailscale Funnel
+  (`:443 -> 127.0.0.1:7682 -> 17682` prod;
+  `:10000 -> 127.0.0.1:7683 -> 17683` manual test).
+- Own the productivity model in C++; keep browser/proxy plumbing thin.
+- Bazel (`bazel --batch test //...`) and deterministic fake-CLI/process tests
+  are the primary confidence gate; NixOS is the dev environment, not a feature.
 
-## Current Phase
+## Shipped Capabilities
 
-Phase 1: parent PTY bridge spike.
+- **Panes and Terminal Views**: Per-tray N-ary pane layout (`src/parent/pane`),
+  independent child PTY and libvterm screen per leaf (`src/parent/terminal`),
+  held-Escape layout/navigation controls, xterm.js leaves, reconnect-safe state.
+- **Worktree Trays**: Bare/worktree repo registry, async provisioning/removal,
+  and `fzf` worktree overlay (`src/parent/tray`, `src/parent/worktree`).
+- **Agent Session Queue**: Provider-neutral queue (`src/parent/agent`) for
+  Codex, Claude Code, and Antigravity (`agy`) via direct adapters/hooks,
+  A/B/C/D attention model, side pane, fuzzy picker, and resume/archive.
+- **Idea Ledger and Tray Spawning**: Global `flock`-locked protobuf ledger
+  (`src/parent/ledger`), `moe ledger|trays|spawn` CLI (IPC or direct fallback),
+  priority scoring, background spawning with provenance and depth guardrails,
+  desktop side pane, and fuzzy picker.
+- **Multi-Provider Discussions**: Parallel Synthesis and ping-pong turns
+  (`src/parent/discussion`), Discussion Autopilot zero-click handoff and
+  coding-phase diff review, and real-CLI verification (`tools/discussion`).
+- **Clipboard, Search, and Mobile**: Persistent clipboard history + overlay
+  (`src/parent/clipboard`) with optional Chrome MV3 two-way sync extension
+  (`tools/chrome_extension`); async fuzzy/regex file search side pane + preview
+  (`src/parent/search`) with Neovim/`TextEditorOverlay` handoff; Mobile PWA
+  (`src/bridge/browser/mobile_*`) with Agents/Panes/Trays/Ledger sheets and
+  Web Push (`tools/bridge/web_push.py`).
 
-Already done:
+## Open Gaps And Non-Goals
 
-- Bazel module setup with C++ GoogleTest targets.
-- Nix-provided Bazel Python toolchain and Bazel-owned Ruff formatter.
-- Deterministic fake CLI fixture for future process, PTY, and agent tests.
-- Process-boundary fake-agent integration test.
-- Parent app currently execs the user's configured login shell so the browser
-  serves a usable shell while the real editor is still being built.
-- Each tray now owns a normalized N-ary pane layout with an independent child
-  PTY and terminal screen per leaf. The parent keeps all child PTYs drained and
-  sends their raw bytes through a tagged view stream. The browser mirrors the
-  parent tree with one xterm.js instance per leaf; the outer PTY remains the
-  overlay and compatibility surface.
-- Browser pane controls use held Escape for split, contiguous
-  same-level selection, group resize/equalize, rotate, maximize,
-  close, and previewed move/swap with explicit confirmation. Shift+Arrow
-  focuses panes outside an active layout edit or Worktrees.
-- Pane layout, focus, selection, and move state are parent-owned, tray-local,
-  and preserved across browser reconnect.
-- C++ `ParentPtySession` using `forkpty`, with tests for shell I/O, strong
-  parent process identity, and PTY size validation errors.
-- Minimal owned C++ WebSocket bridge with `/health` and `/ws`, tested for
-  reconnect to the same parent PID.
-- The owned bridge now separates browser socket lifetime from parent app
-  lifetime: one parent PTY can be served by multiple simultaneous WebSockets,
-  and browser reload can fetch assets while an older WebSocket is still open.
-- Owned bridge serves a thin browser client at `/` using xterm.js, `/ws`, and
-  resize frames.
-- The owned bridge accepts only loopback interfaces; public access goes through
-  the authenticated HTTPS proxy.
-- Service deployments publish loopback-only Python HTTPS/auth proxies through
-  Tailscale Funnel and keep each plain-HTTP C++ bridge on a separate
-  loopback-only upstream port. The proxy verifies a scrypt password record
-  from `~/.secrets` and tunnels both HTTP and WebSocket traffic.
-- Clipboard support was removed from Phase 1 after manual HTTP testing showed
-  the network path should be stabilized before adding browser clipboard writes.
-  Reintroduce clipboard only after HTTPS/reverse proxy support is available.
-- Manual network browser check on 2026-07-07: the browser loaded the parent
-  prompt, status showed connected, two tabs showed the same parent content, and
-  refresh worked against the same running bridge.
-- Safe `compile_commands.json` refresh wrapper:
-  `tools/bazel/refresh_compile_commands.sh`.
+- **Open gaps**: Built-in C++ text editor (currently Neovim /
+  `TextEditorOverlay`); integrated LSP/diagnostics and self-hosting build UI;
+  vendoring xterm.js instead of loading from CDN; TypeScript or headless-browser
+  E2E automation beyond Node UI behavior tests.
+- **Non-goals for now**: VS Code extension compatibility, browser-owned process
+  topology, multiple bridge-owned PTYs, rich Nix UI/workflows, general plugin
+  systems, and browser-native editor architecture before the parent needs it.
 
-Next implementation goals:
+## Core Workflows And Skills
 
-1. Decide whether to vendor/package xterm.js instead of loading it from CDN.
-2. Add dedicated PID and resize integration checks against the shell-backed
-   parent PTY.
-3. Add a focused live HTTPS/WebSocket smoke check before reintroducing
-   clipboard.
-4. Add browser-level automation once the client grows beyond this static shell.
+- Default test gate: `bazel --batch test //...` (Python format check:
+  `bazel --batch run //tools/python:pyformat -- --check .`).
+- Refresh compile database: `tools/bazel/refresh_compile_commands.sh`.
+- Commits: use `tools/git/commit` (pass `--amend` explicitly when amending so
+  the pre-commit hook checks the complete proposed commit).
+- Checked-in skills live canonically at `.agents/skills/<name>/SKILL.md` and
+  are mirrored into `.codex/skills/` and `.claude/skills/` (enforced by
+  `//tools/skills:skill_paths_test`):
+  - `$run-bazel-tests`: Bazel test selection, triage, and NixOS constraints.
+  - `$manual-test`: Rebase onto `origin/master` and restart port-7683 services
+    (Tailscale Funnel `:10000` / loopback `https://127.0.0.1:7683/`).
+  - `$moe-ledger-and-trays`: Global Idea Ledger and tray/agent spawning
+    (installed globally via `tools/skills/install.sh`).
 
-## First Self-Hosting Milestone
+## Doc Map
 
-The first meaningful self-hosting milestone is:
-
-- Run the editor from the browser.
-- Run `bazel test //...` from inside the editor.
-- Edit files in the built-in editor.
-- Run Codex inside a parent-owned agent pane.
-- Jump to that Codex session from the agent finder.
-
-`vim` support is only a short-lived compatibility bridge before the built-in
-editor is usable.
-
-## Bridge Policy
-
-- Current owned bridge foundation:
-  `bazel test //src/bridge:parent_pty_session_test`.
-- Current owned bridge reconnect check:
-  `bazel test //src/bridge:parent_ws_bridge_integration_test`.
-- Current thin browser client check:
-  `bazel test //src/bridge:parent_ws_bridge_integration_test`.
-- Current network-bind guard check:
-  `bazel test //src/bridge:parent_ws_bridge_integration_test`.
-- Build the bridge in C++ around the parent-owned PTY session. Keep the browser
-  bridge thin and avoid adding terminal-server dependencies unless the owned
-  bridge becomes the wrong abstraction.
-
-## Agent Workflow Policy
-
-- The queue is provider-neutral and supports Codex, Claude Code, and
-  Antigravity (`agy`) through direct adapters.
-- One tray may contain multiple top-level agent sessions; every live,
-  interactive agent owns a separate parent-owned pane and child PTY.
-- The parent owns session metadata, lifecycle state, ordering, side-pane state,
-  and stable provider references. Providers remain the source of truth for
-  their conversation transcripts.
-- Use a real `fzf` subprocess for session/file/commit pickers early.
-- Keep the selected result as a structured ID in the parent app.
-- See [Agent Session Queue](product/agent-session-queue.md) for the A/B/C/D
-  attention model, side pane, `Hold Esc` shortcuts, archive boundary, and
-  restart contract.
-- See [Idea Ledger and Agent-Initiated Tray Spawning](product/ledger-and-agent-spawning.md)
-  for the global idea ledger, `moe` CLI, background tray spawning, provenance,
-  depth guardrails, and the Multi-Provider Discussions dispatch seam.
-- See [Multi-Provider Discussions](product/multi-provider-discussions.md) for
-  first-class multi-provider (`Agy + Codex`, later `Claude`) design ping-pong,
-  executive summary + curated trail UX, and snapshot-bound coding review across
-  MOE and any external project.
-
-## Test Policy
-
-Every implementation goal should add or update tests unless it is docs-only.
-
-Default command:
-
-```text
-bazel test //...
-```
-
-Manual compile database refresh:
-
-```text
-tools/bazel/refresh_compile_commands.sh
-```
-
-For PTY, process, browser, file, git, or Bazel boundaries, add an integration
-test or update the missing harness in the test plan.
-
-## Non-Goals For Now
-
-- VS Code extension compatibility.
-- Browser-owned process topology.
-- Multiple bridge-owned PTYs.
-- Rich Nix UI/workflows.
-- General plugin system.
-- Browser-native editor architecture before the parent app needs it.
+- Product: [Agent Session Queue](product/agent-session-queue.md),
+  [Idea Ledger & Spawning](product/ledger-and-agent-spawning.md),
+  [Multi-Provider Discussions](product/multi-provider-discussions.md),
+  [Keyboard UX](product/keyboard-first-ux.md).
+- Architecture: [System Architecture](architecture/system-architecture.md),
+  [Bridge Protocol](architecture/browser-bridge-protocol.md),
+  [Git Workspace Model](architecture/git-workspace-model.md),
+  [Bridge Services](../tools/bridge/README.md).
+- Index & Decisions: [Full Plan Index](README.md),
+  [Testing Plan](testing/README.md),
+  [Decision 0001](decisions/0001-own-parent-cpp-workspace.md),
+  [Decision 0002](decisions/0002-bridge-technology.md),
+  [Decision 0003](decisions/0003-lsp-bazel-project-environment.md).

@@ -8,6 +8,23 @@ exports_files(
     visibility = ["//tools/bazel:__pkg__"],
 )
 
+exports_files(
+    [
+        "AGENTS.md",
+    ],
+    visibility = ["//tools/skills:__pkg__"],
+)
+
+filegroup(
+    name = "checked_in_skills",
+    srcs = glob([
+        ".agents/skills/**",
+        ".codex/skills/**",
+        ".claude/skills/**",
+    ]),
+    visibility = ["//tools/skills:__pkg__"],
+)
+
 refresh_compile_commands(
     name = "refresh_compile_commands",
     exclude_external_sources = True,

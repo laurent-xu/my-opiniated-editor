@@ -1,6 +1,6 @@
 ---
 name: manual-test
-description: Prepare this repository for manual browser testing by rebasing the current worktree onto the latest origin/master, resolving all rebase conflicts, and rebuilding and restarting the bridge service pair on HTTPS port 7683. Use when Codex needs to update a feature worktree from master and deploy that exact worktree to the port-7683 manual-test instance.
+description: Prepare this repository for manual browser testing by rebasing the current worktree onto the latest origin/master, resolving all rebase conflicts, and rebuilding and restarting the bridge service pair on HTTPS port 7683. Use when updating a feature worktree from master and deploying that exact worktree to the port-7683 manual-test instance.
 ---
 
 # Manual Test
@@ -81,6 +81,9 @@ systemctl --user is-active my-opiniated-editor-bridge-https@7683.service
 ```
 
 Report the rebased branch and HEAD commit, which conflicts were resolved, and
-whether both port-7683 services are active. Give the user the manual-test URL
-as `https://<server-ip>:7683/`; do not claim readiness if the build, restart,
-or service checks failed.
+whether both port-7683 services are active. Per `tools/bridge/README.md`, the
+port-7683 HTTPS proxy binds loopback only and is published publicly through
+Tailscale Funnel on port 10000: give the user the public Tailscale Funnel URL
+`https://<tailnet-host>.ts.net:10000/` (and note `https://127.0.0.1:7683/` for
+local loopback access on the host). Do not claim readiness if the build,
+restart, or service checks failed.

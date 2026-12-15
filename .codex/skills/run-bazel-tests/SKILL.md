@@ -1,6 +1,6 @@
 ---
 name: run-bazel-tests
-description: Run and triage Bazel tests for this repo. Use when Codex needs to verify changes, perform a completion audit, choose between targeted and full Bazel test commands, investigate Bazel test failures, add new tests under Bazel, or explain this repo's NixOS/Bazel Python test setup.
+description: Run and triage Bazel tests for this repo. Use when verifying changes, performing a completion audit, choosing between targeted and full Bazel test commands, investigating Bazel test failures, adding new tests under Bazel, or explaining this repo's NixOS/Bazel Python test setup.
 ---
 
 # Run Bazel Tests
@@ -41,8 +41,8 @@ Then inspect the Bazel test log only if the command output is insufficient.
 Report the exact command, failing target, and first actionable error.
 
 If the failure is from sandboxed network or cache access, rerun the same
-`bazel --batch test ...` command with escalation rather than changing the build
-or bypassing Bazel.
+`bazel --batch test ...` command outside the sandbox (with elevated
+permissions) rather than changing the build or bypassing Bazel.
 
 ## Repo Constraints
 

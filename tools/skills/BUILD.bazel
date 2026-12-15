@@ -1,0 +1,11 @@
+py_test(
+    name = "skill_paths_test",
+    size = "small",
+    srcs = ["skill_paths_test.py"],
+    data = [
+        "install.sh",
+        "//:AGENTS.md",
+        "//:checked_in_skills",
+    ],
+    tags = ["unit"],
+)
